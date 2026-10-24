@@ -436,7 +436,18 @@ function CortanaApplication() {
       ) {
         return currentState()
       }
-      const update = await installDesktopUpdate(expectedVersion, true)
+      let update: DesktopUpdate
+      try {
+        update = await installDesktopUpdate(expectedVersion, true)
+      } catch (installError) {
+        // A rejected install can drop the offer natively. Polling stops once
+        // the install leaves downloading or installing, so read the native
+        // snapshot now rather than keep offering what the updater dropped.
+        await getDesktopUpdate()
+          .then(setDesktopUpdate)
+          .catch(() => {})
+        throw installError
+      }
       setDesktopUpdate(update)
       return toUpdateState(update)
     },

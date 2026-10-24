@@ -122,6 +122,7 @@ afterEach(() => {
   state.installDesktopUpdateCalls = 0
   state.lastInstallDesktopUpdate = null
   state.installDesktopUpdateError = null
+  state.installDesktopUpdateFailureSnapshot = null
   state.cancelDesktopUpdateCalls = 0
   state.deferDesktopUpdateInstall = false
   state.deferredDesktopUpdateInstall = []
@@ -238,6 +239,8 @@ const state = {
     restart: boolean
   } | null,
   installDesktopUpdateError: null as Error | null,
+  // The snapshot the native updater reports after a rejected install.
+  installDesktopUpdateFailureSnapshot: null as DesktopUpdate | null,
   cancelDesktopUpdateCalls: 0,
   deferDesktopUpdateInstall: false,
   deferredDesktopUpdateInstall: [] as Array<(update: DesktopUpdate) => void>,
@@ -495,7 +498,12 @@ mock.module('./api', () => ({
       expectedVersion,
       restart,
     }
-    if (state.installDesktopUpdateError) return Promise.reject(state.installDesktopUpdateError)
+    if (state.installDesktopUpdateError) {
+      if (state.installDesktopUpdateFailureSnapshot) {
+        state.desktopUpdateSnapshot = state.installDesktopUpdateFailureSnapshot
+      }
+      return Promise.reject(state.installDesktopUpdateError)
+    }
     if (state.deferDesktopUpdateInstall) {
       return new Promise<DesktopUpdate>((resolve) => {
         state.deferredDesktopUpdateInstall.push(resolve)
@@ -2082,12 +2090,25 @@ test('closing the app while an update confirmation is open never installs', asyn
   })
   expect(state.installDesktopUpdateCalls).toBe(0)
 })
-test('updates surface native install failures while retaining retryable update state', async () => {
+// What the native updater reports after the payload's signature check rejects it.
+// The offer is dropped, so the same bytes cannot be installed again.
+const signatureRejectedMessage = 'verify and install signed Cortana update: signature check failed'
+const signatureRejectedUpdate: DesktopUpdate = {
+  ...desktopUpdate,
+  available_version: null,
+  release_date: null,
+  release_notes: null,
+  phase: 'failed',
+  error: signatureRejectedMessage,
+}
+test('updates stop offering a payload the native signature check rejected', async () => {
   const originalConfirm = window.confirm
   const originalError = state.installDesktopUpdateError
+  const originalFailure = state.installDesktopUpdateFailureSnapshot
   window.confirm = () => true
   state.installDesktopUpdateCalls = 0
-  state.installDesktopUpdateError = new Error('signed update verification failed')
+  state.installDesktopUpdateError = new Error(signatureRejectedMessage)
+  state.installDesktopUpdateFailureSnapshot = signatureRejectedUpdate
   try {
     render(() => <App />)
     await waitFor(() =>
@@ -2096,14 +2117,91 @@ test('updates surface native install failures while retaining retryable update s
     await openUpdaterFromMenu()
     await installUpdateFromDialog()
     await waitFor(() => expect(state.installDesktopUpdateCalls).toBe(1))
-    await waitFor(() => expect(screen.getByText('signed update verification failed')).toBeTruthy())
-    expect(
-      screen.getByRole('button', {
-        name: 'Install and restart',
-      })
-    ).toBeTruthy()
+    await waitFor(() =>
+      expect(screen.getAllByText(signatureRejectedMessage).length).toBeGreaterThan(0)
+    )
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Install and restart' })).toBeNull()
+    )
   } finally {
     state.installDesktopUpdateError = originalError
+    state.installDesktopUpdateFailureSnapshot = originalFailure
+    window.confirm = originalConfirm
+  }
+})
+test('updates offer install again only for a fresh offer after a rejected payload', async () => {
+  const originalConfirm = window.confirm
+  const originalError = state.installDesktopUpdateError
+  const originalFailure = state.installDesktopUpdateFailureSnapshot
+  window.confirm = () => true
+  state.installDesktopUpdateCalls = 0
+  state.installDesktopUpdateError = new Error(signatureRejectedMessage)
+  state.installDesktopUpdateFailureSnapshot = signatureRejectedUpdate
+  try {
+    render(() => <App />)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+    )
+    await openUpdaterFromMenu()
+    await installUpdateFromDialog()
+    await waitFor(() => expect(state.installDesktopUpdateCalls).toBe(1))
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Install and restart' })).toBeNull()
+    )
+
+    // Changing the channel runs a fresh check. Only the version that check
+    // reports can be installed, not the payload the signature rejected.
+    state.installDesktopUpdateError = originalError
+    const channel = (await within(
+      screen.getByRole('dialog', { name: /Version & updates/i })
+    ).findByRole('combobox', { name: 'Update channel' })) as HTMLSelectElement
+    await waitFor(() => expect(channel.disabled).toBe(false))
+    const checks = state.checkDesktopUpdateCalls
+    fireEvent.change(channel, { target: { value: 'pre-release' } })
+    await waitFor(() => expect(state.checkDesktopUpdateCalls).toBeGreaterThan(checks))
+    await installUpdateFromDialog()
+    await waitFor(() => expect(state.installDesktopUpdateCalls).toBe(2))
+    expect(state.lastInstallDesktopUpdate?.expectedVersion).toBe('9.9.9')
+  } finally {
+    state.desktopUpdateSnapshot = null
+    state.installDesktopUpdateError = originalError
+    state.installDesktopUpdateFailureSnapshot = originalFailure
+    window.confirm = originalConfirm
+  }
+})
+test('updates keep a retryable offer after a transient native install failure', async () => {
+  const originalConfirm = window.confirm
+  const originalError = state.installDesktopUpdateError
+  const originalFailure = state.installDesktopUpdateFailureSnapshot
+  window.confirm = () => true
+  state.installDesktopUpdateCalls = 0
+  state.installDesktopUpdateError = new Error(
+    'verify and install signed Cortana update: connection reset'
+  )
+  // A network or timeout failure leaves the release on offer for a retry.
+  state.installDesktopUpdateFailureSnapshot = {
+    ...desktopUpdate,
+    phase: 'failed',
+    error: 'verify and install signed Cortana update: connection reset',
+  }
+  try {
+    render(() => <App />)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+    )
+    await openUpdaterFromMenu()
+    await installUpdateFromDialog()
+    await waitFor(() => expect(state.installDesktopUpdateCalls).toBe(1))
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', {
+          name: 'Install and restart',
+        })
+      ).toBeTruthy()
+    )
+  } finally {
+    state.installDesktopUpdateError = originalError
+    state.installDesktopUpdateFailureSnapshot = originalFailure
     window.confirm = originalConfirm
   }
 })

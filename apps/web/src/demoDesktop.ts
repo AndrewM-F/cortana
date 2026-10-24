@@ -244,7 +244,15 @@ export function demoDesktopState(state: DemoDesktopState) {
   }
 
   if (state === 'failure') {
-    update = { ...demoDesktopUpdate, phase: 'failed', error: 'Signature check failed safely.' }
+    // Matches the native updater after a rejected signature: the offer is dropped.
+    update = {
+      ...demoDesktopUpdate,
+      available_version: null,
+      release_date: null,
+      release_notes: null,
+      phase: 'failed',
+      error: 'Signature check failed safely.',
+    }
   }
 
   return { settings, readiness, readinessActivity, serviceActivity, installerJob, update }

@@ -286,11 +286,7 @@ impl UpdaterState {
                 // If installation has already completed, a late cancel
                 // request must not relabel an installed update.
                 biased;
-                result = install_future.as_mut() => result.map_err(|error| {
-                    InstallFailure::Error(format!(
-                        "verify and install signed Cortana update: {error}"
-                    ))
-                }),
+                result = install_future.as_mut() => result.map_err(|error| install_failure(&error)),
                 _ = cancel_future.as_mut() => Err(InstallFailure::Cancelled),
             }
         })
@@ -306,7 +302,14 @@ impl UpdaterState {
         self.install_active.store(false, Ordering::Release);
 
         if let Err(failure) = result {
-            *self.pending.lock().await = Some(retry);
+            // A rejected payload is dropped rather than restored, so the
+            // operator cannot re-approve the same bytes. Cancelled and
+            // transient failures keep the offer for a retry.
+            *self.pending.lock().await = if keeps_offer(&failure) {
+                Some(retry)
+            } else {
+                None
+            };
             match failure {
                 InstallFailure::Cancelled => {
                     self.update_snapshot(|snapshot| {
@@ -316,6 +319,16 @@ impl UpdaterState {
                     });
                     audit("update.install.cancelled", Some(expected_version), restart);
                     return Ok(self.status());
+                }
+                InstallFailure::Rejected(error) => {
+                    self.update_snapshot(|snapshot| {
+                        snapshot.phase = "failed";
+                        clear_offer(snapshot);
+                        snapshot.error = Some(error.clone());
+                        snapshot.restart_required = false;
+                    });
+                    audit("update.install.failed", Some(expected_version), restart);
+                    return Err(error);
                 }
                 InstallFailure::Error(error) => {
                     self.update_snapshot(|snapshot| {
@@ -378,7 +391,42 @@ enum InstallGuardError {
 
 enum InstallFailure {
     Cancelled,
+    /// The signature check rejected the downloaded payload. The same release
+    /// fails the same way on every attempt, so it is not offered again.
+    Rejected(String),
     Error(String),
+}
+
+/// Whether the updater plugin refused the payload's signature. These come
+/// only from the signature check at install time; a network or timeout error
+/// says nothing about the payload and stays retryable.
+fn is_signature_rejection(error: &UpdaterError) -> bool {
+    matches!(
+        error,
+        UpdaterError::Minisign(_) | UpdaterError::Base64(_) | UpdaterError::SignatureUtf8(_)
+    )
+}
+
+fn install_failure(error: &UpdaterError) -> InstallFailure {
+    let message = format!("verify and install signed Cortana update: {error}");
+    if is_signature_rejection(error) {
+        InstallFailure::Rejected(message)
+    } else {
+        InstallFailure::Error(message)
+    }
+}
+
+/// Whether a failed install keeps the offered update for a retry. A rejected
+/// payload does not: the same bytes would be rejected again.
+fn keeps_offer(failure: &InstallFailure) -> bool {
+    !matches!(failure, InstallFailure::Rejected(_))
+}
+
+/// Remove the offered update from the snapshot.
+fn clear_offer(snapshot: &mut UpdateSnapshot) {
+    snapshot.available_version = None;
+    snapshot.release_date = None;
+    snapshot.release_notes = None;
 }
 
 async fn wait_for_cancel(flag: Arc<AtomicBool>, notify: Arc<Notify>) {
@@ -721,6 +769,52 @@ mod tests {
         assert_eq!(snapshot.changelog, CHANGELOG);
         assert!(snapshot.changelog.len() > MAX_RELEASE_NOTES_CHARS);
         assert_eq!(bounded("cortana", 4), "cort");
+    }
+
+    #[test]
+    fn rejected_signature_is_permanent_for_the_offered_payload() {
+        assert!(is_signature_rejection(&UpdaterError::SignatureUtf8(
+            "not base64".into()
+        )));
+        assert!(matches!(
+            install_failure(&UpdaterError::SignatureUtf8("not base64".into())),
+            InstallFailure::Rejected(_)
+        ));
+        assert!(!is_retryable(&UpdaterError::SignatureUtf8(
+            "not base64".into()
+        )));
+    }
+
+    #[test]
+    fn rejected_payload_drops_the_offer_while_transient_failures_keep_it() {
+        let rejected = install_failure(&UpdaterError::SignatureUtf8("not base64".into()));
+        assert!(!keeps_offer(&rejected));
+        let mut snapshot = UpdateSnapshot {
+            available_version: Some("9.9.9".into()),
+            release_date: Some("2026-10-24T00:00:00Z".into()),
+            release_notes: Some("notes".into()),
+            ..UpdateSnapshot::default()
+        };
+        clear_offer(&mut snapshot);
+        assert_eq!(snapshot.available_version, None);
+        assert_eq!(snapshot.release_date, None);
+        assert_eq!(snapshot.release_notes, None);
+
+        let transient = install_failure(&UpdaterError::Network("connection reset".into()));
+        assert!(keeps_offer(&transient));
+        assert!(keeps_offer(&InstallFailure::Cancelled));
+    }
+
+    #[test]
+    fn transient_install_failures_keep_the_offer_retryable() {
+        for error in [
+            UpdaterError::Network("connection reset".into()),
+            UpdaterError::Io(std::io::Error::other("stream closed")),
+        ] {
+            assert!(!is_signature_rejection(&error));
+            assert!(matches!(install_failure(&error), InstallFailure::Error(_)));
+            assert!(is_retryable(&error));
+        }
     }
 
     #[test]
