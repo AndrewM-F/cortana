@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.70.4](https://github.com/adea-ai/cortana/compare/v0.70.3...v0.70.4) (2026-10-25)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([#2630](https://github.com/adea-ai/cortana/issues/2630)) ([0263674](https://github.com/adea-ai/cortana/commit/0263674fb8632b968b3c7e8d804174f6630b59ae))
+* **web:** preserve Tailwind hot updates through aliased roots ([#2632](https://github.com/adea-ai/cortana/issues/2632)) ([d97437a](https://github.com/adea-ai/cortana/commit/d97437a730fbcf10fb70ec1a55d572459ef3f1aa))
+
+
+### Tests
+
+* **desktop:** compile lifecycle AppleScript ([#2631](https://github.com/adea-ai/cortana/issues/2631)) ([a0bd853](https://github.com/adea-ai/cortana/commit/a0bd8535af477f7b72a72311737dafc2f7fbef40))
+
 ## [0.70.3](https://github.com/adea-ai/cortana/compare/v0.70.2...v0.70.3) (2026-10-24)
 
 
