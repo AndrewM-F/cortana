@@ -12,7 +12,7 @@ import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 // TS 7's native compiler removed the classic JS API; the typescript6
 // alias pins it for this tooling while the toolchain compiles with TS 7.
 import ts from 'typescript6'
-import type { Plugin, ResolvedConfig } from 'vite'
+import { normalizePath, type Plugin, type ResolvedConfig } from 'vite'
 
 type Selection = { kind: 'execute' | 'side-effect' | 'all' } | { kind: 'named'; names: string[] }
 
@@ -799,7 +799,10 @@ export function selectiveUiSourcePlugin(webRoot: string): Plugin {
       const previous = packageRelativePaths(generatedFiles, uiRoot).join('\n')
       generatedFiles = await generate(viteResolver(server.config))
       if (packageRelativePaths(generatedFiles, uiRoot).join('\n') === previous) return
-      const styles = server.moduleGraph.getModulesByFile(paths.styleEntry)
+      // Keep lexical graph keys; aliased roots may use their physical path instead.
+      const styles =
+        server.moduleGraph.getModulesByFile(normalizePath(paths.styleEntry)) ??
+        server.moduleGraph.getModulesByFile(normalizePath(modulePath(paths.styleEntry)))
       if (!styles) return
       for (const module of styles) server.moduleGraph.invalidateModule(module)
       // Returning only the stylesheet would drop the edited module from the
