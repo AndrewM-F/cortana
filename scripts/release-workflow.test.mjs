@@ -132,3 +132,25 @@ test('latest.json is verified against ready assets before publication', () => {
   assert.match(macosTrust, /needs: \[binaries, desktop\]/)
   assert.doesNotMatch(macosTrust, /needs: \[binaries, desktop, manifest\]/)
 })
+
+test('the generic release updater can advance both Bun workspace versions', () => {
+  const config = JSON.parse(
+    readFileSync(new URL('../release-please-config.json', import.meta.url), 'utf8')
+  )
+  assert.ok(
+    config['extra-files'].some((entry) => entry.path === 'bun.lock' && entry.type === 'generic')
+  )
+  const lock = readFileSync(new URL('../bun.lock', import.meta.url), 'utf8')
+  for (const workspace of ['apps/web', 'apps/desktop']) {
+    const declaration = new RegExp(`^    "${workspace}": \\{([\\s\\S]*?)^    \\},`, 'm').exec(lock)
+    assert.ok(declaration, `missing locked workspace ${workspace}`)
+    const version = JSON.parse(
+      readFileSync(new URL(`../${workspace}/package.json`, import.meta.url), 'utf8')
+    ).version
+    const marked = /^\s*"version": "([^"]+)",\s*\/\/ x-release-please-version\s*$/m.exec(
+      declaration[1]
+    )
+    assert.ok(marked, `${workspace} version must retain its generic release-updater annotation`)
+    assert.equal(marked[1], version, `${workspace} lock version must match its package`)
+  }
+})
