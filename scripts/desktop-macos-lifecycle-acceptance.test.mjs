@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { expect, test } from 'bun:test'
 
@@ -65,17 +68,40 @@ test('macOS lifecycle launches a packaged app through LaunchServices', () => {
   })
 })
 
-test('macOS lifecycle AppleScript constants contain valid continuation tokens', () => {
+test('macOS lifecycle AppleScript constants compile without executing UI automation', () => {
   expect(APPLESCRIPT_PROBE).toContain('¬')
   expect(APPLESCRIPT_TRAY_CYCLE).toContain('¬')
   expect(APPLESCRIPT_PROBE).not.toContain('\\u00AC')
   expect(APPLESCRIPT_TRAY_CYCLE).not.toContain('\\u00AC')
 
   if (process.platform === 'darwin') {
-    for (const script of [APPLESCRIPT_PROBE, APPLESCRIPT_TRAY_CYCLE]) {
-      const result = spawnSync('osascript', ['-e', script], { encoding: 'utf8' })
-      expect(result.status).toBe(0)
-      expect(result.stderr).not.toContain('syntax error')
+    const outputDirectory = mkdtempSync(join(tmpdir(), 'cortana-applescript-syntax-'))
+    const compile = (script, outputName) =>
+      spawnSync('/usr/bin/osacompile', ['-o', join(outputDirectory, outputName)], {
+        encoding: 'utf8',
+        input: script,
+        timeout: 5_000,
+      })
+
+    try {
+      for (const [name, script] of [
+        ['probe.scpt', APPLESCRIPT_PROBE],
+        ['tray-cycle.scpt', APPLESCRIPT_TRAY_CYCLE],
+      ]) {
+        const result = compile(script, name)
+        expect(result.error).toBeUndefined()
+        expect(result.status).toBe(0)
+        expect(existsSync(join(outputDirectory, name))).toBe(true)
+      }
+
+      const invalidPath = join(outputDirectory, 'invalid.scpt')
+      const invalid = compile('if then\nend if\n', 'invalid.scpt')
+      expect(invalid.error).toBeUndefined()
+      expect(invalid.status).not.toBe(0)
+      expect(invalid.stderr).toContain('compilation error')
+      expect(existsSync(invalidPath)).toBe(false)
+    } finally {
+      rmSync(outputDirectory, { recursive: true, force: true })
     }
   }
 }, 15_000)
