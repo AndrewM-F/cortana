@@ -69,8 +69,7 @@ coverage_report:
 # Daily release window and four-day batch soak for the stable update channel.
 release_batching_schedule: '23 12 * * *'
 release_batching_prerelease: true
-release_batching_soak_hours: 96
-release_batching_qualification_workflow: release-assets.yml
+# Daily artifact promotion is repository-owned: daily-release.yml and release-policy.py.
 monorepo_tool: vite-plus
 
 # Preserve the existing application formatter explicitly.

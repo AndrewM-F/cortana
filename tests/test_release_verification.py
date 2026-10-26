@@ -734,3 +734,50 @@ def test_desktop_verify_requires_minisign_by_default(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "CORTANA_REQUIRE_MINISIGN=1" in result.stderr
     assert "unavailable" in result.stderr
+
+
+@requires_shell
+def test_dev_verification_keeps_macos_signatures_and_rejects_partial_daily(
+    tmp_path: Path, monkeypatch
+) -> None:
+    version = "9.9.9-dev.7"
+    monkeypatch.setattr(sys.modules[__name__], "VERSION", version)
+    monkeypatch.setattr(sys.modules[__name__], "TAG", "v" + version)
+    monkeypatch.setattr(
+        sys.modules[__name__], "APP_ARCHIVE", f"Cortana_{version}_aarch64.app.tar.gz"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "SIGNED_ARCHIVES", (APP_ARCHIVE,))
+    assets = build_desktop_assets(tmp_path, version)
+    assets = {
+        n: b
+        for n, b in assets.items()
+        if "aarch64" in n or "apple-darwin" in n or n == "latest.json"
+    }
+    result = run_desktop_verify(tmp_path / "valid", assets)
+    assert result.returncode == 0, result.stderr
+    result = run_desktop_verify(tmp_path / "invalid", assets, minisign_mode="invalid")
+    assert result.returncode != 0
+    assert "signature verification failed" in result.stderr
+    assets.pop(APP_ARCHIVE + ".sig")
+    result = run_desktop_verify(tmp_path / "missing", assets)
+    assert result.returncode != 0
+    assert "release is missing assets" in result.stderr
+    monkeypatch.setattr(sys.modules[__name__], "TAG", "v9.9.9-daily.20752")
+    result = run_desktop_verify(tmp_path / "daily", assets)
+    assert result.returncode != 0
+    assert "AppImage" in result.stderr
+
+
+@requires_shell
+def test_verify_release_preserves_daily_suffix_and_rejects_stable_binary(tmp_path: Path) -> None:
+    version = "9.9.9-daily.20752"
+    archive = build_core_archive(tmp_path, version, version)
+    result = run_script(VERIFY_RELEASE, [str(archive)])
+    assert result.returncode == 0, result.stderr
+    assert f"Verified packaged binary version {version}" in result.stdout
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+    stale = build_core_archive(stale_dir, version, "9.9.9")
+    result = run_script(VERIFY_RELEASE, [str(stale)])
+    assert result.returncode != 0
+    assert "version mismatch" in result.stderr

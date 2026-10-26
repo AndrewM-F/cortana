@@ -1,6 +1,6 @@
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 use std::time::Duration;
 
@@ -93,27 +93,31 @@ impl UpdaterState {
         // Opt-in channels never fall back to stable on resolution failure —
         // the check fails so the user sees the channel is unreachable.
         let channel = read_channel(app);
-        let updater = match channel_endpoint(channel).await {
+        // Validate the configured trust/endpoint policy before making any
+        // discovery request. In particular, offline/mock runtimes with no
+        // configured endpoints must fail without contacting GitHub.
+        let endpoint = match app.updater() {
+            Ok(_) => channel_endpoint(channel).await,
+            Err(error) => Err(format!("initialize signed updater: {error}")),
+        };
+        let updater = match endpoint {
             Ok(Some(endpoint)) => {
                 let mut builder = app.updater_builder();
-                if channel == UpdateChannel::Dev {
-                    // SemVer correctly orders `0.66.0-dev.3` below the stable
-                    // `0.66.0`. For an explicitly selected dev channel, allow
-                    // moving from stable to that same core version while
-                    // keeping ordinary SemVer ordering on every other channel.
-                    builder = builder.version_comparator(|current, update| {
-                        dev_channel_version_is_newer(
-                            (current.major, current.minor, current.patch),
-                            current.pre.as_str(),
-                            (
-                                update.version.major,
-                                update.version.minor,
-                                update.version.patch,
-                            ),
-                            update.version.pre.as_str(),
-                        )
-                    });
-                }
+                let transition = read_channel_transition(app, channel);
+                builder = builder.version_comparator(move |current, update| {
+                    channel_version_is_newer(
+                        channel,
+                        (current.major, current.minor, current.patch),
+                        current.pre.as_str(),
+                        (
+                            update.version.major,
+                            update.version.minor,
+                            update.version.patch,
+                        ),
+                        update.version.pre.as_str(),
+                        transition.as_deref() == Some(current.to_string().as_str()),
+                    )
+                });
                 builder
                     .endpoints(vec![endpoint])
                     .and_then(|builder| builder.build())
@@ -537,7 +541,9 @@ const UPDATE_CHECK_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Durati
 
 // ── Update channels ────────────────────────────────────────────────────────
 //
-// Stable (the default) reads the moving `releases/latest/download/latest.json`
+// Stable (the default) resolves a non-prerelease daily or plain tag.
+// Historical dev metadata can be cleared, so every channel filters tag identity.
+// The legacy `releases/latest/download/latest.json`
 // manifest configured in tauri.conf.json. The opt-in channels resolve their
 // newest release through the GitHub API and read that release's signed
 // manifest: the API only discovers the tag, and every signature check the
@@ -579,12 +585,18 @@ impl std::fmt::Display for UpdateChannel {
 }
 
 /// Whether `tag` (a GitHub release tag) carries the builds a channel follows:
-/// stable and pre-release share the plain `vX.Y.Z` shape (visibility is the
-/// GitHub pre-release flag, not the tag), and dev builds are `vX.Y.Z-dev.N`.
+/// Stable and pre-release use daily tags (or legacy plain `vX.Y.Z` tags).
+/// Dev identity remains `vX.Y.Z-dev.N` regardless of metadata cleanup.
 fn channel_tag_matches(tag: &str, channel: UpdateChannel) -> bool {
     let Some(rest) = tag.strip_prefix('v') else {
         return false;
     };
+    let daily_core = rest.split_once("-daily.");
+    if let Some((core, counter)) = daily_core {
+        return channel != UpdateChannel::Dev
+            && dev_counter(&format!("dev.{counter}")).is_some()
+            && channel_tag_matches(&format!("v{core}"), channel);
+    }
     let (core, dev_counter) = match rest.split_once("-dev.") {
         Some((core, counter)) => (core, Some(counter)),
         None => (rest, None),
@@ -648,15 +660,50 @@ pub fn save_channel<R: tauri::Runtime>(
         .app_data_dir()
         .map_err(|error| format!("resolve app data dir: {error}"))?;
     std::fs::create_dir_all(&data_dir).map_err(|error| format!("create app data dir: {error}"))?;
-    let body = serde_json::json!({ "channel": channel.as_str() });
+    let body = channel_record(read_channel(app), channel, env!("CARGO_PKG_VERSION"));
     std::fs::write(data_dir.join(CHANNEL_FILE_NAME), body.to_string())
         .map_err(|error| format!("write update channel: {error}"))?;
     audit("update_channel_changed", Some(channel.as_str()), false);
     Ok(())
 }
 
-/// The endpoint a channel checks, or `None` for stable: the plugin then reads
-/// its configured `releases/latest` manifest unchanged.
+fn channel_record(
+    previous: UpdateChannel,
+    channel: UpdateChannel,
+    version: &str,
+) -> serde_json::Value {
+    let mut record = serde_json::json!({ "channel": channel.as_str() });
+    if previous != channel {
+        record["transition"] = serde_json::json!({
+            "from_channel": previous.as_str(),
+            "to_channel": channel.as_str(),
+            "from_version": version,
+        });
+    }
+    record
+}
+
+fn transition_version(raw: &str, channel: UpdateChannel) -> Option<String> {
+    let record: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let transition = record.get("transition")?;
+    let previous = UpdateChannel::parse(transition.get("from_channel")?.as_str()?)?;
+    if previous == channel || transition.get("to_channel")?.as_str()? != channel.as_str() {
+        return None;
+    }
+    Some(transition.get("from_version")?.as_str()?.to_owned())
+}
+
+fn read_channel_transition<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    channel: UpdateChannel,
+) -> Option<String> {
+    use tauri::Manager;
+    let directory = app.path().app_data_dir().ok()?;
+    let raw = std::fs::read_to_string(directory.join(CHANNEL_FILE_NAME)).ok()?;
+    transition_version(&raw, channel)
+}
+
+/// Resolve a manifest only after verifying metadata and immutable channel tag identity.
 fn resolve_channel_endpoint_from_releases(
     releases: &serde_json::Value,
     channel: UpdateChannel,
@@ -669,11 +716,15 @@ fn resolve_channel_endpoint_from_releases(
             .get("tag_name")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        let prerelease = release
+            .get("prerelease")
+            .and_then(serde_json::Value::as_bool);
         if release.get("draft").and_then(serde_json::Value::as_bool) == Some(false)
-            && release
-                .get("prerelease")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
+            && match channel {
+                UpdateChannel::Stable => prerelease == Some(false),
+                UpdateChannel::PreRelease => prerelease == Some(true),
+                UpdateChannel::Dev => prerelease.is_some(),
+            }
             && channel_tag_matches(tag, channel)
             && release_has_latest_manifest(release)
         {
@@ -699,18 +750,37 @@ fn release_has_latest_manifest(release: &serde_json::Value) -> bool {
 
 async fn resolve_channel_endpoint(channel: UpdateChannel) -> Result<tauri::Url, String> {
     let client = release_list_client()?;
-    let releases: serde_json::Value = client
-        .get(RELEASES_API_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|error| format!("list GitHub releases: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("list GitHub releases: {error}"))?
-        .json()
-        .await
-        .map_err(|error| format!("decode GitHub releases: {error}"))?;
-    resolve_channel_endpoint_from_releases(&releases, channel)
+    let mut page = 1;
+    loop {
+        let url = if channel == UpdateChannel::Stable {
+            "https://api.github.com/repos/adea-ai/cortana/releases/latest".to_owned()
+        } else {
+            format!("{RELEASES_API_URL}&page={page}")
+        };
+        let mut releases: serde_json::Value = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|error| format!("list GitHub releases: {error}"))?
+            .error_for_status()
+            .map_err(|error| format!("list GitHub releases: {error}"))?
+            .json()
+            .await
+            .map_err(|error| format!("decode GitHub releases: {error}"))?;
+        if channel == UpdateChannel::Stable {
+            releases = serde_json::json!([releases]);
+        }
+        if let Ok(endpoint) = resolve_channel_endpoint_from_releases(&releases, channel) {
+            return Ok(endpoint);
+        }
+        if channel == UpdateChannel::Stable
+            || releases.as_array().is_none_or(|rows| rows.len() < 30)
+        {
+            return Err(format!("no {channel} release is published yet"));
+        }
+        page += 1;
+    }
 }
 
 fn release_list_client() -> Result<reqwest::Client, String> {
@@ -721,12 +791,63 @@ fn release_list_client() -> Result<reqwest::Client, String> {
         .map_err(|error| format!("build update channel client: {error}"))
 }
 
-/// The endpoint override for the configured channel: `None` lets the plugin
-/// read its configured stable feed.
+/// Every channel verifies the release identity before selecting its signed manifest.
 async fn channel_endpoint(channel: UpdateChannel) -> Result<Option<tauri::Url>, String> {
+    resolve_channel_endpoint(channel).await.map(Some)
+}
+
+/// Counter namespaces never cross. A same-core channel change is allowed
+/// only by a user choice saved for this exact installed version. Core version
+/// downgrades remain rejected even for an explicit channel change.
+fn channel_version_is_newer(
+    channel: UpdateChannel,
+    current_core: (u64, u64, u64),
+    current_pre: &str,
+    remote_core: (u64, u64, u64),
+    remote_pre: &str,
+    explicit_transition: bool,
+) -> bool {
+    let daily_counter = |pre: &str| {
+        pre.strip_prefix("daily.")
+            .and_then(|day| dev_counter(&format!("dev.{day}")))
+    };
+    let valid_remote = match channel {
+        UpdateChannel::Dev => dev_counter(remote_pre).is_some(),
+        UpdateChannel::Stable | UpdateChannel::PreRelease => {
+            remote_pre.is_empty() || daily_counter(remote_pre).is_some()
+        }
+    };
+    if !valid_remote {
+        return false;
+    }
+    match remote_core.cmp(&current_core) {
+        std::cmp::Ordering::Greater => return true,
+        std::cmp::Ordering::Less => return false,
+        std::cmp::Ordering::Equal => {}
+    }
+    // Plain legacy builds have no daily counter. Their already-selected
+    // stable/daily feed may migrate to an eligible same-core daily once;
+    // subsequent daily updates are ordered by day, never by Dev counters.
+    if current_pre.is_empty()
+        && channel != UpdateChannel::Dev
+        && daily_counter(remote_pre).is_some()
+    {
+        return true;
+    }
+    if explicit_transition && remote_pre != current_pre {
+        return true;
+    }
     match channel {
-        UpdateChannel::Stable => Ok(None),
-        channel => resolve_channel_endpoint(channel).await.map(Some),
+        UpdateChannel::Dev if dev_counter(current_pre).is_some() => {
+            dev_channel_version_is_newer(current_core, current_pre, remote_core, remote_pre)
+        }
+        UpdateChannel::Stable | UpdateChannel::PreRelease => {
+            match (daily_counter(current_pre), daily_counter(remote_pre)) {
+                (Some(current), Some(remote)) => remote > current,
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -933,6 +1054,168 @@ mod tests {
             "",
             (0, 66, 0),
             "dev.03"
+        ));
+    }
+
+    #[test]
+    fn plain_installs_migrate_to_eligible_same_core_daily_without_channel_toggle() {
+        let core = (0, 70, 4);
+        for channel in [UpdateChannel::Stable, UpdateChannel::PreRelease] {
+            assert!(channel_version_is_newer(
+                channel,
+                core,
+                "",
+                core,
+                "daily.20752",
+                false
+            ));
+            assert!(!channel_version_is_newer(
+                channel,
+                core,
+                "",
+                (0, 70, 3),
+                "daily.20752",
+                false
+            ));
+            assert!(!channel_version_is_newer(
+                channel,
+                core,
+                "",
+                core,
+                "dev.99999",
+                false
+            ));
+            assert!(!channel_version_is_newer(
+                channel,
+                core,
+                "daily.20752",
+                core,
+                "daily.20751",
+                false
+            ));
+            assert!(!channel_version_is_newer(
+                channel,
+                core,
+                "daily.20752",
+                core,
+                "",
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn cross_channel_transitions_never_compare_daily_and_dev_counters() {
+        let core = (0, 70, 4);
+        for (channel, current, remote) in [
+            (UpdateChannel::Dev, "daily.20752", "dev.7"),
+            (UpdateChannel::Stable, "dev.99999", "daily.20752"),
+            (UpdateChannel::PreRelease, "dev.99999", "daily.20752"),
+            (UpdateChannel::Dev, "", "dev.7"),
+            (UpdateChannel::Stable, "daily.20753", "daily.20752"),
+        ] {
+            assert!(!channel_version_is_newer(
+                channel, core, current, core, remote, false
+            ));
+            assert!(channel_version_is_newer(
+                channel, core, current, core, remote, true
+            ));
+        }
+        assert!(channel_version_is_newer(
+            UpdateChannel::Dev,
+            core,
+            "dev.7",
+            core,
+            "dev.8",
+            false
+        ));
+        assert!(channel_version_is_newer(
+            UpdateChannel::Stable,
+            core,
+            "daily.20752",
+            core,
+            "daily.20753",
+            false
+        ));
+        assert!(!channel_version_is_newer(
+            UpdateChannel::Stable,
+            core,
+            "daily.20752",
+            core,
+            "dev.99999",
+            true
+        ));
+        assert!(!channel_version_is_newer(
+            UpdateChannel::Dev,
+            core,
+            "daily.20752",
+            (0, 70, 3),
+            "dev.99999",
+            true
+        ));
+        assert!(channel_version_is_newer(
+            UpdateChannel::Stable,
+            core,
+            "dev.99999",
+            (0, 70, 5),
+            "daily.20753",
+            false
+        ));
+    }
+
+    #[test]
+    fn channel_transition_is_explicit_and_bound_to_the_installed_version() {
+        let record = channel_record(
+            UpdateChannel::PreRelease,
+            UpdateChannel::Dev,
+            "0.70.4-daily.20752",
+        );
+        assert_eq!(
+            transition_version(&record.to_string(), UpdateChannel::Dev).as_deref(),
+            Some("0.70.4-daily.20752")
+        );
+        assert_eq!(
+            transition_version(&record.to_string(), UpdateChannel::Stable),
+            None
+        );
+        let unchanged = channel_record(UpdateChannel::Dev, UpdateChannel::Dev, "0.70.4-dev.7");
+        assert_eq!(
+            transition_version(&unchanged.to_string(), UpdateChannel::Dev),
+            None
+        );
+        assert_eq!(
+            transition_version(r#"{"channel":"Dev"}"#, UpdateChannel::Dev),
+            None
+        );
+        let old = transition_version(&record.to_string(), UpdateChannel::Dev);
+        assert_ne!(old.as_deref(), Some("0.70.4-dev.7"));
+    }
+
+    #[test]
+    fn clearing_old_dev_prerelease_metadata_does_not_change_channel_identity() {
+        let releases = serde_json::json!([
+            {"tag_name":"v0.70.4-dev.99", "draft":false, "prerelease":false,
+             "assets":[{"name":"latest.json"}]},
+            {"tag_name":"v0.70.4-daily.20752", "draft":false, "prerelease":false,
+             "assets":[{"name":"latest.json"}]},
+            {"tag_name":"v0.70.4-daily.20753", "draft":false, "prerelease":true,
+             "assets":[{"name":"latest.json"}]}
+        ]);
+        let stable =
+            resolve_channel_endpoint_from_releases(&releases, UpdateChannel::Stable).unwrap();
+        assert!(stable.as_str().contains("daily.20752/"));
+        let daily =
+            resolve_channel_endpoint_from_releases(&releases, UpdateChannel::PreRelease).unwrap();
+        assert!(daily.as_str().contains("daily.20753/"));
+        let dev = resolve_channel_endpoint_from_releases(&releases, UpdateChannel::Dev).unwrap();
+        assert!(dev.as_str().contains("dev.99/"));
+        assert!(!channel_tag_matches(
+            "v0.70.4-dev.99",
+            UpdateChannel::Stable
+        ));
+        assert!(!channel_tag_matches(
+            "v0.70.4-dev.99",
+            UpdateChannel::PreRelease
         ));
     }
 

@@ -1,0 +1,29 @@
+name: Daily prerelease
+
+on:
+  schedule:
+    - cron: '33 12 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: daily-release
+  cancel-in-progress: false
+
+jobs:
+  daily:
+    name: Cut or resume today's daily
+    if: vars.CI_BILLING_PAUSED != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - name: Create one date-keyed all-platform prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-policy.py daily

@@ -110,7 +110,7 @@ test('latest.json is verified against ready assets before publication', () => {
   const macosTrust = job(releaseAssetsWorkflow, 'macos_trust')
   const verify = job(releaseAssetsWorkflow, 'verify')
 
-  assert.match(manifest, /needs: \[binaries, desktop, macos_trust\]/)
+  assert.match(manifest, /needs: \[prepare, binaries, desktop, macos_trust\]/)
   assert.match(manifest, /needs\.binaries\.result == 'success'/)
   assert.match(manifest, /needs\.desktop\.result == 'success'/)
   assert.match(manifest, /needs\.macos_trust\.result == 'success'/)
@@ -126,10 +126,10 @@ test('latest.json is verified against ready assets before publication', () => {
     /verify-desktop-release\.sh "\$RELEASE_TAG"\s+--manifest-candidate "\$RUNNER_TEMP\/latest\.json"/
   )
   assert.doesNotMatch(manifest, /--allow-partial/)
-  assert.match(verify, /needs: \[binaries, desktop, manifest, macos_trust\]/)
+  assert.match(verify, /needs: \[prepare, binaries, desktop, manifest, macos_trust\]/)
   assert.match(verify, /scripts\/verify-desktop-release\.sh "\$RELEASE_TAG"/)
   assert.doesNotMatch(verify, /--manifest-candidate/)
-  assert.match(macosTrust, /needs: \[binaries, desktop\]/)
+  assert.match(macosTrust, /needs: \[prepare, binaries, desktop\]/)
   assert.doesNotMatch(macosTrust, /needs: \[binaries, desktop, manifest\]/)
 })
 
@@ -153,4 +153,151 @@ test('the generic release updater can advance both Bun workspace versions', () =
     assert.ok(marked, `${workspace} version must retain its generic release-updater annotation`)
     assert.equal(marked[1], version, `${workspace} lock version must match its package`)
   }
+})
+
+test('daily and dev producers serialize retries without deleting history', () => {
+  const daily = readFileSync(
+    new URL('../.github/workflows/daily-release.yml', import.meta.url),
+    'utf8'
+  )
+  const promote = readFileSync(
+    new URL('../.github/workflows/desktop-promote-stable.yml', import.meta.url),
+    'utf8'
+  )
+  assert.match(daily, /cron: '33 12 \* \* \*'/)
+  assert.match(daily, /release-policy\.py daily/)
+  assert.match(promote, /release-policy\.py promote/)
+  assert.doesNotMatch(promote, /force:|version:/)
+  assert.match(devBuildWorkflow, /cancel-in-progress: false/)
+  assert.doesNotMatch(devBuildWorkflow, /gh release delete|cleanup-tag|Prune old|head_commit/)
+  assert.match(releaseAssetsWorkflow, /group: release-assets-\$\{\{ inputs\.tag \}\}/)
+  assert.match(releaseAssetsWorkflow, /release-policy\.py inspect/)
+  assert.match(releaseAssetsWorkflow, /release-policy\.py qualify/)
+  assert.doesNotMatch(releaseAssetsWorkflow, /types: \[published\]/)
+  assert.doesNotMatch(releaseAssetsWorkflow, /always\(\)/)
+})
+
+test('source version automation defers publication to the daily asset producer', () => {
+  const source = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
+  assert.match(source, /defer-publication: true/)
+  assert.match(source, /prerelease: true/)
+  const config = readFileSync(new URL('../.github/code-foundry.yml', import.meta.url), 'utf8')
+  assert.doesNotMatch(config, /^release_batching_soak_hours:/m)
+  assert.doesNotMatch(config, /^release_batching_qualification_workflow:/m)
+})
+
+test('the real matrix producer builds only macOS for dev and all desktops for daily', () => {
+  const block = releaseAssetsWorkflow.match(
+    /python3 - <<'PYMATRIX'\n([\s\S]*?)\n          PYMATRIX/
+  )
+  assert.ok(block)
+  const source = block[1]
+    .split('\n')
+    .map((line) => line.slice(10))
+    .join('\n')
+  for (const [tag, desktopCount, binaryCount] of [
+    ['v0.70.4-dev.7', 1, 1],
+    ['v0.70.4-daily.20752', 3, 2],
+  ]) {
+    const script = source.replace(
+      /with open\(os.environ\['GITHUB_OUTPUT'\], 'a'\) as output:[\s\S]*/,
+      'print(json.dumps(dict(binaries=binaries, desktop=desktop)))'
+    )
+    const matrix = JSON.parse(
+      execFileSync('python3', ['-c', script], {
+        env: { ...process.env, RELEASE_TAG: tag },
+        encoding: 'utf8',
+      })
+    )
+    assert.equal(matrix.desktop.length, desktopCount)
+    assert.equal(matrix.binaries.length, binaryCount)
+    assert.equal(matrix.desktop[0].runner, 'macos-14')
+    assert.ok(matrix.binaries.every((entry) => !entry.target.includes('windows')))
+  }
+})
+
+test('qualification uses pinned tooling and immutable per-attempt evidence', () => {
+  const promotion = readFileSync(
+    new URL('../.github/workflows/desktop-promote-stable.yml', import.meta.url),
+    'utf8'
+  )
+  assert.doesNotMatch(releaseAssetsWorkflow, /ref: main/)
+  assert.doesNotMatch(promotion, /ref: main/)
+  assert.match(releaseAssetsWorkflow, /ref: \$\{\{ github.sha \}\}/)
+  assert.match(releaseAssetsWorkflow, /path: \.release-tooling/)
+  assert.match(releaseAssetsWorkflow, /\.release-tooling\/scripts\/apply-dev-version.py/)
+  assert.match(releaseAssetsWorkflow, /\.release-tooling\/scripts\/verify-release.sh/)
+  const verify = job(releaseAssetsWorkflow, 'verify')
+  const before = verify.indexOf('release-policy.py snapshot')
+  const strict = verify.indexOf('scripts/verify-desktop-release.sh')
+  const receipt = verify.indexOf('release-policy.py qualify')
+  const immutable = verify.lastIndexOf('uses: actions/upload-artifact@')
+  assert.ok(before >= 0 && before < strict && strict < receipt && receipt < immutable)
+  assert.match(
+    verify,
+    /release-qualification-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}/
+  )
+  assert.match(verify, /overwrite: false/)
+})
+
+test('verification-only recovery skips every payload writer and retains trust gates', () => {
+  assert.match(
+    job(releaseAssetsWorkflow, 'prepare'),
+    /verify_only: \$\{\{ steps.inspect.outputs.verify_only \}\}/
+  )
+  for (const id of ['binaries', 'desktop']) {
+    assert.match(job(releaseAssetsWorkflow, id), /if: needs.prepare.outputs.build == 'true'/)
+  }
+  assert.doesNotMatch(job(releaseAssetsWorkflow, 'manifest'), /verify_only/)
+  const verify = job(releaseAssetsWorkflow, 'verify')
+  assert.match(verify, /needs.macos_trust.result == 'success'/)
+  for (const id of ['binaries', 'desktop', 'manifest']) {
+    assert.ok(verify.includes(`needs.${id}.result == 'skipped'`))
+    assert.ok(verify.includes(`needs.${id}.result == 'success'`))
+  }
+  assert.match(verify, /VERIFY_ONLY: \$\{\{ needs.prepare.outputs.verify_only \}\}/)
+  const snapshot = verify.indexOf('release-assets-${{ github.run_id }}-${{ github.run_attempt }}')
+  const strict = verify.indexOf('scripts/verify-desktop-release.sh')
+  assert.ok(snapshot >= 0 && snapshot < strict)
+  assert.match(verify, /CORTANA_REQUIRE_MINISIGN: '1'/)
+})
+
+test('verification recovery keeps workflow Actions read while limiting write scope', () => {
+  const verify = job(releaseAssetsWorkflow, 'verify')
+  const permissions = verify.match(/    permissions:\n([\s\S]*?)    env:/)
+  assert.ok(permissions)
+  assert.match(permissions[1], /contents: write/)
+  assert.match(permissions[1], /actions: read/)
+  assert.doesNotMatch(permissions[1], /actions: write|id-token:|security-events:|pull-requests:/)
+})
+test('ad-hoc macOS bundling exposes subprocess failure diagnostics', () => {
+  const recovery = releaseAssetsWorkflow
+    .split('      - name: Build and sign desktop (macOS ad-hoc recovery)')[1]
+    .split('      - name: Build and sign desktop (Linux and Windows)')[0]
+  assert.ok(recovery.includes('args: ${{ matrix.args }} --verbose'))
+  assert.ok(recovery.includes("APPLE_SIGNING_IDENTITY: '-'"))
+  assert.ok(releaseAssetsWorkflow.includes('- name: Verify macOS trust and stapling'))
+})
+
+test('both privileged builders pin and recheck the planned source before execution', () => {
+  const prepare = job(releaseAssetsWorkflow, 'prepare')
+  assert.ok(prepare.includes('source_sha: ${{ steps.inspect.outputs.source_sha }}'))
+  for (const id of ['binaries', 'desktop']) {
+    const builder = job(releaseAssetsWorkflow, id)
+    const checkout = builder.indexOf('ref: ${{ needs.prepare.outputs.source_sha }}')
+    const check = builder.indexOf('release-policy.py verify-source')
+    const execute = builder.indexOf('Apply the dev version override')
+    assert.ok(checkout >= 0 && checkout < check && check < execute)
+    assert.ok(!builder.includes('ref: ${{ env.RELEASE_TAG }}'))
+  }
+})
+
+test('publishing jobs recheck source and Tauri build cannot upload directly', () => {
+  const desktop = job(releaseAssetsWorkflow, 'desktop')
+  assert.doesNotMatch(desktop, /tagName:|releaseId:/)
+  assert.match(desktop, /release-policy.py publish-desktop/)
+  assert.match(job(releaseAssetsWorkflow, 'binaries'), /release-policy.py publish cortana-/)
+  const manifest = job(releaseAssetsWorkflow, 'manifest')
+  assert.match(manifest, /SOURCE_SHA: \$\{\{ needs.prepare.outputs.source_sha \}\}/)
+  assert.match(manifest, /release-policy.py publish "\$RUNNER_TEMP\/latest.json"/)
 })

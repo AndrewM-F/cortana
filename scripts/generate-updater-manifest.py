@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,10 +67,13 @@ def main() -> int:
         for asset in release.get("assets", [])
         if isinstance(asset, dict) and isinstance(asset.get("name"), str)
     }
+    platform_assets = PLATFORM_ASSETS
+    if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+", args.tag):
+        platform_assets = {k: v for k, v in PLATFORM_ASSETS.items() if k.startswith("darwin-")}
     missing = sorted(
         {
             name
-            for name in PLATFORM_ASSETS.values()
+            for name in platform_assets.values()
             for name in (name.format(version=version), f"{name.format(version=version)}.sig")
             if name not in assets
         }
@@ -95,7 +99,7 @@ def main() -> int:
         return signatures[name]
 
     platforms: dict[str, dict[str, str]] = {}
-    for platform, template in PLATFORM_ASSETS.items():
+    for platform, template in platform_assets.items():
         archive = template.format(version=version)
         signature_name = f"{archive}.sig"
         if archive not in assets or signature_name not in assets:

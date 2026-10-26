@@ -103,3 +103,48 @@ def test_strict_manifest_rejects_missing_platforms(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert "release is missing updater assets" in result.stderr
+
+
+def test_dev_manifest_requires_only_macos_but_daily_requires_every_platform(tmp_path: Path) -> None:
+    version = "0.70.4-dev.7"
+    archive = f"Cortana_{version}_aarch64.app.tar.gz"
+    assets = [
+        {"name": n, "url": f"https://example/{n}", "apiUrl": f"https://api.example/{n}"}
+        for n in (archive, archive + ".sig")
+    ]
+    _fake_gh(tmp_path, assets)
+    output = tmp_path / "latest.json"
+    env = {**os.environ, "GH_REPO": "adea-ai/cortana", "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run(
+        [sys.executable, str(GENERATOR), "v" + version, "--output", str(output)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert set(json.loads(output.read_text())["platforms"]) == {
+        "darwin-aarch64",
+        "darwin-aarch64-app",
+    }
+    assets.pop()
+    _fake_gh(tmp_path, assets)
+    result = subprocess.run(
+        [sys.executable, str(GENERATOR), "v" + version, "--output", str(output)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    daily = "0.70.4-daily.20752"
+    _fake_gh(tmp_path, [{**a, "name": a["name"].replace(version, daily)} for a in assets])
+    result = subprocess.run(
+        [sys.executable, str(GENERATOR), "v" + daily, "--output", str(output)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "AppImage" in result.stderr

@@ -39,11 +39,11 @@ fi
 
 # The archive name is part of the release contract (cortana-<tag>-<target>.tar.gz).
 # Derive the full version the archive claims to be so the packaged binary's
-# own --version output can be asserted against it. Keep the Dev prerelease
-# suffix: a stable binary must never pass under a Dev archive name.
+# own --version output can be asserted against it. Keep the daily/dev prerelease
+# suffix: a stable binary must never pass under a daily/dev archive name.
 archive_base="$(basename "$archive")"
 expected_version="$(printf '%s' "$archive_base" | \
-  sed -nE 's/^cortana-v(([0-9]+\.){2}[0-9]+(-dev\.[0-9]+)?)-.*\.tar\.gz$/\1/p')"
+  sed -nE 's/^cortana-v(([0-9]+\.){2}[0-9]+(-(dev|daily)\.[0-9]+)?)-.*\.tar\.gz$/\1/p')"
 if [[ -z "$expected_version" ]]; then
   echo "cannot derive the expected release version from archive name: $archive_base" >&2
   exit 1

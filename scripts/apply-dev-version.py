@@ -1,4 +1,4 @@
-"""Inject a dev version into the desktop build inputs.
+"""Inject a daily or dev version into the desktop build inputs.
 
 Dev releases carry tag versions the app source never names (v0.65.3-dev.7
 while release source files still say 0.65.3). The core and desktop binaries,
@@ -30,7 +30,7 @@ DESKTOP_PACKAGE = "cortana-desktop"
 DEV_VERSION = re.compile(
     r"(?P<major>0|[1-9][0-9]*)\."
     r"(?P<minor>0|[1-9][0-9]*)\."
-    r"(?P<patch>0|[1-9][0-9]*)-dev\."
+    r"(?P<patch>0|[1-9][0-9]*)-(?:dev|daily)\."
     r"(?P<build>0|[1-9][0-9]*)"
 )
 MSI_COMPONENT_LIMITS = (255, 255, 65_535, 65_535)
@@ -106,7 +106,7 @@ def msi_version_for_dev(version: str) -> str:
     """Map a dev SemVer to a valid four-part MSI version without changing app identity."""
     match = DEV_VERSION.fullmatch(version)
     if match is None:
-        raise ValueError("version must have the form <major>.<minor>.<patch>-dev.<number>")
+        raise ValueError("version must have the form <major>.<minor>.<patch>-(dev|daily).<number>")
 
     components = tuple(int(match[name]) for name in ("major", "minor", "patch", "build"))
     for name, component, maximum in zip(

@@ -36,7 +36,9 @@ jobs:
       runner: ubuntu-slim
       runtime-repository: 0xPlayerOne/code-foundry
       runtime-ref: v1.48.4
-      prerelease: ${{ github.event_name != 'workflow_dispatch' }}
+      # Source version/changelog drafts are not an additional published channel.
+      defer-publication: true
+      prerelease: true
       git-workflow: direct
     permissions:
       actions: write

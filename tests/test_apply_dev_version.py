@@ -134,3 +134,14 @@ def test_invalid_override_fails_before_mutating_build_inputs(
     assert result.returncode != 0
     assert error in result.stderr
     assert tuple(path.read_bytes() for path in files) == original
+
+
+def test_daily_override_preserves_identity_and_numeric_msi_version(tmp_path: Path) -> None:
+    files = build_tree(tmp_path)
+    result = run_version_override(tmp_path, "0.70.4-daily.20752")
+    assert result.returncode == 0, result.stderr
+    conf = json.loads(files[0].read_text())
+    assert conf["version"] == "0.70.4-daily.20752"
+    assert conf["bundle"]["windows"]["wix"]["version"] == "0.70.4.20752"
+    for manifest in [*files[1 : 1 + len(WORKSPACE_MANIFESTS)], files[-2]]:
+        assert tomllib.loads(manifest.read_text())["package"]["version"] == "0.70.4-daily.20752"

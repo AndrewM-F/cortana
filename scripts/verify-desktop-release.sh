@@ -24,6 +24,7 @@ app_archive="Cortana_${version}_aarch64.app.tar.gz"
 assets_json="$(gh release view "$tag" --repo "$repo" --json assets)"
 python3 - "$assets_json" "$tag" "$manifest_candidate" <<'PY'
 import json
+import re
 import sys
 
 payload = json.loads(sys.argv[1])
@@ -54,6 +55,8 @@ required = {
     f"Cortana_{version}_x64_en-US.msi",
     f"Cortana_{version}_x64_en-US.msi.sig",
 }
+if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+", tag):
+    required = {name for name in required if "aarch64" in name or "apple-darwin" in name}
 if not sys.argv[3]:
     required.add("latest.json")
 missing = sorted(required.difference(assets))
@@ -91,6 +94,10 @@ signed_archives=(
     "Cortana_${tag#v}_x64-setup.exe"
     "Cortana_${tag#v}_x64_en-US.msi"
 )
+
+if [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-dev[.][0-9]+$ ]]; then
+    signed_archives=("$app_archive")
+fi
 
 # Bounded retry wrapper around `gh release download`: a single transient
 # network failure must not fail the whole verification run. This is the real
@@ -172,6 +179,9 @@ core_archives=(
     "cortana-${tag}-aarch64-apple-darwin.tar.gz"
     "cortana-${tag}-x86_64-unknown-linux-gnu.tar.gz"
 )
+if [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-dev[.][0-9]+$ ]]; then
+    core_archives=("cortana-${tag}-aarch64-apple-darwin.tar.gz")
+fi
 for asset in "${core_archives[@]}" "${signed_archives[@]}"; do
     gh_download "$tag" --repo "$repo" --pattern "$asset" --dir "$staging" --clobber
 done
@@ -187,7 +197,7 @@ for archive in "${core_archives[@]}"; do
 done
 echo "verified core archive checksums"
 
-python3 - "$staging" "$version" "${core_archives[@]}" "${signed_archives[@]}" <<'PY'
+python3 - "$staging" "$version" "${#core_archives[@]}" "${core_archives[@]}" "${signed_archives[@]}" <<'PY'
 import os
 import plistlib
 import sys
@@ -196,8 +206,9 @@ from pathlib import PurePosixPath
 
 root = sys.argv[1]
 version = sys.argv[2]
-core_archives = sys.argv[3:5]
-signed_archives = sys.argv[5:]
+core_count = int(sys.argv[3])
+core_archives = sys.argv[4:4 + core_count]
+signed_archives = sys.argv[4 + core_count:]
 app_archive = signed_archives[0]
 
 
@@ -363,6 +374,7 @@ else
 fi
 python3 - "$staging/latest.json" "$tag" "$assets_json" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -386,6 +398,8 @@ required = {
     "windows-x86_64-msi",
     "windows-x86_64-nsis",
 }
+if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+", tag):
+    required = {platform for platform in required if platform.startswith("darwin-")}
 if not isinstance(platforms, dict) or not required.issubset(platforms):
     missing = sorted(required.difference(platforms or {}))
     raise SystemExit("updater manifest is missing platforms: " + ", ".join(missing))
@@ -411,7 +425,7 @@ PY
 # a stale checkout build, an unpromoted version, or a mis-uploaded archive can
 # never pass the published-asset gate. The verifier cannot run foreign-OS
 # binaries, so non-Linux hosts skip execution exactly like verify-release.sh.
-if [[ "$(uname -s)" == "Linux" ]]; then
+if [[ "$(uname -s)" == "Linux" && ! "$tag" =~ -dev[.][0-9]+$ ]]; then
   linux_archive="cortana-${tag}-x86_64-unknown-linux-gnu.tar.gz"
   linux_stage="$staging/linux"
   mkdir -p "$linux_stage"

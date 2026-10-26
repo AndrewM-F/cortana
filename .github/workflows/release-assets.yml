@@ -1,8 +1,6 @@
 name: Release assets
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -10,46 +8,93 @@ on:
         required: true
         type: string
       version_override:
-        description: Build version to inject (dev builds; for example 0.65.3-dev.7). Leave empty to build the checked-out source version.
-        required: false
+        description: Exact daily or dev version matching the tag.
+        required: true
         type: string
 
 permissions:
   contents: write
+  actions: read
 
-# Dev releases carry a -dev.N tag whose version the source never names; the
-# release:published event path builds the checked-out source version, so the
-# dev lane skips that event for dev tags and builds them through an explicit
-# dispatch with version_override instead (see dev-build.yml).
-# `latest.json` is the channel resolver's readiness signal. Publish it only
-# after every platform job, macOS trust, and strict asset verification succeed.
+# Explicit daily/dev dispatch is the only artifact producer. Serialize duplicate
+# events for the same immutable tag; successful qualification makes retries no-ops.
+concurrency:
+  group: release-assets-${{ inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    name: Validate identity and deduplicate publication
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.inspect.outputs.source_sha }}
+      build: ${{ steps.inspect.outputs.build }}
+      verify_only: ${{ steps.inspect.outputs.verify_only }}
+      binaries: ${{ steps.matrix.outputs.binaries }}
+      desktop: ${{ steps.matrix.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: python3 scripts/release-policy.py inspect
+      - id: matrix
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PYMATRIX'
+          import json, os
+          dev = '-dev.' in os.environ['RELEASE_TAG']
+          binaries = [dict(runner='macos-14', target='aarch64-apple-darwin')]
+          desktop = [dict(runner='macos-14', platform='macOS ARM64', args='--target aarch64-apple-darwin', target='aarch64-apple-darwin')]
+          if not dev:
+              binaries.append(dict(runner='ubuntu-24.04', target='x86_64-unknown-linux-gnu'))
+              desktop.extend([
+                  dict(runner='ubuntu-24.04', platform='Linux x64', args='', target='x86_64-unknown-linux-gnu'),
+                  dict(runner='windows-latest', platform='Windows x64', args='', target='x86_64-pc-windows-msvc'),
+              ])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              for name, matrix in [('binaries', binaries), ('desktop', desktop)]:
+                  output.write(name + '=' + json.dumps(dict(include=matrix)) + '\n')
+          PYMATRIX
+
   binaries:
     name: Binary / ${{ matrix.target }}
+    needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14
-            target: aarch64-apple-darwin
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.prepare.outputs.binaries) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    if: ${{ !(github.event_name == 'release' && contains(github.event.release.tag_name, '-dev.')) }}
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
       VERSION_OVERRIDE: ${{ inputs.version_override }}
     steps:
       - name: Checkout release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+      - name: Checkout exact release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tooling
+      - name: Recheck planned source identity before execution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: python3 .release-tooling/scripts/release-policy.py verify-source
       - name: Apply the dev version override
         if: env.VERSION_OVERRIDE != ''
         run: |
           set -euo pipefail
-          python3 scripts/apply-dev-version.py "${VERSION_OVERRIDE}"
+          python3 .release-tooling/scripts/apply-dev-version.py "${VERSION_OVERRIDE}"
           grep -q "\"${VERSION_OVERRIDE}\"" apps/desktop/src-tauri/tauri.conf.json
       - name: Install Rust target
         run: rustup target add "${{ matrix.target }}"
@@ -100,35 +145,24 @@ jobs:
           "${archive}/scripts/backup-restore-drill.sh" --help
           tar -czf "${archive}.tar.gz" "${archive}"
           shasum -a 256 "${archive}.tar.gz" > "${archive}.tar.gz.sha256"
-          scripts/verify-release.sh "${archive}.tar.gz" "${archive}.tar.gz.sha256"
-      - name: Upload release assets
+          .release-tooling/scripts/verify-release.sh "${archive}.tar.gz" "${archive}.tar.gz.sha256"
+      - name: Upload release assets after source recheck
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${RELEASE_TAG}" cortana-*.tar.gz cortana-*.sha256 --clobber
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: python3 .release-tooling/scripts/release-policy.py publish cortana-*.tar.gz cortana-*.sha256
 
   desktop:
     name: Desktop / ${{ matrix.platform }}
+    needs: [prepare]
+    if: needs.prepare.outputs.build == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14
-            platform: macOS ARM64
-            args: --target aarch64-apple-darwin
-            target: aarch64-apple-darwin
-          - runner: ubuntu-24.04
-            platform: Linux x64
-            args: ''
-            target: x86_64-unknown-linux-gnu
-          - runner: windows-latest
-            platform: Windows x64
-            args: ''
-            target: x86_64-pc-windows-msvc
+      matrix: ${{ fromJSON(needs.prepare.outputs.desktop) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    if: ${{ !(github.event_name == 'release' && contains(github.event.release.tag_name, '-dev.')) }}
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
       VERSION_OVERRIDE: ${{ inputs.version_override }}
       GITHUB_TOKEN: ${{ github.token }}
       # Ad-hoc macOS bundles are an emergency compatibility path for the
@@ -142,13 +176,23 @@ jobs:
       - name: Checkout release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+      - name: Checkout exact release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tooling
+      - name: Recheck planned source identity before execution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: python3 .release-tooling/scripts/release-policy.py verify-source
       - name: Apply the dev version override
         if: env.VERSION_OVERRIDE != ''
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/apply-dev-version.py "${VERSION_OVERRIDE}"
+          python3 .release-tooling/scripts/apply-dev-version.py "${VERSION_OVERRIDE}"
           grep -q "\"${VERSION_OVERRIDE}\"" apps/desktop/src-tauri/tauri.conf.json
       - name: Install Tauri system dependencies
         if: runner.os == 'Linux'
@@ -235,7 +279,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cortana-desktop-${{ matrix.target }}-
             ${{ runner.os }}-cortana-desktop-
-      - name: Build, sign, and upload desktop (macOS Developer ID)
+      - name: Build and sign desktop (macOS Developer ID)
+        id: build_developer
         if: runner.os == 'macOS' && env.CORTANA_ALLOW_ADHOC_MACOS_RELEASE != 'true'
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
@@ -250,11 +295,11 @@ jobs:
           APPLE_API_KEY_PATH: ${{ runner.temp }}/cortana-apple/AuthKey.p8
         with:
           projectPath: apps/desktop
-          tagName: ${{ env.RELEASE_TAG }}
           tauriScript: bun tauri
           uploadUpdaterJson: false
           args: ${{ matrix.args }}
-      - name: Build, sign, and upload desktop (macOS ad-hoc recovery)
+      - name: Build and sign desktop (macOS ad-hoc recovery)
+        id: build_adhoc
         if: runner.os == 'macOS' && env.CORTANA_ALLOW_ADHOC_MACOS_RELEASE == 'true'
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
@@ -265,16 +310,15 @@ jobs:
           APPLE_SIGNING_IDENTITY: '-'
         with:
           projectPath: apps/desktop
-          tagName: ${{ env.RELEASE_TAG }}
           tauriScript: bun tauri
           uploadUpdaterJson: false
-          args: ${{ matrix.args }}
-      - name: Build, sign, and upload desktop (Linux and Windows)
+          args: ${{ matrix.args }} --verbose
+      - name: Build and sign desktop (Linux and Windows)
+        id: build_other
         if: runner.os != 'macOS'
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         with:
           projectPath: apps/desktop
-          tagName: ${{ env.RELEASE_TAG }}
           tauriScript: bun tauri
           uploadUpdaterJson: false
           args: ${{ matrix.args }}
@@ -293,13 +337,20 @@ jobs:
           fi
           app="$(find "apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos" -maxdepth 1 -type d -name 'Cortana.app' -print -quit)"
           [[ -n "$app" ]] || { echo 'signed macOS application bundle not found' >&2; exit 1; }
-          scripts/verify-macos-trust.sh "$app" "${CORTANA_VERSION#v}" arm64
+          .release-tooling/scripts/verify-macos-trust.sh "$app" "${CORTANA_VERSION#v}" arm64
+
+      - name: Upload desktop artifacts after source recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          ARTIFACTS_JSON: ${{ steps.build_developer.outputs.artifactPaths || steps.build_adhoc.outputs.artifactPaths || steps.build_other.outputs.artifactPaths }}
+        run: python3 .release-tooling/scripts/release-policy.py publish-desktop
 
   manifest:
     name: Generate updater manifest
-    needs: [binaries, desktop, macos_trust]
+    needs: [prepare, binaries, desktop, macos_trust]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.binaries.result == 'success' &&
       needs.desktop.result == 'success' &&
       needs.macos_trust.result == 'success'
@@ -308,16 +359,17 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
     steps:
       - name: Checkout release tooling
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Older releases may predate this helper; the release tag remains
-          # the asset target while main supplies the maintained tooling.
-          ref: main
+          # the asset target while the recorded workflow SHA supplies tooling.
+          ref: ${{ github.sha }}
       - name: Generate merged updater manifest
         run: >-
           python3 scripts/generate-updater-manifest.py "$RELEASE_TAG"
@@ -333,21 +385,21 @@ jobs:
           scripts/verify-desktop-release.sh "$RELEASE_TAG"
           --manifest-candidate "$RUNNER_TEMP/latest.json"
       - name: Upload merged updater manifest
-        run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/latest.json" --repo "$GH_REPO" --clobber
+        run: python3 scripts/release-policy.py publish "$RUNNER_TEMP/latest.json"
 
   macos_trust:
     name: Verify macOS trust and stapling
-    needs: [binaries, desktop]
+    needs: [prepare, binaries, desktop]
     if: >-
-      always() &&
-      needs.binaries.result == 'success' &&
-      needs.desktop.result == 'success'
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.verify_only == 'true' ||
+       (needs.binaries.result == 'success' && needs.desktop.result == 'success'))
     runs-on: macos-14
     timeout-minutes: 15
     permissions:
       contents: read
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
       CORTANA_ALLOW_ADHOC_MACOS_RELEASE: ${{ vars.CORTANA_ALLOW_ADHOC_MACOS_RELEASE || 'false' }}
@@ -361,7 +413,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Keep the verifier current while the release tag remains the asset target.
-          ref: main
+          ref: ${{ github.sha }}
       - name: Install minisign
         run: |
           if ! command -v minisign >/dev/null 2>&1; then
@@ -378,31 +430,54 @@ jobs:
 
   verify:
     name: Verify published release assets
-    needs: [binaries, desktop, manifest, macos_trust]
+    needs: [prepare, binaries, desktop, manifest, macos_trust]
     if: >-
-      always() &&
-      needs.binaries.result == 'success' &&
-      needs.desktop.result == 'success' &&
-      needs.manifest.result == 'success' &&
-      needs.macos_trust.result == 'success'
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.macos_trust.result == 'success' &&
+      ((needs.prepare.outputs.verify_only == 'true' &&
+        needs.binaries.result == 'skipped' && needs.desktop.result == 'skipped' &&
+        needs.manifest.result == 'skipped') ||
+       (needs.binaries.result == 'success' && needs.desktop.result == 'success' &&
+        needs.manifest.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
+      actions: read
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      VERIFY_ONLY: ${{ needs.prepare.outputs.verify_only }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout release verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ github.sha }}
       - name: Install minisign
         run: |
           sudo apt-get update
           sudo apt-get install --yes minisign
+      - name: Snapshot immutable assets before strict verification
+        run: python3 scripts/release-policy.py snapshot
+      - name: Preserve immutable pre-verification asset snapshot
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified-assets.json
+          if-no-files-found: error
+          overwrite: false
       - name: Verify cross-platform assets and updater manifest
         env:
           CORTANA_REQUIRE_MINISIGN: '1'
         run: scripts/verify-desktop-release.sh "$RELEASE_TAG"
+      - name: Record exact successful asset qualification
+        run: python3 scripts/release-policy.py qualify
+      - name: Preserve immutable qualification evidence for this attempt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-qualified.json
+          if-no-files-found: error
+          overwrite: false
