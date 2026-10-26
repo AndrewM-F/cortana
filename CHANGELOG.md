@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.70.5](https://github.com/adea-ai/cortana/compare/v0.70.4...v0.70.5) (2026-10-26)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([#2633](https://github.com/adea-ai/cortana/issues/2633)) ([7a14c0c](https://github.com/adea-ai/cortana/commit/7a14c0ce810ee3b1d834b27e831ed5858cce91ea))
+
+
+### Maintenance
+
+* **deps:** lock file maintenance ([#2635](https://github.com/adea-ai/cortana/issues/2635)) ([d12245b](https://github.com/adea-ai/cortana/commit/d12245b11815fd2e5d9211fa81cddd033138aa9d))
+* **deps:** update taiki-e/install-action digest to 5488ac5 ([#2636](https://github.com/adea-ai/cortana/issues/2636)) ([4af69df](https://github.com/adea-ai/cortana/commit/4af69df8166afed8ded7f48cf60acb2272095a24))
+
 ## [0.70.4](https://github.com/adea-ai/cortana/compare/v0.70.3...v0.70.4) (2026-10-25)
 
 
