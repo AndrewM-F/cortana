@@ -375,7 +375,11 @@ async function headerControlOrders(page) {
       const rect = active.getBoundingClientRect()
       return {
         name: active.getAttribute('aria-label') ?? active.textContent?.trim() ?? active.tagName,
-        insideViewport: rect.top >= 0 && rect.left >= 0 && rect.right <= window.innerWidth,
+        insideViewport:
+          rect.top >= 0 &&
+          rect.left >= 0 &&
+          rect.right <= window.innerWidth &&
+          rect.bottom <= window.innerHeight,
       }
     })
     if (!stop) break
@@ -1124,6 +1128,52 @@ async function headerControlOrders(page) {
     )
   }
   await screenshot(keyboardPage, 'header-keyboard-order-320-200')
+  // A focused regression: a keyboard target below the viewport is not a
+  // usable stop, and the check must reject it rather than pass a stop the
+  // user cannot see. The target is pinned to the bottom edge of a short
+  // window, so it starts inside the viewport and ends below it: only the
+  // bottom edge of a target tells that apart. The check has to name it.
+  let rejection = ''
+  try {
+    await keyboardPage.setViewportSize({ width: 320, height: 200 })
+    await keyboardPage.evaluate(() => {
+      const bar = document.querySelector('[data-slot="shell-top-bar"]')
+      const target = document.createElement('button')
+      target.type = 'button'
+      // WebKit requires explicit keyboard focusability for this raw test button.
+      target.tabIndex = 0
+      target.setAttribute('aria-label', 'Below the viewport')
+      // A fixed target is not moved by the scroll a focus causes, so it stays
+      // where the case put it.
+      target.style.cssText = 'position:fixed;top:175px;left:0;width:40px;height:56px;opacity:0'
+      bar?.append(target)
+    })
+    await waitForHeaderLayoutToSettle(keyboardPage)
+    try {
+      await checkHeaderOrder('a keyboard target below the viewport')
+    } catch (error) {
+      rejection = String(error)
+    }
+  } finally {
+    await keyboardPage.evaluate(() => {
+      document
+        .querySelector('[data-slot="shell-top-bar"]')
+        ?.querySelector('[aria-label="Below the viewport"]')
+        ?.remove()
+    })
+    await keyboardPage.setViewportSize({ width: 320, height: 1000 })
+    await waitForHeaderLayoutToSettle(keyboardPage)
+  }
+  if (!rejection.includes('outside the viewport')) {
+    throw new Error(
+      `The header's keyboard order accepted a keyboard target below the viewport: ${
+        rejection || 'the check passed'
+      }`
+    )
+  }
+  if (!rejection.includes('Below the viewport')) {
+    throw new Error(`The header's keyboard order did not name the rejected target: ${rejection}`)
+  }
   await keyboardPage.evaluate(() => {
     document.documentElement.style.fontSize = ''
   })

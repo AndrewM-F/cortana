@@ -39,7 +39,7 @@ Captures: `header-keyboard-order-320-100.png` (the one-row bar) and `header-keyb
 
 ## The coverage added
 
-- **`scripts/capture-m7-visuals.mjs`** — the hosted "Capture and audit (chromium)" job now walks the header's keyboard order at 320 px with 200% text, where the bar wraps, and fails when the order the keyboard walks is not the order the bar draws, when a keyboard stop falls outside the viewport, or when the bar stops wrapping (which would leave the check testing nothing). The wrapped bar is waited for: a root text-size change reflows the bar and the shell re-reads its own measurements afterwards, so the layout is read only once it has stopped moving.
+- **`scripts/capture-m7-visuals.mjs`** — the hosted "Capture and audit (chromium)" job now walks the header's keyboard order at 320 px with 200% text, where the bar wraps, and fails when the order the keyboard walks is not the order the bar draws, when a keyboard stop falls outside the viewport, or when the bar stops wrapping (which would leave the check testing nothing). A stop is inside the viewport only when its whole box is: the top, the left, the right **and the bottom** edge, so a target that starts inside the viewport and ends below it is rejected too. The wrapped bar is waited for: a root text-size change reflows the bar and the shell re-reads its own measurements afterwards, so the layout is read only once it has stopped moving.
 - **`apps/web/src/components/m7/M7ApplicationHeader.test.tsx`** — the header's controls are pinned to the order the bar draws them, and the search is pinned to the trailing group rather than the shared centre slot, which the bar moves to a second row while the DOM keeps it before the trailing group.
 
 ### Negative control
@@ -51,12 +51,22 @@ visual  : Toggle navigation → Search and reflect → System status → Actions
 keyboard: Search and reflect → System status → Actions → Toggle navigation
 ```
 
+### The viewport rule
+
+The audit also carries a focused regression for a keyboard target below the viewport. A target is pinned to the bottom edge of a short window, so it starts inside the viewport and ends below it, and the check has to reject it and name it. Its top is 175 px in a 200 px viewport and its height is 56 px, so only the bottom edge crosses the viewport. The raw test button has an explicit `tabindex="0"` so WebKit includes it in sequential keyboard navigation. The target and viewport are restored in `finally`. The regression is specific to the bottom edge: with that edge dropped from the rule, the same run fails with
+
+```
+error: The header's keyboard order accepted a keyboard target below the viewport: the check passed
+```
+
+and with the rule in place it passes.
+
 ## Known limitations
 
-- Chromium only. The hosted pull-request job runs the Chromium leg; WebKit and Firefox are not run.
+- The original measurements in the table used Chromium. The hosted pull-request job runs the Chromium leg; the table does not claim WebKit or Firefox measurements.
 - 200% text is emulated with the root font size, as the existing capture script does. Real browser zoom and operating-system text scaling are not covered here.
 - The demo fixture in the production renderer is the surface measured; the packaged desktop window, its native insets and the frameless drag region are not covered.
-- **Observed, not changed:** on the two-row bar at 320 px with 200% text, the trailing group is drawn below the bar's own box (the bar measures 193 px while its trailing row ends at 288 px), so it overlaps the page content. That is a layout finding of its own, outside this scope; the keyboard order is unaffected.
+- **Observed, not changed:** on the two-row bar at 320 px with 200% text, the trailing group is drawn below the bar's own box (the bar measures 193 px while its trailing row ends at 288 px), so it overlaps the page content. That is a layout finding of its own, outside this scope; the keyboard order is unaffected, and neither this overlap nor issue #2568 is fixed by this coverage.
 
 ## Linked issues
 
