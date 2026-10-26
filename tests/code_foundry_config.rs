@@ -165,19 +165,16 @@ fn release_merge_policy_matches_runtime_contract() {
     assert_eq!(config_value("release_merge_strategy"), "squash");
 }
 
-/// Rust CodeQL is sharded by source root rather than running a
-/// whole-workspace "all" pass: src, crates, tests, the Tauri crate, and the
-/// vendored glib build cover every tracked .rs file, and the manifest shards
-/// run concurrently. GitHub code scanning tracks every analysis category it
-/// has seen and blocks the merge gate until each tracked category reports, so
-/// retiring the previous "all" category requires deleting its analyses on the
-/// default branch after this lands. Four CodeQL threads per shard use the
-/// full runner.
+/// Preserve the original five CodeQL scopes and cover the vendored updater.
+/// The tracked-source inventory verifies full coverage and caller consistency.
+/// Historical analyses and alerts remain retained; fresh scope results must
+/// qualify before any historical-metadata disposition. Four threads per shard
+/// and the existing maximum parallelism remain unchanged.
 #[test]
 fn rust_codeql_shards_standalone_manifests() {
     assert_eq!(
         config_value("codeql_rust_shards"),
-        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"third_party/glib-0.18.5\"]'"
+        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
     );
     assert_eq!(config_value("codeql_rust_threads"), "4");
     assert_eq!(config_value("codeql_rust_max_parallel"), "4");
@@ -185,7 +182,7 @@ fn rust_codeql_shards_standalone_manifests() {
     let caller = read(".github/workflows/validation.yml");
     assert!(
         caller.contains(
-            "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"third_party/glib-0.18.5\"]'"
+            "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
         ),
         "validation caller must forward the shard list:\n{caller}"
     );
