@@ -209,7 +209,7 @@ test('the sccache action caches only its content-addressed store', () => {
     'utf8'
   )
   assert.match(action, /actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9/)
-  assert.match(action, /taiki-e\/install-action@1e29709c0ec63babbe8f266397a465f29a825f91/)
+  assert.match(action, /taiki-e\/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037/)
   assert.match(action, /path: ~\/\.cache\/sccache\n/)
   assert.match(action, /RUSTC_WRAPPER=sccache/)
   // Primary key stays per-job; restore shares objects across desktop jobs.
