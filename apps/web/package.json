@@ -10,8 +10,8 @@
     "typecheck": "bun check --no-pretty && bun check --no-pretty -p tsconfig.node.json"
   },
   "dependencies": {
-    "@adea-ai/themes": "0.10.16",
-    "@adea-ai/ui": "0.146.8",
+    "@adea-ai/themes": "0.10.17",
+    "@adea-ai/ui": "0.146.10",
     "@tauri-apps/api": "^2.12.1",
     "lucide-solid": "^1.51.0",
     "simple-icons": "^16.33.0",
