@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.70.6](https://github.com/adea-ai/cortana/compare/v0.70.5...v0.70.6) (2026-10-27)
+
+
+### Bug Fixes
+
+* **ci:** include vendored updater in Rust CodeQL scopes ([#2640](https://github.com/adea-ai/cortana/issues/2640)) ([e535d4d](https://github.com/adea-ai/cortana/commit/e535d4d77ef148daba539511e474fc82226ff381))
+* **release:** enforce daily desktop promotion policy ([#2639](https://github.com/adea-ai/cortana/issues/2639)) ([064e382](https://github.com/adea-ai/cortana/commit/064e382d101176f6a137cd58e9a3b7555af3793a))
+
+
+### Tests
+
+* **web:** recover bottom-edge keyboard visibility guard ([#2637](https://github.com/adea-ai/cortana/issues/2637)) ([752aaa3](https://github.com/adea-ai/cortana/commit/752aaa3674cea46d28cad864faf85e67f1af0b27))
+
 ## [0.70.5](https://github.com/adea-ai/cortana/compare/v0.70.4...v0.70.5) (2026-10-26)
 
 
