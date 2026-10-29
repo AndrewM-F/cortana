@@ -111,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if arguments.max_documents is not None and arguments.max_documents <= 0:
         raise RuntimeError("--max-documents must be greater than zero")
+    if arguments.connector == "google-drive" and arguments.max_content_chars <= 0:
+        raise RuntimeError("--max-content-chars must be greater than zero")
     if arguments.connector == "certify":
         report = certify_builtin(arguments.connector_id)
         print(report.as_json())

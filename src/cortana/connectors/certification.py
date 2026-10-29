@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import httpx
 
@@ -32,6 +32,13 @@ MAX_STDERR_BYTES = 2 * 1024 * 1024
 
 SupportStatus = Literal["supported", "experimental", "local-only", "rejected"]
 RunStatus = Literal["succeeded", "partial", "cancelled", "rate_limited", "revoked", "failed"]
+SCENARIO_STATUSES: Mapping[str, RunStatus] = {
+    "complete": "succeeded",
+    "partial": "partial",
+    "cancelled": "cancelled",
+    "revoked": "revoked",
+    "rate_limited": "rate_limited",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -113,6 +120,10 @@ def _temporary_environment(name: str, value: str) -> Iterator[None]:
 def validate_run(manifest: ConnectorManifest, run: ConnectorRun) -> ValidatedRun:
     if manifest.contract_version != CONTRACT_VERSION or manifest.sdk_version != SDK_VERSION:
         raise RuntimeError("connector contract or SDK version is incompatible")
+    if manifest.status not in get_args(SupportStatus):
+        raise RuntimeError("connector support status is invalid")
+    if run.status not in get_args(RunStatus):
+        raise RuntimeError("connector run status is invalid")
     if manifest.enabled_by_default:
         raise RuntimeError("external connectors must be disabled by default")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,63}", manifest.connector_id):
@@ -182,7 +193,7 @@ def certify(
     manifest: ConnectorManifest,
     scenarios: Mapping[str, Callable[[], ConnectorRun]],
 ) -> CertificationReport:
-    required = {"complete", "partial", "cancelled", "revoked", "rate_limited"}
+    required = set(SCENARIO_STATUSES)
     checks: dict[str, bool] = {
         "manifest_compatible": manifest.contract_version == CONTRACT_VERSION
         and manifest.sdk_version == SDK_VERSION,
@@ -193,7 +204,10 @@ def certify(
     validated: dict[str, ValidatedRun] = {}
     for name in sorted(required.intersection(scenarios)):
         try:
-            validated[name] = validate_run(manifest, scenarios[name]())
+            result = validate_run(manifest, scenarios[name]())
+            if result.run.status != SCENARIO_STATUSES[name]:
+                raise RuntimeError("connector scenario returned the wrong status")
+            validated[name] = result
             checks[f"scenario_{name}"] = True
         except (RuntimeError, ValueError, TypeError):
             checks[f"scenario_{name}"] = False
@@ -609,21 +623,13 @@ def fixture_run(source: str, status: RunStatus) -> ConnectorRun:
 
 
 def fixture_scenarios(source: str) -> Mapping[str, Callable[[], ConnectorRun]]:
-    statuses: Mapping[str, RunStatus] = {
-        "complete": "succeeded",
-        "partial": "partial",
-        "cancelled": "cancelled",
-        "revoked": "revoked",
-        "rate_limited": "rate_limited",
-    }
-
     def scenario(status: RunStatus) -> Callable[[], ConnectorRun]:
         def run() -> ConnectorRun:
             return fixture_run(source, status)
 
         return run
 
-    return {name: scenario(status) for name, status in statuses.items()}
+    return {name: scenario(status) for name, status in SCENARIO_STATUSES.items()}
 
 
 BUILTIN_MANIFESTS: Mapping[str, ConnectorManifest] = {

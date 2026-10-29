@@ -133,7 +133,7 @@ def fetch(
             updated_at = _parse_timestamp(metadata.get("pushed_at") or metadata.get("updated_at"))
             tree = _get_json(
                 session,
-                f"/repos/{repository}/git/trees/{quote(branch, safe='')}",
+                f"/repos/{repository}/git/trees/{quote(branch, safe='')}?recursive=1",
                 token,
             )
             if not isinstance(tree, dict):
