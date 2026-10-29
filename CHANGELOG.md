@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.71.1](https://github.com/adea-ai/cortana/compare/v0.71.0...v0.71.1) (2026-10-29)
+
+
+### Maintenance
+
+* **ci:** sync Cortana to Code Foundry 1.51.1 ([#2656](https://github.com/adea-ai/cortana/issues/2656)) ([20840c6](https://github.com/adea-ai/cortana/commit/20840c6e3c3cda461992d331da5dd7fdb161cb26))
+
 ## [0.71.0](https://github.com/adea-ai/cortana/compare/v0.70.6...v0.71.0) (2026-10-29)
 
 
