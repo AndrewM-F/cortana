@@ -609,7 +609,7 @@ The desktop pipeline follows a protected direct-to-`main` policy:
   clippy run concurrently so no independent check waits behind another.
 - **Release Please PRs stay lightweight.** Version-only release PRs skip the
   expensive desktop jobs; manual workflow dispatch remains available for a
-  full audit, while release-assets performs the published-package audit.
+  full audit, while the desktop release assets workflow qualifies published installers.
 - **Repository quality is owned by Code Foundry Validation / CI.** The
   `desktop_test` and `desktop_clippy` jobs do not rerun the root `type-check` or
   `build` scripts: Code Foundry Validation / CI already runs the Python, Rust,
@@ -656,56 +656,10 @@ starting a provider flow or changing isolated state; it does not replace success
 native-dialog, service/tray, updater, accessibility, recovery-UI, uninstall, or operating-system
 trust gates.
 
-## Binary archive verification
+## Desktop release lane
 
-Before uploading a binary archive, the release workflow runs
-`scripts/verify-release.sh`. It checks the SHA-256 sidecar, rejects absolute or
-path-traversal entries, requires the executable, web workspace, connector wheel,
-example config, and Cortana skill, and executes the packaged binary's version
-command — asserting the reported version equals the release tag encoded in the
-archive name (`cortana-vX.Y.Z-<target>.tar.gz`). An archive whose name does not
-embed a plain semver version, or whose packaged `bin/cortana` reports a
-different version, fails the gate so a stale-checkout build or mislabeled
-upload can never ship as a release. The final published-asset gate
-(`scripts/verify-desktop-release.sh`) repeats the version and, for releases built
-after this gate was introduced, offline-evaluation assertions on the downloaded
-Linux core archive when running on Linux. When the host can execute the packaged
-target, the current verifiers run `cortana --offline eval` with an isolated
-temporary configuration and a hard 60-second timeout, requiring JSON `passed: true`.
-The macOS package verifier applies the same check to the bundled core. These checks
-prove the shipped core only; they do not launch the GUI or authorize sync. To verify
-a downloaded archive locally:
-
-```bash
-./scripts/verify-release.sh \
-  cortana-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
-  cortana-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
-```
-
-## Release windows and stable promotion
-
-Code Foundry batches Release Please at 12:23 UTC daily, configured by
-`release_batching_schedule` in `.github/code-foundry.yml`. Ordinary main
-merges accumulate until that window; version PR squashes still cut releases
-on push. The producer creates a private draft with a forced tag and publishes
-it with prerelease visibility in one update, keeping it out of the stable
-feed during creation.
-
-The generated `promote-stable.yml` promotes the newest plain-version
-prerelease when the oldest candidate since the last stable has been public
-for 96 hours. It stitches the batch's release notes and excludes dev tags.
-Set `STABLE_PROMOTION_HELD=true` in repository Actions variables to hold
-scheduled and manual promotions. A manual `version` selects a plain version;
-`force` overrides the soak or hold. A manually dispatched release run that
-actually cuts a release publishes stable immediately. If that dispatch only
-prepares a version PR, its squash cuts a prerelease; promote that published
-version by name for a stable hotfix.
-
-The local Code Foundry dependency and all managed runtime pins must match;
-rerun sync with the pinned runtime when changing this policy. Asset production
-and package verification remain separate release workflows.
-
-Stable promotion also requires the latest release-event run of `release-assets.yml`
-for the candidate tag’s exact source commit to succeed. Missing, running, failed,
-or cancelled asset builds hold promotion. Named and forced promotions obey this
-qualification; `force` only overrides the soak and hold.
+Desktop releases ship the Electrobun shell on the shared app-framework release workflows; the
+[release policy](release-policy.md) describes the dev, daily and stable channels, installer
+qualification and descriptor signing. The retired Tauri lane's core archives
+(`cortana-vX.Y.Z-<target>.tar.gz`), `latest.json` updater manifests and `-daily.` tags remain
+published for the releases that carry them.

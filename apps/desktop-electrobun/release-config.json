@@ -7,6 +7,10 @@
     "path": "apps/web/package.json"
   },
   "releaseOrigin": "release-please",
+  "releaseWorkflows": {
+    "control": ".github/workflows/desktop-release-control.yml",
+    "assets": ".github/workflows/desktop-release-assets.yml"
+  },
   "offlinePolicy": {
     "kind": "standalone",
     "marker": "Cortana"
@@ -40,7 +44,9 @@
     "stable-linux-x64.json"
   ],
   "devDiscoveryAssets": ["dev-macos-arm64.json", "dev-windows-x64.json", "dev-linux-x64.json"],
-  "releaseSigningKeys": {},
+  "releaseSigningKeys": {
+    "adea-desktop-2026": "924B+1KM6G/moCGNFNKz3TvM8EKYU3Yzs4j2rFjmDII="
+  },
   "descriptors": {
     "dev-macos-arm64.json": {
       "channel": "dev",

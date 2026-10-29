@@ -321,39 +321,29 @@ values.
 
 ## Releases
 
-Desktop Rust has its own lockfile so platform WebKit dependencies do not enter the core Rust
-workspace or its reusable CI. Pull requests compile the webview and Tauri binary on Linux. Published
-releases build the native installers and matching sidecars on macOS ARM64, Linux x64, and Windows
-x64, then sign updater artifacts with the dedicated Tauri key.
-
-The updater public key is part of the application configuration. Its private key and password are
-GitHub Actions secrets. Local contributor builds require neither secret:
+Desktop releases ship the Electrobun shell (`apps/desktop-electrobun`) through the shared
+app-framework release workflows; [its README](../apps/desktop-electrobun/README.md#release-lane)
+and the [release policy](release-policy.md) describe the lane. Each release builds the installer
+and update archive on macOS ARM64, Windows x64 and Linux x64 with both Rust sidecars, executes and
+qualifies the installer on its native runner, and signs per-channel update descriptors with the
+Ed25519 key held in the `DESKTOP_UPDATE_SIGNING_KEY` Actions secret. The matching public key is
+`releaseSigningKeys` in `apps/desktop-electrobun/release-config.json`. Local contributor builds
+need no secret:
 
 ```bash
-bun run desktop:build
+bun run desktop:electrobun:build
 ```
 
-Updater signing authenticates the downloaded update payload; it is distinct from operating-system
-publisher trust. The macOS release job requires an Apple Developer ID certificate and either
-App Store Connect API-key or Apple ID notarization credentials. It fails before release
-completion when the bundle is not Developer ID signed, hardened, timestamped, Gatekeeper
-assessed, and stapled. Local builds remain ad-hoc and are not supported distribution evidence.
+Descriptor signing authenticates the update; it is distinct from operating-system publisher
+trust. The release lane does not sign with an Apple Developer ID or notarize, so its macOS
+packages are not Gatekeeper-trusted distribution.
 
-If an existing ad-hoc macOS installation must be recovered before Apple credentials are
-available, an operator may explicitly set the repository variable
-`CORTANA_ALLOW_ADHOC_MACOS_RELEASE=true` and manually dispatch the release-assets workflow for
-the affected tag. That emergency path still signs the updater archive with Cortana's Tauri
-minisign key and keeps the strict asset/signature verifier enabled, but it skips Developer ID,
-Gatekeeper, and notarization checks. It is not a trusted distribution release; remove the
-variable as soon as the Apple signing secrets are configured.
+Pull requests still compile the Tauri shell on Linux, but it no longer publishes releases. Its
+Rust has its own lockfile so platform WebKit dependencies do not enter the core Rust workspace or
+its reusable CI.
 
-The release-only secrets are `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
-`APPLE_SIGNING_IDENTITY`, and either `APPLE_API_KEY`, `APPLE_API_ISSUER`,
-`APPLE_API_KEY_BASE64` or `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`. Secret values stay in
-GitHub Actions; the workflow never writes them to the repository or evidence artifacts.
-
-Update checks, downloads, signature verification, installation, and restart requests run in native
-Rust. The renderer can display version metadata, release notes, the compiled changelog, and bounded
+In the Tauri shell, update checks, downloads, signature verification, installation, and restart
+requests run in native Rust. The renderer can display version metadata, release notes, the compiled changelog, and bounded
 download progress, but cannot override the feed URL, signature key, download URL, or expected
 version. Installation requires explicit confirmation and verifies the announced signature before
 replacing the app.

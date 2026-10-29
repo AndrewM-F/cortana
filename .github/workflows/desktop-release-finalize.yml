@@ -1,0 +1,41 @@
+name: Desktop release finalize
+# Publishes the qualified Release Please draft after a successful daily assets run.
+# Dev tags and runs outside main never finalize. To retry, dispatch from main with
+# the tag and the successful Desktop release assets run ID and attempt.
+on:
+  workflow_run:
+    workflows: [Desktop release assets]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Release Please tag
+        required: true
+        type: string
+      run_id:
+        description: Successful Desktop release assets run ID
+        required: true
+        type: string
+      run_attempt:
+        description: Successful workflow attempt number
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: desktop-release-finalize-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  finalize:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       !contains(github.event.workflow_run.display_title, '-dev.'))
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-finalize.yml@4447de5ac78dbf01a8c81c659235d5a7e8b346ad
+    permissions:
+      contents: write
+      actions: read
+    with:
+      app-directory: apps/desktop-electrobun
+      bun-version: 1.4.4

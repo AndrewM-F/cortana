@@ -69,8 +69,7 @@ system, with the Tauri commands' names, arguments and snapshot shape:
   swaps the tree in and relaunches, and `resumeUpdate` cleans up on the next start;
 - cancel stops a download in flight; staging and a staged update finish.
 
-Until release-config.json lists a verification key, or on a platform Cortana does not release,
-the commands report `unavailable`.
+On a platform Cortana does not release, the commands report `unavailable`.
 
 ## Release lane
 
@@ -85,14 +84,16 @@ On ready pull requests, the `Electrobun release payload` jobs in `.github/workfl
 build the release payload on each OS, stage it under those names and check that each installer
 embeds exactly its archive. They use no secrets and create no tags or releases.
 
-Publishing needs the framework's reusable `desktop-release-control.yml`,
-`desktop-release-assets.yml` and `desktop-release-finalize.yml`. The framework CLIs only accept
-callers at `.github/workflows/release.yml` and `.github/workflows/release-assets.yml`, which the
-Release Please workflow and the Tauri asset lane still occupy, so the callers land with the
-Tauri removal. They pass the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as
-the framework's `ADEA_RELEASE_SIGNING_KEY`; the matching public key goes in
-`releaseSigningKeys`. The Tauri updater's minisign key (`TAURI_SIGNING_PRIVATE_KEY`) is a
-different format and is not reused.
+Publishing runs on the framework's reusable `desktop-release-control.yml`,
+`desktop-release-assets.yml` and `desktop-release-finalize.yml`, called from the workflows of the
+same names in `.github/workflows/` and pinned to a full framework commit SHA. `releaseWorkflows`
+names the control and assets callers, the only runs the framework CLIs accept as release
+provenance. A push to main cuts a dev release, the daily schedule cuts a daily and then promotes
+a qualified daily to stable, and finalize publishes the Release Please draft after a successful
+daily assets run; [docs/release-policy.md](../../docs/release-policy.md) has the details. The
+assets caller passes the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as the
+framework's `ADEA_RELEASE_SIGNING_KEY` with key id `adea-desktop-2026`, whose public key is in
+`releaseSigningKeys`.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;
 the bridge runs them concurrently. Any other command fails with "is not available in this

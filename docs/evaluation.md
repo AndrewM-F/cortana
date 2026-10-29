@@ -369,8 +369,8 @@ cannot accidentally satisfy an immutable-release matrix.
 
 The headless packaged-core lane also downloads `latest.json` and binds the target-specific updater
 entry to the requested release version, HTTPS URL, non-empty signature, and expected application
-archive. Cryptographic signature verification remains part of the release-assets verifier; this
-package lane prevents a target from passing with detached or stale updater metadata.
+archive. It does not verify the updater signature cryptographically; it prevents a target from
+passing with detached or stale updater metadata.
 
 The aggregate Desktop matrix keeps each operating-system artifact in a separate directory because
 renderer reports intentionally use the same relative `knowledge-accessibility/report.json` path.

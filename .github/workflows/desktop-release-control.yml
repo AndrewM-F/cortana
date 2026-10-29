@@ -1,0 +1,57 @@
+name: Desktop release control
+# Cuts Electrobun desktop releases on the shared framework lane: every main push
+# cuts a dev release, the daily schedule cuts a daily release and then promotes a
+# qualified daily to stable. Named in release-config.json as releaseWorkflows.control.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '33 12 * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Release operation
+        type: choice
+        options: [dev, daily, promote]
+        required: true
+permissions: {}
+# Release cuts and promotions are serialized; never cancel an active one.
+concurrency:
+  group: desktop-release-control-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  dev:
+    if: vars.CI_BILLING_PAUSED != 'true' && (github.event_name == 'push' || inputs.operation == 'dev')
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@4447de5ac78dbf01a8c81c659235d5a7e8b346ad
+    permissions:
+      contents: write
+      actions: write
+    with:
+      channel: dev
+      app-directory: apps/desktop-electrobun
+      bun-version: 1.4.4
+  daily:
+    if: vars.CI_BILLING_PAUSED != 'true' && (github.event_name == 'schedule' || inputs.operation == 'daily')
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@4447de5ac78dbf01a8c81c659235d5a7e8b346ad
+    permissions:
+      contents: write
+      actions: write
+    with:
+      channel: daily
+      app-directory: apps/desktop-electrobun
+      bun-version: 1.4.4
+  stable:
+    needs: daily
+    if: >-
+      vars.CI_BILLING_PAUSED != 'true' && !cancelled() &&
+      ((github.event_name == 'schedule' && needs.daily.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'promote'))
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@4447de5ac78dbf01a8c81c659235d5a7e8b346ad
+    permissions:
+      contents: write
+      actions: write
+    with:
+      channel: stable
+      app-directory: apps/desktop-electrobun
+      bun-version: 1.4.4
+      stable-promotion-held: ${{ vars.STABLE_PROMOTION_HELD == 'true' }}

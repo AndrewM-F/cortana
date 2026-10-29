@@ -1,0 +1,36 @@
+name: Desktop release assets
+# Builds, qualifies, signs and publishes one dev or daily tag. release:cut dispatches
+# it; the framework CLIs verify this file's path (releaseWorkflows.assets), its
+# workflow_dispatch event and this exact run name.
+run-name: framework-release-assets:${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing dev or daily release tag
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: desktop-release-assets-${{ github.repository }}-${{ inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  assets:
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@4447de5ac78dbf01a8c81c659235d5a7e8b346ad
+    permissions:
+      contents: write
+      actions: read
+    with:
+      tag: ${{ inputs.tag }}
+      app-directory: apps/desktop-electrobun
+      platforms: '["macos-arm64","windows-x64","linux-x64"]'
+      renderer: native
+      bun-version: 1.4.4
+      # The build compiles the Rust sidecars (cortana-desktop-bridge and the cortana CLI)
+      # with the toolchain pinned in rust-toolchain.toml and prepares resources with Node.
+      node-version: 24.21.0
+      prepare-command: rustup toolchain install
+      build-timeout-minutes: 90
+      release-signing-key-id: adea-desktop-2026
+    secrets:
+      ADEA_RELEASE_SIGNING_KEY: ${{ secrets.DESKTOP_UPDATE_SIGNING_KEY }}
