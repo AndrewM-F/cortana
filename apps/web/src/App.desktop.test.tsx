@@ -396,6 +396,7 @@ const syncInstalledServiceReport: DesktopServiceReport = {
 }
 mock.module('./api', () => ({
   isDesktopApp: true,
+  desktopShell: 'tauri',
   isDemoMode: false,
   getStatus: () => {
     state.statusCalls += 1

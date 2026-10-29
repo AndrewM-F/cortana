@@ -84,7 +84,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@adea-ai/ui/components/ui/sheet'
-import { isDesktopApp } from '@/api'
+import { desktopShell, isDesktopApp } from '@/api'
 import { TooltipProvider } from '@adea-ai/ui/components/ui/tooltip'
 import { shortcutLabel } from '@/shortcuts'
 import { systemStatusAnchorRect } from '@/components/m7/systemStatusAnchor'
@@ -184,10 +184,11 @@ const navigationItems = [
  * title bar style floats the traffic lights over the strip, so the strip
  * reserves their space and carries the window drag region. Every control in
  * the bar is a real widget, so clicks keep working; the empty track around
- * them is what drags. Browser tabs and non-mac desktop windows keep their
- * normal chrome and skip both.
+ * them is what drags. Browser tabs, non-mac desktop windows and the
+ * Electrobun shell (whose window frame is not wired yet; both behaviors use
+ * Tauri window APIs) keep their normal chrome and skip both.
  */
-const macTitlebarChrome = () => isDesktopApp && navigator.userAgent.includes('Mac')
+const macTitlebarChrome = () => desktopShell === 'tauri' && navigator.userAgent.includes('Mac')
 
 function startWindowDrag(event: PointerEvent) {
   if (event.button !== 0 || !event.isPrimary) return

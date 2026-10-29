@@ -16,6 +16,11 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 
+use cortana_desktop_core::{
+    info::{BACKEND_ORIGIN, DesktopInfo},
+    settings,
+};
+
 mod backups;
 mod installer;
 mod job_support;
@@ -24,14 +29,11 @@ mod provider_models;
 mod readiness;
 mod schedule;
 mod scheduled_services;
-mod secure_storage;
 mod services;
-mod settings;
 mod source_jobs;
 mod updater;
 mod vault_exports;
 
-const BACKEND_ORIGIN: &str = "http://127.0.0.1:7331";
 const MAIN_WINDOW: &str = "main";
 const MAX_QUERY_LENGTH: usize = 16_384;
 const MAX_SCOPE_LENGTH: usize = 256;
@@ -281,14 +283,6 @@ struct MemoryListRequest {
     limit: usize,
     query: Option<String>,
     status: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct DesktopInfo {
-    desktop_version: &'static str,
-    backend_origin: &'static str,
-    autostart_enabled: bool,
-    platform: &'static str,
 }
 
 #[derive(Clone)]
@@ -812,12 +806,10 @@ fn is_within_filesystem_root(target: &Path, roots: &[PathBuf]) -> bool {
 
 #[tauri::command]
 fn desktop_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopInfo {
-    DesktopInfo {
-        desktop_version: env!("CARGO_PKG_VERSION"),
-        backend_origin: BACKEND_ORIGIN,
-        autostart_enabled: app.autolaunch().is_enabled().unwrap_or(false),
-        platform: std::env::consts::OS,
-    }
+    cortana_desktop_core::info::desktop_info(
+        env!("CARGO_PKG_VERSION"),
+        app.autolaunch().is_enabled().unwrap_or(false),
+    )
 }
 
 #[tauri::command]

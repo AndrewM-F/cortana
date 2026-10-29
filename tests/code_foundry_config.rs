@@ -52,12 +52,21 @@ fn cargo_layout_shards_the_workspace() {
             "workspace member {manifest} must exist for the `crates` shard"
         );
     }
+    // The desktop manifest is its own workspace whose only other member is
+    // the shell-independent core, which has a CodeQL shard of its own.
     let desktop_cargo = read("apps/desktop/src-tauri/Cargo.toml");
+    let workspace_members: Vec<&str> = desktop_cargo
+        .lines()
+        .filter(|line| line.trim_start().starts_with("members"))
+        .collect();
+    assert_eq!(
+        workspace_members,
+        ["members = [\"../core\"]"],
+        "desktop workspace members changed; re-evaluate Rust CodeQL sharding"
+    );
     assert!(
-        !desktop_cargo
-            .lines()
-            .any(|line| line.trim() == "[workspace]"),
-        "desktop Cargo.toml unexpectedly declares a [workspace]; re-evaluate Rust CodeQL sharding"
+        config_value("codeql_rust_shards").contains("\"apps/desktop/core\""),
+        "the desktop workspace member apps/desktop/core needs its own CodeQL shard"
     );
     assert!(
         root_cargo.contains("name = \"cortana\""),
@@ -174,7 +183,7 @@ fn release_merge_policy_matches_runtime_contract() {
 fn rust_codeql_shards_standalone_manifests() {
     assert_eq!(
         config_value("codeql_rust_shards"),
-        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
+        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"apps/desktop/core\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
     );
     assert_eq!(config_value("codeql_rust_threads"), "4");
     assert_eq!(config_value("codeql_rust_max_parallel"), "4");
@@ -182,7 +191,7 @@ fn rust_codeql_shards_standalone_manifests() {
     let caller = read(".github/workflows/validation.yml");
     assert!(
         caller.contains(
-            "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
+            "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"apps/desktop/core\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
         ),
         "validation caller must forward the shard list:\n{caller}"
     );
@@ -273,6 +282,8 @@ fn job_block<'a>(workflow: &'a str, job_id: &str) -> &'a str {
         "desktop_test",
         "desktop_clippy",
         "release",
+        "electrobun",
+        "electrobun_aggregate",
         "aggregate",
     ] {
         if other != job_id

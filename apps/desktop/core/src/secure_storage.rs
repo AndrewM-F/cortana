@@ -5,7 +5,7 @@ const SERVICE_NAME: &str = "ai.cortana.desktop";
 /// The native credential-store adapter used only after an explicit Desktop
 /// migration. Headless/runtime configurations continue to use their
 /// environment or owner-only secret file paths.
-pub(crate) fn get(name: &str) -> Result<Option<String>, String> {
+pub fn get(name: &str) -> Result<Option<String>, String> {
     let entry = entry(name)?;
     match entry.get_password() {
         Ok(value) if !value.is_empty() => Ok(Some(value)),
@@ -15,13 +15,13 @@ pub(crate) fn get(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-pub(crate) fn set(name: &str, value: &str) -> Result<(), String> {
+pub fn set(name: &str, value: &str) -> Result<(), String> {
     entry(name)?
         .set_password(value)
         .map_err(|error| format!("write secure storage entry: {error}"))
 }
 
-pub(crate) fn clear(name: &str) -> Result<(), String> {
+pub fn clear(name: &str) -> Result<(), String> {
     match entry(name)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
         Err(error) => Err(format!("remove secure storage entry: {error}")),
@@ -29,7 +29,7 @@ pub(crate) fn clear(name: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-pub(crate) fn entry_name(name: &str) -> String {
+pub fn entry_name(name: &str) -> String {
     format!("{SERVICE_NAME}:{name}")
 }
 

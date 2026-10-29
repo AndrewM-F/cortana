@@ -1,6 +1,5 @@
-import { invoke, isTauri } from '@tauri-apps/api/core'
-
 import { buildAgentContext, estimateTokens } from './context'
+import { createDesktopInvoker, detectDesktopShell } from './desktopTransport'
 import { safeSourceLink } from './sourceLinks'
 import {
   parseAgentMemories,
@@ -71,7 +70,10 @@ import type {
 const demoMode = new URLSearchParams(window.location.search).get('demo')
 export const isDemoMode = demoMode !== null
 const isLargeDemoMode = demoMode === 'large'
-export const isDesktopApp = isTauri()
+/** The desktop shell hosting this renderer: Tauri, Electrobun, or none (browser). */
+export const desktopShell = detectDesktopShell()
+export const isDesktopApp = desktopShell !== null
+const invokeDesktopCommand = createDesktopInvoker({ shell: desktopShell })
 
 let tokenPromptInFlight: Promise<string | null> | null = null
 
@@ -463,7 +465,7 @@ export async function startDesktopInitialSync(
 
 export async function getStatus(signal?: AbortSignal): Promise<BrainStatus> {
   if (isDemoMode) return (await import('./demo')).demoStatus
-  if (isTauri()) return invokeDesktop<BrainStatus>('brain_status', undefined, signal)
+  if (isDesktopApp) return invokeDesktop<BrainStatus>('brain_status', undefined, signal)
   const response = await authorizedFetch('/v1/status', { signal })
   if (!response.ok) {
     // A local embedding restart can temporarily block the first statistics
@@ -506,7 +508,7 @@ export async function getContext(
       },
     }
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<ContextBundle>(
       'brain_context',
       {
@@ -551,7 +553,7 @@ export async function getReflection(
     deadline_ms: 5000,
     source: source || null,
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<ReflectResponse>('brain_reflect', { request }, signal)
   }
   const response = await authorizedFetch('/v1/memory/reflect', {
@@ -588,7 +590,7 @@ export async function listMemoryCandidates(
     query: queryValue || null,
     status: status || null,
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     const page = await invokeDesktop<CandidatePage>('brain_memory_candidates', { request })
     if (page.truncated) {
       throw new Error('Memory candidate review was truncated; narrow the search or status filter')
@@ -613,7 +615,7 @@ export async function classifyMemoryCandidate(id: string): Promise<MemoryCandida
     const { demoMemoryClassification } = await import('./demo')
     return { ...demoMemoryClassification, candidate_id: id }
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<MemoryCandidateClassification>('brain_memory_candidate_action', {
       id,
       action: 'classify',
@@ -651,7 +653,7 @@ export async function actOnMemoryCandidate(
     }
   }
   const request = { policy: consolidationPolicy(policy), edit: edit || null }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<MemoryCandidateActionResult>('brain_memory_candidate_action', {
       id,
       action,
@@ -702,7 +704,7 @@ export async function actOnMemoryCandidate(
 
 export async function setMemoryConsolidationPaused(paused: boolean): Promise<void> {
   if (isDemoMode) return
-  if (isTauri()) {
+  if (isDesktopApp) {
     await invokeDesktop('brain_memory_consolidation_control', {
       action: paused ? 'pause' : 'resume',
     })
@@ -720,7 +722,7 @@ export async function getMemoryConsolidationState(): Promise<{
   canControl: boolean
 }> {
   if (isDemoMode) return { paused: false, canControl: true }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return parseConsolidationState(
       await invokeDesktop<{ paused: boolean; can_control: boolean }>(
         'brain_memory_consolidation_control',
@@ -738,7 +740,7 @@ export async function getMemoryConsolidationState(): Promise<{
 export async function listDerivedMemories(project?: string): Promise<DerivedMemoryResponse> {
   if (isDemoMode) return (await import('./demo')).demoDerivedMemories
   const request = { project: project || null, limit: 64 }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<DerivedMemoryResponse>('brain_memory_derived', { request })
   }
   const query = new URLSearchParams({ limit: '64' })
@@ -754,7 +756,7 @@ export async function listCanonicalMemories(project?: string): Promise<AgentMemo
     return demoCanonicalMemories.filter((memory) => !project || memory.project === project)
   }
   const request = { project: project || null, limit: 100 }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<AgentMemory[]>('brain_memory_export', { request })
   }
   const query = new URLSearchParams({ limit: '100' })
@@ -823,7 +825,7 @@ export async function getDocuments(
       }))
     return { documents, next_cursor: null }
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<BrainDocumentPage>(
       'brain_documents',
       {
@@ -877,7 +879,7 @@ export async function getDocument(id: string, signal?: AbortSignal): Promise<Bra
       truncated: false,
     }
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<BrainDocument>('brain_document', { id }, signal)
   }
   const response = await authorizedFetch(`/v1/documents/${encodeURIComponent(id)}`, { signal })
@@ -1018,7 +1020,7 @@ export async function getGraph(
     min_confidence: options.minConfidence ?? null,
     limit: 100,
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return parseGraphResponse(await invokeDesktop<unknown>('brain_graph', { request }, signal))
   }
   const params = new URLSearchParams({ limit: '100' })
@@ -1069,7 +1071,7 @@ export async function getAnswer(
       warnings: [],
     }
   }
-  if (isTauri()) {
+  if (isDesktopApp) {
     return invokeDesktop<AnswerResponse>(
       'brain_answer',
       {
@@ -1103,7 +1105,7 @@ async function invokeDesktop<T>(
 ): Promise<T> {
   if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
   try {
-    const result = await invoke<T>(command, args)
+    const result = await invokeDesktopCommand<T>(command, args)
     if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
     return result
   } catch (caught) {

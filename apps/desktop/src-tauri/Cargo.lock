@@ -662,9 +662,8 @@ dependencies = [
 name = "cortana-desktop"
 version = "0.70.6" # x-release-please-version
 dependencies = [
+ "cortana-desktop-core",
  "dirs 6.0.0",
- "fs2",
- "keyring",
  "libc",
  "open",
  "reqwest",
@@ -681,6 +680,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "cortana-desktop-core"
+version = "0.0.0"
+dependencies = [
+ "dirs 6.0.0",
+ "fs2",
+ "keyring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
+ "url",
 ]
 
 [[package]]

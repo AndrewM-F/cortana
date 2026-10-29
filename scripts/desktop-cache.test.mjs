@@ -278,6 +278,9 @@ test('native, shared ABI, renderer production and transitive build inputs retain
     'apps/desktop/src-tauri/src/lib.rs',
     'apps/desktop/src-tauri/build.rs',
     'apps/desktop/src-tauri/capabilities/desktop-owner.json',
+    'apps/desktop/core/src/bridge.rs',
+    'apps/desktop-electrobun/src/bun/index.ts',
+    'apps/web/src/desktopTransport.ts',
     'apps/web/src/api.ts',
     'apps/web/src/components/m7/M7ApplicationHeader.tsx',
     'apps/web/tooling/generate-ui-tailwind-sources.ts',
@@ -312,6 +315,7 @@ test('native, shared ABI, renderer production and transitive build inputs retain
 test('source changes refresh immutable target caches without crossing lockfiles or profiles', () => {
   for (const id of cacheJobs) {
     assert.match(key(id), /hashFiles\('src\/\*\*\/\*.rs'/)
+    assert.ok(key(id).includes("'apps/desktop/core/**'"), `${id} must fingerprint the desktop core`)
     const restore = cache(id).split('          restore-keys: |\n')[1].trim().split('\n')[0]
     assert.ok(restore.includes("hashFiles('Cargo.toml', 'Cargo.lock'"), restore)
     assert.ok(restore.includes("hashFiles('apps/desktop/src-tauri/Cargo.lock')"), restore)

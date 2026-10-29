@@ -1,0 +1,20 @@
+/** Narrow declarations for the Electrobun 2.0.5 APIs used by the generated host. */
+declare module 'electrobun/bun' {
+  import type { NativeWindow, SecureWindowOptions } from '@adea-ai/app-framework/secure-window'
+  export class BrowserWindow implements NativeWindow {
+    constructor(options: SecureWindowOptions)
+    webview: NativeWindow['webview']
+    on(event: 'close', handler: () => void): unknown
+    close(): unknown
+  }
+  export const Utils: {
+    paths: { userData: string }
+    openExternal(url: string): boolean
+    openFileDialog(options?: {
+      startingFolder?: string
+      canChooseFiles?: boolean
+      canChooseDirectory?: boolean
+      allowsMultipleSelection?: boolean
+    }): Promise<string[]>
+  }
+}

@@ -1,0 +1,166 @@
+/**
+ * Launch smoke test for the dev build from `bun run build`: start the packaged
+ * launcher with CORTANA_DESKTOP_SMOKE=1 and isolated user directories, wait
+ * for the host to report that the bridge answered `desktop_info`
+ * (src/bun/smoke.ts), and kill the whole process tree on exit or timeout.
+ *
+ * Linux needs a display: run it under `xvfb-run -a dbus-run-session --`.
+ *
+ * Usage: bun scripts/smoke.ts [--timeout-ms=180000]
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { SMOKE_ENV, SMOKE_RESULT_PREFIX } from '../src/bun/smoke'
+
+/** Electrobun's dev build directory name for this platform, e.g. `dev-macos-arm64`. */
+export function devBuildDirectoryName(platform: string, arch: string): string {
+  const os =
+    platform === 'darwin'
+      ? 'macos'
+      : platform === 'win32'
+        ? 'win'
+        : platform === 'linux'
+          ? 'linux'
+          : ''
+  if (!os) throw new Error(`Unsupported smoke platform ${platform}`)
+  return `dev-${os}-${arch}`
+}
+
+/** Every file below `directory`, depth first. */
+export function listFiles(directory: string): string[] {
+  const found: string[] = []
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) found.push(...listFiles(path))
+    else found.push(path)
+  }
+  return found
+}
+
+/** The single native launcher in a build tree. */
+export function findLauncher(paths: readonly string[]): string {
+  const launchers = paths.filter((path) => /(?:^|[\\/])launcher(?:\.exe)?$/i.test(path))
+  if (launchers.length !== 1)
+    throw new Error(`Expected one native launcher, found ${launchers.length}`)
+  return launchers[0]!
+}
+
+/** The smoke verdict in the app's output: `pass`, `fail`, `timeout`, or undefined. */
+export function smokeVerdict(output: string): string | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    const index = line.indexOf(SMOKE_RESULT_PREFIX)
+    if (index !== -1) return line.slice(index + SMOKE_RESULT_PREFIX.length).split(' ')[0]
+  }
+  return undefined
+}
+
+export function parseTimeout(argv: readonly string[]): number {
+  let timeoutMs = 180_000
+  for (const argument of argv) {
+    const match = /^--timeout-ms=(\d+)$/.exec(argument)
+    if (!match) throw new Error(`Unknown argument: ${argument}`)
+    timeoutMs = Number(match[1])
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600_000)
+    throw new Error('--timeout-ms must be between 1000 and 600000')
+  return timeoutMs
+}
+
+function killTree(pid: number): void {
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    return
+  }
+  // The launcher leads its own process group (detached), so this reaches the
+  // Bun worker, the webview helpers and the bridge too.
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    /* the group already exited */
+  }
+}
+
+async function main() {
+  const timeoutMs = parseTimeout(process.argv.slice(2))
+  if (process.platform === 'linux' && !process.env.DISPLAY)
+    throw new Error('The Linux smoke test needs a display; run it under xvfb-run')
+  const packageRoot = resolve(import.meta.dir, '..')
+  const buildRoot = join(
+    packageRoot,
+    'build',
+    devBuildDirectoryName(process.platform, process.arch)
+  )
+  let paths: string[]
+  try {
+    paths = listFiles(buildRoot)
+  } catch {
+    throw new Error(`Missing ${buildRoot}; run \`bun run desktop:electrobun:build\` first`)
+  }
+  const launcher = findLauncher(paths)
+  const home = mkdtempSync(join(tmpdir(), 'cortana-electrobun-smoke-'))
+  for (const directory of ['local', 'roaming', 'data', 'config', 'cache'])
+    mkdirSync(join(home, directory), { recursive: true })
+  console.log(`Launching ${launcher} (timeout ${timeoutMs} ms)`)
+  const child = spawn(launcher, [], {
+    cwd: dirname(launcher),
+    detached: process.platform !== 'win32',
+    windowsHide: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      [SMOKE_ENV]: '1',
+      HOME: home,
+      USERPROFILE: home,
+      LOCALAPPDATA: join(home, 'local'),
+      APPDATA: join(home, 'roaming'),
+      XDG_DATA_HOME: join(home, 'data'),
+      XDG_CONFIG_HOME: join(home, 'config'),
+      XDG_CACHE_HOME: join(home, 'cache'),
+      CORTANA_CONFIG: join(home, 'config', 'cortana', 'config.toml'),
+    },
+  })
+  let output = ''
+  const capture = (stream: NodeJS.ReadableStream, sink: NodeJS.WriteStream) =>
+    stream.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      if (output.length < 4 * 1024 * 1024) output += text
+      sink.write(text)
+    })
+  capture(child.stdout!, process.stdout)
+  capture(child.stderr!, process.stderr)
+
+  let timedOut = false
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
+    child.on('exit', (code, signal) => done({ code, signal }))
+    child.on('error', (error) => {
+      output += `\nspawn failed: ${String(error)}`
+      done({ code: null, signal: null })
+    })
+  })
+  const timer = setTimeout(() => {
+    timedOut = true
+    if (child.pid) killTree(child.pid)
+  }, timeoutMs)
+  let result: { code: number | null; signal: NodeJS.Signals | null }
+  try {
+    result = await exit
+  } finally {
+    clearTimeout(timer)
+    // The launcher can exit before its children; never leave them behind.
+    if (child.pid) killTree(child.pid)
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+  }
+  const verdict = smokeVerdict(output)
+  if (timedOut) throw new Error(`Smoke test timed out after ${timeoutMs} ms (verdict: ${verdict})`)
+  if (verdict !== 'pass')
+    throw new Error(
+      `The app did not report a passing smoke result (verdict: ${verdict}, exit ${result.code ?? result.signal})`
+    )
+  if (result.code !== 0)
+    throw new Error(`The app reported a pass but exited with ${result.code ?? result.signal}`)
+  console.log('Electrobun launch smoke passed: the bridge answered desktop_info')
+}
+
+if (import.meta.main) await main()

@@ -289,7 +289,24 @@ pub fn save(update: SettingsUpdate) -> Result<SettingsSnapshot, String> {
     SettingsStore::default().save(update)
 }
 
-pub(crate) fn configure_connector_command(path: &Path) -> Result<(), String> {
+/// Load the settings snapshot from an explicit config file. Shells that are
+/// handed a config location (and tests) use this instead of the environment.
+pub fn load_at(config_path: &Path) -> Result<SettingsSnapshot, String> {
+    SettingsStore {
+        config_path: config_path.to_path_buf(),
+    }
+    .load()
+}
+
+/// Validate and persist a settings update to an explicit config file.
+pub fn save_at(config_path: &Path, update: SettingsUpdate) -> Result<SettingsSnapshot, String> {
+    SettingsStore {
+        config_path: config_path.to_path_buf(),
+    }
+    .save(update)
+}
+
+pub fn configure_connector_command(path: &Path) -> Result<(), String> {
     configure_connector_command_at(&default_config_path(), path)
 }
 
@@ -376,7 +393,7 @@ fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result<(),
 /// distinguish upgrades (safe to reconcile automatically) from a true first
 /// run (requires explicit approval from System readiness). Read-only: never
 /// writes to or audits the settings file.
-pub(crate) fn connector_command_configured() -> bool {
+pub fn connector_command_configured() -> bool {
     connector_command_configured_at(&default_config_path())
 }
 
@@ -415,11 +432,11 @@ pub fn configured_source(name: &str) -> Result<SourceSettings, String> {
         .ok_or_else(|| format!("configured source `{name}` was not found"))
 }
 
-pub(crate) fn bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
+pub fn bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
     bearer_for_scope_at(&default_config_path(), scope)
 }
 
-pub(crate) fn secret_value_for_env(name: &str) -> Result<Option<String>, String> {
+pub fn secret_value_for_env(name: &str) -> Result<Option<String>, String> {
     validate_env_name(name)?;
     let config_path = default_config_path();
     let root = read_config(&config_path)?;
@@ -734,7 +751,7 @@ impl SettingsStore {
             return Err(error);
         }
         let event = serde_json::json!({
-            "at_unix_seconds": crate::job_support::unix_now(),
+            "at_unix_seconds": crate::unix_now(),
             "event": "secrets.migrated_to_secure_storage",
             "migrated_secret_count": names.len(),
             "file_values_removed": !names.is_empty(),
@@ -1930,7 +1947,7 @@ fn restore_native_values(previous: &BTreeMap<String, Option<String>>) -> Result<
     Ok(())
 }
 
-pub(crate) fn default_config_path() -> PathBuf {
+pub fn default_config_path() -> PathBuf {
     std::env::var_os("CORTANA_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -1942,13 +1959,12 @@ pub(crate) fn default_config_path() -> PathBuf {
         })
 }
 
-
 /// Acquire the per-config lock used by all desktop configuration writers.
 ///
 /// The lock file is intentionally retained after release: its inode is the
 /// stable cross-process synchronization primitive, while the advisory lock is
 /// held only for the duration of the returned file handle.
-pub(crate) fn lock_config_file(config_path: &Path) -> Result<std::fs::File, String> {
+pub fn lock_config_file(config_path: &Path) -> Result<std::fs::File, String> {
     let parent = config_path
         .parent()
         .ok_or_else(|| "Cortana config path has no parent directory".to_string())?;
@@ -1971,7 +1987,7 @@ pub(crate) fn lock_config_file(config_path: &Path) -> Result<std::fs::File, Stri
     Ok(file)
 }
 
-pub(crate) fn config_lock_path(config_path: &Path) -> PathBuf {
+pub fn config_lock_path(config_path: &Path) -> PathBuf {
     let name = config_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2595,10 +2611,7 @@ fn append_audit(config_path: &Path, update: &SettingsUpdate) -> Result<(), Strin
     append_audit_event(config_path, &event)
 }
 
-pub(crate) fn append_audit_event(
-    config_path: &Path,
-    event: &serde_json::Value,
-) -> Result<(), String> {
+pub fn append_audit_event(config_path: &Path, event: &serde_json::Value) -> Result<(), String> {
     let directory = config_path
         .parent()
         .ok_or_else(|| "config path has no parent".to_string())?;
@@ -2770,7 +2783,7 @@ fn set_directory_owner_only(_path: &Path) -> Result<(), String> {
 }
 
 fn provider_kind(base_url: String) -> String {
-    let loopback = reqwest::Url::parse(&base_url)
+    let loopback = url::Url::parse(&base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"));
@@ -2790,7 +2803,7 @@ fn validate_provider(name: &str, provider: &str) -> Result<(), String> {
 }
 
 fn validate_url(name: &str, value: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(value).map_err(|_| format!("{name} URL is invalid"))?;
+    let url = url::Url::parse(value).map_err(|_| format!("{name} URL is invalid"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{name} URL must use HTTP or HTTPS"));
     }
@@ -2811,7 +2824,7 @@ fn validate_url(name: &str, value: &str) -> Result<(), String> {
 }
 
 fn validate_provider_url(name: &str, provider: &str, value: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(value).map_err(|_| format!("{name} URL is invalid"))?;
+    let url = url::Url::parse(value).map_err(|_| format!("{name} URL is invalid"))?;
     let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
     match (provider, is_loopback) {
         ("local", true) | ("cloud", false) => Ok(()),

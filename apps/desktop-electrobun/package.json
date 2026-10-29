@@ -1,0 +1,22 @@
+{
+  "name": "@cortana/desktop-electrobun",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Electrobun shell for Cortana Desktop, growing beside the Tauri shell command group by command group",
+  "type": "module",
+  "scripts": {
+    "stage": "bun scripts/stage.ts",
+    "build": "bun run --cwd ../web build && bun scripts/stage.ts && bun scripts/build-desktop.ts dev",
+    "build:release": "bun run --cwd ../web build && bun scripts/stage.ts --release && bun scripts/build-desktop.ts stable",
+    "dev": "bun run --cwd ../web build && bun scripts/stage.ts && node node_modules/electrobun/bin/electrobun.cjs dev",
+    "test": "bun test tests",
+    "typecheck": "bun check -p tsconfig.json",
+    "smoke": "bun scripts/smoke.ts"
+  },
+  "dependencies": {
+    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.9.0/adea-ai-app-framework-0.9.0.tgz"
+  },
+  "devDependencies": {
+    "electrobun": "2.0.5"
+  }
+}
