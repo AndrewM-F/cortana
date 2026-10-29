@@ -4,9 +4,13 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, relative, resolve, matchesGlob as pathMatchesGlob } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-// TS 7's native compiler removed the classic JS API this contract checker
-// introspects with; the typescript6 alias pins it for tooling only.
-import ts from 'typescript6'
+import {
+  contractComments,
+  contractInitializers,
+  parseContractJsonc,
+  parseContractSource,
+  visitContractAst,
+} from './contract-ast.mjs'
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const sourceRootPath = 'apps/web/src'
@@ -142,23 +146,6 @@ function lineAt(source, offset) {
   return line
 }
 
-function scriptFile(file, source) {
-  const kind = file.endsWith('.tsx')
-    ? ts.ScriptKind.TSX
-    : file.endsWith('.jsx')
-      ? ts.ScriptKind.JSX
-      : ts.ScriptKind.TS
-  return ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, kind)
-}
-
-function importedNames(clause) {
-  if (!clause?.namedBindings || !ts.isNamedImports(clause.namedBindings)) return []
-  return clause.namedBindings.elements.map((element) => ({
-    imported: element.propertyName?.text ?? element.name.text,
-    local: element.name.text,
-  }))
-}
-
 function resolveModule(file, specifier, scripts) {
   if (!specifier.startsWith('.')) return null
   const base = resolve(dirname(file), specifier)
@@ -171,70 +158,60 @@ function resolveModule(file, specifier, scripts) {
   )
 }
 
-function hasExportModifier(node) {
-  return (
-    ts.canHaveModifiers(node) &&
-    (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
-  )
-}
-
-function jsxTagName(node) {
-  const tag = node.tagName
-  return ts.isIdentifier(tag) ? tag.text : null
-}
-
-function unwrapExpression(node) {
-  let expression = node
-  while (
-    ts.isParenthesizedExpression(expression) ||
-    ts.isAsExpression(expression) ||
-    ts.isTypeAssertionExpression(expression) ||
-    ts.isNonNullExpression(expression)
-  ) {
-    expression = expression.expression
-  }
-  return expression
-}
-
-function returnedJsxExpressions(node) {
+function babelReturnedJsxExpressions(node) {
   if (!node) return []
-  if (!ts.isBlock(node)) return [node]
-
+  if (node.type !== 'BlockStatement') return [node]
   const expressions = []
   const visit = (child) => {
+    if (!child || typeof child !== 'object' || typeof child.type !== 'string') return
     if (
-      ts.isFunctionDeclaration(child) ||
-      ts.isFunctionExpression(child) ||
-      ts.isArrowFunction(child) ||
-      ts.isMethodDeclaration(child) ||
-      ts.isGetAccessorDeclaration(child) ||
-      ts.isSetAccessorDeclaration(child) ||
-      ts.isConstructorDeclaration(child)
+      [
+        'FunctionDeclaration',
+        'FunctionExpression',
+        'ArrowFunctionExpression',
+        'ObjectMethod',
+        'ClassMethod',
+        'ClassPrivateMethod',
+      ].includes(child.type)
     )
       return
-    if (ts.isReturnStatement(child)) {
-      expressions.push(child.expression)
+    if (child.type === 'ReturnStatement') {
+      expressions.push(child.argument)
       return
     }
-    ts.forEachChild(child, visit)
+    for (const [key, value] of Object.entries(child)) {
+      if (
+        [
+          'loc',
+          'comments',
+          'leadingComments',
+          'trailingComments',
+          'innerComments',
+          'tokens',
+          'errors',
+        ].includes(key)
+      )
+        continue
+      if (Array.isArray(value)) for (const item of value) visit(item)
+      else visit(value)
+    }
   }
-  for (const statement of node.statements) visit(statement)
+  for (const statement of node.body) visit(statement)
   return expressions
 }
 
-function returnedJsxTagName(node) {
-  const expression = unwrapExpression(node)
-  if (ts.isJsxElement(expression)) return jsxTagName(expression.openingElement)
-  if (ts.isJsxSelfClosingElement(expression)) return jsxTagName(expression)
-  return null
-}
-
-function visitJsx(node, visitor) {
-  const visit = (child) => {
-    if (ts.isJsxOpeningElement(child) || ts.isJsxSelfClosingElement(child)) visitor(child)
-    ts.forEachChild(child, visit)
-  }
-  visit(node)
+function babelReturnedJsxTagName(node) {
+  while (
+    node &&
+    [
+      'ParenthesizedExpression',
+      'TSAsExpression',
+      'TSTypeAssertion',
+      'TSNonNullExpression',
+    ].includes(node.type)
+  )
+    node = node.expression
+  return node?.type === 'JSXElement' ? babelJsxName(node.openingElement) : null
 }
 
 function sourceData(files) {
@@ -243,11 +220,18 @@ function sourceData(files) {
 
   for (const file of files.filter((path) => /\.[jt]sx?$/.test(path))) {
     const source = readFileSync(file, 'utf8')
-    const sf = scriptFile(file, source)
-    scripts.set(file, sf)
+    let syntax
+    let parseError
+    try {
+      syntax = parseContractSource(file, source)
+    } catch (error) {
+      parseError = error.message
+    }
+    scripts.set(file, true)
     data.set(file, {
       source,
-      sf,
+      syntax,
+      parseError,
       shared: new Map(),
       exports: new Map(),
       localImports: [],
@@ -258,71 +242,65 @@ function sourceData(files) {
   }
 
   for (const [file, item] of data) {
-    const sf = item.sf
-    for (const statement of sf.statements) {
-      if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
-        const moduleName = statement.moduleSpecifier.text
-        const clause = statement.importClause
+    if (!item.syntax) continue
+    for (const statement of item.syntax.program.body) {
+      if (statement.type === 'ImportDeclaration') {
+        const moduleName = statement.source.value
+        const bindings = statement.specifiers
+          .filter((binding) => binding.type === 'ImportSpecifier')
+          .map((binding) => ({
+            local: binding.local.name,
+            imported: binding.imported.name ?? binding.imported.value,
+          }))
         if (moduleName.startsWith('@adea-ai/ui/components/')) {
-          for (const binding of importedNames(clause))
-            item.shared.set(binding.local, binding.imported)
-        } else if (moduleName === 'solid-js/web' && clause) {
-          for (const binding of importedNames(clause)) {
+          for (const binding of bindings) item.shared.set(binding.local, binding.imported)
+        } else if (moduleName === 'solid-js/web') {
+          for (const binding of bindings)
             if (binding.imported === 'Dynamic') item.dynamicNames.add(binding.local)
-          }
         } else {
           const target = resolveModule(file, moduleName, scripts)
-          if (target) {
-            for (const binding of importedNames(clause)) {
-              item.localImports.push({ local: binding.local, target, imported: binding.imported })
-            }
-          }
+          if (target) for (const binding of bindings) item.localImports.push({ ...binding, target })
         }
       }
-
-      if (
-        ts.isExportDeclaration(statement) &&
-        statement.exportClause &&
-        ts.isNamedExports(statement.exportClause)
-      ) {
-        const moduleName =
-          statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
-            ? statement.moduleSpecifier.text
-            : null
-        for (const element of statement.exportClause.elements) {
+      if (statement.type === 'ExportNamedDeclaration' && !statement.declaration) {
+        const moduleName = statement.source?.value ?? null
+        for (const element of statement.specifiers) {
+          if (element.type !== 'ExportSpecifier') continue
           item.aliases.push({
-            local: element.propertyName?.text ?? element.name.text,
-            exported: element.name.text,
+            local: element.local.name ?? element.local.value,
+            exported: element.exported.name ?? element.exported.value,
             moduleName,
           })
         }
       }
-
-      if (ts.isFunctionDeclaration(statement) && statement.name) {
-        item.wrappers.push({ name: statement.name.text, node: statement.body })
-        if (hasExportModifier(statement))
+      const exported = ['ExportNamedDeclaration', 'ExportDefaultDeclaration'].includes(
+        statement.type
+      )
+      const declaration = exported ? statement.declaration : statement
+      if (declaration?.type === 'FunctionDeclaration' && declaration.id) {
+        item.wrappers.push({ name: declaration.id.name, node: declaration.body })
+        if (exported)
           item.aliases.push({
-            local: statement.name.text,
-            exported: statement.name.text,
+            local: declaration.id.name,
+            exported: declaration.id.name,
             moduleName: null,
           })
       }
-      if (ts.isVariableStatement(statement)) {
-        for (const declaration of statement.declarationList.declarations) {
-          if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue
+      if (declaration?.type === 'VariableDeclaration') {
+        for (const itemDeclaration of declaration.declarations) {
           if (
-            ts.isArrowFunction(declaration.initializer) ||
-            ts.isFunctionExpression(declaration.initializer)
-          ) {
-            item.wrappers.push({ name: declaration.name.text, node: declaration.initializer.body })
-            if (hasExportModifier(statement)) {
-              item.aliases.push({
-                local: declaration.name.text,
-                exported: declaration.name.text,
-                moduleName: null,
-              })
-            }
-          }
+            itemDeclaration.id.type !== 'Identifier' ||
+            !itemDeclaration.init ||
+            !['ArrowFunctionExpression', 'FunctionExpression'].includes(itemDeclaration.init.type)
+          )
+            continue
+          item.wrappers.push({ name: itemDeclaration.id.name, node: itemDeclaration.init.body })
+          if (exported)
+            item.aliases.push({
+              local: itemDeclaration.id.name,
+              exported: itemDeclaration.id.name,
+              moduleName: null,
+            })
         }
       }
     }
@@ -342,8 +320,8 @@ function sourceData(files) {
 
       for (const wrapper of item.wrappers) {
         if (!wrapper.node || item.shared.has(wrapper.name)) continue
-        const returnedPrimitives = returnedJsxExpressions(wrapper.node).map((expression) => {
-          const name = expression && returnedJsxTagName(expression)
+        const returnedPrimitives = babelReturnedJsxExpressions(wrapper.node).map((expression) => {
+          const name = expression && babelReturnedJsxTagName(expression)
           return name ? item.shared.get(name) : undefined
         })
         const primitive = returnedPrimitives[0]
@@ -375,51 +353,42 @@ function sourceData(files) {
   return data
 }
 
-function staticStringParts(node) {
+function babelStaticStringParts(node) {
   const parts = []
-  const visit = (child) => {
-    if (ts.isStringLiteral(child) || ts.isNoSubstitutionTemplateLiteral(child))
-      parts.push(child.text)
-    else if (ts.isTemplateExpression(child)) {
-      parts.push(child.head.text, ...child.templateSpans.map((span) => span.literal.text))
-    }
-    ts.forEachChild(child, visit)
-  }
-  if (node) visit(node)
+  visitContractAst(node, (child) => {
+    if (child.type === 'StringLiteral') parts.push(child.value)
+    else if (child.type === 'TemplateElement') parts.push(child.value.cooked ?? child.value.raw)
+  })
   return parts
 }
 
-function classAttributeNames(element) {
+function babelClassAttributeNames(element) {
   const names = new Set()
-  for (const property of element.attributes.properties) {
+  for (const property of element.attributes) {
     if (
-      !ts.isJsxAttribute(property) ||
-      !['class', 'className', 'classList'].includes(property.name.text)
+      property.type !== 'JSXAttribute' ||
+      property.name.type !== 'JSXIdentifier' ||
+      !['class', 'className', 'classList'].includes(property.name.name)
     )
       continue
-    const initializer = property.initializer
-    const values = ts.isStringLiteral(initializer)
-      ? [initializer.text]
-      : ts.isJsxExpression(initializer)
-        ? staticStringParts(initializer.expression)
-        : []
-    for (const token of values.flatMap((value) => value.split(/\s+/))) {
+    const initializer = property.value
+    const values =
+      initializer?.type === 'StringLiteral'
+        ? [initializer.extra.raw.slice(1, -1)]
+        : initializer?.type === 'JSXExpressionContainer'
+          ? babelStaticStringParts(initializer.expression)
+          : []
+    for (const token of values.flatMap((value) => value.split(/\s+/)))
       if (/^[A-Za-z_][\w-]*$/.test(token)) names.add(token)
-    }
     if (
-      property.name.text === 'classList' &&
-      ts.isJsxExpression(initializer) &&
-      ts.isObjectLiteralExpression(initializer.expression)
+      property.name.name === 'classList' &&
+      initializer?.type === 'JSXExpressionContainer' &&
+      initializer.expression.type === 'ObjectExpression'
     ) {
       for (const member of initializer.expression.properties) {
-        if (!ts.isPropertyAssignment(member)) continue
-        const name = member.name
-        if (
-          ts.isIdentifier(name) ||
-          ts.isStringLiteral(name) ||
-          ts.isNoSubstitutionTemplateLiteral(name)
-        )
-          names.add(name.text)
+        if (member.type !== 'ObjectProperty' || member.shorthand || member.computed) continue
+        if (['Identifier', 'StringLiteral'].includes(member.key.type))
+          names.add(member.key.name ?? member.key.value)
       }
     }
   }
@@ -433,23 +402,25 @@ export function collectSharedClasses(root = defaultRoot) {
   const data = sourceData(files)
   const result = []
   for (const [file, item] of data) {
-    visitJsx(item.sf, (element) => {
-      const name = jsxTagName(element)
+    if (!item.syntax) continue
+    visitContractAst(item.syntax, (element) => {
+      if (element.type !== 'JSXOpeningElement') return
+      const name = babelJsxName(element)
       const sharedPrimitive = name ? item.shared.get(name) : undefined
       if (!name || !sharedPrimitive) return
-      const classNames = [...classAttributeNames(element)].toSorted()
-      for (const className of classNames) {
+      const classNames = [...babelClassAttributeNames(element)].toSorted()
+      for (const className of classNames)
         result.push({
           file: relativeSourcePath(sourceRoot, file),
-          line: lineAt(item.source, element.getStart(item.sf)),
+          line: lineAt(item.source, element.start),
           component: name,
           sharedPrimitive,
           className,
           classNames,
         })
-      }
     })
   }
+
   return result.toSorted(
     (left, right) =>
       left.className.localeCompare(right.className) ||
@@ -462,209 +433,227 @@ function literalTooltipHasHelp(value) {
   return /[\p{L}\p{N}]/u.test(value)
 }
 
-function tooltipHasHelp(attribute) {
-  if (!attribute?.initializer) return false
-  if (
-    ts.isStringLiteral(attribute.initializer) ||
-    ts.isNoSubstitutionTemplateLiteral(attribute.initializer)
-  )
-    return literalTooltipHasHelp(attribute.initializer.text)
-  if (!ts.isJsxExpression(attribute.initializer) || !attribute.initializer.expression) return false
-  return tooltipExpressionHasHelp(attribute.initializer.expression)
-}
-
-function tooltipExpressionHasHelp(node) {
-  const expression = unwrapExpression(node)
-  if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression))
-    return literalTooltipHasHelp(expression.text)
-  if (ts.isConditionalExpression(expression))
-    return (
-      tooltipExpressionHasHelp(expression.whenTrue) &&
-      tooltipExpressionHasHelp(expression.whenFalse)
+function babelTooltipHasHelp(node, jsxAttribute = false) {
+  if (!node) return false
+  const expression = node.type === 'JSXExpressionContainer' ? node.expression : node
+  if (!expression || expression.type === 'JSXEmptyExpression') return false
+  const value = babelUnwrap(expression)
+  if (value.type === 'StringLiteral')
+    return literalTooltipHasHelp(
+      jsxAttribute && node.type === 'StringLiteral' ? node.extra.raw.slice(1, -1) : value.value
     )
+  if (value.type === 'TemplateLiteral' && !value.expressions.length)
+    return literalTooltipHasHelp(value.quasis[0].value.cooked ?? value.quasis[0].value.raw)
+  if (value.type === 'ConditionalExpression')
+    return babelTooltipHasHelp(value.consequent) && babelTooltipHasHelp(value.alternate)
+  if (value.type === 'LogicalExpression' && value.operator === '&&') return false
   if (
-    ts.isBinaryExpression(expression) &&
-    expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
-  )
-    return false
-  if (
-    (ts.isIdentifier(expression) && expression.text === 'undefined') ||
-    ts.isNumericLiteral(expression) ||
-    expression.kind === ts.SyntaxKind.NullKeyword ||
-    expression.kind === ts.SyntaxKind.TrueKeyword ||
-    expression.kind === ts.SyntaxKind.FalseKeyword
+    (value.type === 'Identifier' && value.name === 'undefined') ||
+    ['NumericLiteral', 'NullLiteral', 'BooleanLiteral'].includes(value.type)
   )
     return false
   return true
 }
 
-function listRowIsInteractive(element) {
-  return element.attributes.properties.some((property) => {
-    if (!ts.isJsxAttribute(property)) return false
-    if (property.name.text === 'onClick') return true
-    if (property.name.text !== 'as' || !property.initializer) return false
-    const value = ts.isJsxExpression(property.initializer)
-      ? property.initializer.expression && unwrapExpression(property.initializer.expression)
-      : property.initializer
-    return value && ts.isStringLiteral(value) && ['a', 'button'].includes(value.text.toLowerCase())
-  })
+function babelJsxName(opening) {
+  return opening?.name?.type === 'JSXIdentifier' ? opening.name.name : null
 }
 
-function hasFieldSetAccessibleName(element, ids) {
-  return element.attributes.properties.some((property) => {
-    if (
-      !ts.isJsxAttribute(property) ||
-      !['aria-label', 'aria-labelledby'].includes(property.name.text) ||
-      !property.initializer
-    )
-      return false
-
-    const initializer = property.initializer
-    if (ts.isStringLiteral(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer))
-      return property.name.text === 'aria-labelledby'
-        ? initializer.text.trim().length > 0 &&
-            initializer.text
-              .trim()
-              .split(/\s+/)
-              .every((id) => ids.has(`literal:${id}`))
-        : initializer.text.trim().length > 0
-    if (!ts.isJsxExpression(initializer) || !initializer.expression) return false
-
-    const expression = unwrapExpression(initializer.expression)
-    if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression))
-      return property.name.text === 'aria-labelledby'
-        ? expression.text.trim().length > 0 &&
-            expression.text
-              .trim()
-              .split(/\s+/)
-              .every((id) => ids.has(`literal:${id}`))
-        : expression.text.trim().length > 0
-    if (property.name.text === 'aria-labelledby')
-      return ids.has(`expression:${expression.getText()}`)
-    return (
-      !(ts.isIdentifier(expression) && expression.text === 'undefined') &&
-      expression.kind !== ts.SyntaxKind.NullKeyword &&
-      expression.kind !== ts.SyntaxKind.FalseKeyword
-    )
-  })
-}
-
-function jsxHasAccessibleText(node) {
-  if (ts.isJsxText(node)) return node.text.trim().length > 0
-  if (ts.isJsxExpression(node)) return tooltipHasHelp({ initializer: node })
-  if (ts.isJsxFragment(node)) return node.children.some(jsxHasAccessibleText)
-  if (!ts.isJsxElement(node) && !ts.isJsxSelfClosingElement(node)) return false
-  const element = ts.isJsxElement(node) ? node.openingElement : node
+function babelJsxHasAccessibleText(node) {
+  if (!node) return false
+  if (node.type === 'JSXText') return (node.extra?.raw ?? node.value).trim().length > 0
+  if (node.type === 'JSXExpressionContainer') return babelTooltipHasHelp(node)
+  if (node.type === 'JSXFragment') return node.children.some(babelJsxHasAccessibleText)
+  if (node.type !== 'JSXElement') return false
   if (
-    element.attributes.properties.some(
+    node.openingElement.attributes.some(
       (property) =>
-        ts.isJsxAttribute(property) &&
-        ['aria-label', 'alt', 'title', 'children'].includes(property.name.text) &&
-        tooltipHasHelp(property)
+        property.type === 'JSXAttribute' &&
+        property.name.type === 'JSXIdentifier' &&
+        ['aria-label', 'alt', 'title', 'children'].includes(property.name.name) &&
+        babelTooltipHasHelp(property.value, true)
     )
   )
     return true
-  return ts.isJsxElement(node) && node.children.some(jsxHasAccessibleText)
+  return node.children.some(babelJsxHasAccessibleText)
 }
 
-function containsSharedFieldLegend(element, shared) {
-  if (!ts.isJsxOpeningElement(element) || !ts.isJsxElement(element.parent)) return false
+function babelContainsFieldLegend(element, shared) {
   const hasLegend = (node) => {
-    if (ts.isJsxFragment(node)) return node.children.some(hasLegend)
-    if (ts.isJsxExpression(node) && node.expression) return hasLegend(node.expression)
-    if (ts.isConditionalExpression(node))
-      return hasLegend(node.whenTrue) && hasLegend(node.whenFalse)
-    if (!ts.isJsxElement(node) && !ts.isJsxSelfClosingElement(node)) return false
-    const opening = ts.isJsxElement(node) ? node.openingElement : node
-    const name = jsxTagName(opening)
-    return shared.get(name) === 'FieldLegend' && jsxHasAccessibleText(node)
+    if (!node) return false
+    if (node.type === 'JSXFragment') return node.children.some(hasLegend)
+    if (node.type === 'JSXExpressionContainer') return hasLegend(node.expression)
+    if (node.type === 'ConditionalExpression')
+      return hasLegend(node.consequent) && hasLegend(node.alternate)
+    if (node.type !== 'JSXElement') return false
+    return (
+      shared.get(babelJsxName(node.openingElement)) === 'FieldLegend' &&
+      babelJsxHasAccessibleText(node)
+    )
   }
-  return element.parent.children.some(hasLegend)
+  return element.children.some(hasLegend)
 }
 
 function fieldSetFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for field names: ${error.message}`
+      )
+      continue
+    }
     const ids = new Set()
-    visitJsx(item.sf, (element) => {
-      for (const property of element.attributes.properties) {
-        if (!ts.isJsxAttribute(property) || property.name.text !== 'id' || !property.initializer)
+    visitContractAst(ast, (element) => {
+      if (element.type !== 'JSXElement' || !babelJsxHasAccessibleText(element)) return
+      for (const property of element.openingElement.attributes) {
+        if (
+          property.type !== 'JSXAttribute' ||
+          property.name.type !== 'JSXIdentifier' ||
+          property.name.name !== 'id' ||
+          !property.value
+        )
           continue
-        const value = ts.isJsxExpression(property.initializer)
-          ? property.initializer.expression
-          : property.initializer
-        if (!value) continue
-        const expression = unwrapExpression(value)
-        const target = ts.isJsxOpeningElement(element) ? element.parent : element
-        if (!jsxHasAccessibleText(target)) continue
-        if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression))
-          ids.add(`literal:${expression.text}`)
-        else ids.add(`expression:${expression.getText()}`)
+        const raw =
+          property.value.type === 'JSXExpressionContainer'
+            ? property.value.expression
+            : property.value
+        if (!raw || raw.type === 'JSXEmptyExpression') continue
+        const expression = babelUnwrap(raw)
+        if (expression.type === 'StringLiteral')
+          ids.add(
+            `literal:${property.value.type === 'StringLiteral' ? property.value.extra.raw.slice(1, -1) : expression.value}`
+          )
+        else if (expression.type === 'TemplateLiteral' && !expression.expressions.length)
+          ids.add(`literal:${expression.quasis[0].value.cooked ?? expression.quasis[0].value.raw}`)
+        else ids.add(`expression:${item.source.slice(expression.start, expression.end)}`)
       }
     })
-    visitJsx(item.sf, (element) => {
-      const name = jsxTagName(element)
+    visitContractAst(ast, (element) => {
+      if (element.type !== 'JSXElement') return
+      const opening = element.openingElement
+      const name = babelJsxName(opening)
       if (!name || item.shared.get(name) !== 'FieldSet') return
-      if (
-        hasFieldSetAccessibleName(element, ids) ||
-        containsSharedFieldLegend(element, item.shared)
-      )
-        return
+      const named = opening.attributes.some((property) => {
+        if (
+          property.type !== 'JSXAttribute' ||
+          property.name.type !== 'JSXIdentifier' ||
+          !['aria-label', 'aria-labelledby'].includes(property.name.name) ||
+          !property.value
+        )
+          return false
+        const raw =
+          property.value.type === 'JSXExpressionContainer'
+            ? property.value.expression
+            : property.value
+        if (!raw || raw.type === 'JSXEmptyExpression') return false
+        const expression = babelUnwrap(raw)
+        const literal =
+          expression.type === 'StringLiteral'
+            ? property.value.type === 'StringLiteral'
+              ? property.value.extra.raw.slice(1, -1)
+              : expression.value
+            : expression.type === 'TemplateLiteral' && !expression.expressions.length
+              ? (expression.quasis[0].value.cooked ?? expression.quasis[0].value.raw)
+              : undefined
+        if (literal !== undefined)
+          return property.name.name === 'aria-labelledby'
+            ? literal.trim().length > 0 &&
+                literal
+                  .trim()
+                  .split(/\s+/)
+                  .every((id) => ids.has(`literal:${id}`))
+            : literal.trim().length > 0
+        if (property.name.name === 'aria-labelledby')
+          return ids.has(`expression:${item.source.slice(expression.start, expression.end)}`)
+        return (
+          !(expression.type === 'Identifier' && expression.name === 'undefined') &&
+          expression.type !== 'NullLiteral' &&
+          !(expression.type === 'BooleanLiteral' && !expression.value)
+        )
+      })
+      if (named || babelContainsFieldLegend(element, item.shared)) return
       failures.push(
-        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, element.getStart(item.sf))} <${name}> requires a shared FieldLegend child or explicit aria-label/aria-labelledby; use FieldGroup for layout-only grouping`
+        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, opening.start)} <${name}> requires a shared FieldLegend child or explicit aria-label/aria-labelledby; use FieldGroup for layout-only grouping`
       )
     })
   }
   return failures
 }
 
-function resolvesActionButton(expression, shared) {
-  const node = unwrapExpression(expression)
-  if (ts.isIdentifier(node)) return shared.get(node.text) === 'ActionButton'
-  if (ts.isConditionalExpression(node)) {
+function babelResolvesActionButton(expression, shared) {
+  const node = babelUnwrap(expression)
+  if (!node) return false
+  if (node.type === 'Identifier') return shared.get(node.name) === 'ActionButton'
+  if (node.type === 'ConditionalExpression')
     return (
-      resolvesActionButton(node.whenTrue, shared) || resolvesActionButton(node.whenFalse, shared)
+      babelResolvesActionButton(node.consequent, shared) ||
+      babelResolvesActionButton(node.alternate, shared)
     )
-  }
-  if (ts.isBinaryExpression(node)) {
-    const isFallback = [
-      ts.SyntaxKind.AmpersandAmpersandToken,
-      ts.SyntaxKind.BarBarToken,
-      ts.SyntaxKind.QuestionQuestionToken,
-    ].includes(node.operatorToken.kind)
+  if (node.type === 'LogicalExpression' && ['&&', '||', '??'].includes(node.operator))
     return (
-      isFallback &&
-      (resolvesActionButton(node.left, shared) || resolvesActionButton(node.right, shared))
+      babelResolvesActionButton(node.left, shared) || babelResolvesActionButton(node.right, shared)
     )
-  }
   return false
+}
+
+function babelListRowIsInteractive(opening) {
+  return opening.attributes.some((property) => {
+    if (property.type !== 'JSXAttribute' || property.name.type !== 'JSXIdentifier') return false
+    if (property.name.name === 'onClick') return true
+    if (property.name.name !== 'as' || !property.value) return false
+    const expression =
+      property.value.type === 'JSXExpressionContainer'
+        ? babelUnwrap(property.value.expression)
+        : property.value
+    if (expression?.type !== 'StringLiteral') return false
+    const value =
+      property.value.type === 'StringLiteral'
+        ? property.value.extra.raw.slice(1, -1)
+        : expression.value
+    return ['a', 'button'].includes(value.toLowerCase())
+  })
 }
 
 function actionButtonFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    visitJsx(item.sf, (element) => {
-      const name = jsxTagName(element)
-      const renderedAsActionButton = element.attributes.properties.some((property) => {
-        if (
-          !ts.isJsxAttribute(property) ||
-          property.name.text !== 'as' ||
-          !ts.isJsxExpression(property.initializer) ||
-          !property.initializer.expression
-        )
-          return false
-        return resolvesActionButton(property.initializer.expression, item.shared)
-      })
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for action help: ${error.message}`
+      )
+      continue
+    }
+    visitContractAst(ast, (element) => {
+      if (element.type !== 'JSXOpeningElement') return
+      const name = babelJsxName(element)
+      const renderedAsActionButton = element.attributes.some(
+        (property) =>
+          property.type === 'JSXAttribute' &&
+          property.name.type === 'JSXIdentifier' &&
+          property.name.name === 'as' &&
+          property.value?.type === 'JSXExpressionContainer' &&
+          babelResolvesActionButton(property.value.expression, item.shared)
+      )
       const sharedPrimitive = name ? item.shared.get(name) : undefined
       const needsActionButtonHelp = sharedPrimitive === 'ActionButton' || renderedAsActionButton
-      const needsListRowHelp = sharedPrimitive === 'ListRow' && listRowIsInteractive(element)
+      const needsListRowHelp = sharedPrimitive === 'ListRow' && babelListRowIsInteractive(element)
       if (!name || (!needsActionButtonHelp && !needsListRowHelp)) return
-      const tooltip = element.attributes.properties.find(
-        (property) => ts.isJsxAttribute(property) && property.name.text === 'tooltip'
+      const tooltip = element.attributes.find(
+        (property) =>
+          property.type === 'JSXAttribute' &&
+          property.name.type === 'JSXIdentifier' &&
+          property.name.name === 'tooltip'
       )
-      if (tooltip && ts.isJsxAttribute(tooltip) && tooltipHasHelp(tooltip)) return
+      if (tooltip && babelTooltipHasHelp(tooltip.value, true)) return
       failures.push(
-        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, element.getStart(item.sf))} <${name}>${renderedAsActionButton ? ' using an ActionButton in as' : ''} requires a nonempty helpful explicit tooltip prop; prop spreads do not satisfy the help contract`
+        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, element.start)} <${name}>${renderedAsActionButton ? ' using an ActionButton in as' : ''} requires a nonempty helpful explicit tooltip prop; prop spreads do not satisfy the help contract`
       )
     })
   }
@@ -751,12 +740,6 @@ function matchesSharedPackageAlias(alias) {
   })
 }
 
-function tsPropertyNameText(name) {
-  if (ts.isIdentifier(name)) return name.text
-  if (ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text
-  return undefined
-}
-
 function tsConfigAliasFailures(root) {
   const appRoot = resolve(root, 'apps/web')
   if (!existsSync(appRoot)) return []
@@ -765,14 +748,14 @@ function tsConfigAliasFailures(root) {
     if (!entry.isFile() || !/^tsconfig(?:\.[\w-]+)?\.json$/.test(entry.name)) continue
     const path = resolve(appRoot, entry.name)
     const relativePath = `apps/web/${entry.name}`
-    const parsed = ts.readConfigFile(path, ts.sys.readFile)
-    if (parsed.error) {
-      failures.push(
-        `${relativePath} is invalid JSONC: ${ts.flattenDiagnosticMessageText(parsed.error.messageText, '\n')}`
-      )
+    let config
+    try {
+      config = parseContractJsonc(readFileSync(path, 'utf8'))
+    } catch (error) {
+      failures.push(`${relativePath} is invalid JSONC: ${error.message}`)
       continue
     }
-    const paths = parsed.config.compilerOptions?.paths
+    const paths = config?.compilerOptions?.paths
     for (const alias of Object.keys(paths ?? {})) {
       if (matchesSharedPackageAlias(alias)) {
         failures.push(
@@ -784,60 +767,72 @@ function tsConfigAliasFailures(root) {
   return failures
 }
 
+function babelPropertyName(property) {
+  if (property.computed) return undefined
+  return ['Identifier', 'StringLiteral', 'NumericLiteral'].includes(property.key.type)
+    ? (property.key.name ?? String(property.key.value))
+    : undefined
+}
+
 function viteAliasFailures(root) {
   const path = resolve(root, 'apps/web/vite.config.ts')
   if (!existsSync(path)) return []
   const source = readFileSync(path, 'utf8')
-  const sf = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  let ast
+  try {
+    ast = parseContractSource(path, source)
+  } catch (error) {
+    return [`apps/web/vite.config.ts cannot be checked for aliases: ${error.message}`]
+  }
+  const localDeclarations = ast.program.body.flatMap((statement) => {
+    const declaration =
+      statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement
+    return declaration?.type === 'VariableDeclaration' ? declaration.declarations : []
+  })
   const failures = []
   const seenInitializers = new Set()
   const aliases = []
   const resolveIdentifier = (node) => {
-    if (!ts.isIdentifier(node)) return node
-    const declaration = sf.statements
-      .flatMap((statement) =>
-        ts.isVariableStatement(statement) ? statement.declarationList.declarations : []
-      )
-      .find((item) => ts.isIdentifier(item.name) && item.name.text === node.text)
-    return declaration?.initializer ?? node
+    if (node?.type !== 'Identifier') return node
+    const declaration = localDeclarations.find(
+      (item) => item.id.type === 'Identifier' && item.id.name === node.name
+    )
+    return declaration?.init ?? node
   }
   const collectAlias = (expression) => {
     const resolved = resolveIdentifier(expression)
-    if (seenInitializers.has(resolved)) return
+    if (!resolved || seenInitializers.has(resolved)) return
     seenInitializers.add(resolved)
-    if (ts.isArrayLiteralExpression(resolved)) {
+    if (resolved.type === 'ArrayExpression') {
       for (const element of resolved.elements) collectAlias(element)
       return
     }
-    if (!ts.isObjectLiteralExpression(resolved)) return
+    if (resolved.type !== 'ObjectExpression') return
     for (const property of resolved.properties) {
-      if (ts.isSpreadAssignment(property)) {
-        collectAlias(property.expression)
+      if (property.type === 'SpreadElement') {
+        collectAlias(property.argument)
         continue
       }
-      if (!ts.isPropertyAssignment(property)) continue
-      const name = tsPropertyNameText(property.name)
-      if (name === 'find') aliases.push(property.initializer)
+      if (property.type !== 'ObjectProperty') continue
+      const name = babelPropertyName(property)
+      if (name === 'find') aliases.push(property.value)
       else if (name === 'replacement') continue
-      else aliases.push(property.name)
-      if (
-        ts.isObjectLiteralExpression(property.initializer) ||
-        ts.isArrayLiteralExpression(property.initializer)
-      )
-        collectAlias(property.initializer)
+      else aliases.push(property.key)
+      if (['ObjectExpression', 'ArrayExpression'].includes(property.value.type))
+        collectAlias(property.value)
     }
   }
-  const visit = (node) => {
-    if (ts.isPropertyAssignment(node) && tsPropertyNameText(node.name) === 'alias')
-      collectAlias(node.initializer)
-    ts.forEachChild(node, visit)
-  }
-  visit(sf)
+  visitContractAst(ast, (node) => {
+    if (node.type === 'ObjectProperty' && babelPropertyName(node) === 'alias')
+      collectAlias(node.value)
+  })
   for (const alias of aliases) {
     const value =
-      ts.isStringLiteral(alias) || ts.isNoSubstitutionTemplateLiteral(alias)
-        ? alias.text
-        : alias.getText(sf)
+      alias.type === 'StringLiteral'
+        ? alias.value
+        : alias.type === 'TemplateLiteral' && alias.expressions.length === 0
+          ? alias.quasis[0].value.cooked
+          : source.slice(alias.start, alias.end)
     if (matchesSharedPackageAlias(value)) {
       failures.push(
         'apps/web/vite.config.ts aliases a shared package; resolve @adea-ai/ui and @adea-ai/themes from published packages'
@@ -927,76 +922,70 @@ function dependencyFailures(root) {
 function primitiveImportFailures(root, sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
+    if (!item.syntax) continue
     const report = (moduleName, offset) => {
       if (moduleName === '@adea-ai/ui')
         failures.push(
           `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, offset)} imports @adea-ai/ui root; use canonical components or lib subpaths so component contracts stay enforceable`
         )
-      if (forbiddenPackage(moduleName)) {
+      if (forbiddenPackage(moduleName))
         failures.push(
           `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, offset)} imports ${moduleName}; use @adea-ai/ui`
         )
-      }
     }
-    const visit = (node) => {
+    visitContractAst(item.syntax, (node, parent) => {
       if (
-        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-        node.moduleSpecifier &&
-        ts.isStringLiteral(node.moduleSpecifier)
+        ['ImportDeclaration', 'ExportNamedDeclaration', 'ExportAllDeclaration'].includes(
+          node.type
+        ) &&
+        node.source?.type === 'StringLiteral'
       ) {
-        report(node.moduleSpecifier.text, node.getStart(item.sf))
-        if (node.moduleSpecifier.text === 'lucide-solid') {
-          const bindings = ts.isImportDeclaration(node)
-            ? importedNames(node.importClause).map((binding) => binding.imported)
-            : node.exportClause && ts.isNamedExports(node.exportClause)
-              ? node.exportClause.elements.map(
-                  (binding) => binding.propertyName?.text ?? binding.name.text
-                )
-              : []
-          for (const name of bindings) {
+        const moduleName = node.source.value
+        report(moduleName, node.start)
+        if (moduleName === 'lucide-solid') {
+          const bindings = (node.specifiers ?? [])
+            .filter((binding) => ['ImportSpecifier', 'ExportSpecifier'].includes(binding.type))
+            .map((binding) =>
+              binding.type === 'ImportSpecifier'
+                ? (binding.imported.name ?? binding.imported.value)
+                : (binding.local.name ?? binding.local.value)
+            )
+          for (const name of bindings)
             if (name.startsWith('Loader'))
               failures.push(
-                `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} imports ${name} from lucide-solid; use shared Spinner for loading indicators`
+                `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} imports ${name} from lucide-solid; use shared Spinner for loading indicators`
               )
-          }
         }
       }
+      if (node.type === 'ImportExpression' && node.source.type === 'StringLiteral')
+        report(node.source.value, node.start)
       if (
-        ts.isCallExpression(node) &&
-        node.arguments.length > 0 &&
-        ts.isStringLiteral(node.arguments[0])
-      ) {
-        const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require'
-        const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
-        if (isRequire || isDynamicImport) report(node.arguments[0].text, node.getStart(item.sf))
-      }
-      if (ts.isFunctionDeclaration(node) && node.name?.text === 'cva') {
+        ['CallExpression', 'OptionalCallExpression'].includes(node.type) &&
+        node.callee.type === 'Identifier' &&
+        node.callee.name === 'require' &&
+        node.arguments[0]?.type === 'StringLiteral'
+      )
+        report(node.arguments[0].value, node.start)
+      const name = ['FunctionDeclaration', 'TSDeclareFunction'].includes(node.type)
+        ? node.id?.name
+        : node.type === 'VariableDeclarator' && node.id.type === 'Identifier'
+          ? node.id.name
+          : undefined
+      if (name === 'cva' || name === 'cn') {
+        const offset =
+          ['FunctionDeclaration', 'TSDeclareFunction'].includes(node.type) &&
+          ['ExportNamedDeclaration', 'ExportDefaultDeclaration'].includes(parent?.type)
+            ? parent.start
+            : node.start
+        const message =
+          name === 'cva'
+            ? 'defines a local cva helper; use shared component variants'
+            : 'defines a local cn helper; import it from @adea-ai/ui/lib/utils'
         failures.push(
-          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} defines a local cva helper; use shared component variants`
+          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, offset)} ${message}`
         )
       }
-      if (
-        ts.isVariableDeclaration(node) &&
-        ts.isIdentifier(node.name) &&
-        node.name.text === 'cva'
-      ) {
-        failures.push(
-          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} defines a local cva helper; use shared component variants`
-        )
-      }
-      if (ts.isFunctionDeclaration(node) && node.name?.text === 'cn') {
-        failures.push(
-          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} defines a local cn helper; import it from @adea-ai/ui/lib/utils`
-        )
-      }
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'cn') {
-        failures.push(
-          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} defines a local cn helper; import it from @adea-ai/ui/lib/utils`
-        )
-      }
-      ts.forEachChild(node, visit)
-    }
-    visit(item.sf)
+    })
   }
   return failures
 }
@@ -1011,59 +1000,71 @@ const sharedComponentModule = /^@adea-ai\/ui\/components\//
 function sharedReexportFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
+    if (!item.syntax) continue
     const directImports = new Set()
-    for (const statement of item.sf.statements) {
+    for (const statement of item.syntax.program.body) {
       if (
-        ts.isImportDeclaration(statement) &&
-        ts.isStringLiteral(statement.moduleSpecifier) &&
-        sharedComponentModule.test(statement.moduleSpecifier.text)
-      ) {
-        for (const binding of importedNames(statement.importClause))
-          directImports.add(binding.local)
-        const bindings = statement.importClause?.namedBindings
-        if (bindings && ts.isNamespaceImport(bindings)) directImports.add(bindings.name.text)
-      }
+        statement.type === 'ImportDeclaration' &&
+        sharedComponentModule.test(statement.source.value)
+      )
+        for (const binding of statement.specifiers)
+          if (['ImportSpecifier', 'ImportNamespaceSpecifier'].includes(binding.type))
+            directImports.add(binding.local.name)
     }
     const report = (node, name) =>
       failures.push(
-        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} re-exports shared component ${name}; import it from @adea-ai/ui/components/* where it is used`
+        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} re-exports shared component ${name}; import it from @adea-ai/ui/components/* where it is used`
       )
-    for (const statement of item.sf.statements) {
-      if (ts.isExportDeclaration(statement)) {
-        const moduleName =
-          statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
-            ? statement.moduleSpecifier.text
-            : null
+    for (const statement of item.syntax.program.body) {
+      if (
+        statement.type === 'ExportAllDeclaration' &&
+        sharedComponentModule.test(statement.source.value)
+      )
+        report(statement, `* from ${statement.source.value}`)
+      else if (statement.type === 'ExportNamedDeclaration' && !statement.declaration) {
+        const moduleName = statement.source?.value ?? null
         if (moduleName && sharedComponentModule.test(moduleName)) {
-          const clause = statement.exportClause
-          if (clause && ts.isNamedExports(clause))
-            for (const element of clause.elements) report(statement, element.name.text)
-          else report(statement, clause ? clause.name.text : `* from ${moduleName}`)
-        } else if (
-          !moduleName &&
-          statement.exportClause &&
-          ts.isNamedExports(statement.exportClause)
-        ) {
-          for (const element of statement.exportClause.elements) {
-            const local = element.propertyName?.text ?? element.name.text
-            if (directImports.has(local)) report(statement, element.name.text)
-          }
+          for (const element of statement.specifiers)
+            report(statement, element.exported.name ?? element.exported.value)
+        } else if (!moduleName) {
+          for (const element of statement.specifiers)
+            if (
+              element.type === 'ExportSpecifier' &&
+              directImports.has(element.local.name ?? element.local.value)
+            )
+              report(statement, element.exported.name ?? element.exported.value)
         }
+      } else if (['ExportDefaultDeclaration', 'TSExportAssignment'].includes(statement.type)) {
+        const expression =
+          statement.type === 'TSExportAssignment' ? statement.expression : statement.declaration
+        if (expression?.type === 'Identifier' && directImports.has(expression.name))
+          report(statement, expression.name)
       } else if (
-        ts.isExportAssignment(statement) &&
-        ts.isIdentifier(statement.expression) &&
-        directImports.has(statement.expression.text)
+        statement.type === 'ExportNamedDeclaration' &&
+        statement.declaration?.type === 'VariableDeclaration'
       ) {
-        report(statement, statement.expression.text)
-      } else if (ts.isVariableStatement(statement) && hasExportModifier(statement)) {
-        for (const declaration of statement.declarationList.declarations) {
-          const initializer = declaration.initializer && unwrapExpression(declaration.initializer)
+        for (const declaration of statement.declaration.declarations) {
+          let initializer = declaration.init
+          while (
+            initializer &&
+            [
+              'ParenthesizedExpression',
+              'TSAsExpression',
+              'TSTypeAssertion',
+              'TSNonNullExpression',
+            ].includes(initializer.type)
+          )
+            initializer = initializer.expression
           const root =
-            initializer && ts.isPropertyAccessExpression(initializer)
-              ? initializer.expression
+            ['MemberExpression', 'OptionalMemberExpression'].includes(initializer?.type) &&
+            !initializer.computed
+              ? initializer.object
               : initializer
-          if (root && ts.isIdentifier(root) && directImports.has(root.text))
-            report(statement, ts.isIdentifier(declaration.name) ? declaration.name.text : root.text)
+          if (root?.type === 'Identifier' && directImports.has(root.name))
+            report(
+              statement,
+              declaration.id.type === 'Identifier' ? declaration.id.name : root.name
+            )
         }
       }
     }
@@ -1087,28 +1088,30 @@ const colorAttributes = new Set([
 function jsxColorFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    const visit = (node) => {
-      if (
-        ts.isJsxAttribute(node) &&
-        node.initializer &&
-        colorAttributes.has(node.name.getText(item.sf))
-      ) {
-        const initializer = node.initializer
-        const parts = ts.isStringLiteral(initializer)
-          ? [initializer.text]
-          : ts.isJsxExpression(initializer)
-            ? staticStringParts(initializer.expression)
-            : []
-        // `#${hex}` builds a literal colour from data the theme cannot reach.
-        if (parts.some((part) => isLiteralColor(part) || part.endsWith('#'))) {
-          failures.push(
-            `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} sets a literal color in JSX ${node.name.getText(item.sf)}; use currentColor with a theme token class`
-          )
-        }
-      }
-      ts.forEachChild(node, visit)
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for JSX colours: ${error.message}`
+      )
+      continue
     }
-    visit(item.sf)
+    visitContractAst(ast, (node) => {
+      if (node.type !== 'JSXAttribute' || !node.value) return
+      const name = item.source.slice(node.name.start, node.name.end)
+      if (!colorAttributes.has(name)) return
+      const parts = []
+      visitContractAst(node.value, (value) => {
+        if (value.type === 'StringLiteral') parts.push(value.value)
+        else if (value.type === 'TemplateElement') parts.push(value.value.cooked ?? value.value.raw)
+      })
+      if (parts.some((part) => isLiteralColor(part) || part.endsWith('#'))) {
+        failures.push(
+          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} sets a literal color in JSX ${name}; use currentColor with a theme token class`
+        )
+      }
+    })
   }
   return failures
 }
@@ -1178,353 +1181,348 @@ function labelControlFailures(root, data) {
 function bareSharedButtonFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    for (const statement of item.sf.statements) {
-      if (
-        ts.isImportDeclaration(statement) &&
-        ts.isStringLiteral(statement.moduleSpecifier) &&
-        statement.moduleSpecifier.text === sharedButtonModule
-      ) {
-        const bindings = statement.importClause?.namedBindings
-        const importsButton =
-          (bindings && ts.isNamespaceImport(bindings)) ||
-          (bindings &&
-            ts.isNamedImports(bindings) &&
-            bindings.elements.some(
-              (element) => (element.propertyName?.text ?? element.name.text) === 'Button'
-            ))
-        if (importsButton) {
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for bare Button imports: ${error.message}`
+      )
+      continue
+    }
+    for (const statement of ast.program.body) {
+      if (statement.type === 'ImportDeclaration' && statement.source.value === sharedButtonModule) {
+        const importsButton = statement.specifiers.some(
+          (binding) =>
+            binding.type === 'ImportNamespaceSpecifier' ||
+            (binding.type === 'ImportSpecifier' &&
+              (binding.imported.name ?? binding.imported.value) === 'Button')
+        )
+        if (importsButton)
           failures.push(
-            `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, statement.getStart(item.sf))} imports bare Button from ${sharedButtonModule}; use ActionButton or an interactive ListRow`
+            `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, statement.start)} imports bare Button from ${sharedButtonModule}; use ActionButton or an interactive ListRow`
           )
-        }
       }
-
       if (
-        !ts.isExportDeclaration(statement) ||
-        !statement.moduleSpecifier ||
-        !ts.isStringLiteral(statement.moduleSpecifier) ||
-        statement.moduleSpecifier.text !== sharedButtonModule
+        !['ExportAllDeclaration', 'ExportNamedDeclaration'].includes(statement.type) ||
+        statement.source?.value !== sharedButtonModule
       )
         continue
-
       const reexportsButton =
-        !statement.exportClause ||
-        !ts.isNamedExports(statement.exportClause) ||
-        statement.exportClause.elements.some(
-          (element) => (element.propertyName?.text ?? element.name.text) === 'Button'
+        statement.type === 'ExportAllDeclaration' ||
+        statement.specifiers.some(
+          (binding) =>
+            binding.type !== 'ExportSpecifier' ||
+            (binding.local.name ?? binding.local.value) === 'Button'
         )
-      if (reexportsButton) {
+      if (reexportsButton)
         failures.push(
-          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, statement.getStart(item.sf))} re-exports bare Button from ${sharedButtonModule}; use ActionButton or an interactive ListRow`
+          `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, statement.start)} re-exports bare Button from ${sharedButtonModule}; use ActionButton or an interactive ListRow`
         )
-      }
     }
   }
   return failures
 }
 
-function resolveRawControl(node, initializers, seen = new Set()) {
+function resolveBabelRawControl(node, initializers, seen = new Set()) {
   if (!node) return false
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
-    return rawControls.has(node.text)
-  if (ts.isIdentifier(node)) {
+  if (node.type === 'StringLiteral') return rawControls.has(node.value)
+  if (node.type === 'TemplateLiteral')
+    return node.quasis.some((part) => rawControls.has(part.value.cooked ?? part.value.raw))
+  if (node.type === 'Identifier') {
     const initializer = initializers(node)
     if (!initializer || seen.has(initializer)) return false
-    const next = new Set(seen)
-    next.add(initializer)
-    return resolveRawControl(initializer, initializers, next)
+    const next = new Set(seen).add(initializer)
+    return resolveBabelRawControl(initializer, initializers, next)
   }
-  if (ts.isConditionalExpression(node)) {
+  if (node.type === 'ConditionalExpression')
     return (
-      resolveRawControl(node.whenTrue, initializers, new Set(seen)) ||
-      resolveRawControl(node.whenFalse, initializers, new Set(seen))
+      resolveBabelRawControl(node.consequent, initializers, new Set(seen)) ||
+      resolveBabelRawControl(node.alternate, initializers, new Set(seen))
     )
-  }
   if (
-    ts.isParenthesizedExpression(node) ||
-    ts.isAsExpression(node) ||
-    ts.isTypeAssertionExpression(node) ||
-    ts.isNonNullExpression(node)
-  ) {
-    return resolveRawControl(node.expression, initializers, seen)
-  }
-  if (ts.isTemplateExpression(node))
+    [
+      'ParenthesizedExpression',
+      'TSAsExpression',
+      'TSTypeAssertion',
+      'TSNonNullExpression',
+    ].includes(node.type)
+  )
+    return resolveBabelRawControl(node.expression, initializers, seen)
+  if (['BinaryExpression', 'LogicalExpression'].includes(node.type))
     return (
-      rawControls.has(node.head.text) ||
-      node.templateSpans.some((span) => rawControls.has(span.literal.text))
+      resolveBabelRawControl(node.left, initializers, new Set(seen)) ||
+      resolveBabelRawControl(node.right, initializers, new Set(seen))
     )
-  if (ts.isBinaryExpression(node) || ts.isPrefixUnaryExpression(node)) {
-    return (
-      resolveRawControl(node.left ?? node.operand, initializers, new Set(seen)) ||
-      resolveRawControl(node.right, initializers, new Set(seen))
-    )
-  }
+  if (node.type === 'UnaryExpression')
+    return resolveBabelRawControl(node.argument, initializers, seen)
   return false
 }
 
 function rawControlFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    const initializers = constInitializers(item.sf, { includeMutable: true })
-
-    const visit = (node) => {
-      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-        const name = jsxTagName(node)
-        const line = lineAt(item.source, node.getStart(item.sf))
-        if (name && rawControls.has(name)) {
-          failures.push(
-            `${relativeSourcePath(sourceRoot, file)}:${line} contains raw <${name}>; use its @adea-ai/ui primitive`
-          )
-        }
-        if (name && item.dynamicNames.has(name)) {
-          const attribute = node.attributes.properties.find(
-            (property) => ts.isJsxAttribute(property) && property.name.text === 'component'
-          )
-          const value =
-            attribute && ts.isJsxAttribute(attribute) && ts.isJsxExpression(attribute.initializer)
-              ? attribute.initializer.expression
-              : attribute && ts.isJsxAttribute(attribute)
-                ? attribute.initializer
-                : undefined
-          if (resolveRawControl(value, initializers)) {
-            failures.push(
-              `${relativeSourcePath(sourceRoot, file)}:${line} dynamically renders a raw control through <${name}>; use its @adea-ai/ui primitive`
-            )
-          }
-        }
-      }
-      ts.forEachChild(node, visit)
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for raw controls: ${error.message}`
+      )
+      continue
     }
-    visit(item.sf)
+    const initializers = contractInitializers(ast, { includeMutable: true })
+    visitContractAst(ast, (node) => {
+      if (node.type !== 'JSXOpeningElement') return
+      const name = node.name.type === 'JSXIdentifier' ? node.name.name : null
+      const line = lineAt(item.source, node.start)
+      if (name && rawControls.has(name))
+        failures.push(
+          `${relativeSourcePath(sourceRoot, file)}:${line} contains raw <${name}>; use its @adea-ai/ui primitive`
+        )
+      if (name && item.dynamicNames.has(name)) {
+        const attribute = node.attributes.find(
+          (property) =>
+            property.type === 'JSXAttribute' &&
+            property.name.type === 'JSXIdentifier' &&
+            property.name.name === 'component'
+        )
+        const value =
+          attribute?.value?.type === 'JSXExpressionContainer'
+            ? attribute.value.expression
+            : attribute?.value
+        if (resolveBabelRawControl(value, initializers))
+          failures.push(
+            `${relativeSourcePath(sourceRoot, file)}:${line} dynamically renders a raw control through <${name}>; use its @adea-ai/ui primitive`
+          )
+      }
+    })
   }
   return failures
 }
 
-function memberName(node) {
-  if (ts.isPropertyAccessExpression(node)) return node.name.text
-  if (ts.isElementAccessExpression(node) && node.argumentExpression) {
-    const argument = unwrapExpression(node.argumentExpression)
-    if (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-      return argument.text
-  }
+function babelUnwrap(node) {
+  while (
+    node &&
+    [
+      'ParenthesizedExpression',
+      'TSAsExpression',
+      'TSTypeAssertion',
+      'TSNonNullExpression',
+      'TSSatisfiesExpression',
+    ].includes(node.type)
+  )
+    node = node.expression
+  return node
+}
+
+function babelMemberName(node) {
+  node = babelUnwrap(node)
+  if (!node || !['MemberExpression', 'OptionalMemberExpression'].includes(node.type)) return null
+  if (!node.computed && node.property.type === 'Identifier') return node.property.name
+  const property = babelUnwrap(node.property)
+  if (property?.type === 'StringLiteral') return property.value
+  if (property?.type === 'TemplateLiteral' && !property.expressions.length)
+    return property.quasis[0].value.cooked
   return null
 }
 
-function isDocumentObject(node) {
-  const expression = unwrapExpression(node)
-  if (ts.isIdentifier(expression)) return expression.text === 'document'
-  const receiver = ts.isPropertyAccessExpression(expression)
-    ? expression.expression
-    : ts.isElementAccessExpression(expression)
-      ? expression.expression
-      : undefined
-  return (
-    memberName(expression) === 'document' &&
-    ts.isIdentifier(receiver) &&
-    ['window', 'globalThis', 'self'].includes(receiver.text)
-  )
-}
-
-function staticStringValue(node, initializers, seen = new Set()) {
-  if (!node) return undefined
-  const expression = unwrapExpression(node)
-  if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression))
-    return expression.text
-  if (ts.isIdentifier(expression)) {
+function babelStaticString(node, initializers, seen = new Set()) {
+  const expression = babelUnwrap(node)
+  if (!expression) return undefined
+  if (expression.type === 'StringLiteral') return expression.value
+  if (expression.type === 'TemplateLiteral' && !expression.expressions.length)
+    return expression.quasis[0].value.cooked
+  if (expression.type === 'Identifier') {
     const initializer = initializers(expression)
     if (!initializer || seen.has(initializer)) return undefined
-    const next = new Set(seen)
-    next.add(initializer)
-    return staticStringValue(initializer, initializers, next)
+    return babelStaticString(initializer, initializers, new Set(seen).add(initializer))
   }
   return undefined
 }
 
-function containsStyleReference(node, initializers, seen = new Set()) {
-  const expression = resolvedExpression(node)
-  if (ts.isIdentifier(expression)) {
+function babelDocumentObject(node) {
+  const expression = babelUnwrap(node)
+  if (expression?.type === 'Identifier') return expression.name === 'document'
+  return (
+    babelMemberName(expression) === 'document' &&
+    expression.object?.type === 'Identifier' &&
+    ['window', 'globalThis', 'self'].includes(expression.object.name)
+  )
+}
+
+function babelStyleReference(node, initializers, seen = new Set()) {
+  const expression = babelUnwrap(node)
+  if (!expression) return false
+  if (expression.type === 'Identifier') {
     const initializer = initializers(expression)
     if (!initializer || seen.has(initializer)) return false
-    const next = new Set(seen)
-    next.add(initializer)
-    return containsStyleReference(initializer, initializers, next)
+    return babelStyleReference(initializer, initializers, new Set(seen).add(initializer))
   }
-  if (memberName(expression) === 'style') return true
-  if (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression))
-    return containsStyleReference(expression.expression, initializers, seen)
+  if (babelMemberName(expression) === 'style') return true
+  if (['MemberExpression', 'OptionalMemberExpression'].includes(expression.type))
+    return babelStyleReference(expression.object, initializers, seen)
   return false
 }
 
-function referencesDocumentCreateElement(node, initializers, seen = new Set()) {
-  const expression = resolvedExpression(node)
-  if (ts.isIdentifier(expression)) {
+function babelCreateElementReference(node, initializers, seen = new Set()) {
+  const expression = babelUnwrap(node)
+  if (!expression) return false
+  if (expression.type === 'Identifier') {
     const initializer = initializers(expression)
     if (!initializer || seen.has(initializer)) return false
-    const next = new Set(seen)
-    next.add(initializer)
-    return referencesDocumentCreateElement(initializer, initializers, next)
+    return babelCreateElementReference(initializer, initializers, new Set(seen).add(initializer))
   }
   if (
-    (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression)) &&
-    memberName(expression) === 'createElement' &&
-    isDocumentObject(expression.expression)
+    ['MemberExpression', 'OptionalMemberExpression'].includes(expression.type) &&
+    babelMemberName(expression) === 'createElement' &&
+    babelDocumentObject(expression.object)
   )
     return true
-  if (ts.isCallExpression(expression) && memberName(expression.expression) === 'bind')
-    return referencesDocumentCreateElement(expression.expression, initializers, seen)
+  if (
+    ['CallExpression', 'OptionalCallExpression'].includes(expression.type) &&
+    babelMemberName(expression.callee) === 'bind'
+  )
+    return babelCreateElementReference(expression.callee.object, initializers, seen)
   return false
 }
 
 function imperativeDomFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    const stringInitializers = constInitializers(item.sf, { includeMutable: true })
-    const hasStyle = (node) => containsStyleReference(node, stringInitializers)
-    const report = (node, message) => {
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
       failures.push(
-        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} ${message}`
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for DOM usage: ${error.message}`
       )
+      continue
     }
-    const visit = (node) => {
-      if (ts.isBinaryExpression(node)) {
-        const operator = node.operatorToken.kind
-        if (
-          operator >= ts.SyntaxKind.FirstAssignment &&
-          operator <= ts.SyntaxKind.LastAssignment &&
-          hasStyle(node.left)
-        ) {
+    const initializers = contractInitializers(ast, { includeMutable: true })
+    const hasStyle = (node) => babelStyleReference(node, initializers)
+    const report = (node, message) =>
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} ${message}`
+      )
+    visitContractAst(ast, (node) => {
+      if (node.type === 'AssignmentExpression' && hasStyle(node.left))
+        report(
+          node,
+          'mutates inline styles through a DOM style assignment; use a shared layout primitive'
+        )
+      if (!['CallExpression', 'OptionalCallExpression'].includes(node.type)) return
+      const callee = babelUnwrap(node.callee)
+      const member = babelMemberName(callee)
+      const isMember =
+        callee && ['MemberExpression', 'OptionalMemberExpression'].includes(callee.type)
+      if (
+        isMember &&
+        ['setProperty', 'removeProperty'].includes(member ?? '') &&
+        hasStyle(callee.object)
+      )
+        report(
+          node,
+          'mutates inline styles through CSSStyleDeclaration; use a shared layout primitive'
+        )
+      if (
+        isMember &&
+        member === 'setAttribute' &&
+        babelStaticString(node.arguments[0], initializers)?.toLowerCase() === 'style'
+      )
+        report(
+          node,
+          'sets an inline style attribute through a DOM API; use a shared layout primitive'
+        )
+      const creates =
+        (isMember && member === 'createElement' && babelDocumentObject(callee.object)) ||
+        (callee?.type === 'Identifier' && babelCreateElementReference(callee, initializers))
+      if (creates) {
+        const tag = babelStaticString(node.arguments[0], initializers)?.toLowerCase()
+        if (tag && rawControls.has(tag))
           report(
             node,
-            'mutates inline styles through a DOM style assignment; use a shared layout primitive'
+            `creates raw <${tag}> with document.createElement; use its @adea-ai/ui primitive`
           )
-        }
+        else if (!tag)
+          report(
+            node,
+            'uses document.createElement with a dynamic tag; use a static shared control'
+          )
       }
-
-      if (ts.isCallExpression(node)) {
-        const callee = unwrapExpression(node.expression)
-        const calledMember = memberName(callee)
-        if (
-          (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
-          ['setProperty', 'removeProperty'].includes(calledMember ?? '') &&
-          hasStyle(callee.expression)
-        ) {
-          report(
-            node,
-            'mutates inline styles through CSSStyleDeclaration; use a shared layout primitive'
-          )
-        }
-        if (
-          (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
-          calledMember === 'setAttribute' &&
-          staticStringValue(node.arguments[0], stringInitializers)?.toLowerCase() === 'style'
-        ) {
-          report(
-            node,
-            'sets an inline style attribute through a DOM API; use a shared layout primitive'
-          )
-        }
-
-        const documentCreateElement =
-          ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
-            calledMember === 'createElement' &&
-            isDocumentObject(callee.expression)) ||
-          (ts.isIdentifier(callee) && referencesDocumentCreateElement(callee, stringInitializers))
-        if (documentCreateElement) {
-          const tag = staticStringValue(node.arguments[0], stringInitializers)?.toLowerCase()
-          if (tag && rawControls.has(tag)) {
-            report(
-              node,
-              `creates raw <${tag}> with document.createElement; use its @adea-ai/ui primitive`
-            )
-          } else if (!tag) {
-            report(
-              node,
-              'uses document.createElement with a dynamic tag; use a static shared control'
-            )
-          }
-        }
-
-        if (
-          ts.isPropertyAccessExpression(callee) &&
-          callee.expression.kind === ts.SyntaxKind.Identifier &&
-          callee.expression.text === 'Object' &&
-          callee.name.text === 'assign' &&
-          hasStyle(node.arguments[0])
-        ) {
-          report(node, 'mutates inline styles through Object.assign; use a shared layout primitive')
-        }
-      }
-      ts.forEachChild(node, visit)
-    }
-    visit(item.sf)
+      if (
+        ['MemberExpression', 'OptionalMemberExpression'].includes(callee?.type) &&
+        !callee.computed &&
+        callee.object.type === 'Identifier' &&
+        callee.object.name === 'Object' &&
+        callee.property.name === 'assign' &&
+        hasStyle(node.arguments[0])
+      )
+        report(node, 'mutates inline styles through Object.assign; use a shared layout primitive')
+    })
   }
   return failures
 }
 
-function staticObjectHasProperty(node, propertyName, initializers, seen = new Set()) {
-  if (!node) return false
-  const expression = resolvedExpression(node)
-  if (ts.isIdentifier(expression)) {
+function babelObjectHasProperty(node, propertyName, initializers, seen = new Set()) {
+  const expression = babelUnwrap(node)
+  if (!expression) return false
+  if (expression.type === 'Identifier') {
     const initializer = initializers(expression)
     if (!initializer || seen.has(initializer)) return false
-    const next = new Set(seen)
-    next.add(initializer)
-    return staticObjectHasProperty(initializer, propertyName, initializers, next)
+    return babelObjectHasProperty(
+      initializer,
+      propertyName,
+      initializers,
+      new Set(seen).add(initializer)
+    )
   }
-  if (ts.isObjectLiteralExpression(expression)) {
+  if (expression.type === 'ObjectExpression')
     return expression.properties.some((property) => {
-      if (ts.isPropertyAssignment(property))
-        return tsPropertyNameText(property.name) === propertyName
-      if (ts.isShorthandPropertyAssignment(property)) return property.name.text === propertyName
-      if (ts.isSpreadAssignment(property))
-        return staticObjectHasProperty(
-          property.expression,
-          propertyName,
-          initializers,
-          new Set(seen)
-        )
-      return false
+      if (property.type === 'SpreadElement')
+        return babelObjectHasProperty(property.argument, propertyName, initializers, new Set(seen))
+      return (
+        property.type === 'ObjectProperty' &&
+        !property.computed &&
+        (property.key.name ?? property.key.value) === propertyName
+      )
     })
-  }
-  if (ts.isConditionalExpression(expression))
+  if (expression.type === 'ConditionalExpression')
     return (
-      staticObjectHasProperty(expression.whenTrue, propertyName, initializers, new Set(seen)) ||
-      staticObjectHasProperty(expression.whenFalse, propertyName, initializers, new Set(seen))
+      babelObjectHasProperty(expression.consequent, propertyName, initializers, new Set(seen)) ||
+      babelObjectHasProperty(expression.alternate, propertyName, initializers, new Set(seen))
     )
-  if (
-    ts.isBinaryExpression(expression) &&
-    [
-      ts.SyntaxKind.AmpersandAmpersandToken,
-      ts.SyntaxKind.BarBarToken,
-      ts.SyntaxKind.QuestionQuestionToken,
-    ].includes(expression.operatorToken.kind)
-  ) {
+  if (expression.type === 'LogicalExpression' && ['&&', '||', '??'].includes(expression.operator))
     return (
-      staticObjectHasProperty(expression.left, propertyName, initializers, new Set(seen)) ||
-      staticObjectHasProperty(expression.right, propertyName, initializers, new Set(seen))
+      babelObjectHasProperty(expression.left, propertyName, initializers, new Set(seen)) ||
+      babelObjectHasProperty(expression.right, propertyName, initializers, new Set(seen))
     )
-  }
   return false
 }
 
 function jsxSpreadFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    const initializers = constInitializers(item.sf)
-
-    const visit = (node) => {
-      if (ts.isJsxSpreadAttribute(node) && ts.isIdentifier(unwrapExpression(node.expression))) {
-        for (const propertyName of ['style', 'classList']) {
-          if (staticObjectHasProperty(node.expression, propertyName, initializers)) {
-            failures.push(
-              `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.getStart(item.sf))} JSX spread resolves to ${propertyName} through a local object alias; pass named shared props instead of hiding ${propertyName}`
-            )
-          }
-        }
-      }
-      ts.forEachChild(node, visit)
+    let ast
+    try {
+      ast = parseContractSource(file, item.source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be checked for JSX spreads: ${error.message}`
+      )
+      continue
     }
-    visit(item.sf)
+    const initializers = contractInitializers(ast)
+    visitContractAst(ast, (node) => {
+      if (node.type !== 'JSXSpreadAttribute' || babelUnwrap(node.argument)?.type !== 'Identifier')
+        return
+      for (const propertyName of ['style', 'classList']) {
+        if (babelObjectHasProperty(node.argument, propertyName, initializers))
+          failures.push(
+            `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} JSX spread resolves to ${propertyName} through a local object alias; pass named shared props instead of hiding ${propertyName}`
+          )
+      }
+    })
   }
   return failures
 }
@@ -1861,227 +1859,88 @@ const sharedControlRoles = new Set([
   'textbox',
 ])
 
-function isFunctionScopeNode(node) {
-  return (
-    ts.isFunctionDeclaration(node) ||
-    ts.isFunctionExpression(node) ||
-    ts.isArrowFunction(node) ||
-    ts.isMethodDeclaration(node) ||
-    ts.isGetAccessorDeclaration(node) ||
-    ts.isSetAccessorDeclaration(node) ||
-    ts.isConstructorDeclaration(node)
-  )
-}
-
-function isLexicalScopeNode(node) {
-  return (
-    ts.isSourceFile(node) ||
-    ts.isBlock(node) ||
-    ts.isForStatement(node) ||
-    ts.isForInStatement(node) ||
-    ts.isForOfStatement(node) ||
-    ts.isCatchClause(node) ||
-    ts.isCaseBlock(node) ||
-    isFunctionScopeNode(node) ||
-    ts.isClassDeclaration(node) ||
-    ts.isClassExpression(node)
-  )
-}
-
-function bindingNames(name, result = []) {
-  if (ts.isIdentifier(name)) result.push(name.text)
-  else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
-    for (const element of name.elements) {
-      if (ts.isBindingElement(element)) bindingNames(element.name, result)
-    }
-  }
-  return result
-}
-
-function constInitializers(sourceFile, { includeMutable = false } = {}) {
-  const shadowed = Symbol('shadowed')
-  const scopes = new Map()
-  const ensureScope = (node, parent) => {
-    if (!scopes.has(node)) scopes.set(node, { parent, bindings: new Map() })
-  }
-  const addBinding = (scope, name, initializer = shadowed) => {
-    const bindings = scopes.get(scope).bindings
-    if (bindings.has(name)) {
-      bindings.set(name, shadowed)
-      return
-    }
-    bindings.set(name, initializer)
-  }
-  const nearestFunctionScope = (scope) => {
-    let current = scope
-    while (current && !ts.isSourceFile(current) && !isFunctionScopeNode(current))
-      current = scopes.get(current)?.parent
-    return current
-  }
-
-  const visit = (node, currentScope) => {
-    if (node !== sourceFile && isLexicalScopeNode(node)) {
-      if (ts.isFunctionDeclaration(node) && node.name) addBinding(currentScope, node.name.text)
-      if (ts.isClassDeclaration(node) && node.name) addBinding(currentScope, node.name.text)
-      const parentScope = currentScope
-      currentScope = node
-      ensureScope(currentScope, parentScope)
-      if (isFunctionScopeNode(node)) {
-        if (node.name && ts.isFunctionExpression(node)) addBinding(currentScope, node.name.text)
-        for (const parameter of node.parameters) {
-          for (const name of bindingNames(parameter.name)) addBinding(currentScope, name)
-        }
-      } else if (ts.isCatchClause(node) && node.variableDeclaration) {
-        for (const name of bindingNames(node.variableDeclaration.name))
-          addBinding(currentScope, name)
-      } else if ((ts.isClassDeclaration(node) || ts.isClassExpression(node)) && node.name) {
-        addBinding(currentScope, node.name.text)
-      }
-    }
-
-    if (ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent)) {
-      const flags = node.parent.flags
-      const isConst = (flags & ts.NodeFlags.Const) !== 0
-      const isVar = (flags & ts.NodeFlags.Let) === 0 && !isConst
-      const owner = isVar ? nearestFunctionScope(currentScope) : currentScope
-      for (const name of bindingNames(node.name)) {
-        const initializer =
-          (isConst || includeMutable) && ts.isIdentifier(node.name) ? node.initializer : shadowed
-        addBinding(owner, name, initializer)
-      }
-    } else if (ts.isImportDeclaration(node) && node.importClause) {
-      const clause = node.importClause
-      if (clause.name) addBinding(sourceFile, clause.name.text)
-      if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings))
-        addBinding(sourceFile, clause.namedBindings.name.text)
-      else if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-        for (const specifier of clause.namedBindings.elements)
-          addBinding(sourceFile, specifier.name.text)
-      }
-    }
-
-    ts.forEachChild(node, (child) => visit(child, currentScope))
-  }
-
-  ensureScope(sourceFile, null)
-  visit(sourceFile, sourceFile)
-
-  return (identifier) => {
-    let scope = identifier.parent
-    while (scope && !isLexicalScopeNode(scope)) scope = scope.parent
-    while (scope) {
-      const info = scopes.get(scope)
-      const binding = info?.bindings.get(identifier.text)
-      if (binding !== undefined) return binding === shadowed ? undefined : binding
-      scope = info?.parent
-    }
-    return undefined
-  }
-}
-
-function resolvedExpression(node) {
-  while (
-    node &&
-    (ts.isParenthesizedExpression(node) ||
-      ts.isAsExpression(node) ||
-      ts.isTypeAssertionExpression(node) ||
-      ts.isNonNullExpression(node) ||
-      ts.isSatisfiesExpression(node))
-  )
-    node = node.expression
-  return node
-}
-
-function staticClassTokens(node, initializers, seen = new Set()) {
+function babelStaticClassTokens(node, initializers, seen = new Set()) {
   const tokens = new Set()
   const visitClassValue = (value, visited = new Set()) => {
-    value = resolvedExpression(value)
+    value = babelUnwrap(value)
     if (!value) return
-    if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) {
-      for (const token of value.text.split(/\s+/)) if (token) tokens.add(token)
+    if (value.type === 'StringLiteral') {
+      for (const token of value.value.split(/\s+/)) if (token) tokens.add(token)
       return
     }
-    if (ts.isTemplateExpression(value)) {
-      const text = [value.head.text, ...value.templateSpans.map((span) => span.literal.text)].join(
-        ' '
-      )
-      for (const token of text.split(/\s+/)) if (token) tokens.add(token)
+    if (value.type === 'TemplateLiteral') {
+      for (const token of value.quasis
+        .map((part) => part.value.cooked ?? part.value.raw)
+        .join(' ')
+        .split(/\s+/))
+        if (token) tokens.add(token)
       return
     }
-    if (ts.isIdentifier(value)) {
+    if (value.type === 'Identifier') {
       const initializer = initializers(value)
       if (!initializer || visited.has(initializer)) return
-      const next = new Set(visited)
-      next.add(initializer)
-      visitClassValue(initializer, next)
+      visitClassValue(initializer, new Set(visited).add(initializer))
       return
     }
-    if (ts.isObjectLiteralExpression(value)) {
+    if (value.type === 'ObjectExpression') {
       for (const member of value.properties) {
-        if (ts.isPropertyAssignment(member)) {
-          const key = member.name
-          if (
-            ts.isIdentifier(key) ||
-            ts.isStringLiteral(key) ||
-            ts.isNoSubstitutionTemplateLiteral(key)
-          ) {
-            for (const token of key.text.split(/\s+/)) if (token) tokens.add(token)
-          }
-        } else if (ts.isSpreadAssignment(member)) {
-          visitPropsObject(member.expression, visited)
-        }
+        if (
+          member.type === 'ObjectProperty' &&
+          !member.shorthand &&
+          !member.computed &&
+          ['Identifier', 'StringLiteral'].includes(member.key.type)
+        ) {
+          for (const token of (member.key.name ?? member.key.value).split(/\s+/))
+            if (token) tokens.add(token)
+        } else if (member.type === 'SpreadElement') visitPropsObject(member.argument, visited)
       }
     }
   }
-
   const visitPropsObject = (value, visited = new Set()) => {
-    value = resolvedExpression(value)
+    value = babelUnwrap(value)
     if (!value) return
-    if (ts.isIdentifier(value)) {
+    if (value.type === 'Identifier') {
       const initializer = initializers(value)
       if (!initializer || visited.has(initializer)) return
-      const next = new Set(visited)
-      next.add(initializer)
-      visitPropsObject(initializer, next)
+      visitPropsObject(initializer, new Set(visited).add(initializer))
       return
     }
-    if (!ts.isObjectLiteralExpression(value)) return
+    if (value.type !== 'ObjectExpression') return
     for (const member of value.properties) {
-      if (ts.isSpreadAssignment(member)) {
-        visitPropsObject(member.expression, visited)
-        continue
-      }
-      if (!ts.isPropertyAssignment(member)) continue
-      const key = member.name
-      if (
-        (ts.isIdentifier(key) ||
-          ts.isStringLiteral(key) ||
-          ts.isNoSubstitutionTemplateLiteral(key)) &&
-        ['class', 'className', 'classList'].includes(key.text)
-      )
-        visitClassValue(member.initializer, visited)
-    }
-  }
-
-  node = resolvedExpression(node)
-  if (ts.isJsxElement(node) || ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-    for (const attribute of node.attributes.properties) {
-      if (ts.isJsxSpreadAttribute(attribute)) {
-        visitPropsObject(attribute.expression, seen)
+      if (member.type === 'SpreadElement') {
+        visitPropsObject(member.argument, visited)
         continue
       }
       if (
-        !ts.isJsxAttribute(attribute) ||
-        !['class', 'className', 'classList'].includes(attribute.name.text)
+        member.type !== 'ObjectProperty' ||
+        member.shorthand ||
+        member.computed ||
+        !['Identifier', 'StringLiteral'].includes(member.key.type)
       )
         continue
-      const initializer = attribute.initializer
-      if (ts.isStringLiteral(initializer)) visitClassValue(initializer, seen)
-      else if (ts.isJsxExpression(initializer)) visitClassValue(initializer.expression, seen)
+      if (['class', 'className', 'classList'].includes(member.key.name ?? member.key.value))
+        visitClassValue(member.value, visited)
     }
-  } else {
-    visitClassValue(node, seen)
   }
+  if (node?.type === 'JSXOpeningElement') {
+    for (const attribute of node.attributes) {
+      if (attribute.type === 'JSXSpreadAttribute') {
+        visitPropsObject(attribute.argument, seen)
+        continue
+      }
+      if (
+        attribute.type !== 'JSXAttribute' ||
+        attribute.name.type !== 'JSXIdentifier' ||
+        !['class', 'className', 'classList'].includes(attribute.name.name)
+      )
+        continue
+      if (attribute.value?.type === 'StringLiteral') {
+        for (const token of attribute.value.extra.raw.slice(1, -1).split(/\s+/))
+          if (token) tokens.add(token)
+      } else if (attribute.value?.type === 'JSXExpressionContainer')
+        visitClassValue(attribute.value.expression, seen)
+    }
+  } else visitClassValue(node, seen)
   return tokens
 }
 
@@ -2148,12 +2007,14 @@ function targetsSharedControlDescendant(token) {
 function sharedControlClassFailures(sourceRoot, data) {
   const failures = []
   for (const [file, item] of data) {
-    const initializers = constInitializers(item.sf)
-    visitJsx(item.sf, (element) => {
-      const name = jsxTagName(element)
+    if (!item.syntax) continue
+    const initializers = contractInitializers(item.syntax)
+    visitContractAst(item.syntax, (element) => {
+      if (element.type !== 'JSXOpeningElement') return
+      const name = babelJsxName(element)
       const primitive = name ? item.shared.get(name) : undefined
       if (!primitive) return
-      const classes = [...staticClassTokens(element, initializers)]
+      const classes = [...babelStaticClassTokens(element, initializers)]
       const violations = classes.filter(
         (token) =>
           targetsSharedControlDescendant(token) ||
@@ -2162,7 +2023,7 @@ function sharedControlClassFailures(sourceRoot, data) {
       )
       if (violations.length === 0) return
       failures.push(
-        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, element.getStart(item.sf))} <${name}> restyles shared control geometry through class utilities: ${violations.toSorted().join(', ')}; use a shared variant or component layout prop`
+        `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, element.start)} <${name}> restyles shared control geometry through class utilities: ${violations.toSorted().join(', ')}; use a shared variant or component layout prop`
       )
     })
   }
@@ -2502,24 +2363,16 @@ function uiSuppressionFailures(sourceRoot, files, requiredRules) {
   const failures = []
   for (const file of files) {
     const source = readFileSync(file, 'utf8')
-    const scanner = ts.createScanner(
-      ts.ScriptTarget.Latest,
-      false,
-      ts.LanguageVariant.Standard,
-      source
-    )
-    for (
-      let token = scanner.scan();
-      token !== ts.SyntaxKind.EndOfFileToken;
-      token = scanner.scan()
-    ) {
-      if (
-        ![ts.SyntaxKind.SingleLineCommentTrivia, ts.SyntaxKind.MultiLineCommentTrivia].includes(
-          token
-        )
+    let comments
+    try {
+      comments = contractComments(file, source)
+    } catch (error) {
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be scanned for lint suppressions: ${error.message}`
       )
-        continue
-      const comment = scanner.getTokenText().replace(/\*\/$/, '')
+      continue
+    }
+    for (const { text: comment, offset } of comments) {
       const directive = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b([\s\S]*)/.exec(comment)
       if (!directive) continue
       const rules = directive[1]
@@ -2532,7 +2385,7 @@ function uiSuppressionFailures(sourceRoot, files, requiredRules) {
         rules.some((rule) => protectedNames.has(rule) || /^(?:adea|shadcn|jsx-a11y)[/:]/.test(rule))
       ) {
         failures.push(
-          `${relativeSourcePath(sourceRoot, file)}:${lineAt(source, scanner.getTokenPos())} suppresses shared UI or accessibility lint; fix the component instead`
+          `${relativeSourcePath(sourceRoot, file)}:${lineAt(source, offset)} suppresses shared UI or accessibility lint; fix the component instead`
         )
       }
     }
@@ -2552,22 +2405,25 @@ function nestedWebLintConfigs(directory) {
 function installedUiRules(root) {
   const require = createRequire(resolve(root, 'package.json'))
   const path = require.resolve('@adea-ai/ui/lint')
-  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
+  const source = parseContractSource(path, readFileSync(path, 'utf8'))
   const names = new Set()
-  const visit = (node) => {
+  visitContractAst(source, (node) => {
     if (
-      ts.isPropertyAssignment(node) &&
-      node.name.getText(source).replace(/['"]/g, '') === 'rules' &&
-      ts.isObjectLiteralExpression(node.initializer)
+      node.type === 'ObjectProperty' &&
+      !node.computed &&
+      (node.key.name ?? node.key.value) === 'rules' &&
+      node.value.type === 'ObjectExpression'
     ) {
-      for (const rule of node.initializer.properties) {
-        if (rule.name && (ts.isStringLiteral(rule.name) || ts.isIdentifier(rule.name)))
-          names.add(`adea/${rule.name.text}`)
+      for (const rule of node.value.properties) {
+        if (
+          ['ObjectProperty', 'ObjectMethod'].includes(rule.type) &&
+          !rule.computed &&
+          ['StringLiteral', 'Identifier'].includes(rule.key.type)
+        )
+          names.add(`adea/${rule.key.name ?? rule.key.value}`)
       }
     }
-    ts.forEachChild(node, visit)
-  }
-  visit(source)
+  })
   if (!names.size) throw new Error('the installed plugin has no discoverable rule catalogue')
   return [...names]
 }
@@ -2766,6 +2622,13 @@ export function collectWebUiContractFailures(root = defaultRoot) {
   const files = filesBelow(sourceRoot)
   const data = sourceData(files)
   const failures = []
+
+  for (const [file, item] of data) {
+    if (item.parseError)
+      failures.push(
+        `${relativeSourcePath(sourceRoot, file)} cannot be parsed for UI contract checks: ${item.parseError}`
+      )
+  }
 
   for (const file of removedFiles) {
     if (existsSync(resolve(sourceRoot, file)))

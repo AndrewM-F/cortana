@@ -124,6 +124,42 @@ const includes = (files: string[], fragment: string) =>
   files.some((file) => file.replaceAll('\\', '/').includes(fragment))
 
 describe('selective shared UI Tailwind source discovery', () => {
+  test.each([
+    ['named alias', "export { A as B } from './a'", 'B', 'a'],
+    ['star', "export * from './a'", 'A', 'a'],
+    ['namespace', "export * as NS from './a'", 'NS', 'a'],
+    ['local alias', "import { A } from './a'; export { A as B }", 'B', 'a'],
+    ['local default', "import { A } from './a'; export default A", 'default', 'a'],
+    ['default function', 'export default function F() {}', 'default', 'index'],
+    ['default class', 'export default class C {}', 'default', 'index'],
+    ['default type', 'export default interface X {}', 'default', 'error'],
+    ['type only', "export { type A } from './missing'", 'A', 'error'],
+    ['empty source', "export {} from './missing'", 'A', 'error'],
+    ['inline const', 'export const A = 1', 'A', 'index'],
+    ['destructured', 'export const { x: A } = { x: 1 }', 'A', 'index'],
+    ['undeclared', 'export { Missing as A }', 'A', 'error'],
+    ['string alias', "export { 'A' as 'B' } from './a'", 'B', 'a'],
+    ['type star', "export type * from './missing'", 'A', 'error'],
+    ['const enum', 'export const enum A { X }', 'A', 'index'],
+    ['namespace declaration', 'export namespace A { export const x = 1 }', 'A', 'index'],
+    ['export equals', 'const A = 1; export = A', 'default', 'index'],
+  ])('preserves the baseline export graph for %s', async (_label, barrel, member, expected) => {
+    const entry =
+      member === 'default'
+        ? "import X from '@adea-ai/ui'; console.log(X)"
+        : `import { ${member} } from '@adea-ai/ui'; console.log(${member})`
+    const fixture = makeGraphFixture(entry)
+    write(fixture.uiRoot, 'src/index.ts', barrel)
+    write(fixture.uiRoot, 'src/a.ts', 'export const A = 1; export const Z = 2')
+    if (expected === 'error') {
+      await expect(collect(fixture)).rejects.toThrow(/unable to resolve runtime export/)
+    } else {
+      const files = await collect(fixture)
+      expect(includes(files, '/src/index.ts')).toBe(true)
+      expect(includes(files, '/src/a.ts')).toBe(expected === 'a')
+    }
+  })
+
   test('follows value imports, nested dependencies and literal lazy imports, skipping type-only imports', async () => {
     const fixture = makeGraphFixture(`import { Button } from '@adea-ai/ui'
 import type { ButtonProps } from '@adea-ai/ui'
@@ -144,12 +180,31 @@ export const controls = [Button, loadInput]
     expect(includes(files, '/type-only/')).toBe(false)
   })
 
+  test('keeps optional lazy namespace access selective', async () => {
+    const fixture = makeGraphFixture(
+      "export const load = () => import('@adea-ai/ui')?.then(m => m.Button)\n"
+    )
+    const files = await collect(fixture)
+    expect(includes(files, '/components/ui/button/button.tsx')).toBe(true)
+    expect(includes(files, '/components/ui/input/input.tsx')).toBe(false)
+  })
+
   test('preserves runtime imports reached through a side-effect-only module', async () => {
     const fixture = makeGraphFixture("import './registration'\n")
     write(
       fixture.root,
       'apps/web/src/registration.ts',
       "import { Button } from '@adea-ai/ui'\nglobalThis.__CORTANA_UI__ = Button\n"
+    )
+    expect(includes(await collect(fixture), '/components/ui/button/button.tsx')).toBe(true)
+  })
+
+  test('follows requires in CommonJS modules with a top-level return', async () => {
+    const fixture = makeGraphFixture("import './registration.cjs'\n")
+    write(
+      fixture.root,
+      'apps/web/src/registration.cjs',
+      "if (process.env.SKIP || new.target) return; require('@adea-ai/ui')\n"
     )
     expect(includes(await collect(fixture), '/components/ui/button/button.tsx')).toBe(true)
   })
@@ -199,6 +254,59 @@ export const controls = [engine, Button]
       "import * as UI from '@adea-ai/ui'\nexport const all = Object.values(UI)\n"
     )
     expect(includes(await collect(fixture), '/components/ui/input/input.tsx')).toBe(true)
+
+    writeFileSync(
+      fixture.entrypoint,
+      "import * as UI from '@adea-ai/ui'\nexport const value = UI[123]\n"
+    )
+    expect(includes(await collect(fixture), '/components/ui/input/input.tsx')).toBe(true)
+
+    writeFileSync(
+      fixture.entrypoint,
+      "import * as UI from '@adea-ai/ui'\nexport const value = UI[`Button`]\n"
+    )
+    expect(includes(await collect(fixture), '/components/ui/input/input.tsx')).toBe(false)
+
+    writeFileSync(
+      fixture.entrypoint,
+      "import * as UI from '@adea-ai/ui'\nexport const value = UI?.['Button']\n"
+    )
+    expect(includes(await collect(fixture), '/components/ui/input/input.tsx')).toBe(false)
+  })
+
+  test('discovers JSX namespace members and keeps shadowed namespace use conservative', async () => {
+    const fixture = makeGraphFixture(
+      "import * as UI from '@adea-ai/ui'\nexport const view = <UI.Button />\n"
+    )
+    const selective = await collect(fixture)
+    expect(includes(selective, '/components/ui/button/button.tsx')).toBe(true)
+    expect(includes(selective, '/components/ui/input/input.tsx')).toBe(false)
+
+    writeFileSync(
+      fixture.entrypoint,
+      "import * as UI from '@adea-ai/ui'\nfunction nested(UI: unknown) { return UI }\nexport const view = <UI.Button />\n"
+    )
+    expect(includes(await collect(fixture), '/components/ui/input/input.tsx')).toBe(true)
+  })
+
+  test('follows aliased and star re-exports while ignoring type-only and unused unresolved exports', async () => {
+    const fixture = makeGraphFixture(
+      "import { Primary } from '@adea-ai/ui'\nexport const view = <Primary />\n"
+    )
+    write(
+      fixture.uiRoot,
+      'src/index.ts',
+      "export { Button as Primary, type ButtonProps } from './barrel'\nexport { Missing }\n"
+    )
+    write(
+      fixture.uiRoot,
+      'src/barrel.ts',
+      "export * from './components/ui/button'\nexport * from './barrel-cycle'\n"
+    )
+    write(fixture.uiRoot, 'src/barrel-cycle.ts', "export * from './barrel'\n")
+    const files = await collect(fixture)
+    expect(includes(files, '/components/ui/button/button.tsx')).toBe(true)
+    expect(includes(files, '/components/ui/input/input.tsx')).toBe(false)
   })
 
   test('reports rendered shared UI modules the generated sources missed', async () => {

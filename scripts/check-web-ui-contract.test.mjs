@@ -181,6 +181,34 @@ export function ControlClassSizes() {
   expect(failures).not.toContain('flex-1')
 })
 
+test('preserves class entity, nested-spread and mutable/shadowed alias behavior', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/ClassEdges.tsx',
+    `
+import { Input } from '@adea-ai/ui/components/ui/input'
+const unsafe = 'p-10'
+const nested = { ...{ class: 'h-24' } }
+let mutable = 'p-12'
+export function Controls() { return <>
+  <Input class={unsafe} />
+  <Input {...nested} />
+  <Input class={mutable} />
+  <Input class="p&#45;10" />
+</> }
+export function Shadow(unsafe: string) { return <Input class={unsafe} /> }
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter((failure) =>
+    failure.includes('restyles shared control geometry')
+  )
+  expect(failures).toHaveLength(2)
+  expect(failures.join('\n')).toContain('p-10')
+  expect(failures.join('\n')).toContain('h-24')
+  expect(failures.join('\n')).not.toContain('p-12')
+})
+
 test('resolves class aliases by lexical scope and respects shadowing parameters', () => {
   const root = fixtureRoot()
   writeFixtureFile(
@@ -488,6 +516,28 @@ export function ActionButtonAlias() {
   expect(failures).not.toContain('ActionButtonAlias')
 })
 
+test('rejects namespace and type-only bare Button imports and re-exports at their source lines', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/ButtonEdges.tsx',
+    `
+import type { Button as ButtonType } from '@adea-ai/ui/components/ui/button'
+import * as ButtonModule from '@adea-ai/ui/components/ui/button'
+export { type Button as OtherButton } from '@adea-ai/ui/components/ui/button'
+export * from '@adea-ai/ui/components/ui/button'
+export { Other } from '@adea-ai/ui/components/ui/button'
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter((failure) =>
+    failure.includes('bare Button')
+  )
+  expect(failures).toHaveLength(4)
+  expect(failures.join('\n')).toContain('ButtonEdges.tsx:2 imports bare Button')
+  expect(failures.join('\n')).toContain('ButtonEdges.tsx:4 re-exports bare Button')
+  expect(failures.join('\n')).toContain('ButtonEdges.tsx:5 re-exports bare Button')
+})
+
 test('rejects Vite and TypeScript aliases that bypass the published shared packages', () => {
   const root = fixtureRoot()
   writeFixtureFile(
@@ -536,6 +586,64 @@ test('rejects Vite and TypeScript aliases that bypass the published shared packa
     JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } })
   )
   expect(collectWebUiContractFailures(cleanRoot)).toEqual([])
+})
+
+test('checks JSONC aliases with trailing commas and fails closed on executable config values', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/tsconfig.json',
+    `{
+    // A comment and trailing commas are valid JSONC.
+    "compilerOptions": { "paths": { "@adea-ai/ui/*": ["./local/*",], }, },
+  }`
+  )
+  expect(collectWebUiContractFailures(root).join('\n')).toContain('aliases @adea-ai/ui/*')
+  writeFixtureFile(root, 'apps/web/tsconfig.json', '{"compilerOptions": dangerous()}')
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'apps/web/tsconfig.json is invalid JSONC'
+  )
+})
+
+test('rejects indirect and malformed Vite alias configurations', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/vite.config.ts',
+    `
+const shared = { '@adea-ai/ui': '../local' }
+const aliases = { ...shared }
+export default { resolve: { alias: aliases } }
+`
+  )
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'vite.config.ts aliases a shared package'
+  )
+  writeFixtureFile(root, 'apps/web/vite.config.ts', 'export default { resolve: { alias: [')
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'vite.config.ts cannot be checked for aliases'
+  )
+})
+
+test('resolves Dynamic control names without confusing lexical shadows or JSX member tags', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/ControlScopes.tsx',
+    `
+import { Dynamic as Render } from 'solid-js/web'
+const tag = 'button'
+export const bad = <Render component={tag} />
+export function shadow(tag: string) { return <Render component={tag} /> }
+export function loop() { for (let tag of ['div']) { return <Render component={tag} /> } }
+export const member = <UI.button />
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter(
+    (failure) => failure.includes('raw control') || failure.includes('contains raw')
+  )
+  expect(failures).toHaveLength(1)
+  expect(failures[0]).toContain('ControlScopes.tsx:4 dynamically renders a raw control')
 })
 
 test('rejects raw JSX controls and controls selected through Solid Dynamic', () => {
@@ -595,6 +703,20 @@ test('rejects shared token redefinitions, legacy app tokens, and literal CSS col
   expect(failures).toContain('defines app-owned CSS token --source-width')
 })
 
+test('rejects optional Object.assign of DOM style', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/OptionalStyle.ts',
+    `
+Object?.assign(document.body.style, { color: 'red' })
+`
+  )
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'OptionalStyle.ts:2 mutates inline styles through Object.assign'
+  )
+})
+
 test('rejects imperative inline styles and programmatic native or dynamic controls', () => {
   const root = fixtureRoot()
   writeFixtureFile(
@@ -627,6 +749,73 @@ test('rejects imperative inline styles and programmatic native or dynamic contro
   expect(failures).toContain('creates raw <button> with document.createElement')
   expect(failures).toContain('uses document.createElement with a dynamic tag')
   expect(failures).not.toContain('creates raw <canvas>')
+})
+
+test('evaluates the switch discriminant outside the case binding scope', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/SwitchScope.ts',
+    `
+const tag = 'button'
+switch (document.createElement(tag)) {
+  case 1: const tag = 'canvas'; break
+}
+`
+  )
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'SwitchScope.ts:3 creates raw <button>'
+  )
+})
+
+test('does not leak a class static-block binding into a method', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/ClassScope.ts',
+    `
+const tag = 'button'
+class C { static { const tag = 'canvas' } method() { return document.createElement(tag) } }
+`
+  )
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'ClassScope.ts:3 creates raw <button>'
+  )
+})
+
+test('detects bracketed DOM aliases and spread flows while respecting parameter shadows', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/DomEdges.tsx',
+    `
+import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
+const create = globalThis['document']['createElement']
+const tag = 'button'
+const styling = document.body['style']
+const bad = { style: { display: 'none' } }
+const props = true ? { ...bad } : { class: 'safe' }
+export function actual() {
+  styling['setProperty']('color', 'red')
+  create(tag)
+  return <ActionButton tooltip="Open" {...props} />
+}
+export function shadow(create: (name: string) => unknown, styling: { setProperty: (key: string, value: string) => void }, props: object) {
+  create('button')
+  styling.setProperty('color', 'red')
+  return <ActionButton tooltip="Open" {...props} />
+}
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter((failure) =>
+    failure.includes('DomEdges.tsx')
+  )
+  expect(failures.filter((failure) => failure.includes('CSSStyleDeclaration'))).toHaveLength(1)
+  expect(failures.filter((failure) => failure.includes('creates raw <button>'))).toHaveLength(1)
+  expect(
+    failures.filter((failure) => failure.includes('JSX spread resolves to style'))
+  ).toHaveLength(1)
+  expect(failures.join('\n')).toContain('DomEdges.tsx:9')
 })
 
 test('rejects JSX spread aliases containing static styles or classList props', () => {
@@ -1001,6 +1190,59 @@ export function ActionConsumers(props: Record<string, unknown>) {
   expect(failures).not.toContain('DomainErrorBoundary')
 })
 
+test('preserves raw JSX attribute entities and conditional ActionButton help behavior', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/EntityHelp.tsx',
+    `
+import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
+import { ListRow } from '@adea-ai/ui/components/composites/list-row'
+export function Controls(props: { on: boolean }) { return <>
+  <ActionButton tooltip="&nbsp;" />
+  <ListRow as="&#98;utton" />
+  <ActionButton tooltip={props.on ? 'Open' : ''} />
+  <ListRow as={props.on ? ActionButton : 'div'} />
+</> }
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter((failure) =>
+    failure.includes('requires a nonempty helpful')
+  )
+  expect(failures).toHaveLength(2)
+  expect(failures.join('\n')).toContain('EntityHelp.tsx:7')
+  expect(failures.join('\n')).toContain('EntityHelp.tsx:8')
+})
+
+test('returns a failure rather than throwing for malformed source', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(root, 'apps/web/src/components/Malformed.tsx', 'const x = <Broken>')
+  const failures = collectWebUiContractFailures(root)
+  expect(failures.join('\n')).toContain('Malformed.tsx cannot be parsed for UI contract checks')
+})
+
+test('discovers type-only shared aliases through wrappers while ignoring nested function returns', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/TypeOnlyWrapper.tsx',
+    `
+import type { ActionButton as ButtonType } from '@adea-ai/ui/components/composites/action-button'
+export function Wrapper() {
+  function nested() { return <div /> }
+  return <ButtonType />
+}
+export const Use = () => <Wrapper />
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter((failure) =>
+    failure.includes('requires a nonempty helpful')
+  )
+  expect(failures).toHaveLength(2)
+  expect(failures.join('\n')).toContain('<ButtonType>')
+  expect(failures.join('\n')).toContain('<Wrapper>')
+})
+
 test('requires helpful tooltips on interactive ListRow aliases but not display rows', () => {
   const root = fixtureRoot()
   writeFixtureFile(
@@ -1148,6 +1390,21 @@ test('prevents UI lint rules and CSS exemptions from being weakened globally or 
   )
 })
 
+test('discovers nested literal and method rule keys without accepting computed keys', () => {
+  const root = fixtureRoot()
+  writeFileSync(
+    resolve(root, 'node_modules/@adea-ai/ui/dist/lint/index.js'),
+    `const unrelated = 'rules: { fake: {} }'
+export default { nested: { rules: { 'future-contract': {}, methodRule() {}, ['computed']: {} } } }
+`
+  )
+  const failures = collectWebUiContractFailures(root).join('\n')
+  expect(failures).toContain('must keep adea/future-contract at error severity')
+  expect(failures).toContain('must keep adea/methodRule at error severity')
+  expect(failures).not.toContain('adea/computed')
+  expect(failures).not.toContain('adea/fake')
+})
+
 test('automatically requires every rule added by the installed shared UI plugin', () => {
   const root = fixtureRoot()
   writeFileSync(
@@ -1168,6 +1425,30 @@ test('automatically requires every rule added by the installed shared UI plugin'
   config.overrides = []
   writeFileSync(path, JSON.stringify(config))
   expect(collectWebUiContractFailures(root)).toEqual([])
+})
+
+test('requires helpful FieldLegend content in both conditional branches', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/ConditionalFields.tsx',
+    `
+import { FieldSet, FieldLegend } from '@adea-ai/ui/components/ui/field'
+export function Fields(props: { enabled: boolean }) {
+  return <>
+    <FieldSet>{props.enabled ? <FieldLegend>Enabled</FieldLegend> : <FieldLegend>Disabled</FieldLegend>}</FieldSet>
+    <FieldSet><FieldLegend>&nbsp;&#32;</FieldLegend></FieldSet>
+    <FieldSet aria-label="&nbsp;" />
+    <FieldSet>{props.enabled ? <FieldLegend>Enabled</FieldLegend> : null}</FieldSet>
+  </>
+}
+`
+  )
+  const failures = collectWebUiContractFailures(root).filter((failure) =>
+    failure.includes('requires a shared FieldLegend')
+  )
+  expect(failures).toHaveLength(1)
+  expect(failures[0]).toContain('ConditionalFields.tsx:8')
 })
 
 test('rejects dangling FieldSet IDREFs and legends that cannot name the outer group', () => {
@@ -1403,6 +1684,44 @@ test('requires shadcn/no-restyle to deny spacing on shared components', () => {
   const failures = collectWebUiContractFailures(root).join('\n')
   expect(failures).toContain('shadcn/no-restyle setting 0 must deny spacing')
   expect(failures).not.toContain('must deny color')
+})
+
+test('rejects ambient declarations of forbidden local helper names', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/DeclaredHelpers.ts',
+    `
+declare function cn(...args: unknown[]): string
+export declare function cva(...args: unknown[]): string
+`
+  )
+  const failures = collectWebUiContractFailures(root).join('\n')
+  expect(failures).toContain('DeclaredHelpers.ts:2 defines a local cn helper')
+  expect(failures).toContain('DeclaredHelpers.ts:3 defines a local cva helper')
+})
+
+test('rejects optional require of forbidden packages', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(root, 'apps/web/src/OptionalRequire.ts', `const x = require?.('@kobalte/core')`)
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'OptionalRequire.ts:1 imports @kobalte/core'
+  )
+})
+
+test('rejects optional namespace member re-exports', () => {
+  const root = fixtureRoot()
+  writeFixtureFile(
+    root,
+    'apps/web/src/components/OptionalExport.ts',
+    `
+import * as UI from '@adea-ai/ui/components/ui/button'
+export const B = UI?.Button
+`
+  )
+  expect(collectWebUiContractFailures(root).join('\n')).toContain(
+    'OptionalExport.ts:3 re-exports shared component B'
+  )
 })
 
 test('rejects app modules that re-export shared components under any spelling', () => {

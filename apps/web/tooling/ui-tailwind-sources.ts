@@ -8,10 +8,17 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import {
+  defaultExport,
+  directRuntimeExports,
+  runtimeReexports,
+  dynamicRuntimeImports,
+  hasRuntimeDeclaration,
+  parseSource,
+  selectNamespace,
+  staticRuntimeImports,
+} from '../../../scripts/source-parser.mjs'
 
-// TS 7's native compiler removed the classic JS API; the typescript6
-// alias pins it for this tooling while the toolchain compiles with TS 7.
-import ts from 'typescript6'
 import { normalizePath, type Plugin, type ResolvedConfig } from 'vite'
 
 type Selection = { kind: 'execute' | 'side-effect' | 'all' } | { kind: 'named'; names: string[] }
@@ -27,8 +34,8 @@ interface ExportTarget {
 }
 
 interface ParsedModule {
-  sourceFile: ts.SourceFile
-  source: string
+  file: string
+  syntax: unknown
 }
 
 export interface SourceDiscoveryOptions {
@@ -78,245 +85,40 @@ function isCodeFile(path: string): boolean {
   return ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(extname(path))
 }
 
-function isTypeOnlyStatement(statement: ts.Statement): boolean {
-  return (
-    ts.isInterfaceDeclaration(statement) ||
-    ts.isTypeAliasDeclaration(statement) ||
-    (ts.canHaveModifiers(statement) &&
-      (ts
-        .getModifiers(statement)
-        ?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword) ??
-        false))
-  )
-}
-
-function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
-  return (
-    ts.canHaveModifiers(node) &&
-    (ts.getModifiers(node)?.some((modifier) => modifier.kind === kind) ?? false)
-  )
-}
-
-function exportedNames(statement: ts.Statement): string[] {
-  if (isTypeOnlyStatement(statement)) return []
-  if (
-    ts.isFunctionDeclaration(statement) ||
-    ts.isClassDeclaration(statement) ||
-    ts.isEnumDeclaration(statement) ||
-    ts.isModuleDeclaration(statement)
-  ) {
-    if (
-      !hasModifier(statement, ts.SyntaxKind.ExportKeyword) &&
-      !hasModifier(statement, ts.SyntaxKind.DefaultKeyword)
-    )
-      return []
-    return [
-      ...(statement.name ? [statement.name.text] : []),
-      ...(hasModifier(statement, ts.SyntaxKind.DefaultKeyword) ? ['default'] : []),
-    ]
-  }
-  if (ts.isVariableStatement(statement) && hasModifier(statement, ts.SyntaxKind.ExportKeyword)) {
-    return statement.declarationList.declarations.flatMap((declaration) =>
-      bindingNames(declaration.name)
-    )
-  }
-  if (ts.isExportAssignment(statement)) return statement.isExportEquals ? ['default'] : ['default']
-  return []
-}
-
-function bindingNames(name: ts.BindingName): string[] {
-  if (ts.isIdentifier(name)) return [name.text]
-  return name.elements.flatMap((element) =>
-    ts.isOmittedExpression(element) ? [] : bindingNames(element.name)
-  )
-}
-
-function moduleExportName(name: ts.ModuleExportName): string {
-  return ts.isIdentifier(name) ? name.text : name.text
-}
-
 function readModule(path: string, cache: Map<string, ParsedModule>): ParsedModule {
   const file = modulePath(path)
   const cached = cache.get(file)
   if (cached) return cached
   const source = readFileSync(file, 'utf8')
-  const extension = extname(file)
-  const scriptKind =
-    extension === '.tsx' || extension === '.jsx'
-      ? ts.ScriptKind.TSX
-      : ['.js', '.jsx', '.mjs', '.cjs'].includes(extension)
-        ? ts.ScriptKind.JS
-        : ts.ScriptKind.TS
-  const parsed: ParsedModule = {
-    source,
-    sourceFile: ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, scriptKind),
-  }
+  const parsed: ParsedModule = { file, syntax: parseSource(file, source) }
   cache.set(file, parsed)
   return parsed
 }
 
-function namespaceSelection(
-  sourceFile: ts.Node,
-  binding: ts.Identifier,
-  excludedNode?: ts.Node
-): Selection | undefined {
-  const names = new Set<string>()
-  let opaqueUse = false
-  let used = false
-  let shadowed = false
-
-  const isShadowBinding = (node: ts.Identifier): boolean => {
-    if (node === binding || node.text !== binding.text) return false
-    const parent = node.parent
-    if (
-      (ts.isVariableDeclaration(parent) && parent.name === node) ||
-      (ts.isParameter(parent) && parent.name === node) ||
-      ((ts.isFunctionDeclaration(parent) ||
-        ts.isFunctionExpression(parent) ||
-        ts.isClassDeclaration(parent) ||
-        ts.isClassExpression(parent) ||
-        ts.isEnumDeclaration(parent) ||
-        ts.isInterfaceDeclaration(parent) ||
-        ts.isTypeAliasDeclaration(parent) ||
-        ts.isModuleDeclaration(parent)) &&
-        parent.name === node) ||
-      (ts.isCatchClause(parent) && parent.variableDeclaration?.name === node)
-    )
-      return true
-    return false
-  }
-
-  const visit = (node: ts.Node) => {
-    if (node === excludedNode) return
-    if (ts.isIdentifier(node) && isShadowBinding(node)) shadowed = true
-    if (ts.isIdentifier(node) && node.text === binding.text && node !== binding) {
-      const parent = node.parent
-      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-        names.add(parent.name.text)
-        used = true
-      } else if (ts.isElementAccessExpression(parent) && parent.expression === node) {
-        const argument = parent.argumentExpression
-        if (
-          argument &&
-          (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-        ) {
-          names.add(argument.text)
-          used = true
-        } else {
-          opaqueUse = true
-          used = true
-        }
-      } else if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
-        // This identifier is the property name, not a reference to the namespace.
-      } else {
-        opaqueUse = true
-        used = true
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-
-  visit(sourceFile)
-  if (!used) return undefined
-  if (shadowed) return { kind: 'all' }
-  return opaqueUse ? { kind: 'all' } : { kind: 'named', names: [...names].toSorted() }
-}
-
-function importSelection(
-  declaration: ts.ImportDeclaration,
-  sourceFile: ts.SourceFile
-): Selection | undefined {
-  const clause = declaration.importClause
-  if (!clause) return { kind: 'side-effect' }
-  if (clause.isTypeOnly) return undefined
-
-  const names = new Set<string>()
-  if (clause.name) names.add('default')
-  if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-    return namespaceSelection(sourceFile, clause.namedBindings.name, declaration)
-  }
-  if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-    for (const element of clause.namedBindings.elements) {
-      if (!element.isTypeOnly) names.add(element.propertyName?.text ?? element.name.text)
-    }
-  }
-  return names.size ? { kind: 'named', names: [...names].toSorted() } : undefined
-}
-
-function dynamicSelection(call: ts.CallExpression): Selection {
-  let current: ts.Node = call
-  while (current.parent) {
-    current = current.parent
-    if (
-      ts.isCallExpression(current) &&
-      ts.isPropertyAccessExpression(current.expression) &&
-      current.expression.name.text === 'then'
-    ) {
-      const callback = current.arguments[0]
-      const parameter =
-        callback &&
-        (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) &&
-        callback.parameters[0]
-      if (parameter && ts.isIdentifier(parameter.name)) {
-        const selection = namespaceSelection(callback, parameter.name)
-        if (selection) return selection
-      } else if (parameter && ts.isObjectBindingPattern(parameter.name)) {
-        if (
-          parameter.name.elements.some(
-            (element) => element.dotDotDotToken || ts.isObjectBindingPattern(element.name)
-          )
-        )
-          return { kind: 'all' }
-        const names: string[] = []
-        for (const element of parameter.name.elements) {
-          const name = element.propertyName ?? element.name
-          if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) {
-            names.push(name.text)
-          } else {
-            return { kind: 'all' }
-          }
-        }
-        if (names.length) return { kind: 'named', names: names.toSorted() }
-      }
-      return { kind: 'all' }
-    }
-    if (ts.isStatement(current) || ts.isSourceFile(current)) break
-  }
-  return { kind: 'all' }
-}
-
 function runtimeImports(parsed: ParsedModule): RuntimeImport[] {
   const imports: RuntimeImport[] = []
-  const sourceFile = parsed.sourceFile
 
-  const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      const selection = importSelection(node, sourceFile)
-      if (selection) imports.push({ specifier: node.moduleSpecifier.text, selection })
-    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      const argument = node.arguments[0]
-      if (
-        !argument ||
-        (!ts.isStringLiteral(argument) && !ts.isNoSubstitutionTemplateLiteral(argument))
-      ) {
-        throw new Error(
-          `[cortana-ui-tailwind-sources] non-literal runtime import in ${sourceFile.fileName}; use a literal import path so shared UI sources remain discoverable`
-        )
-      }
-      imports.push({ specifier: argument.text, selection: dynamicSelection(node) })
-    } else if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'require' &&
-      node.arguments[0] &&
-      ts.isStringLiteral(node.arguments[0])
-    ) {
-      imports.push({ specifier: node.arguments[0].text, selection: { kind: 'all' } })
+  for (const entry of staticRuntimeImports(parsed.syntax)) {
+    if (entry.kind === 'side-effect') {
+      imports.push({ specifier: entry.specifier, selection: { kind: 'side-effect' } })
+      continue
     }
-    ts.forEachChild(node, visit)
+    const namespace = entry.bindings.find((binding) => binding.imported === '*')
+    if (namespace) {
+      const selection = selectNamespace(parsed.syntax, namespace.local)
+      if (selection) imports.push({ specifier: entry.specifier, selection })
+    } else {
+      imports.push({
+        specifier: entry.specifier,
+        selection: {
+          kind: 'named',
+          names: [...new Set(entry.bindings.map((binding) => binding.imported))].toSorted(),
+        },
+      })
+    }
   }
 
-  visit(sourceFile)
+  imports.push(...dynamicRuntimeImports(parsed.syntax, parsed.file))
   return imports
 }
 
@@ -326,31 +128,14 @@ function localRuntimeBinding(
   cache: Map<string, ParsedModule>
 ): RuntimeImport | undefined {
   const parsed = readModule(file, cache)
-  for (const statement of parsed.sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier))
-      continue
-    const clause = statement.importClause
-    if (!clause || clause.isTypeOnly) continue
-    if (clause.name?.text === localName)
+  for (const entry of staticRuntimeImports(parsed.syntax)) {
+    const binding = entry.bindings.find((candidate) => candidate.local === localName)
+    if (binding)
       return {
-        specifier: statement.moduleSpecifier.text,
-        selection: { kind: 'named', names: ['default'] },
+        specifier: entry.specifier,
+        selection:
+          binding.imported === '*' ? { kind: 'all' } : { kind: 'named', names: [binding.imported] },
       }
-    if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-      if (clause.namedBindings.name.text === localName)
-        return { specifier: statement.moduleSpecifier.text, selection: { kind: 'all' } }
-    }
-    if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-      const binding = clause.namedBindings.elements.find(
-        (element) => !element.isTypeOnly && element.name.text === localName
-      )
-      if (binding) {
-        return {
-          specifier: statement.moduleSpecifier.text,
-          selection: { kind: 'named', names: [binding.propertyName?.text ?? binding.name.text] },
-        }
-      }
-    }
   }
   return undefined
 }
@@ -360,28 +145,11 @@ function hasLocalRuntimeBinding(
   localName: string,
   cache: Map<string, ParsedModule>
 ): boolean {
-  const parsed = readModule(file, cache)
-  return parsed.sourceFile.statements.some((statement) => {
-    if (isTypeOnlyStatement(statement)) return false
-    if (
-      (ts.isFunctionDeclaration(statement) ||
-        ts.isClassDeclaration(statement) ||
-        ts.isEnumDeclaration(statement)) &&
-      statement.name?.text === localName
-    )
-      return true
-    if (ts.isVariableStatement(statement))
-      return statement.declarationList.declarations.some((declaration) =>
-        bindingNames(declaration.name).includes(localName)
-      )
-    return false
-  })
+  return hasRuntimeDeclaration(readModule(file, cache).syntax, localName)
 }
 
 function modifierExport(file: string, name: string, cache: Map<string, ParsedModule>): boolean {
-  return readModule(file, cache).sourceFile.statements.some((statement) =>
-    exportedNames(statement).includes(name)
-  )
+  return directRuntimeExports(readModule(file, cache).syntax).includes(name)
 }
 
 export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Promise<string[]> {
@@ -439,66 +207,11 @@ export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Pro
 
     if (modifierExport(file, name, cache)) targets.push({ file, selection: { kind: 'execute' } })
 
-    for (const statement of parsed.sourceFile.statements) {
-      if (!ts.isExportDeclaration(statement) || statement.isTypeOnly || !statement.moduleSpecifier)
-        continue
-      const specifier = ts.isStringLiteral(statement.moduleSpecifier)
-        ? statement.moduleSpecifier.text
-        : undefined
-      if (!specifier) continue
-
-      if (!statement.exportClause) {
-        if (name === 'default') continue
-        if (specifier === 'lucide-solid') {
-          targets.push({ file, selection: { kind: 'execute' } })
-          continue
-        }
-        const resolved = await options.resolveId(specifier, file)
-        if (resolved)
-          targets.push(...(await resolveExportTargets(modulePath(resolved), name, nextChain)))
-        else if (inside(file, uiSourceRoot))
-          throw new Error(
-            `[cortana-ui-tailwind-sources] unable to resolve re-export '${specifier}' from ${file}`
-          )
-      } else if (ts.isNamespaceExport(statement.exportClause)) {
-        if (statement.exportClause.name.text === name) {
-          if (specifier === 'lucide-solid') {
-            targets.push({ file, selection: { kind: 'execute' } })
-            continue
-          }
-          const resolved = await options.resolveId(specifier, file)
-          if (resolved) targets.push({ file: modulePath(resolved), selection: { kind: 'all' } })
-        }
-      } else if (ts.isNamedExports(statement.exportClause)) {
-        for (const element of statement.exportClause.elements) {
-          if (element.isTypeOnly || moduleExportName(element.name) !== name) continue
-          const importedName = moduleExportName(element.propertyName ?? element.name)
-          if (specifier === 'lucide-solid') {
-            targets.push({ file, selection: { kind: 'execute' } })
-            continue
-          }
-          const resolved = await options.resolveId(specifier, file)
-          if (resolved)
-            targets.push({
-              file: modulePath(resolved),
-              selection: { kind: 'named', names: [importedName] },
-            })
-          else if (inside(file, uiSourceRoot))
-            throw new Error(
-              `[cortana-ui-tailwind-sources] unable to resolve re-export '${specifier}' from ${file}`
-            )
-        }
-      }
-    }
-
-    for (const statement of parsed.sourceFile.statements) {
-      if (!ts.isExportDeclaration(statement) || statement.isTypeOnly || statement.moduleSpecifier)
-        continue
-      if (!statement.exportClause || !ts.isNamedExports(statement.exportClause)) continue
-      for (const element of statement.exportClause.elements) {
-        if (element.isTypeOnly || moduleExportName(element.name) !== name) continue
-        const localName = moduleExportName(element.propertyName ?? element.name)
-        const imported = await localRuntimeBinding(file, localName, cache)
+    for (const entry of runtimeReexports(parsed.syntax)) {
+      if (entry.kind === 'empty') continue
+      if (entry.kind === 'named' && !entry.source) {
+        if (entry.exported !== name) continue
+        const imported = await localRuntimeBinding(file, entry.imported, cache)
         if (imported) {
           const resolved = await options.resolveId(imported.specifier, file)
           if (resolved) targets.push({ file: modulePath(resolved), selection: imported.selection })
@@ -506,30 +219,47 @@ export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Pro
             throw new Error(
               `[cortana-ui-tailwind-sources] unable to resolve local re-export '${imported.specifier}' from ${file}`
             )
-        } else if (hasLocalRuntimeBinding(file, localName, cache)) {
+        } else if (hasLocalRuntimeBinding(file, entry.imported, cache))
           targets.push({ file, selection: { kind: 'execute' } })
-        }
+        continue
       }
+      if (
+        !entry.source ||
+        (entry.kind !== 'star' && entry.exported !== name) ||
+        (entry.kind === 'star' && name === 'default')
+      )
+        continue
+      if (entry.source === 'lucide-solid') {
+        targets.push({ file, selection: { kind: 'execute' } })
+        continue
+      }
+      const resolved = await options.resolveId(entry.source, file)
+      if (!resolved) {
+        if (inside(file, uiSourceRoot) && entry.kind !== 'namespace')
+          throw new Error(
+            `[cortana-ui-tailwind-sources] unable to resolve re-export '${entry.source}' from ${file}`
+          )
+        continue
+      }
+      if (entry.kind === 'star')
+        targets.push(...(await resolveExportTargets(modulePath(resolved), name, nextChain)))
+      else if (entry.kind === 'namespace')
+        targets.push({ file: modulePath(resolved), selection: { kind: 'all' } })
+      else
+        targets.push({
+          file: modulePath(resolved),
+          selection: { kind: 'named', names: [entry.imported] },
+        })
     }
-
     if (name === 'default') {
-      for (const statement of parsed.sourceFile.statements) {
-        if (!ts.isExportAssignment(statement)) continue
-        if (statement.isExportEquals) {
-          targets.push({ file, selection: { kind: 'execute' } })
-        } else if (ts.isIdentifier(statement.expression)) {
-          const imported = await localRuntimeBinding(file, statement.expression.text, cache)
-          if (imported) {
-            const resolved = await options.resolveId(imported.specifier, file)
-            if (resolved)
-              targets.push({ file: modulePath(resolved), selection: imported.selection })
-          } else {
-            targets.push({ file, selection: { kind: 'execute' } })
-          }
-        } else {
-          targets.push({ file, selection: { kind: 'execute' } })
-        }
-      }
+      const entry = defaultExport(parsed.syntax)
+      if (entry?.kind === 'identifier') {
+        const imported = await localRuntimeBinding(file, entry.name, cache)
+        if (imported) {
+          const resolved = await options.resolveId(imported.specifier, file)
+          if (resolved) targets.push({ file: modulePath(resolved), selection: imported.selection })
+        } else targets.push({ file, selection: { kind: 'execute' } })
+      } else if (entry) targets.push({ file, selection: { kind: 'execute' } })
     }
 
     return deduplicateTargets(targets)
@@ -539,40 +269,25 @@ export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Pro
     if (chain.has(file)) return []
     const nextChain = new Set(chain).add(file)
     const parsed = readModule(file, cache)
-    const names = new Set(parsed.sourceFile.statements.flatMap(exportedNames))
-    for (const statement of parsed.sourceFile.statements) {
-      if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) continue
-      if (!statement.moduleSpecifier) {
-        if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
-          for (const element of statement.exportClause.elements) {
-            if (!element.isTypeOnly) names.add(moduleExportName(element.name))
-          }
-        }
+    const names = new Set(directRuntimeExports(parsed.syntax))
+    for (const entry of runtimeReexports(parsed.syntax)) {
+      if (!entry.source) {
+        if (entry.kind === 'named') names.add(entry.exported)
         continue
       }
-      if (!ts.isStringLiteral(statement.moduleSpecifier)) continue
-      if (statement.moduleSpecifier.text === 'lucide-solid' && !statement.exportClause) {
-        continue
-      }
-      const resolved = await options.resolveId(statement.moduleSpecifier.text, file)
+      if (entry.kind === 'star' && entry.source === 'lucide-solid') continue
+      const resolved = await options.resolveId(entry.source, file)
       if (!resolved) {
         if (inside(file, uiSourceRoot))
           throw new Error(
-            `[cortana-ui-tailwind-sources] unable to resolve re-export '${statement.moduleSpecifier.text}' from ${file}`
+            `[cortana-ui-tailwind-sources] unable to resolve re-export '${entry.source}' from ${file}`
           )
         continue
       }
-      if (statement.exportClause && ts.isNamespaceExport(statement.exportClause)) {
-        names.add(statement.exportClause.name.text)
-      } else if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
-        for (const element of statement.exportClause.elements) {
-          if (!element.isTypeOnly) names.add(moduleExportName(element.name))
-        }
-      } else if (!statement.exportClause) {
-        for (const name of await runtimeExportNames(modulePath(resolved), nextChain)) {
+      if (entry.kind === 'named' || entry.kind === 'namespace') names.add(entry.exported)
+      else if (entry.kind === 'star')
+        for (const name of await runtimeExportNames(modulePath(resolved), nextChain))
           if (name !== 'default') names.add(name)
-        }
-      }
     }
     return [...names].toSorted()
   }
