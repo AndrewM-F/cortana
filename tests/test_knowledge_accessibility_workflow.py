@@ -17,3 +17,12 @@ def test_standalone_renderer_workflow_exports_provenance_and_large_fixture() -> 
         "CORTANA_KNOWLEDGE_RUN_LARGE=true",
     ):
         assert marker in workflow
+
+
+def test_ready_pr_updates_rerun_acceptance_but_drafts_skip() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    assert "types: [opened, reopened, ready_for_review, synchronize]" in workflow
+    assert (
+        "if: github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+        in workflow
+    )

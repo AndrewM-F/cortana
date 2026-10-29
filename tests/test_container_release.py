@@ -325,6 +325,14 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("startsWith(github.ref, 'refs/tags/v') && format('{0}@{1}'", conformance)
         self.assertIn("|| steps.prepare.outputs.local", conformance)
 
+    def test_ready_pr_updates_rerun_image_checks_but_drafts_skip(self):
+        workflow = (ROOT / ".github/workflows/container.yml").read_text()
+        self.assertIn("types: [opened, reopened, ready_for_review, synchronize]", workflow)
+        self.assertIn(
+            "if: github.event_name != 'pull_request' || github.event.pull_request.draft == false",
+            workflow,
+        )
+
     def test_container_trigger_only_covers_image_inputs(self):
         workflow = (ROOT / ".github/workflows/container.yml").read_text()
         pull_request_paths = workflow.split("    paths:\n", 1)[1].split("  push:\n", 1)[0]
