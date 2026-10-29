@@ -1,7 +1,6 @@
 //! Start at login, through the OS's per-user mechanism: a LaunchAgent on
 //! macOS, the `Run` registry key on Windows and an XDG autostart entry on
-//! Linux. Each shell registers under its own name, so the Tauri and
-//! Electrobun shells never overwrite each other's entry.
+//! Linux, registered under the name the host passes.
 
 use std::path::Path;
 

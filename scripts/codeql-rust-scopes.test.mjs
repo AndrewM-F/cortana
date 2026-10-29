@@ -47,16 +47,11 @@ test('every generated caller uses the source-configured Rust scopes', () => {
   assert.ok(callers.length > 0, 'at least one CodeQL caller must consume the scopes')
 })
 
-test('removing the updater scope exposes its six tracked files', () => {
-  const missing = uncoveredFiles(
-    scopes.filter((scope) => scope !== 'third_party/tauri-plugin-updater-2.10.1')
+test('removing the desktop core scope exposes the bridge sources', () => {
+  const missing = uncoveredFiles(scopes.filter((scope) => scope !== 'apps/desktop/core'))
+  assert.ok(missing.length > 0)
+  assert.ok(
+    missing.every((path) => path.startsWith('apps/desktop/core/')),
+    missing.join(', ')
   )
-  assert.deepEqual(missing.toSorted(), [
-    'third_party/tauri-plugin-updater-2.10.1/build.rs',
-    'third_party/tauri-plugin-updater-2.10.1/src/commands.rs',
-    'third_party/tauri-plugin-updater-2.10.1/src/config.rs',
-    'third_party/tauri-plugin-updater-2.10.1/src/error.rs',
-    'third_party/tauri-plugin-updater-2.10.1/src/lib.rs',
-    'third_party/tauri-plugin-updater-2.10.1/src/updater.rs',
-  ])
 })

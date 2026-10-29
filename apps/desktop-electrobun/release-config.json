@@ -45,7 +45,7 @@
   ],
   "devDiscoveryAssets": ["dev-macos-arm64.json", "dev-windows-x64.json", "dev-linux-x64.json"],
   "releaseSigningKeys": {
-    "adea-desktop-2026": "924B+1KM6G/moCGNFNKz3TvM8EKYU3Yzs4j2rFjmDII="
+    "cortana-desktop-2026": "924B+1KM6G/moCGNFNKz3TvM8EKYU3Yzs4j2rFjmDII="
   },
   "descriptors": {
     "dev-macos-arm64.json": {

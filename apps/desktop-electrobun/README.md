@@ -1,23 +1,20 @@
 # Cortana Desktop (Electrobun shell)
 
-This is the Electrobun shell that will replace the Tauri shell in `apps/desktop`. It is
-built on [`@adea-ai/app-framework`](https://github.com/adea-ai/app-framework) and
-uses the system webview (renderer `native`, no CEF). Until it covers every command, the
-Tauri app stays the shipped desktop app, and this shell gains one command group at a time.
+This is the Cortana Desktop shell. It is built on
+[`@adea-ai/app-framework`](https://github.com/adea-ai/app-framework) and uses the system webview
+(renderer `native`, no CEF).
 
 ```
 apps/web                    the one UI (Solid); invokeDesktop() picks the shell transport
-apps/desktop/core           shell-independent Rust desktop logic + the cortana-desktop-bridge binary
-apps/desktop/src-tauri      the Tauri shell; its commands wrap apps/desktop/core
+apps/desktop/core           Rust desktop logic + the cortana-desktop-bridge binary (own Cargo workspace)
 apps/desktop-electrobun     this shell: Bun host (framework desktop-host + service registry)
 ```
 
 ## How a command reaches Rust
 
 1. The renderer calls `invokeDesktop(command, args)` (`apps/web/src/api.ts`).
-   `apps/web/src/desktopTransport.ts` sends it to Tauri IPC in the Tauri shell, or to the
-   framework service of the same name in this shell, through the framework desktop
-   client's authenticated loopback channel.
+   `apps/web/src/desktopTransport.ts` sends it to the framework service of the same name,
+   through the framework desktop client's authenticated loopback channel.
 2. `src/bun/desktop-services.ts` registers each migrated command with the framework's
    `registerSidecarServices`, which forwards the call to the bridge.
 3. `src/bun/bridge.ts` runs `cortana-desktop-bridge` with the framework sidecar host
@@ -29,14 +26,14 @@ apps/desktop-electrobun     this shell: Bun host (framework desktop-host + servi
    per reply. Requests are capped at 1 MiB, the same limit the host services accept, and
    replies at 8 MiB.
 5. Commands that need the bundled `cortana` runtime (services, backups, exports, source
-   jobs) run it from Rust, exactly as the Tauri shell does. The runtime ships beside the
+   jobs) run it from Rust. The runtime ships beside the
    bridge at `Resources/app/sidecars/cortana` (`.exe` on Windows) as a plain executable, not
    a second sidecar service; the host passes its path to the bridge with `--cortana-cli`.
    The connector workspace the installer builds the connector environment from ships at
    `Resources/app/cortana-connectors` and reaches the bridge with `--connector-workspace`.
 
 A Rust error reaches the renderer as a framework `service_error` carrying the bridge's
-message, so the Electrobun shell shows the same readable errors as the Tauri shell.
+message, so the renderer shows the bridge's readable error.
 
 Native dialogs stay on the host. `src/bun/desktop-pickers.ts` serves the commands that start
 with a dialog (`desktop_path_pick`, `desktop_settings_import`, `desktop_settings_export`,
@@ -50,13 +47,13 @@ folder and core (`apps/desktop/core/src/save_targets.rs`) names a new file in it
 
 At startup the host asks the bridge to reconcile the connector environment
 (`desktop_connector_reconcile`, in `STARTUP_BRIDGE_COMMANDS`); core repairs a previously
-configured environment that has drifted from the bundled connector workspace, as the Tauri
-shell's setup hook does, and leaves a first run to System readiness.
+configured environment that has drifted from the bundled connector workspace, and leaves a
+first run to System readiness.
 
 ## Updates
 
 `src/bun/desktop-updates.ts` serves the six `desktop_update_*` commands on the framework update
-system, with the Tauri commands' names, arguments and snapshot shape:
+system, with the command names, arguments and snapshot shape the renderer expects:
 
 - the channel (`stable`, `pre-release` or `dev`) persists in `update-channel.json` in the app
   data directory and is read again for every check; `pre-release` follows the daily feed;
@@ -92,28 +89,23 @@ provenance. A push to main cuts a dev release, the daily schedule cuts a daily a
 a qualified daily to stable, and finalize publishes the Release Please draft after a successful
 daily assets run; [docs/release-policy.md](../../docs/release-policy.md) has the details. The
 assets caller passes the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as the
-framework's `ADEA_RELEASE_SIGNING_KEY` with key id `adea-desktop-2026`, whose public key is in
+framework's `ADEA_RELEASE_SIGNING_KEY` with key id `cortana-desktop-2026`, whose public key is in
 `releaseSigningKeys`.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;
 the bridge runs them concurrently. Any other command fails with "is not available in this
-Cortana Desktop build yet". To migrate a group, move its logic into `apps/desktop/core` and
-leave the Tauri command as a thin wrapper. Then add the command names to `COMMANDS` in `bridge.rs` and to `BRIDGE_COMMANDS`
-in `src/bun/desktop-services.ts`. A test checks that the two lists stay in step.
+Cortana Desktop build yet". To add a command, implement it in `apps/desktop/core`, then add its
+name to `COMMANDS` in `bridge.rs` and to `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts`. A
+test checks that the two lists stay in step.
 
 ## Identity and data
 
-The identifier is `ai.cortana.desktop.electrobun`, not the Tauri app's
-`ai.cortana.desktop`. Each shell therefore keeps its own app data (webview storage and the
-saved loopback port), and both can be installed during the transition. Both shells read
-and write the same Cortana configuration (`~/.config/cortana/config.toml`, or
-`CORTANA_CONFIG`) and the same secure-storage entries, because those belong to the user's
-Cortana install rather than to a shell. The app name is also `Cortana`, so rename one of
-the bundles before installing both side by side on macOS. The version follows
-`apps/web/package.json`, which Release Please bumps.
+The identifier is `ai.cortana.desktop.electrobun`; the shell keeps its app data (webview storage
+and the saved loopback port) under it. The Cortana configuration (`~/.config/cortana/config.toml`,
+or `CORTANA_CONFIG`) and the secure-storage entries belong to the user's Cortana install rather
+than to the shell. The version follows `apps/web/package.json`, which Release Please bumps.
 
-Start at login registers the Electrobun launcher under its own entry name (the app slug),
-so it never replaces the Tauri shell's entry.
+Start at login registers the launcher under the app slug.
 
 ## Build and run
 

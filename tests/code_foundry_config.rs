@@ -3,8 +3,8 @@
 //! These tests pin the repository-level Code Foundry configuration so CI can
 //! detect drift between `.github/code-foundry.yml`, the generated workflows,
 //! and the Cargo layout they are based on. Rust CodeQL is sharded across the
-//! standalone Cargo manifests (root package, desktop Tauri app, vendored
-//! glib) with a bounded parallelism cap.
+//! standalone Cargo manifests (root package and the desktop bridge) with a
+//! bounded parallelism cap.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,8 +26,8 @@ fn read(path: &str) -> String {
 }
 
 /// Assert the workspace Cargo layout the shard list is based on: the root
-/// package plus `crates/*` members, with the Tauri app and vendored glib
-/// excluded so they keep their standalone manifests.
+/// package plus `crates/*` members, with the desktop bridge excluded so it
+/// keeps its standalone manifest.
 #[test]
 fn cargo_layout_shards_the_workspace() {
     let root_cargo = read("Cargo.toml");
@@ -39,12 +39,10 @@ fn cargo_layout_shards_the_workspace() {
         root_cargo.contains("members = [\"crates/*\"]"),
         "workspace members must stay crates/* so the `crates` shard covers them"
     );
-    for excluded in ["apps/desktop/src-tauri", "third_party/glib-0.18.5"] {
-        assert!(
-            root_cargo.contains(&format!("\"{excluded}\"")),
-            "{excluded} must stay excluded from the workspace so its own manifest shards"
-        );
-    }
+    assert!(
+        root_cargo.contains("\"apps/desktop/core\""),
+        "apps/desktop/core must stay excluded from the workspace so its own manifest shards"
+    );
     for member in ["core", "retrieval", "server", "mcp"] {
         let manifest = format!("crates/{member}/Cargo.toml");
         assert!(
@@ -52,21 +50,21 @@ fn cargo_layout_shards_the_workspace() {
             "workspace member {manifest} must exist for the `crates` shard"
         );
     }
-    // The desktop manifest is its own workspace whose only other member is
-    // the shell-independent core, which has a CodeQL shard of its own.
-    let desktop_cargo = read("apps/desktop/src-tauri/Cargo.toml");
-    let workspace_members: Vec<&str> = desktop_cargo
-        .lines()
-        .filter(|line| line.trim_start().starts_with("members"))
-        .collect();
-    assert_eq!(
-        workspace_members,
-        ["members = [\"../core\"]"],
-        "desktop workspace members changed; re-evaluate Rust CodeQL sharding"
+    // The desktop bridge is its own single-crate workspace with its own
+    // CodeQL shard.
+    let desktop_cargo = read("apps/desktop/core/Cargo.toml");
+    assert!(
+        desktop_cargo
+            .lines()
+            .any(|line| line.trim() == "[workspace]")
+            && !desktop_cargo
+                .lines()
+                .any(|line| line.trim_start().starts_with("members")),
+        "desktop bridge workspace members changed; re-evaluate Rust CodeQL sharding"
     );
     assert!(
         config_value("codeql_rust_shards").contains("\"apps/desktop/core\""),
-        "the desktop workspace member apps/desktop/core needs its own CodeQL shard"
+        "the desktop bridge workspace apps/desktop/core needs its own CodeQL shard"
     );
     assert!(
         root_cargo.contains("name = \"cortana\""),
@@ -138,7 +136,6 @@ fn release_version_files_stay_aligned() {
     let expected = assigned_version("Cargo.toml", "version = ");
     for (path, prefix) in [
         ("pyproject.toml", "version = "),
-        ("apps/desktop/src-tauri/Cargo.toml", "version = "),
         ("crates/core/Cargo.toml", "version = "),
         ("crates/retrieval/Cargo.toml", "version = "),
         ("crates/server/Cargo.toml", "version = "),
@@ -146,13 +143,10 @@ fn release_version_files_stay_aligned() {
     ] {
         assert_eq!(assigned_version(path, prefix), expected, "{path}");
     }
-    for path in ["apps/web/package.json", "apps/desktop/package.json"] {
-        assert_eq!(assigned_version(path, "\"version\": "), expected, "{path}");
-    }
     assert_eq!(
-        assigned_version("apps/desktop/src-tauri/tauri.conf.json", "\"version\": "),
+        assigned_version("apps/web/package.json", "\"version\": "),
         expected,
-        "apps/desktop/src-tauri/tauri.conf.json"
+        "apps/web/package.json"
     );
     assert_eq!(
         assigned_version("src/cortana/__init__.py", "__version__ = "),
@@ -160,10 +154,6 @@ fn release_version_files_stay_aligned() {
         "src/cortana/__init__.py"
     );
     assert_eq!(package_lock_version("Cargo.lock", "cortana"), expected);
-    assert_eq!(
-        package_lock_version("apps/desktop/src-tauri/Cargo.lock", "cortana-desktop"),
-        expected
-    );
     assert_eq!(package_lock_version("uv.lock", "cortana-brain"), expected);
 }
 
@@ -174,8 +164,9 @@ fn release_merge_policy_matches_runtime_contract() {
     assert_eq!(config_value("release_merge_strategy"), "squash");
 }
 
-/// Preserve the original five CodeQL scopes and cover the vendored updater.
-/// The tracked-source inventory verifies full coverage and caller consistency.
+/// CodeQL scans the root package, its workspace crates, the integration tests
+/// and the desktop bridge. The tracked-source inventory verifies full coverage
+/// and caller consistency.
 /// Historical analyses and alerts remain retained; fresh scope results must
 /// qualify before any historical-metadata disposition. Four threads per shard
 /// and the existing maximum parallelism remain unchanged.
@@ -183,16 +174,14 @@ fn release_merge_policy_matches_runtime_contract() {
 fn rust_codeql_shards_standalone_manifests() {
     assert_eq!(
         config_value("codeql_rust_shards"),
-        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"apps/desktop/core\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
+        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/core\"]'"
     );
     assert_eq!(config_value("codeql_rust_threads"), "4");
     assert_eq!(config_value("codeql_rust_max_parallel"), "4");
 
     let caller = read(".github/workflows/validation.yml");
     assert!(
-        caller.contains(
-            "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/src-tauri\",\"apps/desktop/core\",\"third_party/glib-0.18.5\",\"third_party/tauri-plugin-updater-2.10.1\"]'"
-        ),
+        caller.contains("rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/core\"]'"),
         "validation caller must forward the shard list:\n{caller}"
     );
     assert!(caller.contains("rust-threads: '4'"), "{caller}");
@@ -276,15 +265,13 @@ fn job_block<'a>(workflow: &'a str, job_id: &str) -> &'a str {
     let tail = &workflow[start + 1..];
     let mut end = workflow.len();
     for other in [
-        "gtk_provenance",
-        "gtk_iterator",
         "security_audit",
         "desktop_test",
         "desktop_clippy",
         "release",
         "electrobun",
+        "electrobun_release",
         "electrobun_aggregate",
-        "aggregate",
     ] {
         if other != job_id
             && let Some(pos) = tail.find(&format!("\n  {other}:"))
@@ -300,15 +287,14 @@ fn job_header(block: &str) -> &str {
     &block[..block.find("    steps:").unwrap_or(block.len())]
 }
 
-/// The desktop workflow keeps independent parallel jobs for GTK provenance,
-/// GTK iterator (release mode), Rust dependency auditing, desktop tests,
-/// desktop clippy, and Linux release compilation plus a fast aggregate job that
-/// keeps the stable "Tauri 2 / Linux" required-check name. The workflow stays
-/// scoped to protected main PRs and manual dispatch. Release Please version PRs
-/// stay skipped at job level. The aggregate always runs after needs, treating
-/// skipped jobs as acceptable and failing only on failure or cancellation.
+/// The desktop workflow keeps independent parallel jobs for the bridge's
+/// dependency audit, tests and clippy beside the Electrobun lanes, plus the
+/// "Electrobun / Desktop" aggregate. The workflow stays scoped to protected
+/// main PRs and manual dispatch. Release Please version PRs stay skipped at
+/// job level. The aggregate always runs after needs, treating skipped jobs as
+/// acceptable and failing only on failure or cancellation.
 #[test]
-fn desktop_linux_release_compile_is_gated() {
+fn desktop_bridge_checks_are_gated() {
     let desktop = read(".github/workflows/desktop.yml");
 
     // Workflow topology assertions.
@@ -324,15 +310,12 @@ fn desktop_linux_release_compile_is_gated() {
         "!startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')",
     ];
 
-    // The six parallel jobs: independent names, runners, timeouts, and
-    // a job-level release-please guard so version-only PRs never start them.
+    // The parallel bridge jobs: independent names, runners, timeouts, and a
+    // job-level release-please guard so version-only PRs never start them.
     let parallel_jobs = [
-        ("gtk_provenance", "GTK Provenance"),
-        ("gtk_iterator", "GTK iterator (release)"),
         ("security_audit", "Security Audit (cargo-audit)"),
         ("desktop_test", "Desktop Tests"),
         ("desktop_clippy", "Desktop Clippy"),
-        ("release", "Release Compilation"),
     ];
     for (job_id, job_name) in parallel_jobs {
         let block = job_block(&desktop, job_id);
@@ -357,21 +340,21 @@ fn desktop_linux_release_compile_is_gated() {
         }
     }
 
-    // The fast aggregate keeps the stable required-check name and fans out to
-    // the detector plus every parallel job. It runs after needs for ready PRs
-    // and manual dispatches, stays dormant for drafts, fails only on dependency
-    // failure or cancellation, and treats skipped release PR jobs as acceptable.
-    let aggregate = job_block(&desktop, "aggregate");
+    // The aggregate fans out to the detector, the bridge jobs and the
+    // Electrobun lanes. It runs after needs for ready PRs and manual
+    // dispatches, stays dormant for drafts, fails only on dependency failure
+    // or cancellation, and treats skipped release PR jobs as acceptable.
+    let aggregate = job_block(&desktop, "electrobun_aggregate");
     assert!(
-        aggregate.contains("name: Tauri 2 / Linux"),
-        "aggregate job must keep the stable `Tauri 2 / Linux` required-check name:\n{aggregate}"
+        aggregate.contains("name: Electrobun / Desktop"),
+        "aggregate job must be named `Electrobun / Desktop`:\n{aggregate}"
     );
     assert!(
         aggregate.contains("needs:")
             && aggregate.contains(
-                "[changes, gtk_provenance, gtk_iterator, security_audit, desktop_test, desktop_clippy, release]"
+                "[changes, security_audit, desktop_test, desktop_clippy, electrobun, electrobun_release]"
             ),
-        "aggregate job must depend on the detector and all six parallel jobs:\n{aggregate}"
+        "aggregate job must depend on the detector and every desktop job:\n{aggregate}"
     );
     assert!(
         aggregate.contains("!cancelled()")
@@ -382,57 +365,31 @@ fn desktop_linux_release_compile_is_gated() {
         aggregate.contains("timeout-minutes:"),
         "aggregate job must define a timeout:\n{aggregate}"
     );
-    for token in [
-        "needs.changes.result == 'failure'",
-        "needs.changes.result == 'cancelled'",
-        "needs.gtk_provenance.result == 'failure'",
-        "needs.gtk_provenance.result == 'cancelled'",
-        "needs.gtk_iterator.result == 'failure'",
-        "needs.gtk_iterator.result == 'cancelled'",
-        "needs.security_audit.result == 'failure'",
-        "needs.security_audit.result == 'cancelled'",
-        "needs.desktop_test.result == 'failure'",
-        "needs.desktop_test.result == 'cancelled'",
-        "needs.desktop_clippy.result == 'failure'",
-        "needs.desktop_clippy.result == 'cancelled'",
-        "needs.release.result == 'failure'",
-        "needs.release.result == 'cancelled'",
+    for job_id in [
+        "changes",
+        "security_audit",
+        "desktop_test",
+        "desktop_clippy",
+        "electrobun",
+        "electrobun_release",
     ] {
-        assert!(
-            aggregate.contains(token),
-            "aggregate fail step must check `{token}`:\n{aggregate}"
-        );
+        for outcome in ["failure", "cancelled"] {
+            let token = format!("needs.{job_id}.result == '{outcome}'");
+            assert!(
+                aggregate.contains(&token),
+                "aggregate fail step must check `{token}`:\n{aggregate}"
+            );
+        }
     }
     assert!(
         !aggregate.contains("!= 'success'"),
         "aggregate must treat skipped dependencies as acceptable, not fail on them:\n{aggregate}"
     );
-
-    // Final-audit jobs keep the release-please exclusion and main-only gate;
-    // individual steps no longer repeat the same condition after the split.
-    for job_id in [
-        "gtk_provenance",
-        "gtk_iterator",
-        "security_audit",
-        "desktop_test",
-        "desktop_clippy",
-        "release",
-    ] {
-        let header = job_header(job_block(&desktop, job_id));
-        for required in &final_audit_gate {
-            assert!(
-                header.contains(required),
-                "`{job_id}` must apply the final-audit gate at job level with `{required}`"
-            );
-        }
-    }
-    for step in [
-        "Verify patched GTK dependency provenance",
-        "Test patched GTK iterator in release mode",
-        "Install cargo-audit",
-        "Audit desktop Rust dependencies",
-        "Compile release desktop",
-    ] {
+    assert!(
+        !desktop.contains("Tauri") && !desktop.contains("src-tauri"),
+        "the desktop workflow must not keep Tauri jobs"
+    );
+    for step in ["Install cargo-audit", "Audit desktop Rust dependencies"] {
         assert!(
             desktop.contains(&format!("- name: {step}")),
             "desktop workflow must keep the `{step}` step"
@@ -445,35 +402,16 @@ fn desktop_linux_release_compile_is_gated() {
         "desktop workflow should cache rust artifacts before rust checks"
     );
     assert!(
-        desktop.contains("hashFiles('apps/desktop/src-tauri/Cargo.lock')")
-            && desktop.contains("hashFiles('third_party/glib-0.18.5/Cargo.toml')"),
-        "rust cache should be lockfile-derived for desktop and glib inputs"
+        desktop.contains("'apps/desktop/core/Cargo.lock'"),
+        "rust cache should be derived from the bridge lockfile"
     );
-    assert!(desktop.contains("apps/desktop/src-tauri/target"));
-    assert!(desktop.contains("third_party/glib-0.18.5/target"));
-
-    // Fast checks must remain present.
-    for fast_check in [
-        "- name: Test desktop",
-        "- name: Lint desktop",
-        "- name: Verify patched GTK dependency provenance",
-        "- name: Test patched GTK iterator in release mode",
-    ] {
-        assert!(
-            desktop.contains(fast_check),
-            "fast desktop check `{fast_check}` must be retained"
-        );
-    }
+    assert!(desktop.contains("apps/desktop/core/target"));
 
     // The root type-check/build tasks are owned by Code Foundry Validation / CI,
     // which runs the repository's Python, Rust, and web checks on the same
     // main-targeting PR SHA. The desktop tests and clippy jobs must each keep
     // only their own desktop-specific check after setup.
     let desktop_test = job_block(&desktop, "desktop_test");
-    assert!(
-        !desktop_test.contains("- name: Check web"),
-        "desktop_test job must not duplicate the Code Foundry web typecheck/build step:\n{desktop_test}"
-    );
     let test_cache_start = desktop_test
         .find("- name: Cache Rust build artifacts")
         .expect("desktop_test job must keep the rust cache step");
@@ -488,9 +426,9 @@ fn desktop_linux_release_compile_is_gated() {
         desktop_test,
     );
     assert!(
-        test_tail.contains("- name: Test desktop")
-            && test_tail.contains("run: bun run desktop:test"),
-        "desktop_test job must keep the desktop test step:\n{desktop_test}"
+        test_tail.contains("cargo build --locked --bin cortana")
+            && test_tail.contains("bun run desktop:core:test"),
+        "desktop_test job must build the runtime and test the bridge:\n{desktop_test}"
     );
 
     let desktop_clippy = job_block(&desktop, "desktop_clippy");
@@ -508,8 +446,7 @@ fn desktop_linux_release_compile_is_gated() {
         desktop_clippy,
     );
     assert!(
-        clippy_tail.contains("- name: Lint desktop")
-            && clippy_tail.contains("run: bun run --cwd apps/desktop clippy"),
+        clippy_tail.contains("run: bun run desktop:core:clippy"),
         "desktop_clippy job must keep the desktop clippy step:\n{desktop_clippy}"
     );
 }

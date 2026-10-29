@@ -116,7 +116,7 @@ function jobFor(budget: InitialSyncBudget, status: DesktopSourceJob['status']): 
 }
 
 // Capture the real api module, then register a mock so each test controls the
-// native command boundary exactly like the Tauri bridge would.
+// native command boundary exactly like the desktop bridge would.
 const realApi = await import('./api')
 const state = {
   settings: settingsWith(workSource),

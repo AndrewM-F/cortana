@@ -4,7 +4,7 @@ Cortana is a local-first, agent-native second brain for people and the AI agents
 
 Cortana is independently usable through:
 
-- a Tauri 2 Desktop application;
+- an Electrobun Desktop application;
 - an MCP stdio server;
 - a loopback or explicitly secured HTTP API;
 - a local-owner CLI.
@@ -70,7 +70,7 @@ Semantic, episodic, procedural, and preference describe durable content types. W
 
 ### Desktop operations
 
-The Desktop application provides first-run setup, workspaces, sources, authorization, validation, progress, document and graph browsing, memory controls, provider settings, services, schedules, backups, restore, updates, tray behavior, and native dialogs through a narrow Rust/Tauri privilege boundary.
+The Desktop application provides first-run setup, workspaces, sources, authorization, validation, progress, document and graph browsing, memory controls, provider settings, services, schedules, backups, restore, updates, tray behavior, and native dialogs through a narrow Rust bridge behind the Electrobun host.
 
 The Desktop window is not the source of truth for background services. Closing the window may leave approved local services running; stopping them is explicit.
 
@@ -141,7 +141,7 @@ Bun 1.4.4, Node 24.21.0 and Vite+ 1.3.0 own the root web build/check/dev
 commands. Code Foundry is aligned to 1.48.2. The existing Solid/Vite build,
 UI contract checks and bundle budgets stay in the web package script. Root
 `type-check` still runs Python mypy and Rust all-target checking before the
-web checks; native Tauri packaging keeps its existing web commands.
+web checks.
 
 The root task graph fingerprints the actual Node/Bun executables, platform,
 configuration, lockfile, scripts, web sources and public build environment.

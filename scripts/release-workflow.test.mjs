@@ -140,7 +140,7 @@ test('the generic release updater can advance both Bun workspace versions', () =
     config['extra-files'].some((entry) => entry.path === 'bun.lock' && entry.type === 'generic')
   )
   const lock = readFileSync(new URL('../bun.lock', import.meta.url), 'utf8')
-  for (const workspace of ['apps/web', 'apps/desktop']) {
+  for (const workspace of ['apps/web']) {
     const declaration = new RegExp(`^    "${workspace}": \\{([\\s\\S]*?)^    \\},`, 'm').exec(lock)
     assert.ok(declaration, `missing locked workspace ${workspace}`)
     const version = JSON.parse(

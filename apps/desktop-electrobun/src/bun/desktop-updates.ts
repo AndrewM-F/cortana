@@ -24,8 +24,8 @@ import { UPDATE_HELPER, appConfig } from '../app-config'
  * post-exit helper that swaps it in and relaunches. `resumeUpdate` reports and
  * cleans up after a helper on the next start.
  *
- * The services keep the Tauri shell's command names and snapshot shape, so
- * the one UI (`apps/web`) drives both shells the same way.
+ * The services keep the command names and snapshot shape the UI (`apps/web`)
+ * drives.
  */
 
 const REPOSITORY = 'adea-ai/cortana'
@@ -374,7 +374,7 @@ function failure(error: unknown): never {
   throw new ServiceError('update_failed', error instanceof Error ? error.message : String(error))
 }
 
-/** Register `desktop_update_*` with the Tauri commands' names and arguments. */
+/** Register `desktop_update_*` with the names and arguments the UI uses. */
 export function registerUpdateServices<Principal>(options: {
   services: Services<Principal>
   updater: Updater

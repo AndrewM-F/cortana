@@ -44,7 +44,7 @@ import {
 import { Input } from '@adea-ai/ui/components/ui/input'
 import { NativeSelect } from '@adea-ai/ui/components/ui/native-select'
 
-// Mirrors the desktop settings guard (apps/desktop/src-tauri/src/settings.rs).
+// Mirrors the desktop settings guard (apps/desktop/core/src/settings.rs).
 // The cap stays a backend safety bound: the surface never advertises it as a
 // number a person is expected to reach.
 const MAX_WORKSPACES = 128

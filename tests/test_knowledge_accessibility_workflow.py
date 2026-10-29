@@ -10,7 +10,7 @@ def test_standalone_renderer_workflow_exports_provenance_and_large_fixture() -> 
     for marker in (
         "CORTANA_KNOWLEDGE_TARGET=x86_64-unknown-linux-gnu",
         "CORTANA_KNOWLEDGE_VERSION=",
-        "tauri.conf.json",
+        "apps/web/package.json",
         "CORTANA_KNOWLEDGE_REVISION=",
         "GITHUB_SHA",
         "CORTANA_KNOWLEDGE_INSTALLATION_TYPE=prospective-source-renderer",

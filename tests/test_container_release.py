@@ -367,7 +367,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("COPY apps/desktop/package.json", dockerfile)
         dockerignore = (ROOT / ".dockerignore").read_text()
         self.assertIn("apps/desktop/*", dockerignore)
-        self.assertIn("!apps/desktop/package.json", dockerignore)
+        self.assertNotIn("!apps/desktop/", dockerignore)
         self.assertLess(dockerfile.index("pip install"), dockerfile.index("ARG CORTANA_VERSION"))
         self.assertIn("id=cargo-registry-${TARGETARCH}", dockerfile)
         self.assertIn("mkdir -p cargo-skeleton/src", dockerfile)

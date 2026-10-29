@@ -3,7 +3,7 @@ import { registerSidecarServices } from '@adea-ai/app-framework/sidecar-services
 import type { Sidecar } from '@adea-ai/app-framework/sidecar'
 
 /**
- * Tauri command names the Electrobun shell serves through the Rust bridge.
+ * Desktop command names the Electrobun shell serves through the Rust bridge.
  * Keep in step with `COMMANDS` in apps/desktop/core/src/bridge.rs; each
  * migrated command group is added to both lists.
  */

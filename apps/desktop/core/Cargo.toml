@@ -5,12 +5,10 @@ name = "cortana-desktop-core"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Shell-independent Cortana desktop logic and the stdio bridge for non-Tauri shells"
+description = "Cortana desktop logic and the stdio bridge the desktop host runs"
 license = "Apache-2.0"
 repository = "https://github.com/adea-ai/cortana"
 publish = false
-# Shares the Tauri crate's lockfile, patches and target directory.
-workspace = "../src-tauri"
 
 [lib]
 name = "cortana_desktop_core"
@@ -44,3 +42,15 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.20"
+
+# A standalone workspace: the bridge has its own lockfile and target directory,
+# apart from the root `cortana` workspace.
+[workspace]
+
+# Mirror the root dev-profile tuning: optimized dependencies, debuggable
+# application code, smaller debug artifacts.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

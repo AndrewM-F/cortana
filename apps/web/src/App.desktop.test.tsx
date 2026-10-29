@@ -1,6 +1,6 @@
 import { isActionDisabled } from './test/actionState'
 import { act } from './test/act'
-import { searchField, findSearchField } from './test/searchMenu'
+import { findSearchField } from './test/searchMenu'
 import { afterEach, expect, mock, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
 import userEvent from '@testing-library/user-event'
@@ -37,15 +37,6 @@ const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\\]\\\\]/g, 
 const updatesButtonName = new RegExp(
   `Cortana ${escapeRegExp(desktopInfo.desktop_version)} · Updates`
 )
-const dragState = { startCalls: 0 }
-mock.module('@tauri-apps/api/window', () => ({
-  getCurrentWindow: () => ({
-    startDragging: () => {
-      dragState.startCalls += 1
-      return Promise.resolve()
-    },
-  }),
-}))
 afterEach(async () => {
   await act(async () => {
     // Unmount before flushing pending work so the shell's polling effects are
@@ -147,7 +138,7 @@ afterEach(() => {
   state.connectionCheckCalls = []
 })
 
-// Desktop-mode App: the tauri bridge is mocked with resolved local settings,
+// Desktop-mode App: the desktop bridge is mocked with resolved local settings,
 // info, and audit sources so the settings/audit navigation is exercised.
 const realApi = await import('./api')
 const workSource: SourceSettings = {
@@ -396,7 +387,7 @@ const syncInstalledServiceReport: DesktopServiceReport = {
 }
 mock.module('./api', () => ({
   isDesktopApp: true,
-  desktopShell: 'tauri',
+  desktopShell: 'electrobun',
   isDemoMode: false,
   getStatus: () => {
     state.statusCalls += 1
@@ -1744,7 +1735,7 @@ test('advanced settings singularises vault counts and shows a failed export erro
     window.confirm = originalConfirm
   }
 })
-// The strings apps/desktop/src-tauri/src/vault_exports.rs can leave in `error`: the
+// The strings apps/desktop/core/src/vault_exports.rs can leave in `error`: the
 // sidecar's last stderr line kept as written (anyhow's "Error: " lead, an indented
 // "Caused by" cause, the trailing newline), its own fixed fallbacks, and raw spawn
 // errors that can span lines.
@@ -5045,67 +5036,20 @@ test('the title bar workspace picker follows the rail breakpoint (800 px)', asyn
     else Reflect.deleteProperty(window, 'matchMedia')
   }
 })
-test('the mac title strip is a drag region clear of the traffic lights', async () => {
-  // Tauri's Overlay title bar floats the traffic lights over the top bar, so
-  // the strip reserves their width and starts native dragging only on empty
-  // primary-pointer space. Controls must keep receiving normal pointer events.
-  const prototype = Object.getPrototypeOf(window.navigator)
-  const original = Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(window.navigator),
-    'userAgent'
-  )
-  Object.defineProperty(window.navigator, 'userAgent', {
-    configurable: true,
-    value:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
-  })
-  try {
-    render(() => <App />)
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
-    )
-    const bar = document.querySelector('[data-slot="shell-top-bar"]') as HTMLElement | null
-    expect(bar).not.toBeNull()
-    expect(bar!.hasAttribute('data-tauri-drag-region')).toBe(false)
-    expect(bar!.className).not.toContain('window-drag')
-    expect(bar!.className).toContain('window-inset-macos')
-    // The rail sits below the strip, so it has no header row of its own; the
-    // workspace picker is part of the strip itself.
-    expect(document.querySelector('[data-slot="side-rail-header"]')).toBeNull()
-    expect(
-      screen
-        .getByRole('button', { name: /^Switch workspace/ })
-        .closest('[data-slot="shell-top-bar"]')
-    ).not.toBeNull()
-    dragState.startCalls = 0
-    fireEvent.pointerDown(bar!, { button: 0, isPrimary: true, pointerType: 'mouse' })
-    await waitFor(() => expect(dragState.startCalls).toBe(1))
-    fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }), {
-      button: 0,
-      isPrimary: true,
-      pointerType: 'mouse',
-    })
-    fireEvent.pointerDown(searchField(), {
-      button: 0,
-      isPrimary: true,
-      pointerType: 'mouse',
-    })
-    fireEvent.pointerDown(bar!, { button: 2, isPrimary: true, pointerType: 'mouse' })
-    expect(dragState.startCalls).toBe(1)
-  } finally {
-    delete (window.navigator as { userAgent?: string }).userAgent
-    if (original) Object.defineProperty(prototype, 'userAgent', original)
-  }
-})
-test('non-mac desktop windows keep their native chrome', async () => {
+test('desktop windows keep their native chrome', async () => {
   render(() => <App />)
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
   )
   const bar = document.querySelector('[data-slot="shell-top-bar"]') as HTMLElement | null
   expect(bar).not.toBeNull()
-  expect(bar!.hasAttribute('data-tauri-drag-region')).toBe(false)
   expect(bar!.className).not.toContain('window-inset-macos')
+  // The rail sits below the strip, so it has no header row of its own; the
+  // workspace picker is part of the strip itself.
+  expect(document.querySelector('[data-slot="side-rail-header"]')).toBeNull()
+  expect(
+    screen.getByRole('button', { name: /^Switch workspace/ }).closest('[data-slot="shell-top-bar"]')
+  ).not.toBeNull()
 })
 test('the utilities menu opens the identity dialog with the packaged version', async () => {
   render(() => <App />)

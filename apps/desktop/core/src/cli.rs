@@ -1,7 +1,6 @@
-//! The bundled `cortana` command-line runtime, which both shells ship beside
-//! the executable that runs this crate: the Tauri app binary (Tauri's
-//! `externalBin`) and the Electrobun bridge (`Resources/app/sidecars`, where
-//! the host resolves it with the framework's `packagedSidecarPath`).
+//! The bundled `cortana` command-line runtime, which the Electrobun shell ships
+//! beside the bridge (`Resources/app/sidecars`, where the host resolves it with
+//! the framework's `packagedSidecarPath`).
 //!
 //! Every command runs with `CORTANA_DESKTOP_PROCESS_GROUP=1`, so the CLI puts
 //! itself and the connector helpers it starts in one process group, and a
@@ -70,9 +69,9 @@ impl CortanaCli {
         }
     }
 
-    /// `cortana[.exe]` beside the running executable, where Tauri places its
-    /// `externalBin`. A test binary in cargo's `deps` directory looks one
-    /// level up, next to the binaries cargo builds.
+    /// `cortana[.exe]` beside the running executable. A test binary in
+    /// cargo's `deps` directory looks one level up, next to the binaries cargo
+    /// builds.
     pub fn beside_current_exe() -> Result<Self, String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("locate the running executable: {error}"))?;
@@ -321,26 +320,20 @@ pub(crate) mod test_support {
 
     use super::CortanaCli;
 
-    /// The `cortana` binary beside the test executable, copied there from
-    /// the Tauri crate's prepared `binaries/cortana-<target>` when missing
-    /// (`bun run --cwd apps/desktop prepare:sidecar`). `None` when neither
-    /// exists or the copy is not a real executable, so the caller can skip.
+    /// The `cortana` binary beside the test executable, copied there from the
+    /// root workspace's cargo build (`cargo build --bin cortana`) when missing.
+    /// `None` when neither exists or the copy is not a real executable, so the
+    /// caller can skip.
     pub fn bundled_cli() -> Option<CortanaCli> {
         let cli = CortanaCli::beside_current_exe().ok()?;
         let usable = |path: &Path| path.metadata().is_ok_and(|metadata| metadata.len() > 0);
         if !usable(cli.executable()) {
-            let binaries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src-tauri/binaries");
-            let candidate = std::fs::read_dir(binaries)
-                .ok()?
-                .flatten()
-                .map(|entry| entry.path())
-                .find(|path| {
-                    usable(path)
-                        && path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with("cortana-"))
-                })?;
+            let name = cli.executable().file_name()?.to_owned();
+            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target");
+            let candidate = ["debug", "release"]
+                .iter()
+                .map(|profile| target.join(profile).join(&name))
+                .find(|path| usable(path))?;
             std::fs::copy(candidate, cli.executable()).ok()?;
         }
         Some(cli)
@@ -350,7 +343,7 @@ pub(crate) mod test_support {
     pub fn skip(test: &str) {
         eprintln!(
             "SKIP {test}: no bundled `cortana` next to the test executable; \
-             run `bun run --cwd apps/desktop prepare:sidecar` first"
+             run `cargo build --bin cortana` at the repository root first"
         );
     }
 }

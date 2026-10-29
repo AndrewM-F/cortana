@@ -1,13 +1,11 @@
 import webPackage from '../../web/package.json' with { type: 'json' }
 
 /**
- * Cortana's Electrobun shell identity. The identifier differs from the Tauri
- * shell's `ai.cortana.desktop` so the two shells keep separate app data
- * (webview storage, the saved loopback port) while both run during the
- * transition. Both still read the same Cortana configuration
- * (~/.config/cortana) and secure-storage entries, which belong to the user's
- * Cortana install rather than to a shell. The version follows the web client,
- * which Release Please bumps with the product.
+ * Cortana's Electrobun shell identity. The identifier scopes the shell's app
+ * data (webview storage, the saved loopback port); the Cortana configuration
+ * (~/.config/cortana) and secure-storage entries belong to the user's Cortana
+ * install rather than to the shell. The version follows the web client, which
+ * Release Please bumps with the product.
  */
 export const appConfig = {
   slug: 'cortana-desktop-electrobun',

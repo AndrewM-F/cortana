@@ -297,40 +297,11 @@ Cover:
 
 Headless tests and static package verification do not substitute for this lane.
 
-The checked-in [`eval/desktop-acceptance-private.example.json`](../eval/desktop-acceptance-private.example.json)
-is a sanitized schema template for recording the manual lane outside repository history. A separate
-copy must contain one approved record for each supported target and all ten cases covering clean
-install, source authorization, services/tray, backup/restore, updater, recovery, accessibility,
-large-list resources, uninstall, and operating-system trust. Raw screenshots, logs, queries, private
-paths, and credentials remain in the external encrypted evidence store. Verify the sanitized record
-without loading those artifacts:
-
-```bash
-uv run python scripts/verify-desktop-acceptance-evidence.py /path/to/approved-desktop-evidence.json
-```
-
-Before collecting platform results, validate the three-target contract without approving or
-promoting it:
-
-```bash
-uv run python scripts/verify-desktop-acceptance-evidence.py --preflight eval/desktop-acceptance-private.example.json
-```
-
-Preflight requires every supported target and all ten acceptance cases to remain `not-run`, permits
-the template placeholder digests, and emits `preflight_passed: true` with `promotable: false`. It
-does not provide packaged, manual, screen-reader, or operating-system evidence.
-
-The verifier also checks query-only first-run behavior, absence of implicit side effects, package
-identity, and per-platform startup, CPU, memory, large-list, and graph timing thresholds. The
-checked-in `not-run` template intentionally fails verification. By default it binds the record to
-the current Cargo project release; use `--version` only when deliberately verifying an explicitly
-historical package record.
-
-The sanitized record also names the complete supported target set and explicitly lists unsupported
-targets. This prevents a three-platform result from being read as an unbounded claim about other
-operating-system or architecture combinations.
-Its top-level case matrix enumerates the required subchecks behind each of the ten platform cases;
-each platform's evidence IDs must cover that same matrix before the record can be approved.
+Record the manual lane outside repository history, with one approved record per supported target.
+Raw screenshots, logs, queries, private paths, and credentials stay in the external encrypted
+evidence store. A record names the complete supported target set and lists unsupported targets, so a
+three-platform result is never read as a claim about other operating-system or architecture
+combinations.
 
 The repository's `bun run test:knowledge-accessibility` gate is a deterministic renderer check for
 the knowledge/document-browser and graph surfaces. It uses the provider-free demo fixture and
@@ -349,56 +320,6 @@ large-corpus, supported-platform package launch, or manual VoiceOver, NVDA, or e
 The acceptance runner waits for two browser animation frames after each viewport change so media-query
 assertions and screenshots observe the settled layout instead of stale geometry during rapid responsive
 resizes.
-
-The published-package acceptance workflow also extracts the exact release bundle's
-`share/cortana/web` directory and runs the standard document/graph acceptance against that immutable
-renderer through a loopback static server. The current `v0.70.6` bundle includes the provider-free <!-- x-release-please-version -->
-large-corpus fixture, so the workflow sets `CORTANA_KNOWLEDGE_RUN_LARGE=true` and records its bounded
-document/graph screenshots and resource measurements. The current source/preview lane also sets the
-large fixture explicitly. The package lane still checks keyboard operation, responsive layout,
-axe, provenance, graph controls, console cleanliness, screenshots, and resource observations; a
-failure is written as `report.json` and remains a failure. It does not convert the current source
-renderer report into evidence for an older immutable package.
-
-When collecting local current-source package evidence, set
-`CORTANA_ACCEPTANCE_PROVENANCE=prospective-source`; the renderer and Desktop acceptance helpers then
-label their reports as prospective source evidence. The published workflow explicitly sets
-`CORTANA_KNOWLEDGE_INSTALLATION_TYPE=published-package-renderer` for its immutable bundle, and the
-aggregate release matrix accepts only the published installation types, so a prospective report
-cannot accidentally satisfy an immutable-release matrix.
-
-The headless packaged-core lane also downloads `latest.json` and binds the target-specific updater
-entry to the requested release version, HTTPS URL, non-empty signature, and expected application
-archive. It does not verify the updater signature cryptographically; it prevents a target from
-passing with detached or stale updater metadata.
-
-The aggregate Desktop matrix keeps each operating-system artifact in a separate directory because
-renderer reports intentionally use the same relative `knowledge-accessibility/report.json` path.
-It also requires the renderer report revision to equal the requested immutable release tag and
-requires exactly the knowledge, document, and graph axe surfaces. It also verifies the exact six
-document and six graph viewport records plus every referenced screenshot as a non-empty file within
-the report directory, together with the complete latency p50/p95, request/response, DOM, visible-node,
-heap, sample-count, and threshold records. A working-tree renderer report, incomplete viewport
-matrix, mismatched screenshot manifest, missing measurement, missing image, or path traversal
-therefore cannot be combined with published package records to produce a release pass.
-The renderer fixture must be one of the approved provider-free fixtures; a large-corpus fixture must
-also contain its bounded-rendering case and both large-corpus screenshots.
-
-On macOS, the workflow requires a native lifecycle report for the packaged app's status item,
-close-to-tray behavior, and tray reopen. That supplemental report is surfaced in the matrix but does
-not replace the required renderer, source-authorization, service, dialog, updater, recovery,
-accessibility, or OS-trust lanes.
-
-For Unix release archives, the same workflow runs
-`scripts/desktop-install-acceptance.mjs` against the extracted root `install.sh` in a disposable
-prefix. On Windows it runs the same harness against the published MSI with silent, non-restarting
-install and uninstall, and verifies the installed desktop executable, core sidecar, web assets, and
-offline core evaluation. These lanes record the installed binary/version, explicitly installed
-connector where applicable, query-only defaults, absence of source or service-schedule side effects,
-and bounded cleanup with an explicit removed-state result. They do not exercise services, OAuth, native dialogs, updater lifecycle,
-recovery UI, interactive first-run UI, accessibility, or operating-system trust; they also record
-that installer dependency installation may use package-manager network access while provider-backed
-work is not requested.
 
 ### Release trust
 

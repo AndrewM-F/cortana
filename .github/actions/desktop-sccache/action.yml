@@ -20,7 +20,7 @@ runs:
         path: ~/.cache/sccache
         # The primary key stays per-job so concurrent jobs never fight over
         # one entry; restore-keys share objects across all desktop jobs.
-        key: ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock', 'src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/src-tauri/src/**', 'apps/desktop/core/**', 'third_party/glib-0.18.5/src/**', 'third_party/tauri-plugin-updater-2.10.1/src/**') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock', 'src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/core/**') }}
         restore-keys: |
           ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-${{ github.job }}-
           ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-

@@ -323,7 +323,7 @@ trigger CI. Applicable passing checks and protections gate merge, rather than WI
 
 - `src/`, `crates/`: Rust runtime, core, retrieval, server and MCP workspace members.
 - `src/cortana/`: Python connector package; `pyproject.toml` and `uv.lock` own its tools.
-- `apps/web/`: Solid app and consumer integration; `apps/desktop/` owns Tauri packaging.
+- `apps/web/`: Solid app and consumer integration; `apps/desktop-electrobun/` is the Desktop shell and `apps/desktop/core/` its Rust bridge.
 - `tests/`, `eval/`: cross-language contracts and evaluation evidence.
 - `scripts/`: isolated JS lanes, docs consistency, browser journeys and release checks.
 - [docs/README.md](docs/README.md), [docs/planning.md](docs/planning.md) and
@@ -353,13 +353,13 @@ bun run test:integration   # Python integration lane
 bun run test:smoke         # Python smoke lane
 bun run test:eval          # Rust evaluation integration test
 bun run build              # production web build and bundle budget
-bun run desktop:check      # desktop check script
-bun run desktop:test       # desktop test script
-bun run desktop:test:native
+bun run desktop:core:test   # desktop bridge tests
+bun run desktop:core:clippy # desktop bridge clippy
+bun run desktop:electrobun:test
 ```
 
-Root Cargo defaults include the runtime and four member crates; the Tauri crate is
-excluded and has its own desktop commands. The JS runner defaults to at most four
+Root Cargo defaults include the runtime and four member crates; the desktop bridge
+(`apps/desktop/core`) is its own workspace with its own desktop commands. The JS runner defaults to at most four
 parallel groups, bounded by CPU availability and group count;
 `CORTANA_TEST_MAX_PARALLEL=1` helps diagnose flaky runs. The `test:unit` runner
 also validates the Cargo lockfile, runs Rust evaluation and builds the production

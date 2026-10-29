@@ -8,7 +8,7 @@ export const BRIDGE_NAME = 'cortana-desktop-bridge'
 /**
  * The bundled `cortana` command-line runtime. It ships beside the bridge but is
  * a plain executable, not a sidecar service: the bridge runs it for the
- * commands that need it, as the Tauri shell does.
+ * commands that need it.
  */
 export const CLI_NAME = 'cortana'
 
@@ -75,7 +75,7 @@ export function createBridge(options: {
   cliExecutable: string
   connectorWorkspace: string
   desktopVersion: string
-  /** This shell's start-at-login entry name, distinct from the Tauri shell's. */
+  /** This shell's start-at-login entry name. */
   autostartName: string
   appLauncher: string
   env?: Env
@@ -110,8 +110,8 @@ export const STARTUP_BRIDGE_COMMANDS = ['desktop_connector_reconcile'] as const
 
 /**
  * Ask core to repair a previously configured connector environment from the
- * bundled connector workspace when it has drifted (after an update), as the
- * Tauri shell's setup hook does. Core decides whether anything is needed.
+ * bundled connector workspace when it has drifted (after an update). Core
+ * decides whether anything is needed.
  */
 export async function reconcileConnectors(
   bridge: Pick<Sidecar, 'call'>,

@@ -29,7 +29,7 @@ function jobOf(
 }
 
 // Capture the real api module, then register a mock so the hook polls the
-// exact native status boundary like the Tauri bridge would.
+// exact native status boundary like the desktop bridge would.
 const realApi = await import('./api')
 const state = {
   statusCalls: [] as string[],

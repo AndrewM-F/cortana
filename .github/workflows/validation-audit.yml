@@ -36,7 +36,7 @@ jobs:
       performance-runner: ubuntu-latest
       security-runner: ubuntu-slim
       codeql-runner: ubuntu-latest
-      rust-shards: '["src","crates","tests","apps/desktop/src-tauri","apps/desktop/core","third_party/glib-0.18.5","third_party/tauri-plugin-updater-2.10.1"]'
+      rust-shards: '["src","crates","tests","apps/desktop/core"]'
       rust-threads: '4'
       rust-max-parallel: 4
     secrets:

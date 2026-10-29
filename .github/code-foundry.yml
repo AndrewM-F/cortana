@@ -18,9 +18,9 @@ rust_nextest: true
 # any source change; docs-only or metadata-only diffs are the cases these
 # filters skip. `.github/**` is deliberately included: workflow changes can
 # alter what the lanes run.
-filter_integration: '.github/**,.cargo/**,.mise.toml,rust-toolchain.toml,vite.config.ts,tsconfig*.json,.npmrc,third_party/**,src/**,crates/**,tests/**,scripts/**,skills/**,apps/**,eval/**,pyproject.toml,uv.lock,Cargo.toml,Cargo.lock,bun.lock,package.json,release-please-config.json,.release-please-manifest.json'
-filter_e2e: '.github/**,.cargo/**,.mise.toml,rust-toolchain.toml,vite.config.ts,tsconfig*.json,.npmrc,third_party/**,src/**,crates/**,tests/**,scripts/**,skills/**,apps/**,eval/**,pyproject.toml,uv.lock,Cargo.toml,Cargo.lock,bun.lock,package.json'
-filter_performance: '.github/**,.cargo/**,.mise.toml,rust-toolchain.toml,vite.config.ts,tsconfig*.json,.npmrc,third_party/**,src/**,crates/**,tests/**,scripts/**,skills/**,apps/**,eval/**,pyproject.toml,uv.lock,Cargo.toml,Cargo.lock,bun.lock,package.json,performance-package-budgets.json'
+filter_integration: '.github/**,.cargo/**,.mise.toml,rust-toolchain.toml,vite.config.ts,tsconfig*.json,.npmrc,src/**,crates/**,tests/**,scripts/**,skills/**,apps/**,eval/**,pyproject.toml,uv.lock,Cargo.toml,Cargo.lock,bun.lock,package.json,release-please-config.json,.release-please-manifest.json'
+filter_e2e: '.github/**,.cargo/**,.mise.toml,rust-toolchain.toml,vite.config.ts,tsconfig*.json,.npmrc,src/**,crates/**,tests/**,scripts/**,skills/**,apps/**,eval/**,pyproject.toml,uv.lock,Cargo.toml,Cargo.lock,bun.lock,package.json'
+filter_performance: '.github/**,.cargo/**,.mise.toml,rust-toolchain.toml,vite.config.ts,tsconfig*.json,.npmrc,src/**,crates/**,tests/**,scripts/**,skills/**,apps/**,eval/**,pyproject.toml,uv.lock,Cargo.toml,Cargo.lock,bun.lock,package.json,performance-package-budgets.json'
 runner: ubuntu-latest
 unit_runner: ubuntu-latest
 ci_runner: ubuntu-latest
@@ -50,7 +50,7 @@ custom_workflows: preserve
 # checks all generated callers against this source configuration. Actual new-
 # scope scan results still require qualification; historical analyses/alerts
 # are retained and are not dismissed by this source coverage repair.
-codeql_rust_shards: '["src","crates","tests","apps/desktop/src-tauri","apps/desktop/core","third_party/glib-0.18.5","third_party/tauri-plugin-updater-2.10.1"]'
+codeql_rust_shards: '["src","crates","tests","apps/desktop/core"]'
 codeql_rust_threads: 4
 codeql_rust_max_parallel: 4
 release_merge_strategy: squash

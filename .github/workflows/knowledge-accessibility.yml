@@ -80,7 +80,7 @@ jobs:
       - name: Resolve standalone renderer provenance
         shell: bash
         run: |
-          version="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          version="$(node -p "require('./apps/web/package.json').version")"
           {
             echo "CORTANA_KNOWLEDGE_TARGET=x86_64-unknown-linux-gnu"
             echo "CORTANA_KNOWLEDGE_VERSION=$version"

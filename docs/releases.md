@@ -597,64 +597,37 @@ manual Desktop and source-authorization gates remain separate.
 
 The desktop pipeline follows a protected direct-to-`main` policy:
 
-- **Main PRs run the desktop aggregate.** `desktop.yml` exposes the stable
-  `Tauri 2 / Linux` aggregate for main-targeted pull requests. Its six
-  independent jobs provide the final desktop audit before merge.
-- **Main code PRs require the desktop aggregate.** Ordinary main-targeted code
-  pull requests run six independent jobs: `gtk_provenance`, `gtk_iterator`,
-  `security_audit` (pinned Rust dependency audit), `desktop_test`,
-  `desktop_clippy`, and `release` (Linux release compilation). The stable
-  `Tauri 2 / Linux` aggregate depends on all six and must pass before merge.
-  Provenance, the iterator test, dependency auditing, desktop tests, and
-  clippy run concurrently so no independent check waits behind another.
-- **Release Please PRs stay lightweight.** Version-only release PRs skip the
-  expensive desktop jobs; manual workflow dispatch remains available for a
-  full audit, while the desktop release assets workflow qualifies published installers.
-- **Repository quality is owned by Code Foundry Validation / CI.** The
-  `desktop_test` and `desktop_clippy` jobs do not rerun the root `type-check` or
-  `build` scripts: Code Foundry Validation / CI already runs the Python, Rust,
-  and web checks on the same PR SHA, so the desktop pipeline only
-  runs desktop-specific fast checks.
+- **Main code PRs require the desktop aggregate.** `desktop.yml` exposes the
+  stable `Electrobun / Desktop` aggregate for main-targeted pull requests. It
+  depends on independent jobs that run concurrently: `security_audit` (pinned
+  `cargo-audit` over the bridge lockfile), `desktop_test` and `desktop_clippy`
+  for the `apps/desktop/core` bridge, and the Electrobun build, launch smoke and
+  release payload on macOS, Windows and Linux.
+- **Repository quality is owned by Code Foundry Validation / CI.** The desktop
+  jobs do not rerun the root `type-check` or `build` scripts: Code Foundry
+  Validation / CI already runs the Python, Rust, and web checks on the same PR
+  SHA, so the desktop pipeline only runs desktop-specific checks.
 - **Version-only release PRs are intentionally lightweight.** Release Please
-  pull requests (`release-please--branches--main` head refs) skip all six long
-  desktop jobs entirely at job level. The `Tauri 2 / Linux` aggregate still
-  runs and treats skipped dependencies as acceptable, so the required check
-  stays green without burning runner minutes on version bumps.
+  pull requests (`release-please--branches--main` head refs) skip the long
+  desktop jobs at job level. The aggregate still runs and treats skipped
+  dependencies as acceptable, so the required check stays green without burning
+  runner minutes on version bumps.
 - **Manual workflow dispatch is the final audit path.** Dispatching
-  `desktop.yml` on any branch reruns all six jobs unconditionally, independent
-  of pull request state.
+  `desktop.yml` on any branch reruns every desktop job unconditionally,
+  independent of pull request state.
 - **Audit tooling is warm-cached.** The `security_audit` job caches the exact
-  `cargo-audit` 0.22.2 binary in
-  `~/.cargo/bin` under a stable per-OS/arch key, so repeated final audits
-  restore the pinned binary and skip `cargo install`; on a cache miss the
-  install stays locked to 0.22.2, and the audit itself still fails on any
-  vulnerability.
+  `cargo-audit` 0.22.2 binary in `~/.cargo/bin` under a stable per-OS/arch key;
+  on a cache miss the install stays locked to 0.22.2, and the audit itself
+  still fails on any vulnerability.
 
 The aggregate fails on any dependency failure or cancellation rather than
 silently skipping, so a real regression can never hide behind the release-please
 fast path.
 
-Desktop artifacts also carry the connector package source as a Tauri resource. The
+Desktop artifacts carry the connector package source as an application resource. The
 application never embeds credentials or a machine-specific virtual environment; after an
 explicit Readiness approval, native Rust uses the local `uv` executable to create the per-user
 connector environment and install the bounded ingestion extra.
-
-The published-package acceptance workflow also runs
-`scripts/desktop-control-plane-acceptance.mjs` on each supported target. This disposable,
-provider-free lane verifies packaged-core initialization, bounded ingestion and retrieval,
-metadata-only audit export, verified backup, restore into a second isolated data directory,
-integrity verification, and post-restore search. It also runs a read-only packaged service-status
-probe that validates all five managed-service records without requesting lifecycle mutation.
-`--offline` prevents provider-backed work in the
-plan; it does not create an OS-level network sandbox, so the report explicitly records that network
-isolation was not asserted. The workflow's aggregate matrix job fails closed unless exactly one
-passing `published-package-control-plane`, `published-package-service-status`,
-`published-package-source-authorization`, package, and host-launch report exists for each supported
-target. The source-authorization lane rejects
-unknown sources, missing token destinations, and malformed provider OAuth-client inputs without
-starting a provider flow or changing isolated state; it does not replace successful OAuth, discovery, or the separate GUI,
-native-dialog, service/tray, updater, accessibility, recovery-UI, uninstall, or operating-system
-trust gates.
 
 ## Desktop release lane
 

@@ -6,15 +6,15 @@ on:
     # reserve long desktop audits for main and explicit dispatches.
     branches: [main]
     types: [ready_for_review, synchronize]
-  # Explicit manual final audit path: dispatch this workflow to force the
-  # Linux release compilation on any branch, independent of PR state.
+  # Explicit manual final audit path: dispatch this workflow to run every
+  # desktop job on any branch, independent of PR state.
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# All Linux desktop checks compile the same host-targeted sidecar. Keep the
-# target explicit so cached artifacts cannot cross a future target change.
+# The Linux bridge checks compile for the host target. Keep the target explicit
+# so cached artifacts cannot cross a future target change.
 env:
   CORTANA_DESKTOP_TARGET: x86_64-unknown-linux-gnu
 
@@ -57,7 +57,7 @@ jobs:
               apps/web/src/*.test.ts|apps/web/src/*.test.tsx) return 1 ;;
             esac
             case "$1" in
-              .github/workflows/desktop.yml|.github/workflows/desktop-acceptance.yml|.github/workflows/desktop-release-control.yml|.github/workflows/desktop-release-assets.yml|.github/workflows/desktop-release-finalize.yml|bun.lock|package.json|Cargo.toml|Cargo.lock|rust-toolchain.toml|.mise.toml|.github/code-foundry.yml|scripts/desktop-lockfile.mjs|scripts/run-desktop-command.mjs|CHANGELOG.md|pyproject.toml|uv.lock|vite.config.ts|vite.config.mts|tsconfig.json|.npmrc|README.md|LICENSE|scripts/prepare-desktop-resources.mjs|scripts/prepare-desktop-sidecar.mjs|scripts/acceptance-provenance.mjs|scripts/acceptance-provenance.test.mjs|scripts/backup-restore-drill.sh|scripts/desktop-package-acceptance.mjs|scripts/desktop-package-acceptance.test.mjs|scripts/desktop-install-acceptance.mjs|scripts/desktop-install-acceptance.test.mjs|scripts/desktop-host-launch.mjs|scripts/desktop-host-launch.test.mjs|scripts/desktop-control-plane-acceptance.mjs|scripts/desktop-control-plane-acceptance.test.mjs|scripts/desktop-service-status-acceptance.mjs|scripts/desktop-service-status-acceptance.test.mjs|scripts/desktop-source-authorization-acceptance.mjs|scripts/desktop-source-authorization-acceptance.test.mjs|scripts/desktop-macos-lifecycle-acceptance.mjs|scripts/desktop-macos-lifecycle-acceptance.test.mjs|scripts/desktop-acceptance-matrix.mjs|scripts/desktop-acceptance-matrix.test.mjs|scripts/desktop-cache.test.mjs|scripts/desktop-electrobun-workflow.test.mjs|scripts/release-workflow.test.mjs|scripts/knowledge-accessibility-acceptance.mjs|scripts/knowledge-accessibility-browser.mjs|scripts/knowledge-accessibility-browser.test.mjs|scripts/knowledge-accessibility-matrix.mjs|scripts/knowledge-accessibility-matrix.test.mjs|scripts/static-web-server.mjs|scripts/static-web-server.test.mjs|scripts/verify-desktop-acceptance-evidence.py|scripts/verify-vendored-glib.mjs|scripts/verify-vendored-updater.mjs|scripts/verify-macos-package.sh|scripts/verify-macos-trust.sh)
+              .github/workflows/desktop.yml|.github/workflows/desktop-release-control.yml|.github/workflows/desktop-release-assets.yml|.github/workflows/desktop-release-finalize.yml|bun.lock|package.json|Cargo.toml|Cargo.lock|rust-toolchain.toml|.mise.toml|.github/code-foundry.yml|CHANGELOG.md|pyproject.toml|uv.lock|vite.config.ts|vite.config.mts|tsconfig.json|.npmrc|README.md|LICENSE|scripts/prepare-desktop-resources.mjs|scripts/backup-restore-drill.sh|scripts/desktop-cache.test.mjs|scripts/desktop-electrobun-workflow.test.mjs|scripts/release-workflow.test.mjs|scripts/knowledge-accessibility-acceptance.mjs|scripts/knowledge-accessibility-browser.mjs|scripts/knowledge-accessibility-browser.test.mjs|scripts/knowledge-accessibility-matrix.mjs|scripts/knowledge-accessibility-matrix.test.mjs|scripts/static-web-server.mjs|scripts/static-web-server.test.mjs)
                 return 0
                 ;;
             esac
@@ -66,7 +66,7 @@ jobs:
             # covers nested Rust/Python/UI files (for example src/cortana/main.rs)
             # while keeping unrelated repository paths out of the final audit.
             local prefix
-            for prefix in .cargo/ apps/desktop/ apps/desktop-electrobun/ apps/web/ src/ crates/ eval/ third_party/glib-0.18.5/ third_party/tauri-plugin-updater-2.10.1/ .github/actions/desktop-sccache/; do
+            for prefix in .cargo/ apps/desktop/ apps/desktop-electrobun/ apps/web/ src/ crates/ eval/ .github/actions/desktop-sccache/; do
               if [[ "$1" == "$prefix"* ]]; then
                 return 0
               fi
@@ -89,134 +89,19 @@ jobs:
           rm -f "$changed_paths"
           echo "desktop=$changed" >> "$GITHUB_OUTPUT"
 
-  # Compiler caches have one owner per job. An immutable shared key could be
-  # reserved by a fast metadata job before release compilation finishes, leaving
-  # later runs without the expensive outputs. Keep fallback keys within the same
-  # job/platform/toolchain and cache only the directories that job actually uses.
-  # The root target directory belongs to the sidecar, not the Tauri workspace.
-  # No per-commit keys or extra warming builds: existing manual main audits can
-  # warm the default-branch cache; PR caches retain GitHub's merge-ref isolation.
-  # Source fingerprints let immutable entries refresh after a source edit;
-  # fallback stays within the full workload/toolchain/manifest/lock identity.
-  # Cargo always runs and validates restored fingerprints; no binary is trusted
-  # merely because a cache was restored. The v3 namespace starts cold.
-  # Compare a cold and a warm run,
-  # including cache transfer/save time, before claiming a wall-clock reduction.
-  # GTK provenance checks are independent from the iterator test, so run
-  # them in parallel to avoid one expensive Rust test blocking the other.
-  gtk_provenance:
-    name: GTK Provenance
-    needs: changes
-    # Desktop-specific jobs are final-audit work; keep these jobs for main PRs
-    # and explicit dispatches only.
-    if: >-
-      needs.changes.outputs.desktop == 'true' && (
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.base.ref == 'main' &&
-       !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
-      - name: Install Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - name: Restore Bun package downloads
-        id: bun-downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Save Bun package downloads
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.bun-downloads.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Verify patched GTK dependency provenance
-        run: bun scripts/verify-vendored-glib.mjs
-      - name: Verify patched updater dependency provenance
-        run: bun scripts/verify-vendored-updater.mjs
-
-  # Keep the patched GTK iterator test independent from provenance checks so a
-  # single failing check does not hide unrelated status in the other.
-  gtk_iterator:
-    name: GTK iterator (release)
-    needs: changes
-    # Desktop-specific jobs are final-audit work; keep these jobs for main PRs
-    # and explicit dispatches only.
-    if: >-
-      needs.changes.outputs.desktop == 'true' && (
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.base.ref == 'main' &&
-       !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
-      - name: Install Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - name: Restore Bun package downloads
-        id: bun-downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Save Bun package downloads
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.bun-downloads.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Cache Rust build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            third_party/glib-0.18.5/target
-          key: >-
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-${{ hashFiles('src/**/*.rs', 'src/cortana/**', 'eval/**', 'pyproject.toml', 'uv.lock', 'README.md', 'LICENSE', 'crates/**/*.rs', 'third_party/glib-0.18.5/src/**', 'third_party/glib-0.18.5/build.rs', 'third_party/tauri-plugin-updater-2.10.1/src/**', 'third_party/tauri-plugin-updater-2.10.1/build.rs', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/capabilities/**', 'apps/desktop/src-tauri/icons/**', 'apps/desktop/core/**', 'apps/web/src/**', 'apps/web/public/**', 'apps/web/tooling/**', 'apps/web/*.ts', 'apps/web/*.json', 'bun.lock', 'package.json', 'scripts/prepare-desktop-*.mjs', 'scripts/desktop-lockfile.mjs', 'scripts/run-desktop-command.mjs') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-
-      - name: Wrap rustc with sccache
-        uses: ./.github/actions/desktop-sccache
-      - name: Test patched GTK iterator in release mode
-        run: cargo test --manifest-path third_party/glib-0.18.5/Cargo.toml --release --lib variant_iter
-
+  # The desktop bridge (apps/desktop/core) is its own Cargo workspace. Its
+  # dependency audit, tests and clippy run as independent jobs so one failure
+  # never hides another. Compiler caches have one owner per job: an immutable
+  # shared key could be reserved by a fast job before a slower one finishes.
+  # Fallback keys stay within the same job, toolchain and manifests, and each
+  # job caches only the directories it uses. Source fingerprints let immutable
+  # entries refresh after a source edit; cargo always validates restored
+  # fingerprints, so no binary is trusted merely because a cache was restored.
   security_audit:
     name: Security Audit (cargo-audit)
     needs: changes
-    # Keep the dependency scan independent from the provenance and build
-    # setup. It needs only the lockfile and the pinned cargo-audit binary;
-    # the registry cache accelerates dependency downloads on a cold binary miss.
+    # The dependency scan needs only the lockfile and the pinned cargo-audit
+    # binary; the registry cache accelerates downloads on a cold binary miss.
     if: >-
       needs.changes.outputs.desktop == 'true' && (
       github.event_name == 'workflow_dispatch' ||
@@ -225,11 +110,13 @@ jobs:
        !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # Compiling cargo-audit from source on a cold binary-cache miss needs
-      # dependency downloads only; this job never consumes desktop target trees.
+        with:
+          persist-credentials: false
       - name: Cache Rust build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -237,11 +124,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: >-
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-${{ hashFiles('src/**/*.rs', 'src/cortana/**', 'eval/**', 'pyproject.toml', 'uv.lock', 'README.md', 'LICENSE', 'crates/**/*.rs', 'third_party/glib-0.18.5/src/**', 'third_party/glib-0.18.5/build.rs', 'third_party/tauri-plugin-updater-2.10.1/src/**', 'third_party/tauri-plugin-updater-2.10.1/build.rs', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/capabilities/**', 'apps/desktop/src-tauri/icons/**', 'apps/desktop/core/**', 'apps/web/src/**', 'apps/web/public/**', 'apps/web/tooling/**', 'apps/web/*.ts', 'apps/web/*.json', 'bun.lock', 'package.json', 'scripts/prepare-desktop-*.mjs', 'scripts/desktop-lockfile.mjs', 'scripts/run-desktop-command.mjs') }}
+            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-${{ hashFiles('src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/core/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-
+            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-
       # Warm the exact pinned binary under a stable per-OS/arch key so
-      # repeated final audits restore cargo-audit without recompiling it.
+      # repeated audits restore cargo-audit without recompiling it.
       - name: Cache cargo-audit binary
         id: cache-cargo-audit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -252,15 +139,11 @@ jobs:
         if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Audit desktop Rust dependencies
-        run: cargo audit --file apps/desktop/src-tauri/Cargo.lock
+        run: cargo audit --file apps/desktop/core/Cargo.lock
 
-  # Keep desktop tests and clippy in separate jobs so a lint failure does not
-  # delay test-only feedback, and a test-only fail does not block clippy output.
   desktop_test:
     name: Desktop Tests
     needs: changes
-    # Desktop-specific jobs are final-audit work; keep these jobs for main PRs
-    # and explicit dispatches only.
     if: >-
       needs.changes.outputs.desktop == 'true' && (
       github.event_name == 'workflow_dispatch' ||
@@ -269,35 +152,19 @@ jobs:
        !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
+        with:
+          persist-credentials: false
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - name: Restore Bun package downloads
-        id: bun-downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Save Bun package downloads
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.bun-downloads.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
+      # The core tests that drive the real runtime copy the root `cortana`
+      # build beside the test binary; the root target holds it.
       - name: Cache Rust build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -305,24 +172,21 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            apps/desktop/src-tauri/target
+            apps/desktop/core/target
           key: >-
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-${{ hashFiles('src/**/*.rs', 'src/cortana/**', 'eval/**', 'pyproject.toml', 'uv.lock', 'README.md', 'LICENSE', 'crates/**/*.rs', 'third_party/glib-0.18.5/src/**', 'third_party/glib-0.18.5/build.rs', 'third_party/tauri-plugin-updater-2.10.1/src/**', 'third_party/tauri-plugin-updater-2.10.1/build.rs', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/capabilities/**', 'apps/desktop/src-tauri/icons/**', 'apps/desktop/core/**', 'apps/web/src/**', 'apps/web/public/**', 'apps/web/tooling/**', 'apps/web/*.ts', 'apps/web/*.json', 'bun.lock', 'package.json', 'scripts/prepare-desktop-*.mjs', 'scripts/desktop-lockfile.mjs', 'scripts/run-desktop-command.mjs') }}
+            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-${{ hashFiles('src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/core/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-
-      # Repository type-check/build is owned by Code Foundry Validation / CI,
-      # which already runs the root Python, Rust, and web checks on the same
-      # main-targeting PR SHA. This job keeps only desktop tests.
+            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-
       - name: Wrap rustc with sccache
         uses: ./.github/actions/desktop-sccache
       - name: Test desktop
-        run: bun run desktop:test
+        run: |
+          cargo build --locked --bin cortana
+          bun run desktop:core:test
 
   desktop_clippy:
     name: Desktop Clippy
     needs: changes
-    # Desktop-specific jobs are final-audit work; keep these jobs for main PRs
-    # and explicit dispatches only.
     if: >-
       needs.changes.outputs.desktop == 'true' && (
       github.event_name == 'workflow_dispatch' ||
@@ -331,123 +195,32 @@ jobs:
        !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
+        with:
+          persist-credentials: false
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - name: Restore Bun package downloads
-        id: bun-downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Save Bun package downloads
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.bun-downloads.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
       - name: Cache Rust build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-            apps/desktop/src-tauri/target
+            apps/desktop/core/target
           key: >-
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-${{ hashFiles('src/**/*.rs', 'src/cortana/**', 'eval/**', 'pyproject.toml', 'uv.lock', 'README.md', 'LICENSE', 'crates/**/*.rs', 'third_party/glib-0.18.5/src/**', 'third_party/glib-0.18.5/build.rs', 'third_party/tauri-plugin-updater-2.10.1/src/**', 'third_party/tauri-plugin-updater-2.10.1/build.rs', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/capabilities/**', 'apps/desktop/src-tauri/icons/**', 'apps/desktop/core/**', 'apps/web/src/**', 'apps/web/public/**', 'apps/web/tooling/**', 'apps/web/*.ts', 'apps/web/*.json', 'bun.lock', 'package.json', 'scripts/prepare-desktop-*.mjs', 'scripts/desktop-lockfile.mjs', 'scripts/run-desktop-command.mjs') }}
+            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-${{ hashFiles('src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/core/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-
-      # Repository type-check/build is owned by Code Foundry Validation / CI,
-      # which already runs the root Python, Rust, and web checks on the same
-      # main-targeting PR SHA. This job keeps only desktop clippy.
+            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-
       - name: Wrap rustc with sccache
         uses: ./.github/actions/desktop-sccache
       - name: Lint desktop
-        run: bun run --cwd apps/desktop clippy
-
-  release:
-    name: Release Compilation
-    needs: changes
-    # Desktop-specific jobs are final-audit work. Ordinary main code PRs
-    # receive the complete final audit; manual dispatch remains available.
-    if: >-
-      needs.changes.outputs.desktop == 'true' && (
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.base.ref == 'main' &&
-       !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
-      - name: Install Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - name: Restore Bun package downloads
-        id: bun-downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Save Bun package downloads
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.bun-downloads.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      - name: Cache Rust build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            apps/desktop/src-tauri/target
-          key: >-
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-${{ hashFiles('src/**/*.rs', 'src/cortana/**', 'eval/**', 'pyproject.toml', 'uv.lock', 'README.md', 'LICENSE', 'crates/**/*.rs', 'third_party/glib-0.18.5/src/**', 'third_party/glib-0.18.5/build.rs', 'third_party/tauri-plugin-updater-2.10.1/src/**', 'third_party/tauri-plugin-updater-2.10.1/build.rs', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/capabilities/**', 'apps/desktop/src-tauri/icons/**', 'apps/desktop/core/**', 'apps/web/src/**', 'apps/web/public/**', 'apps/web/tooling/**', 'apps/web/*.ts', 'apps/web/*.json', 'bun.lock', 'package.json', 'scripts/prepare-desktop-*.mjs', 'scripts/desktop-lockfile.mjs', 'scripts/run-desktop-command.mjs') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*', 'apps/desktop/src-tauri/.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', 'apps/desktop/src-tauri/Cargo.toml', 'third_party/glib-0.18.5/Cargo.lock', 'third_party/tauri-plugin-updater-2.10.1/Cargo.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('third_party/glib-0.18.5/Cargo.toml') }}-
-      # Linux release compilation is reserved for ordinary main code PRs and
-      # explicit manual final audits. It is skipped for Release Please
-      # version-only PRs.
-      - name: Wrap rustc with sccache
-        uses: ./.github/actions/desktop-sccache
-      - name: Compile release desktop
-        # Final gate: run for ordinary main code PRs and manual dispatch, not
-        # Release Please version-only PRs.
-        if: >-
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.base.ref == 'main' &&
-           !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main'))
-        run: bun run desktop:build
+        run: bun run desktop:core:clippy
 
   # Electrobun shell (apps/desktop-electrobun): on each OS, build the web
   # client, cargo-build cortana-desktop-bridge, run the Electrobun dev build,
@@ -518,8 +291,8 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      # The bridge's debug build lands in the desktop workspace target and the
-      # `cortana` runtime it ships beside in the root target.
+      # The bridge's build lands in its own workspace target and the `cortana`
+      # runtime it ships beside in the root target.
       - name: Cache Rust build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -527,11 +300,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            apps/desktop/src-tauri/target
+            apps/desktop/core/target
           key: >-
-            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-${{ hashFiles('apps/desktop/core/**', 'src/**', 'crates/**') }}
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v3-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-${{ hashFiles('apps/desktop/core/**', 'src/**', 'crates/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v3-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-
       # rust-toolchain.toml pins the channel; rustup installs it on first use.
       - name: Install the pinned Rust toolchain
         shell: bash
@@ -621,11 +394,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            apps/desktop/src-tauri/target
+            apps/desktop/core/target
           key: >-
-            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-${{ hashFiles('apps/desktop/core/**', 'src/**', 'crates/**') }}
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v3-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-${{ hashFiles('apps/desktop/core/**', 'src/**', 'crates/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v3-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/core/Cargo.toml', 'apps/desktop/core/Cargo.lock') }}-
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install
@@ -645,59 +418,26 @@ jobs:
           bun run release:stage-build "$PLATFORM" "$RUNNER_TEMP/staged"
           bun run release:inspect "$PLATFORM" "$RUNNER_TEMP/staged"
 
-  # Electrobun aggregate with its own stable check name, separate from the
-  # Tauri 2 / Linux required check while the Electrobun shell is still being
-  # qualified. Same rules: it always runs after its dependencies, fails on
-  # failure or cancellation, and accepts skips only when no desktop path changed.
+  # The desktop aggregate. It always runs after its dependencies, so the check
+  # turns red on failure or cancellation instead of silently skipping, and
+  # accepts skips only when no desktop path changed or for Release Please
+  # version-only PRs.
   electrobun_aggregate:
     name: Electrobun / Desktop
-    needs: [changes, electrobun, electrobun_release]
+    needs: [changes, security_audit, desktop_test, desktop_clippy, electrobun, electrobun_release]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Fail if any Electrobun job failed or was cancelled
-        if: >-
-          needs.changes.result == 'failure' || needs.changes.result == 'cancelled' ||
-          needs.electrobun.result == 'failure' || needs.electrobun.result == 'cancelled' ||
-          needs.electrobun_release.result == 'failure' || needs.electrobun_release.result == 'cancelled'
-        run: exit 1
-      - name: Require all selected Electrobun jobs to succeed
-        if: >-
-          needs.changes.outputs.desktop == 'true' &&
-          (github.event_name == 'workflow_dispatch' ||
-           !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main'))
-        env:
-          JOB_RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          for result in $JOB_RESULTS; do
-            [ "$result" = success ] || exit 1
-          done
-      - name: All Electrobun jobs passed or were skipped
-        run: echo "Electrobun build, launch smoke and release payload passed or were skipped on macOS, Windows and Linux"
-
-  # Fast aggregate carrying the stable required check name. It always runs
-  # after its dependencies so the check turns red on failure or cancellation
-  # instead of silently skipping. Skipped dependencies (Release Please
-  # version-only PRs) are acceptable and leave the check green.
-  aggregate:
-    name: Tauri 2 / Linux
-    needs:
-      [changes, gtk_provenance, gtk_iterator, security_audit, desktop_test, desktop_clippy, release]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
       - name: Fail if any desktop job failed or was cancelled
         if: >-
           needs.changes.result == 'failure' || needs.changes.result == 'cancelled' ||
-          needs.gtk_provenance.result == 'failure' || needs.gtk_provenance.result == 'cancelled' ||
-          needs.gtk_iterator.result == 'failure' || needs.gtk_iterator.result == 'cancelled' ||
           needs.security_audit.result == 'failure' || needs.security_audit.result == 'cancelled' ||
           needs.desktop_test.result == 'failure' || needs.desktop_test.result == 'cancelled' ||
           needs.desktop_clippy.result == 'failure' || needs.desktop_clippy.result == 'cancelled' ||
-          needs.release.result == 'failure' || needs.release.result == 'cancelled'
+          needs.electrobun.result == 'failure' || needs.electrobun.result == 'cancelled' ||
+          needs.electrobun_release.result == 'failure' || needs.electrobun_release.result == 'cancelled'
         run: exit 1
       - name: Require all selected desktop jobs to succeed
         if: >-
@@ -711,4 +451,4 @@ jobs:
             [ "$result" = success ] || exit 1
           done
       - name: All desktop jobs passed or were skipped
-        run: echo "security audit, GTK provenance, GTK iterator, desktop tests, clippy, and release compilation passed or were skipped"
+        run: echo "Dependency audit, bridge tests and clippy, Electrobun build, launch smoke and release payload passed or were skipped"

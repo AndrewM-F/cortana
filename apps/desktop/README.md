@@ -1,10 +1,12 @@
 # Cortana Desktop
 
-Cortana Desktop is the Tauri 2 control plane for the independently runnable Cortana runtime.
-It reuses the SolidJS/Vite workspace in `apps/web`, which consumes the published `@adea-ai/ui` and
-`@adea-ai/themes` packages for shared components and themes. Desktop ships the matching Cortana core
-binary as a platform-specific sidecar and talks to the local owner-only API through narrow Rust
-commands. The renderer has no arbitrary shell or filesystem capability.
+Cortana Desktop is the control plane for the independently runnable Cortana runtime. The shell is
+the Electrobun app in [`apps/desktop-electrobun`](../desktop-electrobun/README.md); this directory
+holds `core`, the shell-independent Rust desktop logic and the `cortana-desktop-bridge` binary the
+shell runs as a sidecar. Desktop reuses the SolidJS/Vite workspace in `apps/web`, which consumes the
+published `@adea-ai/ui` and `@adea-ai/themes` packages for shared components and themes. It ships
+the matching Cortana core binary beside the bridge and talks to the local owner-only API through
+narrow bridge commands. The renderer has no arbitrary shell or filesystem capability.
 
 Source setup is explicit and non-ingesting. The source editor can open fixed official provider
 setup pages, pick source/token/client paths through native dialogs, authorize saved Google sources
@@ -39,29 +41,23 @@ evidence until its package, signatures, and packaged-core checks have been verif
 
 ## Development
 
-Start the installed Cortana services, then run:
+Start the installed Cortana services, then run the Electrobun shell (see its
+[README](../desktop-electrobun/README.md#build-and-run)):
 
 ```bash
-bun run desktop:dev
+bun run desktop:electrobun:dev
 ```
 
-Compile the production binary without creating an installer:
+The bridge is its own Cargo workspace (`core/Cargo.toml`, with its own `Cargo.lock`). Test and
+lint it with:
 
 ```bash
-bun run desktop:build
+bun run desktop:core:test
+bun run desktop:core:clippy
 ```
 
-On macOS, build an unsigned local `.app` bundle with:
-
-```bash
-bun run desktop:bundle:mac
-```
-
-Updater-signed DMG/application archives, AppImage/deb, and Windows installers are created only by
-the release workflow. That workflow has access to the dedicated updater signing key. macOS release
-builds additionally require the Apple Developer ID signing and notarization secrets; the workflow
-fails closed instead of publishing an ad-hoc package when those trust gates are absent. Local builds
-do not require release secrets and remain development-only ad-hoc bundles.
+Installers and update archives are built, qualified and signed only by the desktop release
+workflows ([release policy](../../docs/release-policy.md)). Local builds need no release secret.
 
 The Settings **Readiness** panel runs an explicit, read-only scan. It checks the bundled runtime,
 uv, Python 3.11+, the connector environment, the configured local embedding runtime, and the core
@@ -75,16 +71,16 @@ Readiness uses only the cryptographically matched sidecar shipped with this Desk
 is missing, the panel fails closed and asks the user to reinstall; it never uses a separate
 `cortana` executable from `PATH`.
 On a first launch, the guided setup opens this panel and
-runs the read-only scan automatically; every installation still requires separate approval. Tauri
-release bundles carry the connector source and metadata needed for the approved **Install** action:
+runs the read-only scan automatically; every installation still requires separate approval.
+Release bundles carry the connector source and metadata needed for the approved **Install** action:
 it creates the per-user `~/.local/share/cortana/venv` environment with uv and installs the bounded
 `ingestion` dependency set. The bundle never includes credentials or an existing user's venv.
 After success, Desktop records the fixed connector executable in the managed config when no
 connector command is already configured; existing commands are preserved. The change uses a
 rollback copy and metadata-only audit event, so newly configured sources use the installed
 environment without a shell or path supplied by the renderer.
-Unbundled local release binaries use the generated checkout resource while packaged applications
-prefer their embedded resource directory.
+The shell passes the bundled connector workspace to the bridge; a development build stages it from
+the checkout.
 
 If the core readiness report finds a stored embedding generation that differs from the configured
 fingerprint, the panel keeps the exact generation details visible and offers a confirmation-gated
@@ -140,65 +136,28 @@ job is already installed, saving changed intervals exposes **Apply recurring syn
 the updated job is explicitly confirmed.
 Portable settings remain redacted and machine-local, so this scheduler file is not included.
 
-## Native acceptance tests
+## Bridge tests
 
-`bun run desktop:test:native` prepares the bundled sidecar and connector resources, then runs the
-native acceptance suite: `cargo test native_` in `src-tauri` (a broader `desktop:test` runs the
-whole crate). The suite drives the production Tauri command handlers through `tauri::test`
-MockRuntime IPC dispatch with temporary config/secret/data directories, exercising settings save
-redaction and workspace scopes, read-only autostart status, OAuth/setup fail-closed guards, a real
-bounded filesystem validation job through the bundled `cortana` sidecar
-(start/status/cancel/terminal result), schedule persistence, the real service status report, tray
-close/show policy, and updater fail-closed checks. Sidecar-dependent tests skip with a note when
-the sidecar was not prepared.
+`bun run desktop:core:test` runs the bridge's tests with temporary config, secret and data
+directories. Tests that drive the real runtime copy the root `cortana` build beside the test
+binary, so run `cargo build --bin cortana` at the repository root first; without it they skip
+with a note. `bun run desktop:electrobun:test` exercises the Electrobun host services, and against
+the cargo-built bridge when it is present.
 
 Headless harness boundaries that are deliberately not faked and remain manual acceptance on a real
 desktop session: native file dialogs (settings import/export, path picking), window/tray GUI
 events, autostart enable/disable, OAuth browser flows, OS service installation, and signed update
 download/install. The tests never perform network requests or modify host configuration.
 
-The packaged source-authorization safety lane can be run against a target-specific core without
-credentials:
-
-```bash
-node scripts/desktop-source-authorization-acceptance.mjs \
-  --target aarch64-apple-darwin \
-  --version 0.56.9 \
-  --core apps/desktop/src-tauri/binaries/cortana-aarch64-apple-darwin \
-  --evidence-dir artifacts/desktop-acceptance
-```
-
-It verifies fail-closed handling for unknown sources, missing token destinations, and malformed
-provider OAuth clients without reading source data or changing the isolated state root. It is a
-safety preflight, not proof of successful provider consent or discovery.
-
-On macOS, the supplemental packaged lifecycle harness exercises the real extracted application
-under an isolated temporary configuration and uses Accessibility to inspect the status item,
-close the window to the tray, and reopen it through **Show Cortana**:
-
-```bash
-node scripts/desktop-macos-lifecycle-acceptance.mjs \
-  --version 0.56.9 \
-  --app apps/desktop/src-tauri/target/release/bundle/macos/Cortana.app \
-  --evidence-dir artifacts/desktop-acceptance
-```
-
-It records only bounded lifecycle booleans and menu-presence flags. It is supplemental evidence,
-not the three-target private Desktop acceptance record; renderer controls, native dialogs, OAuth,
-services, autostart, updater installation, recovery UI, screen readers, and operating-system trust
-remain separate gates. Close other Cortana Desktop processes first so the single-instance plugin
-cannot redirect the probe to an existing user session.
-
 ## CI inputs and compiler cache reuse
 
-The custom Desktop workflow runs all six desktop audits for production renderer,
-Rust, connector resources, vendored dependencies, manifests, lockfiles and build
-configuration changes. Renderer `apps/web/src/*.test.ts` and `*.test.tsx` modules
-are test-only inputs: they retain Code Foundry validation without selecting native
-compilation. Mixed changes still select all desktop checks. Manual desktop audits
-always select the full suite. The required `Tauri 2 / Linux` aggregate rejects
+The Desktop workflow runs the bridge's dependency audit, tests and clippy and the Electrobun build,
+launch smoke and release payload on macOS, Windows and Linux for production renderer, Rust,
+connector resources, manifests, lockfiles and build configuration changes. Renderer
+`apps/web/src/*.test.ts` and `*.test.tsx` modules are test-only inputs: they retain Code Foundry
+validation without selecting native compilation. Mixed changes still select all desktop checks.
+Manual desktop audits always select the full suite. The `Electrobun / Desktop` aggregate rejects
 failures, cancellations and unexpected skips when desktop validation is selected.
-Release asset qualification is unchanged.
 
 Rust target caches use a workload/platform/target/toolchain/profile/manifest/lock
 identity and a source fingerprint. A source edit restores the compatible identity
@@ -206,7 +165,7 @@ prefix, runs Cargo normally, and saves a fresh immutable entry. The prefix does
 not cross Rust lockfile or toolchain changes. No generated sidecar binary is
 accepted instead of running Cargo. The separate sccache store is content-addressed
 and can restore across jobs; its source suffix lets immutable entries grow with
-new compiler results. These v3 target/v2 sccache namespaces start cold. GitHub's
+new compiler results. These v4 target/v2 sccache namespaces start cold. GitHub's
 PR merge-ref cache isolation still applies; reuse across independent PRs depends
 on an existing default-branch cache. This change adds no cache-warming build.
 
@@ -220,7 +179,7 @@ No hosted after-run or wall-clock saving is claimed: compare cold/warm runs,
 including cache transfer/save time, after normal qualification.
 
 Code Foundry's consumer configuration retains its existing broad validation
-lanes and adds missing vendored/toolchain inputs. Further splitting a mixed Rust,
+lanes and adds missing toolchain inputs. Further splitting a mixed Rust,
 Python and web task into independently affected ecosystem tasks requires an
 upstream generator/runtime design with complete transitive input tracking and
 aggregate tests. Report and review that upstream change separately before editing

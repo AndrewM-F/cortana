@@ -84,7 +84,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@adea-ai/ui/components/ui/sheet'
-import { desktopShell, isDesktopApp } from '@/api'
+import { isDesktopApp } from '@/api'
 import { TooltipProvider } from '@adea-ai/ui/components/ui/tooltip'
 import { shortcutLabel } from '@/shortcuts'
 import { systemStatusAnchorRect } from '@/components/m7/systemStatusAnchor'
@@ -179,39 +179,11 @@ const navigationItems = [
   { view: 'conversations' as const, label: 'Conversations', icon: MessageCircle },
 ]
 
-/*
- * macOS desktop windows merge the title bar into the top bar: Tauri's Overlay
- * title bar style floats the traffic lights over the strip, so the strip
- * reserves their space and carries the window drag region. Every control in
- * the bar is a real widget, so clicks keep working; the empty track around
- * them is what drags. Browser tabs, non-mac desktop windows and the
- * Electrobun shell (whose window frame is not wired yet; both behaviors use
- * Tauri window APIs) keep their normal chrome and skip both.
- */
-const macTitlebarChrome = () => desktopShell === 'tauri' && navigator.userAgent.includes('Mac')
-
-function startWindowDrag(event: PointerEvent) {
-  if (event.button !== 0 || !event.isPrimary) return
-  const target = event.target
-  if (
-    target instanceof Element &&
-    target.closest(
-      'button, a[href], input, textarea, select, [role="button"], [role="link"], [contenteditable="true"], [data-no-window-drag], .window-no-drag'
-    )
-  ) {
-    return
-  }
-  void import('@tauri-apps/api/window')
-    .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
-    .catch(() => {})
-}
-
 export function M7ApplicationHeader(props: M7HeaderProps) {
   const actionsRef = { current: null as HTMLButtonElement | null }
   const [systemOpen, setSystemOpen] = createSignal(false)
   const [statusTrigger, setStatusTrigger] = createSignal<HTMLElement>()
   const navigation = useCortanaNavigation()
-  const titlebar = macTitlebarChrome()
   // Wide windows toggle the Sources sidebar; narrow ones open the navigation
   // drawer, which is the only way to reach the rail's destinations there.
   const toggleVisible = () => navigation.isMobile() || props.hasSidebar
@@ -226,8 +198,6 @@ export function M7ApplicationHeader(props: M7HeaderProps) {
   return (
     <ShellTopBar
       draggable={false}
-      macosInset={titlebar}
-      onPointerDown={titlebar ? startWindowDrag : undefined}
       sidebarOpen={!navigation.isMobile() && props.hasSidebar && navigation.sidebarOpen()}
       sidebarWidth={props.sidebarWidth}
       navigation={

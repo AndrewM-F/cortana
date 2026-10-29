@@ -1,10 +1,7 @@
 //! Shell-independent Cortana desktop logic.
 //!
-//! The Tauri shell (`apps/desktop/src-tauri`) wraps these functions in
-//! `#[tauri::command]`s; the Electrobun shell reaches the same functions
-//! through the `cortana-desktop-bridge` stdio process ([`bridge`]). Command
-//! groups move here from the Tauri crate one at a time, keeping the Tauri
-//! commands as thin wrappers so both shells share one tested implementation.
+//! The Electrobun shell (`apps/desktop-electrobun`) reaches these functions
+//! through the `cortana-desktop-bridge` stdio process ([`bridge`]).
 
 pub mod autostart;
 pub mod backups;

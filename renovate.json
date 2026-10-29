@@ -32,11 +32,6 @@
       "enabled": false
     },
     {
-      "description": "The vendored third_party tree is pinned by name to the upstream revision it copies; its manifests must not move independently.",
-      "matchPaths": ["third_party/**"],
-      "enabled": false
-    },
-    {
       "description": "Every @adea-ai/* package rides one branch: the shared design system moves as a unit and the version pins are updated in place. The full validation suite — including the M7 capture-and-audit lane — runs when a human marks the draft ready; a held PR is a finding for the theme migration, not a chore.",
       "groupName": "adea-ai design system",
       "separateMajorMinor": true,

@@ -129,7 +129,7 @@ function options(manager: ReturnType<typeof fakeManager>['manager'] | null) {
 }
 
 describe('updater', () => {
-  test('reports the Tauri snapshot shape and maps the framework phases', async () => {
+  test('reports the UI snapshot shape and maps the framework phases', async () => {
     const fake = fakeManager()
     const { updater } = options(fake.manager)
     expect(updater.status()).toMatchObject({
@@ -189,7 +189,7 @@ describe('updater', () => {
 })
 
 describe('update services', () => {
-  test('keep the Tauri command names and arguments', async () => {
+  test('keep the UI command names and arguments', async () => {
     const fake = fakeManager()
     const services = createServiceRegistry<string>()
     registerUpdateServices({

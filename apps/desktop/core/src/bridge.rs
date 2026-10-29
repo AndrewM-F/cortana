@@ -1,4 +1,4 @@
-//! Line-delimited JSON bridge between a non-Tauri desktop host and the
+//! Line-delimited JSON bridge between the desktop host and the
 //! shared desktop logic. It implements the `@adea-ai/app-framework/sidecar`
 //! protocol, so the Electrobun host runs it with the framework sidecar host.
 //!
@@ -15,8 +15,8 @@
 //! {"id": 1, "ok": false, "error": "readable message"}
 //! ```
 //!
-//! Command names and argument names match the Tauri commands, so the renderer
-//! calls both shells with the same `invokeDesktop(command, args)`. Requests
+//! Command and argument names are the ones the renderer passes to
+//! `invokeDesktop(command, args)`. Requests
 //! run concurrently and replies arrive as each finishes. A request line larger than [`MAX_REQUEST_BYTES`] is
 //! discarded and answered with an error (with `id: null`, since the id cannot
 //! be trusted), and a reply larger than [`MAX_RESPONSE_BYTES`] is replaced by
@@ -315,8 +315,8 @@ struct CandidateActionArgs {
     request: Option<Value>,
 }
 
-/// Run one command. Argument names and errors are the ones the Tauri
-/// commands use. Runtime proxy commands and commands that run the bundled
+/// Run one command. Argument names and errors are the ones the renderer
+/// expects. Runtime proxy commands and commands that run the bundled
 /// `cortana` runtime run concurrently on the async runtime; file and keychain
 /// commands run on its blocking pool.
 pub async fn dispatch(
@@ -501,7 +501,7 @@ pub async fn dispatch(
             let picked = async { Ok(Some(path)) };
             to_value(backups::backup(cli, config_path, approved, picked).await?)
         }
-        // The host asks once at startup, as the Tauri shell's setup hook does.
+        // The host asks once at startup.
         "desktop_connector_reconcile" => {
             let NoArgs {} = parse_args(&command, args)?;
             let workspace = connector_workspace.as_deref();

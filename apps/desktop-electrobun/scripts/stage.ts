@@ -1,15 +1,15 @@
 /**
  * Stage the inputs electrobun.config.ts copies into the app bundle:
  *   build/client    <- apps/web/dist (run `bun run --cwd ../web build` first)
- *   build/sidecars  <- cortana-desktop-bridge, built with cargo from the
- *                      desktop workspace (apps/desktop/src-tauri), and the
- *                      `cortana` runtime it runs, built from the repository
- *                      root; both land at Resources/app/sidecars, where
+ *   build/sidecars  <- cortana-desktop-bridge, built with cargo from its own
+ *                      workspace (apps/desktop/core), and the `cortana`
+ *                      runtime it runs, built from the repository root; both
+ *                      land at Resources/app/sidecars, where
  *                      packagedSidecarPath finds them
  *   build/cortana-connectors <- the connector workspace (pyproject.toml and
- *                      src/cortana) that scripts/prepare-desktop-resources.mjs
- *                      prepares for the Tauri bundle; the bridge's installer
- *                      builds the connector environment from it
+ *                      src/cortana), written by
+ *                      scripts/prepare-desktop-resources.mjs; the bridge's
+ *                      installer builds the connector environment from it
  *   build/update-helper.js <- the framework's post-exit update helper, which
  *                      the updater runs to swap in a staged update
  *
@@ -54,11 +54,7 @@ function build(manifest: string, crate: string, name: string): string {
 }
 
 const binaries = [
-  build(
-    join(repositoryRoot, 'apps/desktop/src-tauri/Cargo.toml'),
-    'cortana-desktop-core',
-    BRIDGE_NAME
-  ),
+  build(join(repositoryRoot, 'apps/desktop/core/Cargo.toml'), 'cortana-desktop-core', BRIDGE_NAME),
   build(join(repositoryRoot, 'Cargo.toml'), 'cortana', CLI_NAME),
 ]
 const resources = Bun.spawnSync({
@@ -67,16 +63,13 @@ const resources = Bun.spawnSync({
   stderr: 'inherit',
 })
 if (resources.exitCode !== 0) throw new Error('connector workspace preparation failed')
-const connectorSource = join(repositoryRoot, 'apps/desktop/src-tauri/resources/cortana-connectors')
 const connectorDirectory = join(packageRoot, 'build/cortana-connectors')
 const clientDirectory = join(packageRoot, 'build/client')
 const sidecarDirectory = join(packageRoot, 'build/sidecars')
 const updateHelper = join(packageRoot, 'build/update-helper.js')
 rmSync(clientDirectory, { recursive: true, force: true })
 rmSync(sidecarDirectory, { recursive: true, force: true })
-rmSync(connectorDirectory, { recursive: true, force: true })
 cpSync(webDist, clientDirectory, { recursive: true })
-cpSync(connectorSource, connectorDirectory, { recursive: true })
 copyFileSync(Bun.resolveSync('@adea-ai/app-framework/update-helper.js', packageRoot), updateHelper)
 mkdirSync(sidecarDirectory, { recursive: true })
 for (const built of binaries) {

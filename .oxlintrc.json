@@ -97,11 +97,5 @@
     "adea/require-action-button-tooltip": "error"
   },
   "overrides": [],
-  "ignorePatterns": [
-    "node_modules/**",
-    "apps/web/dist/**",
-    "coverage/**",
-    "target/**",
-    "third_party/**"
-  ]
+  "ignorePatterns": ["node_modules/**", "apps/web/dist/**", "coverage/**", "target/**"]
 }

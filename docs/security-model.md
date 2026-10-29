@@ -17,7 +17,7 @@ configured bearer agent, a Desktop renderer, a connector subprocess, and a futur
 2. Connector subprocess → bounded JSONL spool and Rust validator.
 3. Rust core → canonical SQLite store and derived indexes.
 4. HTTP/MCP/CLI → auth policy, ACL intersection, and typed public envelopes.
-5. Tauri renderer → narrow native commands and loopback bearer credentials.
+5. Desktop renderer → narrow host commands and loopback bearer credentials.
 6. Backup/update/release artifact → integrity and restore verification.
 7. Future remote host → TLS/bearer, tenancy, operator, and deletion boundaries not implied by local mode.
 

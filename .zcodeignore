@@ -84,13 +84,6 @@ mise.local.lock
 .hermes/
 .pi/
 # .agents/ is committed for team sharing — do NOT ignore it
-apps/desktop/src-tauri/gen/
-apps/desktop/src-tauri/binaries/
-apps/desktop/src-tauri/resources/
-!apps/desktop/src-tauri/resources/
-!apps/desktop/src-tauri/resources/cortana-connectors/
-apps/desktop/src-tauri/resources/cortana-connectors/*
-!apps/desktop/src-tauri/resources/cortana-connectors/.gitkeep
 
 # ===== ↑ 以上同步自 .gitignore（「从 .gitignore 同步」只重写以上部分）=====
 .git/

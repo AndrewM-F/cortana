@@ -95,10 +95,3 @@ eval-results/
 .hermes/
 .pi/
 # .agents/ is committed for team sharing — do NOT ignore it
-apps/desktop/src-tauri/gen/
-apps/desktop/src-tauri/binaries/
-apps/desktop/src-tauri/resources/
-!apps/desktop/src-tauri/resources/
-!apps/desktop/src-tauri/resources/cortana-connectors/
-apps/desktop/src-tauri/resources/cortana-connectors/*
-!apps/desktop/src-tauri/resources/cortana-connectors/.gitkeep

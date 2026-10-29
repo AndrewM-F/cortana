@@ -38,8 +38,8 @@ link_target() {
 
 echo "==> shared build caches ($CACHE_ROOT)"
 link_target "target" "$CACHE_ROOT/target"
-link_target "apps/desktop/src-tauri/target" "$CACHE_ROOT/target-tauri"
-mkdir -p "$CACHE_ROOT/target" "$CACHE_ROOT/target-tauri"
+link_target "apps/desktop/core/target" "$CACHE_ROOT/target-desktop-core"
+mkdir -p "$CACHE_ROOT/target" "$CACHE_ROOT/target-desktop-core"
 
 # sccache only caches non-incremental compiles (dev profile keeps incremental
 # on for fast local iteration), so its payoff here is release/desktop builds.

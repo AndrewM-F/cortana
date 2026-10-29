@@ -7,6 +7,7 @@ import {
   rmSync,
   renameSync,
   globSync,
+  statSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -15,15 +16,8 @@ import test from 'node:test'
 import { createHash } from 'node:crypto'
 
 const workflow = readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8')
-const jobs = [
-  'gtk_provenance',
-  'gtk_iterator',
-  'security_audit',
-  'desktop_test',
-  'desktop_clippy',
-  'release',
-]
-const cacheJobs = jobs.filter((id) => id !== 'gtk_provenance')
+const jobs = ['security_audit', 'desktop_test', 'desktop_clippy']
+const cacheJobs = jobs
 
 function job(id) {
   const start = workflow.indexOf(`\n  ${id}:`)
@@ -60,13 +54,12 @@ for (const id of cacheJobs) {
     const source = cache(id)
     assert.match(source, /actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9/)
     const prefix =
-      '${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v3-debug-release-${{ github.job }}-'
+      '${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-${{ env.CORTANA_DESKTOP_TARGET }}-desktop-rust-v4-${{ github.job }}-'
     assert.ok(key(id).startsWith(prefix), key(id))
     assert.match(job(id), /runs-on: ubuntu-24\.04\n/)
     assert.match(key(id), /hashFiles\('rust-toolchain.toml', '\.mise.toml', '\.cargo\/config\*'/)
     assert.match(key(id), /hashFiles\('Cargo.toml', 'Cargo.lock'/)
-    assert.match(key(id), /hashFiles\('apps\/desktop\/src-tauri\/Cargo.lock'\)/)
-    assert.match(key(id), /hashFiles\('third_party\/glib-0.18.5\/Cargo.toml'\)/)
+    assert.ok(key(id).includes("'apps/desktop/core/Cargo.lock'"), key(id))
     const restore = source
       .split('          restore-keys: |\n')[1]
       .split('\n')
@@ -82,10 +75,6 @@ for (const id of cacheJobs) {
 test("parallel metadata jobs cannot reserve another job's immutable cache key", () => {
   const resolved = cacheJobs.map((id) => key(id).replaceAll('${{ github.job }}', id))
   assert.equal(new Set(resolved).size, cacheJobs.length)
-})
-
-test('GTK provenance does not initialize an unused Rust cache', () => {
-  assert.doesNotMatch(job('gtk_provenance'), /Cache Rust build artifacts/)
 })
 
 test('desktop cache regression coverage is included in desktop change detection', () => {
@@ -104,26 +93,21 @@ test('dependency audit never transfers compilation targets', () => {
   assert.deepEqual(paths('security_audit'), ['~/.cargo/registry', '~/.cargo/git'])
 })
 
-test('GTK iterator caches only its own standalone target directory', () => {
-  assert.deepEqual(paths('gtk_iterator'), [
+test('bridge tests keep the root runtime and bridge outputs; clippy keeps only the bridge', () => {
+  assert.deepEqual(paths('desktop_test'), [
     '~/.cargo/registry',
     '~/.cargo/git',
-    'third_party/glib-0.18.5/target',
+    'target',
+    'apps/desktop/core/target',
+  ])
+  assert.deepEqual(paths('desktop_clippy'), [
+    '~/.cargo/registry',
+    '~/.cargo/git',
+    'apps/desktop/core/target',
   ])
 })
 
-test('desktop checks retain root sidecar and Tauri compiler outputs', () => {
-  for (const id of ['desktop_test', 'desktop_clippy', 'release']) {
-    assert.deepEqual(paths(id), [
-      '~/.cargo/registry',
-      '~/.cargo/git',
-      'target',
-      'apps/desktop/src-tauri/target',
-    ])
-  }
-})
-
-test('all six checks stay independent and the aggregate still gates every one', () => {
+test('the bridge checks stay independent and the aggregate still gates every one', () => {
   for (const id of jobs) {
     const header = job(id).split('    steps:')[0]
     assert.match(header, /needs: changes\n/)
@@ -137,24 +121,25 @@ test('all six checks stay independent and the aggregate still gates every one', 
     assert.doesNotMatch(header, /continue-on-error/)
   }
   assert.match(workflow, /^env:\n  CORTANA_DESKTOP_TARGET: x86_64-unknown-linux-gnu$/m)
-  const aggregate = job('aggregate')
-  assert.match(aggregate, /name: Tauri 2 \/ Linux/)
+  const aggregate = job('electrobun_aggregate')
+  assert.match(aggregate, /name: Electrobun \/ Desktop/)
   const aggregateNeeds = aggregate.slice(
-    aggregate.indexOf('    needs:\n'),
+    aggregate.indexOf('    needs:'),
     aggregate.indexOf('    if:')
   )
+  assert.ok(aggregateNeeds.length > 0)
   for (const id of jobs) {
     assert.match(aggregateNeeds, new RegExp(`\\b${id}\\b`))
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`))
     assert.ok(aggregate.includes(`needs.${id}.result == 'cancelled'`))
   }
-  assert.match(job('release'), /run: bun run desktop:build/)
-  assert.match(job('desktop_test'), /run: bun run desktop:test/)
-  assert.match(job('desktop_clippy'), /run: bun run --cwd apps\/desktop clippy/)
   assert.match(
-    job('gtk_iterator'),
-    /cargo test --manifest-path third_party\/glib-0.18.5\/Cargo.toml --release --lib variant_iter/
+    job('desktop_test'),
+    /cargo build --locked --bin cortana\n\s+bun run desktop:core:test/
   )
+  assert.match(job('desktop_clippy'), /run: bun run desktop:core:clippy/)
+  assert.match(job('security_audit'), /cargo audit --file apps\/desktop\/core\/Cargo.lock/)
+  assert.doesNotMatch(workflow, /src-tauri|third_party|Tauri 2/)
   assert.doesNotMatch(workflow, /CARGO_PROFILE_|CARGO_BUILD_JOBS|pull_request_target:/)
 })
 
@@ -166,7 +151,7 @@ test('pinned cargo-audit binary reuse stays separate from compiler caches', () =
   assert.match(source, /cargo install cargo-audit --version 0.22.2 --locked/)
 })
 
-const sccacheJobs = ['gtk_iterator', 'desktop_test', 'desktop_clippy', 'release']
+const sccacheJobs = ['desktop_test', 'desktop_clippy']
 
 test('every compiling desktop job wraps rustc with the shared sccache action', () => {
   for (const id of sccacheJobs) {
@@ -181,7 +166,6 @@ test('every compiling desktop job wraps rustc with the shared sccache action', (
 })
 
 test('non-compiling desktop jobs never initialize sccache', () => {
-  assert.doesNotMatch(job('gtk_provenance'), /desktop-sccache/)
   assert.doesNotMatch(job('security_audit'), /desktop-sccache/)
 })
 
@@ -257,10 +241,8 @@ test('native, shared ABI, renderer production and transitive build inputs retain
     'src/main.rs',
     'crates/core/src/config.rs',
     'src/cortana/cli.py',
-    'apps/desktop/src-tauri/src/lib.rs',
-    'apps/desktop/src-tauri/build.rs',
-    'apps/desktop/src-tauri/capabilities/desktop-owner.json',
     'apps/desktop/core/src/bridge.rs',
+    'apps/desktop/core/Cargo.lock',
     'apps/desktop-electrobun/src/bun/index.ts',
     'apps/web/src/desktopTransport.ts',
     'apps/web/src/api.ts',
@@ -278,14 +260,11 @@ test('native, shared ABI, renderer production and transitive build inputs retain
     'rust-toolchain.toml',
     '.mise.toml',
     '.cargo/config.toml',
-    'apps/desktop/src-tauri/.cargo/config.toml',
     'pyproject.toml',
     'uv.lock',
     'README.md',
     'LICENSE',
-    'third_party/tauri-plugin-updater-2.10.1/src/lib.rs',
-    'scripts/desktop-lockfile.mjs',
-    'scripts/run-desktop-command.mjs',
+    'scripts/prepare-desktop-resources.mjs',
     '.github/code-foundry.yml',
     '.github/workflows/desktop.yml',
   ]) {
@@ -300,8 +279,8 @@ test('source changes refresh immutable target caches without crossing lockfiles 
     assert.ok(key(id).includes("'apps/desktop/core/**'"), `${id} must fingerprint the desktop core`)
     const restore = cache(id).split('          restore-keys: |\n')[1].trim().split('\n')[0]
     assert.ok(restore.includes("hashFiles('Cargo.toml', 'Cargo.lock'"), restore)
-    assert.ok(restore.includes("hashFiles('apps/desktop/src-tauri/Cargo.lock')"), restore)
-    assert.ok(restore.includes('debug-release'), restore)
+    assert.ok(restore.includes("'apps/desktop/core/Cargo.lock'"), restore)
+    assert.ok(restore.includes('desktop-rust-v4'), restore)
     assert.ok(
       key(id).startsWith(restore),
       'restore is the exact build identity minus source fingerprint'
@@ -310,7 +289,7 @@ test('source changes refresh immutable target caches without crossing lockfiles 
 })
 
 test('selected desktop audits reject unexpected skipped jobs', () => {
-  const aggregate = job('aggregate')
+  const aggregate = job('electrobun_aggregate')
   const step = aggregate.slice(
     aggregate.indexOf('      - name: Require all selected desktop jobs to succeed')
   )
@@ -330,7 +309,7 @@ test('selected desktop audits reject unexpected skipped jobs', () => {
   }
 })
 
-test('Code Foundry retains web validation and includes vendored and toolchain inputs', async () => {
+test('Code Foundry retains web validation and includes toolchain inputs', async () => {
   const { readTaskFilters, taskAffected } =
     await import('../node_modules/code-foundry/src/lib/task-filters.mjs')
   const config = Object.fromEntries(
@@ -353,8 +332,6 @@ test('Code Foundry retains web validation and includes vendored and toolchain in
     for (const path of [
       'apps/web/src/components/m7/M7ApplicationHeader.test.tsx',
       'crates/core/src/config.rs',
-      'third_party/glib-0.18.5/src/lib.rs',
-      'third_party/tauri-plugin-updater-2.10.1/src/lib.rs',
       '.cargo/config.toml',
       '.mise.toml',
       'rust-toolchain.toml',
@@ -461,7 +438,10 @@ test('cache identities change for lockfiles and toolchains while source edits re
   const evaluate = (expression) =>
     expression.replace(/\$\{\{ hashFiles\((.*?)\) \}\}/g, (_, args) => {
       const patterns = [...args.matchAll(/'([^']+)'/g)].map((match) => match[1])
-      const files = [...globSync(patterns, { cwd: root })].toSorted()
+      // hashFiles digests files only; a `dir/**` pattern also matches directories.
+      const files = [...globSync(patterns, { cwd: root })]
+        .filter((path) => statSync(join(root, path)).isFile())
+        .toSorted()
       const digest = createHash('sha256')
       for (const path of files) digest.update(readFileSync(join(root, path)))
       return files.length ? digest.digest('hex') : ''
@@ -469,14 +449,17 @@ test('cache identities change for lockfiles and toolchains while source edits re
   for (const path of [
     'Cargo.lock',
     'Cargo.toml',
-    'apps/desktop/src-tauri/Cargo.lock',
+    'apps/desktop/core/Cargo.lock',
     'crates/core/Cargo.toml',
     'rust-toolchain.toml',
     'crates/core/src/abi.rs',
   ])
     write(path, 'initial')
-  const primary = key('release')
-  const fallback = cache('release').split('          restore-keys: |\n')[1].trim().split('\n')[0]
+  const primary = key('desktop_test')
+  const fallback = cache('desktop_test')
+    .split('          restore-keys: |\n')[1]
+    .trim()
+    .split('\n')[0]
   const before = evaluate(primary)
   const compatible = evaluate(fallback)
   write('crates/core/src/abi.rs', 'changed ABI')
@@ -485,7 +468,7 @@ test('cache identities change for lockfiles and toolchains while source edits re
   assert.ok(evaluate(primary).startsWith(compatible))
   for (const path of [
     'Cargo.lock',
-    'apps/desktop/src-tauri/Cargo.lock',
+    'apps/desktop/core/Cargo.lock',
     'crates/core/Cargo.toml',
     'rust-toolchain.toml',
   ]) {

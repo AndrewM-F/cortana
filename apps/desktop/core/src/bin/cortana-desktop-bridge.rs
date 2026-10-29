@@ -1,4 +1,4 @@
-//! Stdio bridge for non-Tauri desktop hosts. See `cortana_desktop_core::bridge`.
+//! Stdio bridge for the desktop host. See `cortana_desktop_core::bridge`.
 //!
 //! Usage: `cortana-desktop-bridge --desktop-version <semver> --cortana-cli <path>
 //! --connector-workspace <path> --autostart-name <name> --app-launcher <path>`,
@@ -25,7 +25,7 @@ struct Arguments {
     cortana_cli: PathBuf,
     /// The bundled connector workspace the installer installs from.
     connector_workspace: PathBuf,
-    /// The host's own start-at-login entry, distinct from the Tauri shell's.
+    /// The host's own start-at-login entry name.
     autostart_name: String,
     /// What start at login launches: the host app's launcher.
     app_launcher: PathBuf,

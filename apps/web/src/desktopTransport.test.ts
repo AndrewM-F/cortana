@@ -3,35 +3,9 @@ import { expect, mock, test } from 'bun:test'
 import { createDesktopInvoker, detectDesktopShell } from './desktopTransport'
 
 test('detects the hosting desktop shell', () => {
-  expect(detectDesktopShell({}, () => true)).toBe('tauri')
-  // Tauri wins even if a framework preload were also present.
-  expect(detectDesktopShell({ __frameworkAcquireBootstrap: () => {} }, () => true)).toBe('tauri')
-  expect(detectDesktopShell({ __frameworkAcquireBootstrap: () => {} }, () => false)).toBe(
-    'electrobun'
-  )
-  expect(detectDesktopShell({ __frameworkAcquireBootstrap: 'x' }, () => false)).toBeNull()
-  expect(detectDesktopShell({}, () => false)).toBeNull()
-})
-
-test('the Tauri shell keeps calling Tauri IPC unchanged and never loads the framework client', async () => {
-  const tauriInvoke = mock(async (command: string, args?: Record<string, unknown>) => ({
-    command,
-    args,
-  }))
-  const connectFramework = mock(async () => ({
-    invoke: async () => ({ ok: true as const, value: null }),
-  }))
-  const invokeDesktop = createDesktopInvoker({
-    shell: 'tauri',
-    tauriInvoke: tauriInvoke as never,
-    connectFramework,
-  })
-  expect(await invokeDesktop('desktop_settings_save', { update: { a: 1 } })).toEqual({
-    command: 'desktop_settings_save',
-    args: { update: { a: 1 } },
-  })
-  expect(tauriInvoke).toHaveBeenCalledTimes(1)
-  expect(connectFramework).not.toHaveBeenCalled()
+  expect(detectDesktopShell({ __frameworkAcquireBootstrap: () => {} })).toBe('electrobun')
+  expect(detectDesktopShell({ __frameworkAcquireBootstrap: 'x' })).toBeNull()
+  expect(detectDesktopShell({})).toBeNull()
 })
 
 test('the Electrobun shell calls the framework service of the same name', async () => {
@@ -51,10 +25,8 @@ test('the Electrobun shell calls the framework service of the same name', async 
       return { ok: true as const, value: { desktop_version: '0.70.6' } }
     },
   }))
-  const tauriInvoke = mock(async () => null)
   const invokeDesktop = createDesktopInvoker({
     shell: 'electrobun',
-    tauriInvoke: tauriInvoke as never,
     connectFramework,
   })
   expect(await invokeDesktop('desktop_info')).toEqual({ desktop_version: '0.70.6' })
@@ -75,7 +47,6 @@ test('the Electrobun shell calls the framework service of the same name', async 
   ])
   // One framework client per window: acquiring another would revoke the first channel.
   expect(connectFramework).toHaveBeenCalledTimes(1)
-  expect(tauriInvoke).not.toHaveBeenCalled()
 })
 
 test('a failed framework connection is retried on the next call', async () => {

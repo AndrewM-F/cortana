@@ -35,7 +35,6 @@ test('prepares a complete connector tree and leaves no staging directories', () 
   const root = makeFixture()
   try {
     const destination = prepareResources(root)
-    expect(existsSync(join(root, 'apps', 'web', 'dist'))).toBe(true)
     expect(readFileSync(join(destination, 'pyproject.toml'), 'utf8')).toContain('fixture')
     expect(readFileSync(join(destination, 'src', 'cortana', 'connector.py'), 'utf8')).toContain(
       'ok'
@@ -47,7 +46,7 @@ test('prepares a complete connector tree and leaves no staging directories', () 
     expect(readFileSync(join(destination, 'pyproject.toml'), 'utf8')).not.toContain(
       'cortana-memory'
     )
-    expect(readdirSync(join(root, 'apps', 'desktop', 'src-tauri', 'resources'))).toEqual([
+    expect(readdirSync(join(root, 'apps', 'desktop-electrobun', 'build'))).toEqual([
       'cortana-connectors',
     ])
   } finally {
@@ -95,18 +94,11 @@ test('serializes concurrent writers and leaves one complete published tree', asy
     expect(first).toContain('Prepared desktop connector resources')
     expect(second).toContain('Prepared desktop connector resources')
 
-    const destination = join(
-      root,
-      'apps',
-      'desktop',
-      'src-tauri',
-      'resources',
-      'cortana-connectors'
-    )
+    const destination = join(root, 'apps', 'desktop-electrobun', 'build', 'cortana-connectors')
     expect(readFileSync(join(destination, 'src', 'cortana', 'connector-63.py'), 'utf8')).toContain(
       'print("ok")'
     )
-    const resources = join(root, 'apps', 'desktop', 'src-tauri', 'resources')
+    const resources = join(root, 'apps', 'desktop-electrobun', 'build')
     expect(existsSync(`${destination}.lock`)).toBe(false)
     expect(readdirSync(resources).filter((entry) => entry.includes('.staging-'))).toEqual([])
     expect(readdirSync(resources).filter((entry) => entry.includes('.previous-'))).toEqual([])

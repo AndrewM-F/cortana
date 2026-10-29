@@ -17,7 +17,7 @@ Each caller pins the framework workflow it calls to a full commit SHA.
   each cut with the tag. It builds the macOS ARM64, Windows x64 and Linux x64 installers and
   update archives with both Rust sidecars (or reuses a retained build of the same source),
   executes and qualifies each installer on its native runner, signs the dev, daily or stable
-  descriptors with the `DESKTOP_UPDATE_SIGNING_KEY` secret (key id `adea-desktop-2026`), and
+  descriptors with the `DESKTOP_UPDATE_SIGNING_KEY` secret (key id `cortana-desktop-2026`), and
   publishes the tested bytes.
 - `.github/workflows/desktop-release-finalize.yml` publishes the Release Please draft for a
   daily tag after its assets run succeeds on main. Dev tags never finalize. To retry, dispatch

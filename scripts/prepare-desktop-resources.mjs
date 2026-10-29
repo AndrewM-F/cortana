@@ -56,11 +56,9 @@ function acquireLock(lockPath) {
 
 export function prepareResources(root = resolve(dirname(fileURLToPath(import.meta.url)), '..')) {
   const source = resolve(root, 'src/cortana')
-  // Cargo-only desktop checks do not run Tauri's beforeBuildCommand. Keep the
-  // declared renderer resource present in fresh checkouts; release builds
-  // replace this empty directory with the compiled web application.
-  mkdirSync(resolve(root, 'apps/web/dist'), { recursive: true })
-  const destination = resolve(root, 'apps/desktop/src-tauri/resources/cortana-connectors')
+  // Electrobun copies build/cortana-connectors into the app bundle, where the
+  // bridge's installer builds the connector environment from it.
+  const destination = resolve(root, 'apps/desktop-electrobun/build/cortana-connectors')
   const parent = dirname(destination)
   mkdirSync(parent, { recursive: true })
   const lockPath = `${destination}.lock`
@@ -72,7 +70,7 @@ export function prepareResources(root = resolve(dirname(fileURLToPath(import.met
     staging = mkdtempSync(join(parent, '.cortana-connectors.staging-'))
     writeFileSync(
       resolve(staging, '.gitkeep'),
-      '# Generated connector resources are prepared before Tauri dev, test, and release builds.\n'
+      '# Generated connector resources are prepared before desktop builds.\n'
     )
     cpSync(resolve(root, 'pyproject.toml'), resolve(staging, 'pyproject.toml'))
     cpSync(resolve(root, 'README.md'), resolve(staging, 'README.md'))
@@ -86,7 +84,7 @@ export function prepareResources(root = resolve(dirname(fileURLToPath(import.met
     })
 
     // Swap only fully materialized trees. The lock serializes the brief rename
-    // window so parallel Tauri checks can never observe a deleted or partial
+    // window so parallel desktop builds can never observe a deleted or partial
     // connector directory.
     if (existsSync(destination)) {
       previous = `${destination}.previous-${process.pid}-${Date.now()}`

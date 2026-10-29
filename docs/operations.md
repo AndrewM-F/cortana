@@ -14,7 +14,7 @@ Current operational tasks and blockers belong in [GitHub milestones](https://git
 
 The accepted primary deployment is one local user with:
 
-- a Tauri Desktop application;
+- an Electrobun Desktop application;
 - a local Rust core and HTTP/MCP services;
 - an optional local embedding service;
 - a Python connector environment;

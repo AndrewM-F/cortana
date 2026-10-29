@@ -199,7 +199,7 @@ layout breakpoints, but it must not retain a second component styling or interac
 
 The graph canvas, virtualized document list, native title-bar integration, and native file/dialog
 launch points remain explicit renderer exceptions. Their controls, surrounding surfaces, status,
-focus, and theme behavior still use shared shadcn composition. No M7 work changes Tauri capabilities,
+focus, and theme behavior still use shared shadcn composition. No M7 work changes desktop host capabilities,
 native commands, source approval, credential handling, retrieval behavior, or stored data.
 
 ## Knowledge workspace migration
@@ -244,7 +244,7 @@ The deterministic Desktop settings fixture in `apps/web/src/demoDesktop.ts` exis
 `?demo=1`. It contains invented
 identities, `example.test` URLs, masked `/example` paths, configuration metadata, and configured
 secret indicators without secret values. It lets the visual evidence job exercise real Settings
-composition in a browser without adding Tauri capabilities, invoking native commands, or exposing
+composition in a browser without adding desktop host capabilities, invoking native commands, or exposing
 host state. The issue #2166 evidence set covered the configured matrix and explicit setup, busy,
 success, warning, failure, cancelled, retry, and recovery states; the current capture gate
 (`scripts/capture-m7-visuals.mjs`) produces more than 120 screenshots per run — 60 shell

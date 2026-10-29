@@ -88,31 +88,39 @@ test('the Rust cache covers the bridge and the runtime, keyed by toolchain, lock
   const cache = step(job('electrobun'), 'Cache Rust build artifacts')
   const key = cache.split('          key: >-\n')[1].split('\n')[0].trim()
   const restore = cache.split('          restore-keys: |\n')[1].trim().split('\n')[0]
-  assert.match(cache, /\n            target\n            apps\/desktop\/src-tauri\/target\n/)
-  assert.match(key, /electrobun-rust-v2-\$\{\{ github\.job \}\}-/)
+  assert.match(cache, /\n            target\n            apps\/desktop\/core\/target\n/)
+  assert.match(key, /electrobun-rust-v3-\$\{\{ github\.job \}\}-/)
   assert.ok(key.includes("'rust-toolchain.toml'"), key)
-  for (const lockfile of ["'Cargo.lock'", "'apps/desktop/src-tauri/Cargo.lock'"])
+  for (const lockfile of ["'Cargo.lock'", "'apps/desktop/core/Cargo.lock'"])
     assert.ok(key.includes(lockfile), key)
   assert.ok(key.includes("hashFiles('apps/desktop/core/**', 'src/**', 'crates/**')"), key)
   assert.ok(key.startsWith(restore), 'restore is the build identity minus the source fingerprint')
   assert.doesNotMatch(key, /github\.(sha|run_id|run_attempt)/)
 })
 
-test('the Electrobun aggregate gates every lane and rejects unexpected skips', () => {
+test('the desktop aggregate gates every lane and rejects unexpected skips', () => {
   const aggregate = job('electrobun_aggregate')
   assert.match(aggregate, /name: Electrobun \/ Desktop/)
-  assert.match(aggregate, /needs: \[changes, electrobun, electrobun_release\]/)
+  assert.match(
+    aggregate,
+    /needs:\s+\[changes, security_audit, desktop_test, desktop_clippy, electrobun, electrobun_release\]/
+  )
   assert.match(aggregate, /!cancelled\(\)/)
   assert.match(aggregate, /github\.event\.pull_request\.draft == false/)
   assert.match(aggregate, /needs\.changes\.outputs\.desktop == 'true'/)
-  // The Tauri required check keeps its exact needs; the Electrobun lane is
-  // gated by its own aggregate.
-  assert.doesNotMatch(job('aggregate'), /electrobun/)
-  for (const id of ['changes', 'electrobun', 'electrobun_release']) {
+  assert.doesNotMatch(workflow, /\n  aggregate:\n|Tauri 2 \/ Linux/)
+  for (const id of [
+    'changes',
+    'security_audit',
+    'desktop_test',
+    'desktop_clippy',
+    'electrobun',
+    'electrobun_release',
+  ]) {
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`), id)
     assert.ok(aggregate.includes(`needs.${id}.result == 'cancelled'`), id)
   }
-  const run = step(aggregate, 'Require all selected Electrobun jobs to succeed').split(
+  const run = step(aggregate, 'Require all selected desktop jobs to succeed').split(
     '        run: |\n'
   )[1]
   for (const results of ['success success', 'success skipped', 'failure success']) {
@@ -188,7 +196,7 @@ test('desktop change detection covers the shell, the bridge, the web seam and bu
     'apps/desktop-electrobun/scripts/smoke.ts',
     'apps/desktop/core/src/bridge.rs',
     'apps/desktop/core/Cargo.toml',
-    'apps/desktop/src-tauri/Cargo.lock',
+    'apps/desktop/core/Cargo.lock',
     'apps/web/src/desktopTransport.ts',
     'apps/web/src/api.ts',
     'apps/web/package.json',

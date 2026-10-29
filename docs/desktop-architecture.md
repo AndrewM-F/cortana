@@ -1,31 +1,28 @@
 # Desktop architecture
 
-Cortana Desktop is a Tauri 2 control plane over the independently managed Cortana runtime. The
+Cortana Desktop is an Electrobun control plane over the independently managed Cortana runtime. The
 runtime remains useful to MCP clients and other agents when the desktop window is closed.
 
 ## Trust boundary
 
 The webview cannot invoke an arbitrary process, read an arbitrary file, or choose a backend URL.
-Its only native data path is a small set of typed Tauri commands. Those commands call the fixed
-owner-local endpoint at `http://127.0.0.1:7331`, reject unknown request fields, and bound all query
-and scope inputs before forwarding them.
+Its only native data path is a fixed set of typed desktop commands, which the framework desktop
+client sends over the host's authenticated loopback channel to services the Bun host registers
+(`apps/desktop-electrobun`). Commands outside that set are rejected. The host forwards each command
+to the `cortana-desktop-bridge` sidecar (`apps/desktop/core`), whose Rust code calls the fixed
+owner-local endpoint at `http://127.0.0.1:7331`, rejects unknown request fields, and bounds all query
+and scope inputs before forwarding them. Native dialogs, start at login, restart for an update, and
+update checks and installation are host services with the same fixed command names.
 
-The default capability grants only:
-
-- core window/event functionality;
-- autostart enable, disable, and status;
-- a desktop-process restart for applying an update;
-- updater checks and installation.
-
-The matching core executable is bundled as a Tauri sidecar for each release target. Native Rust
-code may invoke only that declared sidecar; the webview receives no shell capability and cannot
-replace its path or arguments. The sidecar is included inside the updater-signed desktop artifact,
-so Desktop readiness never depends on a separately downloaded Cortana executable. Each artifact also
-contains the connector package source (without credentials or a venv) as a private Tauri resource;
-the native installer can use that fixed resource to create the user's connector environment locally.
-If the bundled sidecar is missing or cannot be started, readiness fails closed and asks the user to
-reinstall the matching Desktop release; it never falls back to a `cortana` executable found on
-`PATH`.
+The matching core executable ships beside the bridge in each release bundle
+(`Resources/app/sidecars`). Native code may invoke only that bundled executable; the webview
+receives no shell capability and cannot replace its path or arguments. The executable is inside the
+signed update archive, so Desktop readiness never depends on a separately downloaded Cortana
+executable. Each bundle also contains the connector package source (without credentials or a venv)
+at `Resources/app/cortana-connectors`; the native installer can use that fixed resource to create
+the user's connector environment locally. If the bundled executable is missing or cannot be
+started, readiness fails closed and asks the user to reinstall the matching Desktop release; it
+never falls back to a `cortana` executable found on `PATH`.
 
 Secrets and source credentials remain outside the renderer. The settings bridge returns only
 configured/unset metadata and accepts write-only named secret updates. It refuses symlinked config
@@ -175,7 +172,7 @@ variants from the shared catalogue without forking component markup or interacti
 Renderer-specific domain surfaces such as the graph canvas, virtualized document list, and native
 title-bar integration may use custom rendering where no shared component fits. Their controls,
 loading and error states, menus, overlays, typography, focus behavior, and responsive layout still
-follow the shared consumer contract. The typed native-command boundary, Tauri capability set,
+follow the shared consumer contract. The typed native-command boundary, the host's service set,
 credential handling, and source and service approval gates remain independent of that component
 ownership.
 
@@ -338,20 +335,11 @@ Descriptor signing authenticates the update; it is distinct from operating-syste
 trust. The release lane does not sign with an Apple Developer ID or notarize, so its macOS
 packages are not Gatekeeper-trusted distribution.
 
-Pull requests still compile the Tauri shell on Linux, but it no longer publishes releases. Its
-Rust has its own lockfile so platform WebKit dependencies do not enter the core Rust workspace or
-its reusable CI.
+The bridge has its own Cargo workspace and lockfile, so its platform dependencies do not enter the
+core Rust workspace or its reusable CI.
 
-In the Tauri shell, update checks, downloads, signature verification, installation, and restart
-requests run in native Rust. The renderer can display version metadata, release notes, the compiled changelog, and bounded
-download progress, but cannot override the feed URL, signature key, download URL, or expected
-version. Installation requires explicit confirmation and verifies the announced signature before
-replacing the app.
-The signed download and install operation is capped at 30 minutes; a timeout preserves the
-verified pending update for an explicit retry and records a metadata-only failure audit.
-
-On macOS, an unsigned local application bundle can be produced separately:
-
-```bash
-bun run desktop:bundle:mac
-```
+Update checks, downloads, descriptor signature verification and staging run in the Bun host on the
+framework update system. The renderer can display version metadata, release notes, the compiled
+changelog, and bounded download progress, but cannot override the release repository, signature
+keys, download URL, or expected version. Installation requires explicit confirmation and verifies
+the signed descriptor and archive digest before the framework update helper swaps the app.

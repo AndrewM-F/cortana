@@ -41,36 +41,22 @@ VERSION_REFERENCE_PATTERN = re.compile(r"\bv(?P<version>\d+\.\d+\.\d+)\b")
 
 VERSIONED_PROJECT_MANIFESTS = (
     ("Rust core", Path("Cargo.toml"), "toml-package"),
-    ("Desktop Rust crate", Path("apps/desktop/src-tauri/Cargo.toml"), "toml-package"),
     ("Connector", Path("pyproject.toml"), "toml-project"),
     ("Web app", Path("apps/web/package.json"), "json"),
-    ("Desktop app", Path("apps/desktop/package.json"), "json"),
 )
-VERSIONED_JSON_FILES = (
-    ("Release Please manifest", Path(".release-please-manifest.json"), "."),
-    ("Desktop Tauri config", Path("apps/desktop/src-tauri/tauri.conf.json"), "version"),
-)
+VERSIONED_JSON_FILES = (("Release Please manifest", Path(".release-please-manifest.json"), "."),)
 VERSIONED_PYTHON_FILES = (("Python module", Path("src/cortana/__init__.py")),)
 VERSIONED_LOCK_PACKAGES = (
     ("Rust core lock", Path("Cargo.lock"), "cortana"),
-    ("Desktop Rust lock", Path("apps/desktop/src-tauri/Cargo.lock"), "cortana-desktop"),
     ("Python lock", Path("uv.lock"), "cortana-brain"),
 )
-BUN_WORKSPACES = (
-    ("Bun desktop workspace", "apps/desktop", "@cortana/desktop"),
-    ("Bun web workspace", "apps/web", "@cortana/web"),
-)
+BUN_WORKSPACES = (("Bun web workspace", "apps/web", "@cortana/web"),)
 RELEASE_BOUND_FIXTURES = (
     ("Live evaluation manifest", Path("eval/live-manifest.example.json"), ("release_version",)),
     (
         "Relationship-quality evidence fixture",
         Path("eval/relationship-quality-private.example.json"),
         ("release_version",),
-    ),
-    (
-        "Desktop acceptance evidence fixture",
-        Path("eval/desktop-acceptance-private.example.json"),
-        ("release", "version"),
     ),
 )
 PYTHON_VERSION_PATTERN = re.compile(

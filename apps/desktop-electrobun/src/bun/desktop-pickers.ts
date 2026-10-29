@@ -10,8 +10,8 @@ import type { Sidecar } from '@adea-ai/app-framework/sidecar'
  * framework validates every picked path, and the Rust bridge uses the chosen
  * settings file, snapshot or vault. Electrobun 2.0.5 has no save dialog: for
  * the kinds that choose where to write a file the user picks a folder and the
- * bridge names a new file in it (`desktop_save_path_in`), as the Tauri shell
- * does, so a save never replaces an existing file.
+ * bridge names a new file in it (`desktop_save_path_in`), so a save never
+ * replaces an existing file.
  */
 const OPEN_DIALOGS: Readonly<Record<string, { folder: boolean; extensions?: string[] }>> = {
   directory: { folder: true },
@@ -51,7 +51,7 @@ const BACKUP_TIMEOUT_MS = 3 * 60_000
 
 type Services<Principal> = ReturnType<typeof createServiceRegistry<Principal>>
 
-/** Reject a filesystem root or a top-level directory, as the Tauri picker does. */
+/** Reject a filesystem root or a top-level directory. */
 export function selectedPath(path: string): string {
   const parent = dirname(path)
   if (parent === path || dirname(parent) === parent)

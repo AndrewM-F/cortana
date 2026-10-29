@@ -70,7 +70,7 @@ import type {
 const demoMode = new URLSearchParams(window.location.search).get('demo')
 export const isDemoMode = demoMode !== null
 const isLargeDemoMode = demoMode === 'large'
-/** The desktop shell hosting this renderer: Tauri, Electrobun, or none (browser). */
+/** The desktop shell hosting this renderer: Electrobun, or none (browser). */
 export const desktopShell = detectDesktopShell()
 export const isDesktopApp = desktopShell !== null
 const invokeDesktopCommand = createDesktopInvoker({ shell: desktopShell })

@@ -111,7 +111,7 @@ describe('bridge services', () => {
 // (`bun run stage` or a cargo build of cortana-desktop-bridge).
 const realBridge = resolve(
   import.meta.dir,
-  '../../desktop/src-tauri/target/debug',
+  '../../desktop/core/target/debug',
   process.platform === 'win32' ? 'cortana-desktop-bridge.exe' : 'cortana-desktop-bridge'
 )
 // The runtime the bridge runs: root `cargo build --bin cortana`.
@@ -128,10 +128,7 @@ describe.skipIf(!existsSync(realBridge))('real bridge', () => {
     const bridge = createBridge({
       executable: realBridge,
       cliExecutable: realCli,
-      connectorWorkspace: resolve(
-        import.meta.dir,
-        '../../desktop/src-tauri/resources/cortana-connectors'
-      ),
+      connectorWorkspace: resolve(import.meta.dir, '../build/cortana-connectors'),
       desktopVersion: '0.70.6',
       autostartName: 'cortana-desktop-electrobun-test',
       appLauncher: join(home, 'launcher'),

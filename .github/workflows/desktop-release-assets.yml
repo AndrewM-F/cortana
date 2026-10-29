@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   assets:
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@4447de5ac78dbf01a8c81c659235d5a7e8b346ad
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@f054eaa3e81d34d379f8c2865092e571ac25567f
     permissions:
       contents: write
       actions: read
@@ -31,6 +31,6 @@ jobs:
       node-version: 24.21.0
       prepare-command: rustup toolchain install
       build-timeout-minutes: 90
-      release-signing-key-id: adea-desktop-2026
+      release-signing-key-id: cortana-desktop-2026
     secrets:
       ADEA_RELEASE_SIGNING_KEY: ${{ secrets.DESKTOP_UPDATE_SIGNING_KEY }}
