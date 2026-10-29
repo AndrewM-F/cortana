@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.71.0](https://github.com/adea-ai/cortana/compare/v0.70.6...v0.71.0) (2026-10-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **desktop:** remove the Tauri shell ([#2653](https://github.com/adea-ai/cortana/issues/2653))
+* **desktop:** release Cortana on the shared framework release workflows ([#2652](https://github.com/adea-ai/cortana/issues/2652))
+
+### Features
+
+* **desktop:** bundle the cortana CLI and move 40 more commands onto the bridge ([#2650](https://github.com/adea-ai/cortana/issues/2650)) ([0a2a0bd](https://github.com/adea-ai/cortana/commit/0a2a0bd78dcb2d363a7a41b6074440a6e1627af7))
+* **desktop:** first Electrobun shell slice with a Rust bridge ([#2647](https://github.com/adea-ai/cortana/issues/2647)) ([bf455dc](https://github.com/adea-ai/cortana/commit/bf455dc3875b98b6a4c9de0210a8545028225b81))
+* **desktop:** release Cortana on the shared framework release workflows ([#2652](https://github.com/adea-ai/cortana/issues/2652)) ([e45fafc](https://github.com/adea-ai/cortana/commit/e45fafc6a68137ef6c86f589b91eca829c403a48))
+* **desktop:** remove the Tauri shell ([#2653](https://github.com/adea-ai/cortana/issues/2653)) ([81ecd59](https://github.com/adea-ai/cortana/commit/81ecd599bbea0879ef0ab86520c79937ccbfafb1))
+* **desktop:** run the bridge on the framework sidecar host and move 22 more commands ([#2649](https://github.com/adea-ai/cortana/issues/2649)) ([4200a29](https://github.com/adea-ai/cortana/commit/4200a2997865309cd3bc88c13e63314e7f9882cd))
+* **desktop:** run updates on the framework, save without a dialog, and stage Electrobun release payloads ([#2651](https://github.com/adea-ai/cortana/issues/2651)) ([b0e983e](https://github.com/adea-ai/cortana/commit/b0e983e582d863a69c2822d6c2d452840e40e899))
+
+
+### CI
+
+* **desktop:** drop the PR-time release payload build and pin app-framework v0.15.4 ([#2655](https://github.com/adea-ai/cortana/issues/2655)) ([26acda2](https://github.com/adea-ai/cortana/commit/26acda249e7d60f73103fa05513f3ad05b2d202f))
+
+
+### Maintenance
+
+* **deps:** bump zip from 9.0.4 to 9.1.3 in /apps/desktop/src-tauri in the cargo group across 1 directory ([#2646](https://github.com/adea-ai/cortana/issues/2646)) ([58560ac](https://github.com/adea-ai/cortana/commit/58560ace26b8c818e61accd98885d9b831e24f81))
+* **deps:** update taiki-e/install-action digest to 86f7a0f ([#2644](https://github.com/adea-ai/cortana/issues/2644)) ([03351a2](https://github.com/adea-ai/cortana/commit/03351a2d46fd894d713d473917d73d6ded187b38))
+* sync Code Foundry v1.49 ([#2645](https://github.com/adea-ai/cortana/issues/2645)) ([47b8390](https://github.com/adea-ai/cortana/commit/47b8390ed30b342857c1ef483ac69afb93c78155))
+
 ## [0.70.6](https://github.com/adea-ai/cortana/compare/v0.70.5...v0.70.6) (2026-10-27)
 
 
