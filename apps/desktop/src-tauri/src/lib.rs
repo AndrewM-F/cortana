@@ -876,18 +876,20 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let installer = app.state::<Installer>().inner().clone();
             tauri::async_runtime::spawn(async move {
-                // Only a previously configured connector environment may be
-                // repaired without asking: a true first run must wait for
-                // explicit approval from System readiness.
-                let config_path = settings::default_config_path();
                 let connectors = connector_workspace(&app_handle);
-                if let Ok(cli) = cli()
-                    && readiness::connector_needs_reconcile(&cli, connectors.as_deref()).await
-                    && settings::connector_command_configured()
-                    && let Err(error) = installer
-                        .start(&config_path, connectors.as_deref(), "connectors", true)
+                let started = match cli() {
+                    Ok(cli) => {
+                        readiness::reconcile_connectors(
+                            &cli,
+                            &settings::default_config_path(),
+                            connectors.as_deref(),
+                            &installer,
+                        )
                         .await
-                {
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = started {
                     eprintln!(
                         "automatic connector environment reconciliation could not start: {error}"
                     );

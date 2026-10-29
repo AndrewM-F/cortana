@@ -19,3 +19,9 @@ export const appConfig = {
   initialPort: null,
   urlSchemes: [],
 } as const
+
+/**
+ * Where the framework's update helper ships, relative to `Resources/app`;
+ * electrobun.config.ts copies it there and the updater runs it.
+ */
+export const UPDATE_HELPER = 'update-helper.js'

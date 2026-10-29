@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path'
 import { packagedSidecarPath } from '@adea-ai/app-framework/app-bundle'
-import { createSidecar } from '@adea-ai/app-framework/sidecar'
+import { createSidecar, type Sidecar } from '@adea-ai/app-framework/sidecar'
 
 /** The Rust bridge (apps/desktop/core), shipped at `Resources/app/sidecars/<name>[.exe]`. */
 export const BRIDGE_NAME = 'cortana-desktop-bridge'
@@ -104,3 +104,20 @@ export function createBridge(options: {
 }
 
 export type Bridge = ReturnType<typeof createBridge>
+
+/** Bridge commands the host calls itself at startup; the renderer cannot. */
+export const STARTUP_BRIDGE_COMMANDS = ['desktop_connector_reconcile'] as const
+
+/**
+ * Ask core to repair a previously configured connector environment from the
+ * bundled connector workspace when it has drifted (after an update), as the
+ * Tauri shell's setup hook does. Core decides whether anything is needed.
+ */
+export async function reconcileConnectors(
+  bridge: Pick<Sidecar, 'call'>,
+  log: (line: string) => void
+): Promise<void> {
+  const reply = await bridge.call('desktop_connector_reconcile', {})
+  if (!reply.ok)
+    log(`automatic connector environment reconciliation could not start: ${reply.error}`)
+}

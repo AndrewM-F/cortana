@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use cortana_desktop_core::save_targets::{self, SaveKind};
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::oneshot;
@@ -10,7 +11,15 @@ pub async fn pick<R: tauri::Runtime>(
 ) -> Result<Option<String>, String> {
     let (sender, receiver) = oneshot::channel();
     let dialog = app.dialog().file();
+    // There is no save dialog: for a save kind the user picks a folder and
+    // core names the file, exactly as in the Electrobun shell.
+    let save = SaveKind::parse(kind);
     match kind {
+        _ if save.is_some() => dialog
+            .set_title("Choose a folder for Cortana to save into")
+            .pick_folder(move |path| {
+                let _ = sender.send(path);
+            }),
         "directory" => dialog
             .set_title("Choose a Cortana source directory")
             .pick_folder(move |path| {
@@ -27,52 +36,10 @@ pub async fn pick<R: tauri::Runtime>(
             .pick_file(move |path| {
                 let _ = sender.send(path);
             }),
-        "google-token" => dialog
-            .set_title("Choose where Cortana should store the Google token")
-            .set_file_name("cortana-google-token.json")
-            .add_filter("Google token", &["json"])
-            .save_file(move |path| {
-                let _ = sender.send(path);
-            }),
-        "github-token" => dialog
-            .set_title("Choose where Cortana should store the GitHub token")
-            .set_file_name("cortana-github-token.json")
-            .add_filter("GitHub token", &["json"])
-            .save_file(move |path| {
-                let _ = sender.send(path);
-            }),
-        "discord-token" => dialog
-            .set_title("Choose where Cortana should store the Discord RPC token")
-            .set_file_name("cortana-discord-rpc-token.json")
-            .add_filter("Discord RPC token", &["json"])
-            .save_file(move |path| {
-                let _ = sender.send(path);
-            }),
-        "slack-token" => dialog
-            .set_title("Choose where Cortana should store the Slack user token")
-            .set_file_name("cortana-slack-token.json")
-            .add_filter("Slack token", &["json"])
-            .save_file(move |path| {
-                let _ = sender.send(path);
-            }),
-        "settings-export" => dialog
-            .set_title("Export redacted Cortana settings")
-            .set_file_name("cortana-settings.json")
-            .add_filter("Cortana settings", &["json"])
-            .save_file(move |path| {
-                let _ = sender.send(path);
-            }),
         "settings-import" => dialog
             .set_title("Import redacted Cortana settings")
             .add_filter("Cortana settings", &["json"])
             .pick_file(move |path| {
-                let _ = sender.send(path);
-            }),
-        "backup-export" => dialog
-            .set_title("Export a verified Cortana database backup")
-            .set_file_name("cortana-backup.sqlite3")
-            .add_filter("Cortana database backup", &["sqlite3"])
-            .save_file(move |path| {
                 let _ = sender.send(path);
             }),
         "backup-import" => dialog
@@ -91,7 +58,14 @@ pub async fn pick<R: tauri::Runtime>(
     let selected = receiver
         .await
         .map_err(|_| "native path picker closed unexpectedly".to_string())?;
-    selected.map(file_path).transpose()
+    let Some(path) = selected.map(file_path).transpose()? else {
+        return Ok(None);
+    };
+    match save {
+        Some(save) => save_targets::save_path(Path::new(&path), save)
+            .map(|path| Some(path.display().to_string())),
+        None => Ok(Some(path)),
+    }
 }
 
 fn file_path(path: FilePath) -> Result<String, String> {

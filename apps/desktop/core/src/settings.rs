@@ -390,11 +390,7 @@ pub fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result
 /// distinguish upgrades (safe to reconcile automatically) from a true first
 /// run (requires explicit approval from System readiness). Read-only: never
 /// writes to or audits the settings file.
-pub fn connector_command_configured() -> bool {
-    connector_command_configured_at(&default_config_path())
-}
-
-fn connector_command_configured_at(config_path: &Path) -> bool {
+pub fn connector_command_configured_at(config_path: &Path) -> bool {
     let root = match read_config(config_path) {
         Ok(root) => root,
         Err(_) => return false,
@@ -777,7 +773,7 @@ impl SettingsStore {
     }
 }
 
-fn export_portable_at(config_path: &Path, path: &Path) -> Result<PortableExport, String> {
+pub fn export_portable_at(config_path: &Path, path: &Path) -> Result<PortableExport, String> {
     validate_portable_path(path, false)?;
     let store = SettingsStore {
         config_path: config_path.to_path_buf(),

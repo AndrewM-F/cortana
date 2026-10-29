@@ -39,11 +39,60 @@ A Rust error reaches the renderer as a framework `service_error` carrying the br
 message, so the Electrobun shell shows the same readable errors as the Tauri shell.
 
 Native dialogs stay on the host. `src/bun/desktop-pickers.ts` serves the commands that start
-with a dialog (`desktop_path_pick`, `desktop_settings_import`, `desktop_database_restore` and
-`desktop_vault_export_start`) with the framework's folder and open-file dialogs, then passes
-the picked path to the bridge commands in `PICKER_BRIDGE_COMMANDS`, which the renderer cannot
-call. Electrobun 2.0.5 has no save dialog, so the picker kinds that choose where to write a
-file, and `desktop_database_backup`, report that they are not available yet.
+with a dialog (`desktop_path_pick`, `desktop_settings_import`, `desktop_settings_export`,
+`desktop_database_backup`, `desktop_database_restore` and `desktop_vault_export_start`) with the
+framework's folder and open-file dialogs, then passes the picked path to the bridge commands in
+`PICKER_BRIDGE_COMMANDS`, which the renderer cannot call. Electrobun 2.0.5 has no save dialog,
+and neither shell uses one: for a kind that chooses where to write a file the user picks a
+folder and core (`apps/desktop/core/src/save_targets.rs`) names a new file in it, such as
+`cortana-settings-2026-10-29.json` (UTC date) or `cortana-github-token.json`, adding `-2`,
+`-3`, ... rather than replacing an existing file. The written path comes back to the UI.
+
+At startup the host asks the bridge to reconcile the connector environment
+(`desktop_connector_reconcile`, in `STARTUP_BRIDGE_COMMANDS`); core repairs a previously
+configured environment that has drifted from the bundled connector workspace, as the Tauri
+shell's setup hook does, and leaves a first run to System readiness.
+
+## Updates
+
+`src/bun/desktop-updates.ts` serves the six `desktop_update_*` commands on the framework update
+system, with the Tauri commands' names, arguments and snapshot shape:
+
+- the channel (`stable`, `pre-release` or `dev`) persists in `update-channel.json` in the app
+  data directory and is read again for every check; `pre-release` follows the daily feed;
+- a check discovers the channel's signed descriptor for this platform
+  (`<stable|daily|dev>-<platform>.json` in release-config.json) on GitHub releases and accepts it
+  only when it is signed by a key in `releaseSigningKeys` and newer than the running version;
+- install downloads and verifies the archive, extracts it beside the install (the framework
+  staged swap, which requires both sidecars), and with `restart` arms the framework update
+  helper (`Resources/app/update-helper.js`, staged by `scripts/stage.ts`) and quits; the helper
+  swaps the tree in and relaunches, and `resumeUpdate` cleans up on the next start;
+- cancel stops a download in flight; staging and a staged update finish.
+
+Until release-config.json lists a verification key, or on a platform Cortana does not release,
+the commands report `unavailable`.
+
+## Release lane
+
+`release-config.json` is the framework release configuration: macOS arm64, Windows x64 and
+Linux x64 installers and update archives named `Cortana-<tag>-<platform>...`, dev, daily and
+stable descriptors per platform, the version from `apps/web/package.json` on Release Please
+tags, and both sidecars (`cortana-desktop-bridge`, `cortana`), which installer qualification and
+update staging require. The `release:*` scripts are the ones the framework's reusable release
+workflows call.
+
+On ready pull requests, the `Electrobun release payload` jobs in `.github/workflows/desktop.yml`
+build the release payload on each OS, stage it under those names and check that each installer
+embeds exactly its archive. They use no secrets and create no tags or releases.
+
+Publishing needs the framework's reusable `desktop-release-control.yml`,
+`desktop-release-assets.yml` and `desktop-release-finalize.yml`. The framework CLIs only accept
+callers at `.github/workflows/release.yml` and `.github/workflows/release-assets.yml`, which the
+Release Please workflow and the Tauri asset lane still occupy, so the callers land with the
+Tauri removal. They pass the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as
+the framework's `ADEA_RELEASE_SIGNING_KEY`; the matching public key goes in
+`releaseSigningKeys`. The Tauri updater's minisign key (`TAURI_SIGNING_PRIVATE_KEY`) is a
+different format and is not reused.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;
 the bridge runs them concurrently. Any other command fails with "is not available in this

@@ -28,7 +28,7 @@ test('the lane runs for ready main PRs and manual dispatch with least privilege'
   assert.match(workflow, /\n  workflow_dispatch:\n/)
   assert.doesNotMatch(workflow, /\n  push:|pull_request_target:/)
   assert.match(workflow, /^permissions:\n  contents: read\n/m)
-  const lane = job('electrobun') + job('electrobun_aggregate')
+  const lane = job('electrobun') + job('electrobun_release') + job('electrobun_aggregate')
   assert.doesNotMatch(lane, /secrets\./)
   assert.doesNotMatch(lane, /: write\b/)
   assert.match(job('electrobun'), /    permissions:\n      contents: read\n/)
@@ -45,9 +45,11 @@ test('the lane runs for ready main PRs and manual dispatch with least privilege'
 })
 
 test('every action is pinned to a full commit SHA', () => {
-  const uses = [...(job('electrobun') + job('electrobun_aggregate')).matchAll(/uses: (\S+)/g)].map(
-    (match) => match[1]
-  )
+  const uses = [
+    ...(job('electrobun') + job('electrobun_release') + job('electrobun_aggregate')).matchAll(
+      /uses: (\S+)/g
+    ),
+  ].map((match) => match[1])
   assert.ok(uses.length > 0)
   for (const reference of uses) {
     if (reference.startsWith('./')) continue
@@ -99,14 +101,14 @@ test('the Rust cache covers the bridge and the runtime, keyed by toolchain, lock
 test('the Electrobun aggregate gates every lane and rejects unexpected skips', () => {
   const aggregate = job('electrobun_aggregate')
   assert.match(aggregate, /name: Electrobun \/ Desktop/)
-  assert.match(aggregate, /needs: \[changes, electrobun\]/)
+  assert.match(aggregate, /needs: \[changes, electrobun, electrobun_release\]/)
   assert.match(aggregate, /!cancelled\(\)/)
   assert.match(aggregate, /github\.event\.pull_request\.draft == false/)
   assert.match(aggregate, /needs\.changes\.outputs\.desktop == 'true'/)
   // The Tauri required check keeps its exact needs; the Electrobun lane is
   // gated by its own aggregate.
   assert.doesNotMatch(job('aggregate'), /electrobun/)
-  for (const id of ['changes', 'electrobun']) {
+  for (const id of ['changes', 'electrobun', 'electrobun_release']) {
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`), id)
     assert.ok(aggregate.includes(`needs.${id}.result == 'cancelled'`), id)
   }
@@ -119,6 +121,38 @@ test('the Electrobun aggregate gates every lane and rejects unexpected skips', (
     })
     assert.equal(result.status === 0, results === 'success success', results)
   }
+})
+
+test('each OS builds, stages and inspects the release payload without secrets', () => {
+  const release = job('electrobun_release')
+  const header = release.split('    steps:')[0]
+  assert.match(header, /needs: changes\n/)
+  assert.match(header, /needs\.changes\.outputs\.desktop == 'true'/)
+  assert.match(header, /    permissions:\n      contents: read\n/)
+  for (const [runner, platform] of [
+    ['macos-latest', 'macos-arm64'],
+    ['windows-latest', 'windows-x64'],
+    ['ubuntu-24.04', 'linux-x64'],
+  ])
+    assert.match(release, new RegExp(`- runner: ${runner}\\n\\s+platform: ${platform}\\n`), runner)
+  assert.doesNotMatch(release, /continue-on-error|GH_TOKEN|github\.token/)
+  assert.match(
+    step(release, 'Build the release payload'),
+    /run: bun run desktop:electrobun:build:release\n?$/
+  )
+  const stage = step(release, 'Stage and inspect the release payload')
+  assert.match(stage, /working-directory: apps\/desktop-electrobun/)
+  assert.match(stage, /RELEASE_TAG="v\$\(jq -er \.version \.\.\/web\/package\.json\)"/)
+  assert.match(stage, /bun run release:stage-build "\$PLATFORM" "\$RUNNER_TEMP\/staged"/)
+  assert.match(stage, /bun run release:inspect "\$PLATFORM" "\$RUNNER_TEMP\/staged"/)
+  assert.ok(
+    release.indexOf('Build the release payload') < release.indexOf('Stage and inspect'),
+    'build before staging'
+  )
+  assert.equal(
+    rootPackage.scripts['desktop:electrobun:build:release'],
+    'bun run --cwd apps/desktop-electrobun build:release'
+  )
 })
 
 function requiresDesktop(paths) {

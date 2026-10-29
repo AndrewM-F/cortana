@@ -4,10 +4,14 @@ import type { Sidecar } from '@adea-ai/app-framework/sidecar'
 
 /**
  * Native dialogs for `desktop_path_pick`, `desktop_settings_import`,
- * `desktop_database_restore` and `desktop_vault_export_start`. They use the framework's `shell.pick-folder` and
- * `shell.pick-files` services, so the framework validates every picked path,
- * and the Rust bridge uses the chosen settings file, snapshot or vault. Electrobun 2.0.5 has no save dialog, so the kinds that
- * choose where to write a file are not available in this shell yet.
+ * `desktop_settings_export`, `desktop_database_backup`,
+ * `desktop_database_restore` and `desktop_vault_export_start`. They use the
+ * framework's `shell.pick-folder` and `shell.pick-files` services, so the
+ * framework validates every picked path, and the Rust bridge uses the chosen
+ * settings file, snapshot or vault. Electrobun 2.0.5 has no save dialog: for
+ * the kinds that choose where to write a file the user picks a folder and the
+ * bridge names a new file in it (`desktop_save_path_in`), as the Tauri shell
+ * does, so a save never replaces an existing file.
  */
 const OPEN_DIALOGS: Readonly<Record<string, { folder: boolean; extensions?: string[] }>> = {
   directory: { folder: true },
@@ -18,7 +22,7 @@ const OPEN_DIALOGS: Readonly<Record<string, { folder: boolean; extensions?: stri
   'backup-import': { folder: false, extensions: ['sqlite3'] },
 }
 
-const SAVE_DIALOGS = new Set([
+const SAVE_KINDS = new Set([
   'google-token',
   'github-token',
   'discord-token',
@@ -29,7 +33,10 @@ const SAVE_DIALOGS = new Set([
 
 /** Bridge commands only the host calls, with a path it picked itself. */
 export const PICKER_BRIDGE_COMMANDS = [
+  'desktop_save_path_in',
   'desktop_settings_import_file',
+  'desktop_settings_export_file',
+  'desktop_database_backup_file',
   'desktop_database_restore_file',
   'desktop_vault_export_start_at',
 ] as const
@@ -39,6 +46,8 @@ export const PICKER_BRIDGE_COMMANDS = [
  * restores for up to two; the host waits a minute longer than both.
  */
 const RESTORE_TIMEOUT_MS = 8 * 60_000
+/** A backup runs for up to two minutes; the host waits a minute longer. */
+const BACKUP_TIMEOUT_MS = 3 * 60_000
 
 type Services<Principal> = ReturnType<typeof createServiceRegistry<Principal>>
 
@@ -52,18 +61,22 @@ export function selectedPath(path: string): string {
   return path
 }
 
-/** Show the dialog for `kind`; resolves null when the user cancels. */
+/**
+ * Show the dialog for `kind`; resolves null when the user cancels. For a save
+ * kind it resolves a new file path in the folder the user picked.
+ */
 export async function pickPath<Principal>(
   services: Services<Principal>,
+  bridge: Pick<Sidecar, 'call'>,
   principal: Principal,
   kind: string
 ): Promise<string | null> {
-  if (SAVE_DIALOGS.has(kind))
-    throw new ServiceError(
-      'unsupported',
-      'Choosing where to save a file is not available in this Cortana Desktop build yet'
-    )
-  const dialog = Object.hasOwn(OPEN_DIALOGS, kind) ? OPEN_DIALOGS[kind] : undefined
+  const save = SAVE_KINDS.has(kind)
+  const dialog = save
+    ? { folder: true }
+    : Object.hasOwn(OPEN_DIALOGS, kind)
+      ? OPEN_DIALOGS[kind]
+      : undefined
   if (!dialog) throw new ServiceError('unsupported', 'unsupported native path picker')
   const result = dialog.folder
     ? await services.dispatch('shell.pick-folder', {}, principal)
@@ -74,7 +87,10 @@ export async function pickPath<Principal>(
       )
   if (!result.ok) throw new ServiceError('dialog_failed', 'The native file dialog failed')
   const [path] = (result.value as { paths: string[] }).paths
-  return path === undefined ? null : selectedPath(path)
+  if (path === undefined) return null
+  const picked = selectedPath(path)
+  if (!save) return picked
+  return replyValue(await bridge.call('desktop_save_path_in', { kind, folder: picked })) as string
 }
 
 function parseKind(value: unknown): string {
@@ -142,15 +158,42 @@ export function registerPickerServices<Principal>(options: {
     services.register('desktop_path_pick', {
       parse: parseKind,
       authorize: (principal) => authorize(principal),
-      run: (principal, kind) => pickPath(services, principal, kind),
+      run: (principal, kind) => pickPath(services, bridge, principal, kind),
     }),
     services.register('desktop_settings_import', {
       parse: parseNone,
       authorize: (principal) => authorize(principal),
       async run(principal) {
-        const path = await pickPath(services, principal, 'settings-import')
+        const path = await pickPath(services, bridge, principal, 'settings-import')
         if (path === null) return null
         return replyValue(await bridge.call('desktop_settings_import_file', { path }))
+      },
+    }),
+    services.register('desktop_settings_export', {
+      parse: parseNone,
+      authorize: (principal) => authorize(principal),
+      async run(principal) {
+        const path = await pickPath(services, bridge, principal, 'settings-export')
+        if (path === null) return null
+        return replyValue(await bridge.call('desktop_settings_export_file', { path }))
+      },
+    }),
+    services.register('desktop_database_backup', {
+      parse: parseApproval,
+      authorize: (principal) => authorize(principal),
+      async run(principal, approved) {
+        // Rust checks approval again; checking here keeps the dialog closed.
+        if (!approved)
+          throw new ServiceError('command_failed', 'database backup requires explicit approval')
+        const path = await pickPath(services, bridge, principal, 'backup-export')
+        if (path === null) return null
+        return replyValue(
+          await bridge.call(
+            'desktop_database_backup_file',
+            { path, approved },
+            { timeoutMs: BACKUP_TIMEOUT_MS }
+          )
+        )
       },
     }),
     services.register('desktop_database_restore', {
@@ -160,7 +203,7 @@ export function registerPickerServices<Principal>(options: {
         // Rust checks approval again; checking here keeps the dialog closed.
         if (!approved)
           throw new ServiceError('command_failed', 'database restore requires explicit approval')
-        const path = await pickPath(services, principal, 'backup-import')
+        const path = await pickPath(services, bridge, principal, 'backup-import')
         if (path === null) return null
         return replyValue(
           await bridge.call(
@@ -178,7 +221,7 @@ export function registerPickerServices<Principal>(options: {
         // A dry run writes nothing; Rust checks approval again.
         if (!request.dryRun && !request.approved)
           throw new ServiceError('command_failed', 'vault export requires explicit approval')
-        const output = await pickPath(services, principal, 'vault-export')
+        const output = await pickPath(services, bridge, principal, 'vault-export')
         if (output === null) return null
         return replyValue(
           await bridge.call('desktop_vault_export_start_at', { ...request, output })

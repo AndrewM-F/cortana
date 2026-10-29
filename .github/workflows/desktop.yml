@@ -551,13 +551,107 @@ jobs:
             bun run desktop:electrobun:smoke
           fi
 
+  # Electrobun release payload: on each OS, run the release build the
+  # framework release lane publishes (apps/desktop-electrobun build:release),
+  # stage the installer and update archive under the release-config.json
+  # names, and inspect that the installer embeds exactly that archive. No
+  # secrets, tags or releases: signing, installer qualification and
+  # publication run only in the framework release workflows.
+  electrobun_release:
+    name: Electrobun release payload / ${{ matrix.platform }}
+    needs: changes
+    if: >-
+      needs.changes.outputs.desktop == 'true' && (
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.base.ref == 'main' &&
+       !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main')))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            platform: macos-arm64
+          - runner: windows-latest
+            platform: windows-x64
+          - runner: ubuntu-24.04
+            platform: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libpipewire-0.3-dev \
+            libfuse2 \
+            zstd
+      - name: Install Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.21.0
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Restore Bun package downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Cache Rust build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/desktop/src-tauri/target
+          key: >-
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-${{ hashFiles('apps/desktop/core/**', 'src/**', 'crates/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+      - name: Build the release payload
+        run: bun run desktop:electrobun:build:release
+      - name: Stage and inspect the release payload
+        working-directory: apps/desktop-electrobun
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          # The release names carry the tag; use the version Release Please
+          # would tag, without creating it.
+          RELEASE_TAG="v$(jq -er .version ../web/package.json)"
+          export RELEASE_TAG
+          bun run release:stage-build "$PLATFORM" "$RUNNER_TEMP/staged"
+          bun run release:inspect "$PLATFORM" "$RUNNER_TEMP/staged"
+
   # Electrobun aggregate with its own stable check name, separate from the
   # Tauri 2 / Linux required check while the Electrobun shell is still being
   # qualified. Same rules: it always runs after its dependencies, fails on
   # failure or cancellation, and accepts skips only when no desktop path changed.
   electrobun_aggregate:
     name: Electrobun / Desktop
-    needs: [changes, electrobun]
+    needs: [changes, electrobun, electrobun_release]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -566,7 +660,8 @@ jobs:
       - name: Fail if any Electrobun job failed or was cancelled
         if: >-
           needs.changes.result == 'failure' || needs.changes.result == 'cancelled' ||
-          needs.electrobun.result == 'failure' || needs.electrobun.result == 'cancelled'
+          needs.electrobun.result == 'failure' || needs.electrobun.result == 'cancelled' ||
+          needs.electrobun_release.result == 'failure' || needs.electrobun_release.result == 'cancelled'
         run: exit 1
       - name: Require all selected Electrobun jobs to succeed
         if: >-
@@ -580,7 +675,7 @@ jobs:
             [ "$result" = success ] || exit 1
           done
       - name: All Electrobun jobs passed or were skipped
-        run: echo "Electrobun build and launch smoke passed or were skipped on macOS, Windows and Linux"
+        run: echo "Electrobun build, launch smoke and release payload passed or were skipped on macOS, Windows and Linux"
 
   # Fast aggregate carrying the stable required check name. It always runs
   # after its dependencies so the check turns red on failure or cancellation

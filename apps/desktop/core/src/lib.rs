@@ -16,6 +16,7 @@ pub mod links;
 pub mod provider_models;
 pub mod readiness;
 pub mod runtime;
+pub mod save_targets;
 pub mod schedule;
 pub mod secure_storage;
 pub mod services;

@@ -1,0 +1,100 @@
+{
+  "appName": "Cortana",
+  "appId": "ai.cortana.desktop.electrobun",
+  "soakHours": 96,
+  "versionSource": {
+    "kind": "source-manifest",
+    "path": "apps/web/package.json"
+  },
+  "releaseOrigin": "release-please",
+  "offlinePolicy": {
+    "kind": "standalone",
+    "marker": "Cortana"
+  },
+  "offlineExpectedReads": [],
+  "sidecars": ["cortana-desktop-bridge", "cortana"],
+  "platforms": {
+    "macos-arm64": ["Cortana-{tag}-macos-arm64.dmg", "Cortana-{tag}-macos-arm64.tar.zst"],
+    "windows-x64": ["Cortana-{tag}-windows-x64-Setup.zip", "Cortana-{tag}-windows-x64.tar.zst"],
+    "linux-x64": ["Cortana-{tag}-linux-x64-Setup.tar.gz", "Cortana-{tag}-linux-x64.tar.zst"]
+  },
+  "releaseAssets": [
+    "daily-macos-arm64.json",
+    "daily-windows-x64.json",
+    "daily-linux-x64.json",
+    "stable-macos-arm64.json",
+    "stable-windows-x64.json",
+    "stable-linux-x64.json",
+    "dev-macos-arm64.json",
+    "dev-windows-x64.json",
+    "dev-linux-x64.json"
+  ],
+  "dailyDiscoveryAssets": [
+    "daily-macos-arm64.json",
+    "daily-windows-x64.json",
+    "daily-linux-x64.json"
+  ],
+  "stableDiscoveryAssets": [
+    "stable-macos-arm64.json",
+    "stable-windows-x64.json",
+    "stable-linux-x64.json"
+  ],
+  "devDiscoveryAssets": ["dev-macos-arm64.json", "dev-windows-x64.json", "dev-linux-x64.json"],
+  "releaseSigningKeys": {},
+  "descriptors": {
+    "dev-macos-arm64.json": {
+      "channel": "dev",
+      "platform": "darwin",
+      "arch": "arm64",
+      "allowedPayloads": ["Cortana-{tag}-macos-arm64.tar.zst"]
+    },
+    "dev-windows-x64.json": {
+      "channel": "dev",
+      "platform": "win32",
+      "arch": "x64",
+      "allowedPayloads": ["Cortana-{tag}-windows-x64.tar.zst"]
+    },
+    "dev-linux-x64.json": {
+      "channel": "dev",
+      "platform": "linux",
+      "arch": "x64",
+      "allowedPayloads": ["Cortana-{tag}-linux-x64.tar.zst"]
+    },
+    "daily-macos-arm64.json": {
+      "channel": "daily",
+      "platform": "darwin",
+      "arch": "arm64",
+      "allowedPayloads": ["Cortana-{tag}-macos-arm64.tar.zst"]
+    },
+    "daily-windows-x64.json": {
+      "channel": "daily",
+      "platform": "win32",
+      "arch": "x64",
+      "allowedPayloads": ["Cortana-{tag}-windows-x64.tar.zst"]
+    },
+    "daily-linux-x64.json": {
+      "channel": "daily",
+      "platform": "linux",
+      "arch": "x64",
+      "allowedPayloads": ["Cortana-{tag}-linux-x64.tar.zst"]
+    },
+    "stable-macos-arm64.json": {
+      "channel": "stable",
+      "platform": "darwin",
+      "arch": "arm64",
+      "allowedPayloads": ["Cortana-{tag}-macos-arm64.tar.zst"]
+    },
+    "stable-windows-x64.json": {
+      "channel": "stable",
+      "platform": "win32",
+      "arch": "x64",
+      "allowedPayloads": ["Cortana-{tag}-windows-x64.tar.zst"]
+    },
+    "stable-linux-x64.json": {
+      "channel": "stable",
+      "platform": "linux",
+      "arch": "x64",
+      "allowedPayloads": ["Cortana-{tag}-linux-x64.tar.zst"]
+    }
+  }
+}

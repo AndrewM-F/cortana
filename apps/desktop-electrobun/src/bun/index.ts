@@ -12,9 +12,11 @@ import {
   cliExecutable,
   connectorWorkspace,
   createBridge,
+  reconcileConnectors,
 } from './bridge'
 import { registerPickerServices } from './desktop-pickers'
 import { registerBridgeServices } from './desktop-services'
+import { createDesktopUpdater, registerUpdateServices } from './desktop-updates'
 import {
   SMOKE_RENDERER_PREFIX,
   SMOKE_RESULT_PREFIX,
@@ -68,8 +70,20 @@ const bridge = createBridge({
   log: (line) => console.error(line),
 })
 bridge.start()
+void reconcileConnectors(bridge, (line) => console.error(line))
 registerBridgeServices({ services, bridge, authorize })
 registerPickerServices({ services, bridge, authorize })
+registerUpdateServices({
+  services,
+  authorize,
+  updater: await createDesktopUpdater({
+    entryDirectory: import.meta.dir,
+    dataDirectory,
+    currentVersion: version,
+    quit: () => Utils.quit(),
+    log: (line) => console.error(line),
+  }),
+})
 if (smoke) {
   setTimeout(() => {
     console.log(`${SMOKE_RESULT_PREFIX}timeout`)

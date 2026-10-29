@@ -14,6 +14,7 @@ use tokio::{process::Command, time::timeout};
 
 use crate::{
     cli::{CliOutput, CortanaCli},
+    installer::{InstallJobSnapshot, Installer},
     settings,
     tools::{self, find_executable, is_executable},
     unix_now,
@@ -108,17 +109,32 @@ pub async fn scan(
     }
 }
 
-/// Returns whether the user-scoped connector environment should be repaired
-/// from the connector workspace bundled with this Desktop release. A missing
-/// or version-mismatched environment needs attention; the native setup hook
-/// only starts the repair automatically for previously configured
-/// environments, so normal updates do not require the user to rediscover or
-/// approve this maintenance step. A true first run waits for explicit
-/// approval from System readiness.
-pub async fn connector_needs_reconcile(
+/// Start repairing the user-scoped connector environment from the connector
+/// workspace bundled with this Desktop release, when it needs it. Both shells
+/// call this once at startup. A missing or version-mismatched environment
+/// needs attention, but only a previously configured environment is repaired
+/// without asking, so normal updates do not require the user to rediscover or
+/// approve this maintenance step. A true first run waits for explicit approval
+/// from System readiness. Returns the started job, or `None` when nothing
+/// needed repair.
+pub async fn reconcile_connectors(
     cli: &CortanaCli,
+    config_path: &Path,
     connector_workspace: Option<&Path>,
-) -> bool {
+    installer: &Installer,
+) -> Result<Option<InstallJobSnapshot>, String> {
+    if !settings::connector_command_configured_at(config_path)
+        || !connector_needs_reconcile(cli, connector_workspace).await
+    {
+        return Ok(None);
+    }
+    installer
+        .start(config_path, connector_workspace, "connectors", true)
+        .await
+        .map(Some)
+}
+
+async fn connector_needs_reconcile(cli: &CortanaCli, connector_workspace: Option<&Path>) -> bool {
     let connector = connector_status(connector_workspace).await;
     let bundled_version = runtime_version(cli).await;
     let cortana = bundled_runtime_status(bundled_version.as_ref());

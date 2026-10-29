@@ -10,6 +10,7 @@ declare module 'electrobun/bun' {
   export const Utils: {
     paths: { userData: string }
     openExternal(url: string): boolean
+    quit(): void
     openFileDialog(options?: {
       startingFolder?: string
       allowedFileTypes?: string
@@ -18,4 +19,9 @@ declare module 'electrobun/bun' {
       allowsMultipleSelection?: boolean
     }): Promise<string[]>
   }
+}
+
+declare module '*.md' {
+  const text: string
+  export default text
 }

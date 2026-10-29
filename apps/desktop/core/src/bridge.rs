@@ -43,6 +43,7 @@ use crate::{
     runtime::{
         BackendClient, DocumentListRequest, GraphRequest, MemoryListRequest, RetrievalRequest,
     },
+    save_targets::{self, SaveKind},
     schedule, services, settings,
     source_jobs::{self, Discovery, InitialSyncBudget, InitialSyncOperation, SourceJobs},
     vault_exports::VaultExports,
@@ -115,6 +116,10 @@ pub const COMMANDS: &[&str] = &[
     "desktop_readiness_scan",
     "desktop_embedding_generation_migrate",
     "desktop_provider_models",
+    "desktop_save_path_in",
+    "desktop_settings_export_file",
+    "desktop_database_backup_file",
+    "desktop_connector_reconcile",
 ];
 
 /// What the host tells the bridge at spawn time.
@@ -255,6 +260,13 @@ struct ApprovedActionArgs {
 #[serde(deny_unknown_fields)]
 struct KindArgs {
     kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavePathArgs {
+    kind: String,
+    folder: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -482,6 +494,19 @@ pub async fn dispatch(
             let picked = async { Ok(Some(path)) };
             to_value(backups::restore(cli, config_path, approved, picked).await?)
         }
+        // The host names the snapshot with `desktop_save_path_in` in a folder
+        // the user picked; the renderer never supplies this path.
+        "desktop_database_backup_file" => {
+            let ApprovedPathArgs { path, approved } = parse_args(&command, args)?;
+            let picked = async { Ok(Some(path)) };
+            to_value(backups::backup(cli, config_path, approved, picked).await?)
+        }
+        // The host asks once at startup, as the Tauri shell's setup hook does.
+        "desktop_connector_reconcile" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            let workspace = connector_workspace.as_deref();
+            to_value(readiness::reconcile_connectors(cli, config_path, workspace, installer).await?)
+        }
         _ => {
             let context = Arc::clone(&context);
             tokio::task::spawn_blocking(move || dispatch_blocking(&context, &command, args))
@@ -549,6 +574,17 @@ fn dispatch_blocking(
         "desktop_settings_import_file" => {
             let PathArgs { path } = parse_args(command, args)?;
             to_value(settings::import_portable_at(&context.config_path, &path)?)
+        }
+        // The host passes the folder the user picked; core names the file
+        // so both shells save under the same names.
+        "desktop_save_path_in" => {
+            let SavePathArgs { kind, folder } = parse_args(command, args)?;
+            let kind = SaveKind::parse(&kind).ok_or("unsupported save kind")?;
+            to_value(save_targets::save_path(&folder, kind)?)
+        }
+        "desktop_settings_export_file" => {
+            let PathArgs { path } = parse_args(command, args)?;
+            to_value(settings::export_portable_at(&context.config_path, &path)?)
         }
         "desktop_schedule_get" => {
             let NoArgs {} = parse_args(command, args)?;
@@ -1300,6 +1336,125 @@ mod tests {
         assert_eq!(error(1), "database restore requires explicit approval");
         assert_eq!(error(2), "selected backup snapshot does not exist");
         assert_eq!(error(3), "backup paths require an absolute non-root path");
+    }
+
+    #[test]
+    fn saves_are_named_in_the_picked_folder_and_written_there() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let context = context(&directory);
+        std::fs::create_dir_all(context.config_path.parent().expect("config dir"))
+            .expect("config dir");
+        std::fs::write(&context.config_path, "").expect("config");
+        let folder = directory.path().join("exports");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join("cortana-slack-token.json"), "{}").expect("taken");
+        let request = |id: u64, command: &str, args: Value| {
+            let mut line =
+                serde_json::to_vec(&json!({ "id": id, "command": command, "args": args }))
+                    .expect("encode");
+            line.push(b'\n');
+            line
+        };
+        let replies = run(
+            &context,
+            &[
+                request(
+                    1,
+                    "desktop_save_path_in",
+                    json!({ "kind": "slack-token", "folder": folder }),
+                ),
+                request(
+                    2,
+                    "desktop_save_path_in",
+                    json!({ "kind": "settings-export", "folder": folder }),
+                ),
+                request(
+                    3,
+                    "desktop_save_path_in",
+                    json!({ "kind": "directory", "folder": folder }),
+                ),
+            ]
+            .concat(),
+        );
+        let reply = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .expect("reply")
+        };
+        assert_eq!(
+            reply(1)["value"],
+            json!(folder.join("cortana-slack-token-2.json"))
+        );
+        let export = PathBuf::from(reply(2)["value"].as_str().expect("export path"));
+        assert_eq!(export.parent(), Some(folder.as_path()));
+        assert!(
+            export
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(
+                    |name| name.starts_with("cortana-settings-") && name.ends_with(".json")
+                ),
+            "{}",
+            export.display()
+        );
+        assert_eq!(reply(3)["error"], "unsupported save kind");
+
+        let written = run(
+            &context,
+            &request(4, "desktop_settings_export_file", json!({ "path": export })),
+        );
+        assert_eq!(written[0]["ok"], true, "{}", written[0]);
+        assert_eq!(
+            written[0]["value"]["path"],
+            json!(export.display().to_string())
+        );
+        assert!(export.is_file());
+    }
+
+    #[test]
+    fn backup_writes_only_an_approved_new_snapshot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let existing = directory.path().join("cortana-backup.sqlite3");
+        std::fs::write(&existing, "").expect("existing snapshot");
+        let mut input = Vec::new();
+        for (id, path, approved) in [
+            (1, directory.path().join("new.sqlite3"), false),
+            (2, existing, true),
+        ] {
+            let request = json!({
+                "id": id,
+                "command": "desktop_database_backup_file",
+                "args": { "path": path, "approved": approved },
+            });
+            input.extend(serde_json::to_vec(&request).expect("encode"));
+            input.push(b'\n');
+        }
+        let replies = run(&context(&directory), &input);
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(error(1), "database backup requires explicit approval");
+        assert_eq!(
+            error(2),
+            "backup destination already exists; choose a new snapshot path"
+        );
+    }
+
+    #[test]
+    fn connector_reconcile_leaves_an_unconfigured_environment_alone() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            b"{\"id\":1,\"command\":\"desktop_connector_reconcile\"}\n",
+        );
+        assert_eq!(replies[0]["ok"], true, "{}", replies[0]);
+        assert_eq!(replies[0]["value"], Value::Null);
     }
 
     #[test]

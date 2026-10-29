@@ -36,6 +36,31 @@ function host(options: { folders?: string[]; files?: string[]; reply?: unknown }
   return { services, fileRequests, bridgeCalls }
 }
 
+function hostWith(
+  options: { folders?: string[] },
+  call: (command: string, ...rest: unknown[]) => Promise<unknown>
+) {
+  const services = createServiceRegistry<string>()
+  let folderRequests = 0
+  registerNativeUtilities({
+    services,
+    info: { name: 'Cortana', version: '1.0.0', platform: process.platform },
+    authorize,
+    openExternal: () => true,
+    pickFolder: async () => {
+      folderRequests += 1
+      return options.folders ?? []
+    },
+    pickFiles: async () => [],
+  })
+  registerPickerServices({
+    services,
+    authorize,
+    bridge: { call: call as never },
+  })
+  return { services, folderRequests: () => folderRequests }
+}
+
 describe('desktop_path_pick', () => {
   test('opens a folder or a filtered file dialog for each open kind', async () => {
     const folder = join(home, 'notes')
@@ -60,18 +85,20 @@ describe('desktop_path_pick', () => {
     ).toEqual({ ok: true, value: null })
   })
 
-  test('explains that save dialogs are not available yet and rejects unknown kinds', async () => {
-    const { services } = host({})
+  test('a save kind names a new file in the folder the user picked', async () => {
+    const folder = join(home, 'tokens')
+    const { services, bridgeCalls } = host({
+      folders: [folder],
+      reply: { ok: true, value: join(folder, 'cortana-github-token-2.json') },
+    })
     expect(
       await services.dispatch('desktop_path_pick', { kind: 'github-token' }, 'app-window')
-    ).toEqual({
-      ok: false,
-      code: 'service_error',
-      error: {
-        code: 'unsupported',
-        message: 'Choosing where to save a file is not available in this Cortana Desktop build yet',
-      },
-    })
+    ).toEqual({ ok: true, value: join(folder, 'cortana-github-token-2.json') })
+    expect(bridgeCalls).toEqual([['desktop_save_path_in', { kind: 'github-token', folder }]])
+  })
+
+  test('rejects unknown kinds, bad input and other principals', async () => {
+    const { services } = host({})
     expect(
       await services.dispatch('desktop_path_pick', { kind: 'toString' }, 'app-window')
     ).toMatchObject({ ok: false, error: { message: 'unsupported native path picker' } })
@@ -122,6 +149,62 @@ describe('desktop_settings_import', () => {
     expect(
       await failed.services.dispatch('desktop_settings_import', { path: '/etc/x' }, 'app-window')
     ).toEqual({ ok: false, code: 'invalid_input' })
+  })
+})
+
+describe('desktop_settings_export', () => {
+  test('exports to the file the bridge names in the picked folder', async () => {
+    const folder = join(home, 'exports')
+    const path = join(folder, 'cortana-settings-2026-10-29.json')
+    const calls: unknown[][] = []
+    const { services } = hostWith({ folders: [folder] }, async (command, args) => {
+      calls.push([command, args])
+      return command === 'desktop_save_path_in'
+        ? { ok: true, value: path }
+        : { ok: true, value: { path } }
+    })
+    expect(await services.dispatch('desktop_settings_export', undefined, 'app-window')).toEqual({
+      ok: true,
+      value: { path },
+    })
+    expect(calls).toEqual([
+      ['desktop_save_path_in', { kind: 'settings-export', folder }],
+      ['desktop_settings_export_file', { path }],
+    ])
+  })
+
+  test('does nothing when cancelled', async () => {
+    const { services, bridgeCalls } = host({})
+    expect(await services.dispatch('desktop_settings_export', {}, 'app-window')).toEqual({
+      ok: true,
+      value: null,
+    })
+    expect(bridgeCalls).toEqual([])
+  })
+})
+
+describe('desktop_database_backup', () => {
+  test('backs up into the picked folder, only after approval', async () => {
+    const folder = join(home, 'backups')
+    const path = join(folder, 'cortana-backup-2026-10-29.sqlite3')
+    const calls: unknown[][] = []
+    const { services, folderRequests } = hostWith({ folders: [folder] }, async (...call) => {
+      calls.push(call)
+      return call[0] === 'desktop_save_path_in'
+        ? { ok: true, value: path }
+        : { ok: true, value: { action: 'backup', path } }
+    })
+    expect(
+      await services.dispatch('desktop_database_backup', { approved: false }, 'app-window')
+    ).toMatchObject({ ok: false, error: { message: 'database backup requires explicit approval' } })
+    expect(folderRequests()).toBe(0)
+    expect(
+      await services.dispatch('desktop_database_backup', { approved: true }, 'app-window')
+    ).toEqual({ ok: true, value: { action: 'backup', path } })
+    expect(calls).toEqual([
+      ['desktop_save_path_in', { kind: 'backup-export', folder }],
+      ['desktop_database_backup_file', { path, approved: true }, { timeoutMs: 3 * 60_000 }],
+    ])
   })
 })
 

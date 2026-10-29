@@ -10,6 +10,8 @@
  *                      src/cortana) that scripts/prepare-desktop-resources.mjs
  *                      prepares for the Tauri bundle; the bridge's installer
  *                      builds the connector environment from it
+ *   build/update-helper.js <- the framework's post-exit update helper, which
+ *                      the updater runs to swap in a staged update
  *
  * Usage: bun scripts/stage.ts [--release]
  */
@@ -69,15 +71,19 @@ const connectorSource = join(repositoryRoot, 'apps/desktop/src-tauri/resources/c
 const connectorDirectory = join(packageRoot, 'build/cortana-connectors')
 const clientDirectory = join(packageRoot, 'build/client')
 const sidecarDirectory = join(packageRoot, 'build/sidecars')
+const updateHelper = join(packageRoot, 'build/update-helper.js')
 rmSync(clientDirectory, { recursive: true, force: true })
 rmSync(sidecarDirectory, { recursive: true, force: true })
 rmSync(connectorDirectory, { recursive: true, force: true })
 cpSync(webDist, clientDirectory, { recursive: true })
 cpSync(connectorSource, connectorDirectory, { recursive: true })
+copyFileSync(Bun.resolveSync('@adea-ai/app-framework/update-helper.js', packageRoot), updateHelper)
 mkdirSync(sidecarDirectory, { recursive: true })
 for (const built of binaries) {
   const staged = join(sidecarDirectory, basename(built))
   copyFileSync(built, staged)
   chmodSync(staged, 0o755)
 }
-console.log(`Staged ${clientDirectory}, ${sidecarDirectory} and ${connectorDirectory}`)
+console.log(
+  `Staged ${clientDirectory}, ${sidecarDirectory}, ${connectorDirectory} and ${updateHelper}`
+)

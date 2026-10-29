@@ -11,7 +11,17 @@
     "dev": "bun run --cwd ../web build && bun scripts/stage.ts && node node_modules/electrobun/bin/electrobun.cjs dev",
     "test": "bun test tests",
     "typecheck": "bun check -p tsconfig.json",
-    "smoke": "bun scripts/smoke.ts"
+    "smoke": "bun scripts/smoke.ts",
+    "release:plan": "bun node_modules/@adea-ai/app-framework/dist/cli/release-assets-plan-cli.js",
+    "release:select-retained": "bun scripts/select-retained.ts",
+    "release:stage-build": "bun scripts/stage-build.ts",
+    "release:inspect": "bun scripts/inspect-staged.ts",
+    "release:qualify": "bun scripts/qualify-installer.ts",
+    "release:sign-descriptors": "bun node_modules/@adea-ai/app-framework/dist/cli/release-descriptor-staging-cli.js",
+    "release:publish": "bun node_modules/@adea-ai/app-framework/dist/cli/release-publish-cli.js",
+    "release:cut": "bun node_modules/@adea-ai/app-framework/dist/cli/release-cut-cli.js",
+    "release:promote": "bun node_modules/@adea-ai/app-framework/dist/cli/release-promote-cli.js",
+    "release:finalize": "bun node_modules/@adea-ai/app-framework/dist/cli/release-finalize-cli.js"
   },
   "dependencies": {
     "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.13.1/adea-ai-app-framework-0.13.1.tgz"

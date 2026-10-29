@@ -9,6 +9,8 @@ import {
   cliExecutable,
   connectorWorkspace,
   createBridge,
+  reconcileConnectors,
+  STARTUP_BRIDGE_COMMANDS,
 } from '../src/bun/bridge'
 import { PICKER_BRIDGE_COMMANDS } from '../src/bun/desktop-pickers'
 import {
@@ -27,9 +29,32 @@ describe('bridge services', () => {
     )
     const list = source.match(/pub const COMMANDS: &\[&str\] = &\[([^\]]*)\]/)?.[1] ?? ''
     const rust = [...list.matchAll(/"([a-z_]+)"/g)].map((match) => match[1])
-    const served = [...BRIDGE_COMMANDS, ...PICKER_BRIDGE_COMMANDS]
+    const served = [...BRIDGE_COMMANDS, ...PICKER_BRIDGE_COMMANDS, ...STARTUP_BRIDGE_COMMANDS]
     expect(rust).toHaveLength(served.length)
     expect(new Set(rust)).toEqual(new Set(served))
+  })
+
+  test('startup asks the bridge to reconcile connectors and logs a failure', async () => {
+    const calls: unknown[][] = []
+    const lines: string[] = []
+    const reply = (ok: boolean) =>
+      ({
+        call: async (command: string, args?: unknown) => {
+          calls.push([command, args])
+          return ok
+            ? { ok: true, value: null }
+            : { ok: false, reason: 'command_failed', error: 'no runtime' }
+        },
+      }) as never
+    await reconcileConnectors(reply(true), (line) => lines.push(line))
+    await reconcileConnectors(reply(false), (line) => lines.push(line))
+    expect(calls).toEqual([
+      ['desktop_connector_reconcile', {}],
+      ['desktop_connector_reconcile', {}],
+    ])
+    expect(lines).toEqual([
+      'automatic connector environment reconciliation could not start: no runtime',
+    ])
   })
 
   test('long runtime commands get their own host timeout', async () => {

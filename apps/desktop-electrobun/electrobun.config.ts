@@ -1,5 +1,5 @@
 import { createRendererProfile } from '@adea-ai/app-framework/renderer-profile'
-import { appConfig } from './src/app-config'
+import { UPDATE_HELPER, appConfig } from './src/app-config'
 import { applicationVersion } from './scripts/app-version'
 
 const profile = createRendererProfile(appConfig.renderer)
@@ -16,9 +16,12 @@ export default {
     bun: { entrypoint: 'src/bun/index.ts' },
     views: {},
     // scripts/stage.ts fills build/client (the apps/web build), build/sidecars
-    // (cortana-desktop-bridge and the cortana runtime) and
-    // build/cortana-connectors (the connector workspace) before packaging.
+    // (cortana-desktop-bridge and the cortana runtime),
+    // build/cortana-connectors (the connector workspace) and
+    // build/update-helper.js (the framework's post-exit update helper) before
+    // packaging.
     copy: {
+      'build/update-helper.js': UPDATE_HELPER,
       'build/client': 'client',
       'build/sidecars': 'sidecars',
       'build/cortana-connectors': 'cortana-connectors',
