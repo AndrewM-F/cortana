@@ -3,10 +3,10 @@ import { ServiceError, type createServiceRegistry } from '@adea-ai/app-framework
 import type { Sidecar } from '@adea-ai/app-framework/sidecar'
 
 /**
- * Native dialogs for `desktop_path_pick` and `desktop_settings_import`. They
- * use the framework's `shell.pick-folder` and `shell.pick-files` services, so
- * the framework validates every picked path, and the Rust bridge reads the
- * chosen settings file. Electrobun 2.0.5 has no save dialog, so the kinds that
+ * Native dialogs for `desktop_path_pick`, `desktop_settings_import`,
+ * `desktop_database_restore` and `desktop_vault_export_start`. They use the framework's `shell.pick-folder` and
+ * `shell.pick-files` services, so the framework validates every picked path,
+ * and the Rust bridge uses the chosen settings file, snapshot or vault. Electrobun 2.0.5 has no save dialog, so the kinds that
  * choose where to write a file are not available in this shell yet.
  */
 const OPEN_DIALOGS: Readonly<Record<string, { folder: boolean; extensions?: string[] }>> = {
@@ -28,7 +28,17 @@ const SAVE_DIALOGS = new Set([
 ])
 
 /** Bridge commands only the host calls, with a path it picked itself. */
-export const PICKER_BRIDGE_COMMANDS = ['desktop_settings_import_file'] as const
+export const PICKER_BRIDGE_COMMANDS = [
+  'desktop_settings_import_file',
+  'desktop_database_restore_file',
+  'desktop_vault_export_start_at',
+] as const
+
+/**
+ * A restore checks that every service is stopped (up to five minutes) and then
+ * restores for up to two; the host waits a minute longer than both.
+ */
+const RESTORE_TIMEOUT_MS = 8 * 60_000
 
 type Services<Principal> = ReturnType<typeof createServiceRegistry<Principal>>
 
@@ -78,6 +88,40 @@ function parseKind(value: unknown): string {
   return (value as { kind: string }).kind
 }
 
+function parseApproval(value: unknown): boolean {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    Object.keys(value).length !== 1 ||
+    typeof (value as { approved?: unknown }).approved !== 'boolean'
+  )
+    throw new Error('Invalid input')
+  return (value as { approved: boolean }).approved
+}
+
+type VaultExportRequest = { workspaces: string[]; dryRun: boolean; approved: boolean }
+
+function parseVaultExport(value: unknown): VaultExportRequest {
+  const request = value as Partial<VaultExportRequest> | null
+  if (
+    typeof request !== 'object' ||
+    request === null ||
+    Object.keys(request).length !== 3 ||
+    !Array.isArray(request.workspaces) ||
+    request.workspaces.some((workspace) => typeof workspace !== 'string') ||
+    typeof request.dryRun !== 'boolean' ||
+    typeof request.approved !== 'boolean'
+  )
+    throw new Error('Invalid input')
+  return request as VaultExportRequest
+}
+
+/** Forward a bridge reply, keeping its readable error. */
+function replyValue(reply: Awaited<ReturnType<Sidecar['call']>>): unknown {
+  if (reply.ok) return reply.value
+  throw new ServiceError(reply.reason, reply.error)
+}
+
 function parseNone(value: unknown): null {
   if (
     value !== undefined &&
@@ -106,9 +150,39 @@ export function registerPickerServices<Principal>(options: {
       async run(principal) {
         const path = await pickPath(services, principal, 'settings-import')
         if (path === null) return null
-        const reply = await bridge.call('desktop_settings_import_file', { path })
-        if (reply.ok) return reply.value
-        throw new ServiceError(reply.reason, reply.error)
+        return replyValue(await bridge.call('desktop_settings_import_file', { path }))
+      },
+    }),
+    services.register('desktop_database_restore', {
+      parse: parseApproval,
+      authorize: (principal) => authorize(principal),
+      async run(principal, approved) {
+        // Rust checks approval again; checking here keeps the dialog closed.
+        if (!approved)
+          throw new ServiceError('command_failed', 'database restore requires explicit approval')
+        const path = await pickPath(services, principal, 'backup-import')
+        if (path === null) return null
+        return replyValue(
+          await bridge.call(
+            'desktop_database_restore_file',
+            { path, approved },
+            { timeoutMs: RESTORE_TIMEOUT_MS }
+          )
+        )
+      },
+    }),
+    services.register('desktop_vault_export_start', {
+      parse: parseVaultExport,
+      authorize: (principal) => authorize(principal),
+      async run(principal, request) {
+        // A dry run writes nothing; Rust checks approval again.
+        if (!request.dryRun && !request.approved)
+          throw new ServiceError('command_failed', 'vault export requires explicit approval')
+        const output = await pickPath(services, principal, 'vault-export')
+        if (output === null) return null
+        return replyValue(
+          await bridge.call('desktop_vault_export_start_at', { ...request, output })
+        )
       },
     }),
   ]

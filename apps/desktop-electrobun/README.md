@@ -28,15 +28,22 @@ apps/desktop-electrobun     this shell: Bun host (framework desktop-host + servi
    one `{id, command, args}` JSON line per request and one `{id, ok, value | error}` line
    per reply. Requests are capped at 1 MiB, the same limit the host services accept, and
    replies at 8 MiB.
+5. Commands that need the bundled `cortana` runtime (services, backups, exports, source
+   jobs) run it from Rust, exactly as the Tauri shell does. The runtime ships beside the
+   bridge at `Resources/app/sidecars/cortana` (`.exe` on Windows) as a plain executable, not
+   a second sidecar service; the host passes its path to the bridge with `--cortana-cli`.
+   The connector workspace the installer builds the connector environment from ships at
+   `Resources/app/cortana-connectors` and reaches the bridge with `--connector-workspace`.
 
 A Rust error reaches the renderer as a framework `service_error` carrying the bridge's
 message, so the Electrobun shell shows the same readable errors as the Tauri shell.
 
-Native dialogs stay on the host. `src/bun/desktop-pickers.ts` serves `desktop_path_pick`
-and `desktop_settings_import` with the framework's folder and open-file dialogs; for an
-import, the host passes the picked path to the bridge's `desktop_settings_import_file`,
-which the renderer cannot call. Electrobun 2.0.5 has no save dialog, so the picker kinds
-that choose where to write a file report that they are not available yet.
+Native dialogs stay on the host. `src/bun/desktop-pickers.ts` serves the commands that start
+with a dialog (`desktop_path_pick`, `desktop_settings_import`, `desktop_database_restore` and
+`desktop_vault_export_start`) with the framework's folder and open-file dialogs, then passes
+the picked path to the bridge commands in `PICKER_BRIDGE_COMMANDS`, which the renderer cannot
+call. Electrobun 2.0.5 has no save dialog, so the picker kinds that choose where to write a
+file, and `desktop_database_backup`, report that they are not available yet.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;
 the bridge runs them concurrently. Any other command fails with "is not available in this
@@ -55,15 +62,15 @@ Cortana install rather than to a shell. The app name is also `Cortana`, so renam
 the bundles before installing both side by side on macOS. The version follows
 `apps/web/package.json`, which Release Please bumps.
 
-`desktop_info` reports `autostart_enabled: false` until start-at-login moves to this
-host.
+Start at login registers the Electrobun launcher under its own entry name (the app slug),
+so it never replaces the Tauri shell's entry.
 
 ## Build and run
 
 From the repository root (Rust toolchain and Bun 1.4 required):
 
 ```sh
-bun run desktop:electrobun:stage   # cargo-build the bridge, stage build/client + build/sidecars
+bun run desktop:electrobun:stage   # cargo-build the bridge and runtime, stage build/client + build/sidecars
 bun run desktop:electrobun:build   # web build + stage + Electrobun dev build
 bun run desktop:electrobun:dev     # web build + stage + `electrobun dev`
 bun run desktop:electrobun:test    # host tests (uses the cargo-built bridge when present)
@@ -78,5 +85,6 @@ when the app exits or after its timeout. On Linux, run it under
 Linux (the `Electrobun / Desktop` check in `.github/workflows/desktop.yml`).
 
 `stage` expects `apps/web/dist`. The build and dev scripts build it first. The bridge
-ships at `Resources/app/sidecars/cortana-desktop-bridge` (`.exe` on Windows). Set
-`CORTANA_DESKTOP_BRIDGE` to run the host against a bridge binary outside the bundle.
+ships at `Resources/app/sidecars/cortana-desktop-bridge` and the runtime at
+`Resources/app/sidecars/cortana` (`.exe` on Windows). Set `CORTANA_DESKTOP_BRIDGE` or
+`CORTANA_DESKTOP_CLI` to run the host against binaries outside the bundle.

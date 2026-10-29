@@ -518,18 +518,20 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('bun.lock') }}
-      # Only the bridge's debug build lands in the desktop workspace target.
+      # The bridge's debug build lands in the desktop workspace target and the
+      # `cortana` runtime it ships beside in the root target.
       - name: Cache Rust build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            target
             apps/desktop/src-tauri/target
           key: >-
-            ${{ runner.os }}-${{ runner.arch }}-electrobun-bridge-rust-v1-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-${{ hashFiles('apps/desktop/core/**') }}
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-${{ hashFiles('apps/desktop/core/**', 'src/**', 'crates/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-electrobun-bridge-rust-v1-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-
+            ${{ runner.os }}-${{ runner.arch }}-electrobun-rust-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '.mise.toml', '.cargo/config*') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/core/Cargo.toml') }}-
       # rust-toolchain.toml pins the channel; rustup installs it on first use.
       - name: Install the pinned Rust toolchain
         shell: bash

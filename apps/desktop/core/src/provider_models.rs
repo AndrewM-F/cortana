@@ -8,13 +8,11 @@
 //! before it crosses the IPC boundary so a defective or compromised runtime
 //! cannot push unsafe metadata into the renderer.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use serde_json::Value;
-use tauri_plugin_shell::{ShellExt, process::CommandEvent};
-use tokio::time::timeout;
 
-use crate::source_jobs::{append_bounded_bytes, terminate_source_process};
+use crate::cli::CortanaCli;
 
 const PROVIDER_MODELS_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PROVIDER_MODELS_BYTES: usize = 2 * 1024 * 1024;
@@ -23,69 +21,34 @@ const MAX_MODEL_ID_CHARS: usize = 128;
 const MAX_METADATA_CHARS: usize = 128;
 const MAX_PROVIDER_URL_CHARS: usize = 2048;
 
-/// Discover the models advertised by the configured provider through the
-/// bundled CLI. Read-only: never writes configuration, secrets, or data, and
-/// never prints the provider API key.
-pub async fn list_provider_models<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    kind: &str,
-) -> Result<Value, String> {
+/// Discover the models advertised by the provider the config at
+/// `config_path` sets for `kind`. Read-only: never writes configuration,
+/// secrets, or data, and never prints the provider API key.
+pub async fn list(cli: &CortanaCli, config_path: &Path, kind: &str) -> Result<Value, String> {
     if !matches!(kind, "embedding" | "query") {
         return Err("provider model discovery supports only embedding and query providers".into());
     }
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(["provider-models", "--kind", kind])
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("start provider model discovery: {error}"))?;
-    let result = timeout(PROVIDER_MODELS_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => {
-                    append_bounded_bytes(&mut stdout, &bytes, MAX_PROVIDER_MODELS_BYTES)
-                }
-                CommandEvent::Stderr(bytes) => {
-                    append_bounded_bytes(&mut stderr, &bytes, MAX_PROVIDER_MODELS_BYTES)
-                }
-                CommandEvent::Error(error) => {
-                    return Err(format!("provider model discovery failed: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok((success, stdout, stderr))
-    })
-    .await;
-    let (success, stdout, _stderr) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = terminate_source_process(child);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = terminate_source_process(child);
-            return Err("provider model discovery timed out".into());
-        }
-    };
-    if !success {
+    let output = cli
+        .run(
+            [
+                "--config".as_ref(),
+                config_path.as_os_str(),
+                "provider-models".as_ref(),
+                "--kind".as_ref(),
+                kind.as_ref(),
+            ],
+            MAX_PROVIDER_MODELS_BYTES,
+            PROVIDER_MODELS_TIMEOUT,
+        )
+        .await
+        .map_err(|error| format!("provider model discovery failed: {error}"))?;
+    if !output.success {
         return Err("provider model discovery failed; check the provider endpoint".into());
     }
-    if stdout.len() >= MAX_PROVIDER_MODELS_BYTES {
+    if output.stdout.len() >= MAX_PROVIDER_MODELS_BYTES {
         return Err("provider model discovery response exceeded 2 MiB".into());
     }
-    let value: Value = serde_json::from_slice(&stdout)
+    let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "provider model discovery returned invalid JSON".to_string())?;
     validate_provider_models_payload(&value, kind)?;
     Ok(value)
@@ -237,6 +200,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::cli::test_support;
 
     #[test]
     fn payload_validation_accepts_a_sanitized_catalog() {
@@ -409,5 +373,33 @@ mod tests {
         let error = validate_provider_models_payload(&payload, "query")
             .expect_err("unsafe capabilities must fail closed");
         assert!(error.contains("capabilities"));
+    }
+
+    #[tokio::test]
+    async fn listing_checks_the_kind_and_fails_closed_on_an_unreachable_provider() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        assert_eq!(
+            list(&CortanaCli::new("/nonexistent/cortana"), &config, "chat").await,
+            Err("provider model discovery supports only embedding and query providers".into())
+        );
+        let Some(cli) = test_support::bundled_cli() else {
+            return test_support::skip(
+                "listing_checks_the_kind_and_fails_closed_on_an_unreachable_provider",
+            );
+        };
+        // Point the query provider at a port nothing listens on.
+        std::fs::write(
+            &config,
+            format!(
+                "data_dir = {:?}\n\n[query]\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+                directory.path().join("data")
+            ),
+        )
+        .expect("config");
+        assert_eq!(
+            list(&cli, &config, "query").await,
+            Err("provider model discovery failed; check the provider endpoint".into())
+        );
     }
 }

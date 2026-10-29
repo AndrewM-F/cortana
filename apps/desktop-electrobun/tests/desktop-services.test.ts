@@ -3,9 +3,19 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
-import { bridgeExecutable, createBridge } from '../src/bun/bridge'
+import {
+  appLauncher,
+  bridgeExecutable,
+  cliExecutable,
+  connectorWorkspace,
+  createBridge,
+} from '../src/bun/bridge'
 import { PICKER_BRIDGE_COMMANDS } from '../src/bun/desktop-pickers'
-import { BRIDGE_COMMANDS, registerBridgeServices } from '../src/bun/desktop-services'
+import {
+  BRIDGE_CALL_TIMEOUT_MS,
+  BRIDGE_COMMANDS,
+  registerBridgeServices,
+} from '../src/bun/desktop-services'
 
 const authorize = (principal: string) => principal === 'app-window'
 
@@ -22,15 +32,53 @@ describe('bridge services', () => {
     expect(new Set(rust)).toEqual(new Set(served))
   })
 
-  test('the bridge is the bundled sidecar unless overridden for development', () => {
+  test('long runtime commands get their own host timeout', async () => {
+    const calls: [string, unknown, unknown][] = []
+    const services = createServiceRegistry<string>()
+    registerBridgeServices({
+      services,
+      bridge: {
+        call: async (command, args, options) => {
+          calls.push([command, args, options])
+          return { ok: true, value: null }
+        },
+      },
+      authorize,
+    })
+    await services.dispatch(
+      'desktop_services_action_all',
+      { action: 'restart', approved: true },
+      'app-window'
+    )
+    await services.dispatch('desktop_info', {}, 'app-window')
+    expect(calls).toEqual([
+      [
+        'desktop_services_action_all',
+        { action: 'restart', approved: true },
+        { timeoutMs: 11 * 60_000 },
+      ],
+      ['desktop_info', {}, { timeoutMs: undefined }],
+    ])
+    for (const command of Object.keys(BRIDGE_CALL_TIMEOUT_MS))
+      expect(BRIDGE_COMMANDS as readonly string[]).toContain(command)
+  })
+
+  test('the bridge and the runtime are bundled sidecars unless overridden for development', () => {
     const entry = join('/app', 'Resources', 'app', 'bun')
+    const sidecars = join('/app', 'Resources', 'app', 'sidecars')
     expect(bridgeExecutable(entry, { CORTANA_DESKTOP_BRIDGE: '/dev/bridge' })).toBe('/dev/bridge')
-    expect(bridgeExecutable(entry, {}, 'linux')).toBe(
-      join('/app', 'Resources', 'app', 'sidecars', 'cortana-desktop-bridge')
-    )
-    expect(bridgeExecutable(entry, {}, 'win32')).toBe(
-      join('/app', 'Resources', 'app', 'sidecars', 'cortana-desktop-bridge.exe')
-    )
+    expect(bridgeExecutable(entry, {}, 'linux')).toBe(join(sidecars, 'cortana-desktop-bridge'))
+    expect(bridgeExecutable(entry, {}, 'win32')).toBe(join(sidecars, 'cortana-desktop-bridge.exe'))
+    expect(cliExecutable(entry, { CORTANA_DESKTOP_CLI: '/dev/cortana' })).toBe('/dev/cortana')
+    expect(cliExecutable(entry, {}, 'linux')).toBe(join(sidecars, 'cortana'))
+    expect(cliExecutable(entry, {}, 'win32')).toBe(join(sidecars, 'cortana.exe'))
+    expect(connectorWorkspace(entry)).toBe(join('/app', 'Resources', 'app', 'cortana-connectors'))
+  })
+
+  test('start at login launches the launcher beside the bundled Bun', () => {
+    const bin = join('/app', 'bin')
+    expect(appLauncher(join(bin, 'bun'), 'linux')).toBe(join(bin, 'launcher'))
+    expect(appLauncher(join(bin, 'bun.exe'), 'win32')).toBe(join(bin, 'launcher.exe'))
   })
 })
 
@@ -41,6 +89,12 @@ const realBridge = resolve(
   '../../desktop/src-tauri/target/debug',
   process.platform === 'win32' ? 'cortana-desktop-bridge.exe' : 'cortana-desktop-bridge'
 )
+// The runtime the bridge runs: root `cargo build --bin cortana`.
+const realCli = resolve(
+  import.meta.dir,
+  '../../../target/debug',
+  process.platform === 'win32' ? 'cortana.exe' : 'cortana'
+)
 describe.skipIf(!existsSync(realBridge))('real bridge', () => {
   test('serves desktop_info, the settings round trip and runtime commands through the host services', async () => {
     const home = mkdtempSync(join(tmpdir(), 'cortana-bridge-'))
@@ -48,7 +102,14 @@ describe.skipIf(!existsSync(realBridge))('real bridge', () => {
     const services = createServiceRegistry<string>()
     const bridge = createBridge({
       executable: realBridge,
+      cliExecutable: realCli,
+      connectorWorkspace: resolve(
+        import.meta.dir,
+        '../../desktop/src-tauri/resources/cortana-connectors'
+      ),
       desktopVersion: '0.70.6',
+      autostartName: 'cortana-desktop-electrobun-test',
+      appLauncher: join(home, 'launcher'),
       env: { ...Bun.env, CORTANA_CONFIG: config },
     })
     try {
@@ -93,6 +154,31 @@ describe.skipIf(!existsSync(realBridge))('real bridge', () => {
         code: 'service_error',
         error: { code: 'command_failed', message: 'invalid document id' },
       })
+      // Source jobs keep their history in the bridge and check ids first.
+      expect(await services.dispatch('desktop_source_jobs_status', {}, 'app-window')).toEqual({
+        ok: true,
+        value: [],
+      })
+      expect(
+        await services.dispatch('desktop_source_validation_status', { id: '../x' }, 'app-window')
+      ).toEqual({
+        ok: false,
+        code: 'service_error',
+        error: { code: 'command_failed', message: 'source validation job id is invalid' },
+      })
+      // Service status runs the bundled runtime the host passed to the bridge.
+      const status = (await services.dispatch('desktop_services_status', {}, 'app-window')) as {
+        ok: true
+        value: { services: { name: string }[] }
+      }
+      expect(status.ok).toBe(true)
+      expect(status.value.services.map((service) => service.name)).toEqual([
+        'embedding',
+        'server',
+        'sync',
+        'backup',
+        'vault',
+      ])
       expect(await services.dispatch('desktop_info', {}, 'other-window')).toEqual({
         ok: false,
         code: 'unauthorized',

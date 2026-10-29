@@ -6,7 +6,13 @@ import { startDesktopHostWithRetry } from '@adea-ai/app-framework/desktop-host'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
 import { registerNativeUtilities } from '@adea-ai/app-framework/native-utilities'
 import { appConfig } from '../app-config'
-import { bridgeExecutable, createBridge } from './bridge'
+import {
+  appLauncher,
+  bridgeExecutable,
+  cliExecutable,
+  connectorWorkspace,
+  createBridge,
+} from './bridge'
 import { registerPickerServices } from './desktop-pickers'
 import { registerBridgeServices } from './desktop-services'
 import {
@@ -54,7 +60,11 @@ registerNativeUtilities({
 // The Rust desktop logic runs in the bridge sidecar; the host owns its life.
 const bridge = createBridge({
   executable: bridgeExecutable(import.meta.dir),
+  cliExecutable: cliExecutable(import.meta.dir),
+  connectorWorkspace: connectorWorkspace(import.meta.dir),
   desktopVersion: version,
+  autostartName: appConfig.slug,
+  appLauncher: appLauncher(),
   log: (line) => console.error(line),
 })
 bridge.start()

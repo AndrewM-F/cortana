@@ -365,7 +365,10 @@ fn desktop_bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
             .iter()
             .filter(|principal| principal_supports_owner_scope(principal, scope))
         {
-            if let Ok(Some(token)) = settings::secret_value_for_env(&principal.token_env) {
+            if let Ok(Some(token)) = settings::secret_value_for_env(
+                &settings::default_config_path(),
+                &principal.token_env,
+            ) {
                 return Ok(Some(token));
             }
         }

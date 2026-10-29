@@ -1,18 +1,23 @@
+//! System readiness: the bundled runtime's own readiness report plus the
+//! local tools ingestion depends on, and the embedding-generation migration
+//! the readiness view offers.
+
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
-use tauri_plugin_shell::{
-    ShellExt,
-    process::CommandEvent,
-};
 use tokio::{process::Command, time::timeout};
+
+use crate::{
+    cli::{CliOutput, CortanaCli},
+    settings,
+    tools::{self, find_executable, is_executable},
+    unix_now,
+};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 // The bundled CLI's comprehensive readiness gate allows 240 seconds for the
@@ -47,16 +52,22 @@ pub struct ReadinessSnapshot {
     pub tools: Vec<ToolStatus>,
 }
 
-pub async fn scan(app: &AppHandle) -> ReadinessSnapshot {
+/// Scan the runtime and every tool. `connector_workspace` is the connector
+/// workspace this shell bundles, when it has a complete one.
+pub async fn scan(
+    cli: &CortanaCli,
+    config_path: &Path,
+    connector_workspace: Option<&Path>,
+) -> ReadinessSnapshot {
     // These probes are independent and each has its own bounded timeout. Run
     // them together so first-launch readiness is limited by the slowest local
     // tool instead of the sum of every probe.
     let (bundled_version, uv, connector, rust, embedding_runtime) = tokio::join!(
-        sidecar_output(app, &["--version"], VERSION_TIMEOUT),
+        runtime_version(cli),
         tool_status("uv", "uv", &["uv"], true, uv_install_supported()),
-        connector_status(app),
+        connector_status(connector_workspace),
         tool_status("rust", "Rust toolchain", &["rustc"], false, false),
-        embedding_runtime_status(),
+        embedding_runtime_status(config_path),
     );
     let cortana = bundled_runtime_status(bundled_version.as_ref());
     let connector = enforce_connector_version_match(connector, cortana.version.as_deref());
@@ -70,7 +81,7 @@ pub async fn scan(app: &AppHandle) -> ReadinessSnapshot {
         rust,
     ];
     let (core, core_error) = if bundled_version.is_ok() {
-        match sidecar_readiness(app).await {
+        match runtime_readiness(cli, config_path).await {
             Ok(report) => (Some(report), None),
             Err(error) => (None, Some(error)),
         }
@@ -85,10 +96,7 @@ pub async fn scan(app: &AppHandle) -> ReadinessSnapshot {
     };
 
     ReadinessSnapshot {
-        scanned_at_unix_seconds: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        scanned_at_unix_seconds: unix_now(),
         platform: std::env::consts::OS,
         tools_ready: tools
             .iter()
@@ -107,9 +115,12 @@ pub async fn scan(app: &AppHandle) -> ReadinessSnapshot {
 /// environments, so normal updates do not require the user to rediscover or
 /// approve this maintenance step. A true first run waits for explicit
 /// approval from System readiness.
-pub async fn connector_needs_reconcile(app: &AppHandle) -> bool {
-    let connector = connector_status(app).await;
-    let bundled_version = sidecar_output(app, &["--version"], VERSION_TIMEOUT).await;
+pub async fn connector_needs_reconcile(
+    cli: &CortanaCli,
+    connector_workspace: Option<&Path>,
+) -> bool {
+    let connector = connector_status(connector_workspace).await;
+    let bundled_version = runtime_version(cli).await;
     let cortana = bundled_runtime_status(bundled_version.as_ref());
     should_reconcile_connector(&connector, cortana.version.as_deref())
 }
@@ -124,7 +135,7 @@ fn should_reconcile_connector(connector: &ToolStatus, bundled_version: Option<&s
         && !enforce_connector_version_match(connector.clone(), bundled_version).available
 }
 
-fn bundled_runtime_status(result: Result<&ProcessOutput, &String>) -> ToolStatus {
+fn bundled_runtime_status(result: Result<&CliOutput, &String>) -> ToolStatus {
     match result {
         Ok(version) => ToolStatus {
             id: "cortana",
@@ -149,18 +160,58 @@ fn bundled_runtime_status(result: Result<&ProcessOutput, &String>) -> ToolStatus
     }
 }
 
-async fn sidecar_readiness<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Value, String> {
-    let output = sidecar_output(app, &["readiness"], READINESS_TIMEOUT).await?;
+async fn runtime_version(cli: &CortanaCli) -> Result<CliOutput, String> {
+    cli.run(["--version"], MAX_READINESS_DETAIL_BYTES, VERSION_TIMEOUT)
+        .await
+        .and_then(|output| {
+            output
+                .success
+                .then_some(output)
+                .ok_or_else(|| "the bundled Cortana runtime did not report its version".into())
+        })
+}
+
+async fn runtime_readiness(cli: &CortanaCli, config_path: &Path) -> Result<Value, String> {
+    let output = cli
+        .run(
+            [
+                "--config".as_ref(),
+                config_path.as_os_str(),
+                "readiness".as_ref(),
+            ],
+            MAX_READINESS_BYTES + 1,
+            READINESS_TIMEOUT,
+        )
+        .await?;
     parse_readiness_output(&output.stdout, &output.stderr)
 }
 
-pub async fn migrate_embedding_generation<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+/// Re-embed the corpus away from the embedding generation `from`, after the
+/// user approved it.
+pub async fn migrate_embedding_generation(
+    cli: &CortanaCli,
+    config_path: &Path,
     from: &str,
+    approved: bool,
 ) -> Result<String, String> {
+    if !approved {
+        return Err("embedding generation migration requires explicit approval".into());
+    }
     validate_embedding_fingerprint(from)?;
-    let args = ["migrate-embedding", "--from", from, "--force"];
-    let output = migration_sidecar_output(app, &args).await?;
+    let output = cli
+        .run(
+            [
+                "--config".as_ref(),
+                config_path.as_os_str(),
+                "migrate-embedding".as_ref(),
+                "--from".as_ref(),
+                from.as_ref(),
+                "--force".as_ref(),
+            ],
+            MAX_READINESS_DETAIL_BYTES,
+            EMBEDDING_MIGRATION_TIMEOUT,
+        )
+        .await?;
     if !output.success {
         let detail = bounded_output(if output.stderr.is_empty() {
             &output.stdout
@@ -176,70 +227,6 @@ pub async fn migrate_embedding_generation<R: tauri::Runtime>(
     Ok(bounded_output(&output.stdout))
 }
 
-struct ProcessOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-async fn migration_sidecar_output<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    args: &[&str],
-) -> Result<ProcessOutput, String> {
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(args)
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
-    let result = timeout(EMBEDDING_MIGRATION_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => append_migration_output(&mut stdout, &bytes),
-                CommandEvent::Stderr(bytes) => append_migration_output(&mut stderr, &bytes),
-                CommandEvent::Error(error) => {
-                    return Err(format!("run bundled Cortana runtime: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok(ProcessOutput {
-            success,
-            stdout,
-            stderr,
-        })
-    })
-    .await;
-    match result {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => {
-            crate::job_support::terminate_process_group(child);
-            Err(error)
-        }
-        Err(_) => {
-            crate::job_support::terminate_process_group(child);
-            Err("embedding generation migration timed out".into())
-        }
-    }
-}
-
-fn append_migration_output(buffer: &mut Vec<u8>, bytes: &[u8]) {
-    let remaining = MAX_READINESS_DETAIL_BYTES.saturating_sub(buffer.len());
-    buffer.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-}
-
-
 fn validate_embedding_fingerprint(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > MAX_EMBEDDING_FINGERPRINT_BYTES {
         return Err(format!(
@@ -250,59 +237,6 @@ fn validate_embedding_fingerprint(value: &str) -> Result<(), String> {
         return Err("embedding fingerprint must not contain control characters".into());
     }
     Ok(())
-}
-
-async fn sidecar_output<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    args: &[&str],
-    duration: Duration,
-) -> Result<ProcessOutput, String> {
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(args)
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
-    let result = timeout(duration, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => stdout.extend(bytes),
-                CommandEvent::Stderr(bytes) => stderr.extend(bytes),
-                CommandEvent::Error(error) => {
-                    return Err(format!("run bundled Cortana runtime: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok(ProcessOutput {
-            success,
-            stdout,
-            stderr,
-        })
-    })
-    .await;
-    match result {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => {
-            crate::job_support::terminate_process_group(child);
-            Err(error)
-        }
-        Err(_) => {
-            crate::job_support::terminate_process_group(child);
-            Err("bundled Cortana command timed out".into())
-        }
-    }
 }
 
 async fn tool_status(
@@ -337,7 +271,7 @@ async fn tool_status(
     }
 }
 
-async fn connector_status(app: &AppHandle) -> ToolStatus {
+async fn connector_status(connector_workspace: Option<&Path>) -> ToolStatus {
     let path = connector_candidates()
         .into_iter()
         .find(|candidate| is_executable(candidate));
@@ -345,7 +279,7 @@ async fn connector_status(app: &AppHandle) -> ToolStatus {
         Some(path) => command_version(path).await,
         None => None,
     };
-    let resource_available = bundled_connector_resource_dir(app).is_ok();
+    let resource_available = connector_workspace.is_some();
     let uv_available = find_executable("uv").is_some();
     let install_supported = resource_available && uv_available;
     ToolStatus {
@@ -417,8 +351,8 @@ fn release_version(value: &str) -> Option<&str> {
     })
 }
 
-async fn embedding_runtime_status() -> ToolStatus {
-    let settings = crate::settings::load().ok();
+async fn embedding_runtime_status(config_path: &Path) -> ToolStatus {
+    let settings = settings::load_at(config_path).ok();
     let required = settings
         .as_ref()
         .is_none_or(|snapshot| snapshot.embedding.provider == "local");
@@ -480,63 +414,11 @@ fn embedding_runtime_path(configured_program: Option<&str>) -> Option<PathBuf> {
         })
 }
 
-pub(crate) fn bundled_connector_resource_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut candidates = Vec::new();
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.extend(bundled_connector_candidates(&resource_dir));
-    }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("cortana-connectors"),
-    );
-    candidates
-        .into_iter()
-        .find(|candidate| {
-            candidate.join("pyproject.toml").is_file()
-                && candidate.join("src").join("cortana").is_dir()
-        })
-        .ok_or_else(|| "bundled connector workspace is unavailable".into())
-}
-
-fn bundled_connector_candidates(resource_dir: &Path) -> Vec<PathBuf> {
-    ["resources/cortana-connectors", "cortana-connectors"]
-        .into_iter()
-        .map(|relative| resource_dir.join(relative))
-        .collect()
-}
-
 fn connector_candidates() -> Vec<PathBuf> {
-    connector_candidates_from(
-        std::env::var_os("CORTANA_INSTALL_PREFIX").map(PathBuf::from),
-        dirs::home_dir(),
-    )
-}
-
-fn connector_candidates_from(prefix: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(prefix) = prefix
-        && prefix.is_absolute()
-    {
-        candidates.push(prefix.join("share/cortana").join(connector_relative_path()));
-    }
-    if let Some(home) = home {
-        candidates.push(
-            home.join(".local/share/cortana")
-                .join(connector_relative_path()),
-        );
-    }
-    candidates
-}
-
-#[cfg(windows)]
-fn connector_relative_path() -> &'static str {
-    "venv/Scripts/cortana-connectors.exe"
-}
-
-#[cfg(not(windows))]
-fn connector_relative_path() -> &'static str {
-    "venv/bin/cortana-connectors"
+    tools::connector_venv_dirs()
+        .iter()
+        .map(|venv| tools::connector_executable(venv))
+        .collect()
 }
 
 fn parse_readiness_output(stdout: &[u8], stderr: &[u8]) -> Result<Value, String> {
@@ -673,75 +555,6 @@ fn bounded_output(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
-    let candidate = Path::new(name);
-    if candidate.components().count() > 1 {
-        return is_executable(candidate).then(|| candidate.to_path_buf());
-    }
-    executable_search_paths()
-        .into_iter()
-        .flat_map(|directory| executable_names(name).map(move |name| directory.join(name)))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn executable_search_paths() -> Vec<PathBuf> {
-    let mut paths = std::env::var_os("PATH")
-        .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-        .unwrap_or_default();
-    if let Some(home) = dirs::home_dir() {
-        for path in [home.join(".local/bin"), home.join(".cargo/bin")] {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    // GUI-launched macOS processes often do not inherit the shell's Homebrew
-    // path. Include the conventional prefixes so readiness and installers
-    // work consistently from Finder, the Dock, and a terminal.
-    #[cfg(unix)]
-    for path in [
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-    ] {
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
-#[cfg(not(windows))]
-fn executable_names(name: &str) -> impl Iterator<Item = OsString> {
-    vec![OsString::from(name)].into_iter()
-}
-
-#[cfg(windows)]
-fn executable_names(name: &str) -> impl Iterator<Item = OsString> {
-    let mut names = vec![OsString::from(name)];
-    if Path::new(name).extension().is_none() {
-        names.push(OsString::from(format!("{name}.exe")));
-        names.push(OsString::from(format!("{name}.cmd")));
-    }
-    names.into_iter()
-}
-
-fn is_executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn uv_install_supported() -> bool {
     match std::env::consts::OS {
         "macos" => find_executable("brew").is_some(),
@@ -754,6 +567,7 @@ fn uv_install_supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_support;
 
     #[test]
     fn bounded_output_removes_multiline_log_injection_and_limits_size() {
@@ -761,11 +575,6 @@ mod tests {
         assert!(output.starts_with("one two "));
         assert!(output.len() <= MAX_READINESS_DETAIL_BYTES);
         assert!(!output.contains('\n'));
-    }
-
-    #[test]
-    fn executable_lookup_does_not_treat_missing_tools_as_available() {
-        assert!(find_executable("cortana-tool-that-does-not-exist").is_none());
     }
 
     #[test]
@@ -786,7 +595,7 @@ mod tests {
 
     #[test]
     fn connector_version_must_match_the_bundled_runtime() {
-        let current_version = env!("CARGO_PKG_VERSION");
+        let current_version = "1.2.3";
         let connector = ToolStatus {
             id: "connectors",
             label: "Connector environment",
@@ -855,49 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn connector_candidates_match_release_install_layout() {
-        let prefix = if cfg!(windows) {
-            PathBuf::from(r"C:\opt\cortana")
-        } else {
-            PathBuf::from("/opt/cortana")
-        };
-        let home = if cfg!(windows) {
-            PathBuf::from(r"C:\Users\example")
-        } else {
-            PathBuf::from("/Users/example")
-        };
-        let candidates = connector_candidates_from(Some(prefix.clone()), Some(home.clone()));
-        assert_eq!(
-            candidates,
-            vec![
-                prefix.join("share/cortana").join(connector_relative_path()),
-                home.join(".local/share/cortana")
-                    .join(connector_relative_path()),
-            ]
-        );
-        assert_eq!(
-            connector_candidates_from(Some(PathBuf::from("relative")), Some(home.clone())),
-            vec![
-                home.join(".local/share/cortana")
-                    .join(connector_relative_path())
-            ]
-        );
-    }
-
-    #[test]
-    fn bundled_connector_candidates_prefer_tauri_resource_prefix() {
-        assert_eq!(
-            bundled_connector_candidates(Path::new("/Applications/Cortana.app/Contents/Resources")),
-            vec![
-                PathBuf::from(
-                    "/Applications/Cortana.app/Contents/Resources/resources/cortana-connectors"
-                ),
-                PathBuf::from("/Applications/Cortana.app/Contents/Resources/cortana-connectors"),
-            ]
-        );
-    }
-
-    #[test]
     fn python_version_gate_rejects_old_or_malformed_versions() {
         assert!(python_version_supported("Python 3.11.9"));
         assert!(python_version_supported("Python 3.13.1"));
@@ -938,11 +704,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn migration_output_is_bounded_before_rendering_native_errors() {
-        let mut output = Vec::new();
-        append_migration_output(&mut output, &vec![b'x'; MAX_READINESS_DETAIL_BYTES + 1]);
-        append_migration_output(&mut output, b"more");
-        assert_eq!(output.len(), MAX_READINESS_DETAIL_BYTES);
+    #[tokio::test]
+    async fn migration_checks_approval_and_the_fingerprint_before_running() {
+        let cli = CortanaCli::new("/nonexistent/cortana");
+        let config = Path::new("/nonexistent/config.toml");
+        assert_eq!(
+            migrate_embedding_generation(&cli, config, "local:model", false).await,
+            Err("embedding generation migration requires explicit approval".into())
+        );
+        assert!(
+            migrate_embedding_generation(&cli, config, "legacy\nmodel", true)
+                .await
+                .expect_err("control characters")
+                .contains("control characters")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_bundled_runtime_reports_its_version() {
+        let Some(cli) = test_support::bundled_cli() else {
+            return test_support::skip("the_bundled_runtime_reports_its_version");
+        };
+        let version = runtime_version(&cli).await;
+        let status = bundled_runtime_status(version.as_ref());
+        assert!(status.available, "{version:?}");
+        assert!(
+            status
+                .version
+                .as_deref()
+                .and_then(release_version)
+                .is_some(),
+            "{status:?}"
+        );
+        let missing = runtime_version(&CortanaCli::new("/nonexistent/cortana")).await;
+        assert!(!bundled_runtime_status(missing.as_ref()).available);
     }
 }

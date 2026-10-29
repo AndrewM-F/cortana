@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -10,30 +11,53 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-use tauri_plugin_autostart::ManagerExt;
 
 use cortana_desktop_core::{
+    autostart::Autostart,
+    backups,
+    cli::CortanaCli,
     info::DesktopInfo,
-    links,
+    installer::{self, Installer},
+    links, provider_models, readiness,
     runtime::{
         BackendClient, DocumentListRequest, GraphRequest, MemoryListRequest, RetrievalRequest,
     },
-    schedule, settings,
+    schedule, services, settings,
+    source_jobs::{self, Discovery, SourceJobSnapshot, SourceJobs},
+    tools,
+    vault_exports::{self, VaultExports},
 };
 
-mod backups;
-mod installer;
-mod job_support;
 mod paths;
-mod provider_models;
-mod readiness;
-mod scheduled_services;
-mod services;
-mod source_jobs;
 mod updater;
-mod vault_exports;
 
 const MAIN_WINDOW: &str = "main";
+
+/// The bundled `cortana` runtime, beside the app binary where Tauri's
+/// `externalBin` places it.
+fn cli() -> Result<CortanaCli, String> {
+    CortanaCli::beside_current_exe()
+}
+
+/// The connector workspace bundled as a Tauri resource, or the source tree's
+/// copy in development builds; `None` when neither is complete.
+fn connector_workspace<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    let resources = app
+        .path()
+        .resource_dir()
+        .map(|resource_dir| connector_workspace_candidates(&resource_dir))
+        .unwrap_or_default();
+    let development =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/cortana-connectors");
+    tools::connector_workspace(resources.into_iter().chain([development])).ok()
+}
+
+fn connector_workspace_candidates(resource_dir: &Path) -> Vec<PathBuf> {
+    ["resources/cortana-connectors", "cortana-connectors"]
+        .into_iter()
+        .map(|relative| resource_dir.join(relative))
+        .collect()
+}
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
@@ -159,58 +183,48 @@ fn desktop_url_open(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn desktop_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopInfo {
-    cortana_desktop_core::info::desktop_info(
+fn desktop_info(autostart: State<'_, Autostart>) -> DesktopInfo {
+    cortana_desktop_core::info::desktop_info(env!("CARGO_PKG_VERSION"), autostart.is_enabled())
+}
+
+#[tauri::command]
+fn desktop_autostart_set(
+    autostart: State<'_, Autostart>,
+    enabled: bool,
+) -> Result<DesktopInfo, String> {
+    let enabled = autostart.set(&settings::default_config_path(), enabled)?;
+    Ok(cortana_desktop_core::info::desktop_info(
         env!("CARGO_PKG_VERSION"),
-        app.autolaunch().is_enabled().unwrap_or(false),
-    )
+        enabled,
+    ))
+}
+
+/// Start at login under the product name, launching the app binary (the
+/// AppImage on Linux).
+fn shell_autostart(name: &str) -> Result<Autostart, String> {
+    let appimage = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux"));
+    let executable = match appimage {
+        Some(appimage) => PathBuf::from(appimage),
+        None => std::env::current_exe()
+            .and_then(|executable| executable.canonicalize())
+            .map_err(|error| format!("locate the Desktop executable: {error}"))?,
+    };
+    Autostart::new(name, &executable)
 }
 
 #[tauri::command]
-fn desktop_autostart_set(app: AppHandle, enabled: bool) -> Result<DesktopInfo, String> {
-    if enabled {
-        app.autolaunch()
-            .enable()
-            .map_err(|error| format!("enable Desktop at login: {error}"))?;
-    } else {
-        app.autolaunch()
-            .disable()
-            .map_err(|error| format!("disable Desktop at login: {error}"))?;
-    }
-    let event = serde_json::json!({
-        "at_unix_seconds": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        "event": "desktop.autostart.changed",
-        "enabled": enabled,
-        "secret_values_recorded": false,
-    });
-    let _ = settings::append_audit_event(&settings::default_config_path(), &event);
-    Ok(desktop_info(app))
+async fn desktop_services_status() -> Result<services::ServiceReport, String> {
+    services::status(&cli()?, &settings::default_config_path()).await
 }
 
 #[tauri::command]
-async fn desktop_services_status<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-) -> Result<services::ServiceReport, String> {
-    services::status(&app).await
+async fn desktop_services_install(approved: bool) -> Result<services::ServiceReport, String> {
+    services::install(&cli()?, &settings::default_config_path(), approved, false).await
 }
 
 #[tauri::command]
-async fn desktop_services_install<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    approved: bool,
-) -> Result<services::ServiceReport, String> {
-    scheduled_services::install_core(&app, approved).await
-}
-
-#[tauri::command]
-async fn desktop_services_install_sync<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    approved: bool,
-) -> Result<services::ServiceReport, String> {
-    scheduled_services::install_sync(&app, approved).await
+async fn desktop_services_install_sync(approved: bool) -> Result<services::ServiceReport, String> {
+    services::install(&cli()?, &settings::default_config_path(), approved, true).await
 }
 
 #[tauri::command]
@@ -226,22 +240,27 @@ fn desktop_schedule_save(
 }
 
 #[tauri::command]
-async fn desktop_service_action<R: tauri::Runtime>(
-    app: AppHandle<R>,
+async fn desktop_service_action(
     service: String,
     action: String,
     approved: bool,
 ) -> Result<services::ServiceReport, String> {
-    services::action(&app, &service, &action, approved).await
+    services::action(
+        &cli()?,
+        &settings::default_config_path(),
+        &service,
+        &action,
+        approved,
+    )
+    .await
 }
 
 #[tauri::command]
-async fn desktop_services_action_all<R: tauri::Runtime>(
-    app: AppHandle<R>,
+async fn desktop_services_action_all(
     action: String,
     approved: bool,
 ) -> Result<services::ServiceReport, String> {
-    services::action_all(&app, &action, approved).await
+    services::action_all(&cli()?, &settings::default_config_path(), &action, approved).await
 }
 
 #[tauri::command]
@@ -249,7 +268,8 @@ async fn desktop_database_backup<R: tauri::Runtime>(
     app: AppHandle<R>,
     approved: bool,
 ) -> Result<Option<backups::DatabaseActionResult>, String> {
-    backups::backup(&app, approved).await
+    let pick = paths::pick(app, "backup-export");
+    backups::backup(&cli()?, &settings::default_config_path(), approved, pick).await
 }
 
 #[tauri::command]
@@ -257,7 +277,8 @@ async fn desktop_database_restore<R: tauri::Runtime>(
     app: AppHandle<R>,
     approved: bool,
 ) -> Result<Option<backups::DatabaseActionResult>, String> {
-    backups::restore(&app, approved).await
+    let pick = paths::pick(app, "backup-import");
+    backups::restore(&cli()?, &settings::default_config_path(), approved, pick).await
 }
 
 #[tauri::command]
@@ -266,9 +287,7 @@ fn desktop_update_status(updater: State<'_, updater::UpdaterState>) -> updater::
 }
 
 #[tauri::command]
-fn desktop_update_channel<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-) -> Result<String, String> {
+fn desktop_update_channel<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<String, String> {
     Ok(updater::read_channel(&app).as_str().to_string())
 }
 
@@ -337,7 +356,7 @@ async fn desktop_settings_export(
     let Some(path) = paths::pick(app, "settings-export").await? else {
         return Ok(None);
     };
-    settings::export_portable(std::path::Path::new(&path)).map(Some)
+    settings::export_portable(Path::new(&path)).map(Some)
 }
 
 #[tauri::command]
@@ -347,23 +366,27 @@ async fn desktop_settings_import(
     let Some(path) = paths::pick(app, "settings-import").await? else {
         return Ok(None);
     };
-    settings::import_portable(std::path::Path::new(&path)).map(Some)
+    settings::import_portable(Path::new(&path)).map(Some)
 }
 
 #[tauri::command]
 async fn desktop_vault_export_start(
     app: AppHandle,
-    exports: State<'_, vault_exports::VaultExportState>,
+    exports: State<'_, VaultExports>,
     workspaces: Vec<String>,
     dry_run: bool,
     approved: bool,
 ) -> Result<Option<vault_exports::VaultExportSnapshot>, String> {
-    exports.start(&app, workspaces, dry_run, approved).await
+    let pick = paths::pick(app, "vault-export");
+    let config_path = settings::default_config_path();
+    exports
+        .start(&cli()?, &config_path, workspaces, dry_run, approved, pick)
+        .await
 }
 
 #[tauri::command]
 fn desktop_vault_export_status(
-    exports: State<'_, vault_exports::VaultExportState>,
+    exports: State<'_, VaultExports>,
     id: String,
 ) -> Result<vault_exports::VaultExportSnapshot, String> {
     exports.status(&id)
@@ -371,25 +394,33 @@ fn desktop_vault_export_status(
 
 #[tauri::command]
 fn desktop_vault_export_cancel(
-    exports: State<'_, vault_exports::VaultExportState>,
+    exports: State<'_, VaultExports>,
     id: String,
 ) -> Result<vault_exports::VaultExportSnapshot, String> {
     exports.cancel(&id)
 }
 
 #[tauri::command]
-fn desktop_installer_start(
+async fn desktop_installer_start(
     app: AppHandle,
-    installer: State<'_, installer::InstallerState>,
+    installer: State<'_, Installer>,
     tool: String,
     approved: bool,
 ) -> Result<installer::InstallJobSnapshot, String> {
-    installer.start_with_app(Some(&app), &tool, approved)
+    let connectors = connector_workspace(&app);
+    installer
+        .start(
+            &settings::default_config_path(),
+            connectors.as_deref(),
+            &tool,
+            approved,
+        )
+        .await
 }
 
 #[tauri::command]
 fn desktop_installer_status(
-    installer: State<'_, installer::InstallerState>,
+    installer: State<'_, Installer>,
     id: String,
 ) -> Result<installer::InstallJobSnapshot, String> {
     installer.status(&id)
@@ -397,161 +428,151 @@ fn desktop_installer_status(
 
 #[tauri::command]
 fn desktop_installer_cancel(
-    installer: State<'_, installer::InstallerState>,
+    installer: State<'_, Installer>,
     id: String,
 ) -> Result<installer::InstallJobSnapshot, String> {
     installer.cancel(&id)
 }
 
 #[tauri::command]
-fn desktop_source_validation_start<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    jobs: State<'_, source_jobs::SourceJobState>,
+async fn desktop_source_validation_start(
+    jobs: State<'_, SourceJobs>,
     source: String,
     budget: Option<source_jobs::InitialSyncBudget>,
-) -> Result<source_jobs::SourceJobSnapshot, String> {
-    jobs.start_validation(&app, &source, budget)
+) -> Result<SourceJobSnapshot, String> {
+    jobs.start_validation(&cli()?, &settings::default_config_path(), &source, budget)
 }
 
 #[tauri::command]
-fn desktop_source_connection_check_start<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    jobs: State<'_, source_jobs::SourceJobState>,
+async fn desktop_source_connection_check_start(
+    jobs: State<'_, SourceJobs>,
     source: String,
-) -> Result<source_jobs::SourceJobSnapshot, String> {
-    jobs.start_connection_check(&app, &source)
+) -> Result<SourceJobSnapshot, String> {
+    jobs.start_connection_check(&cli()?, &settings::default_config_path(), &source)
 }
 
 #[tauri::command]
-fn desktop_source_authorization_start<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    jobs: State<'_, source_jobs::SourceJobState>,
+async fn desktop_source_authorization_start(
+    jobs: State<'_, SourceJobs>,
     source: String,
-) -> Result<source_jobs::SourceJobSnapshot, String> {
-    jobs.start_authorization(&app, &source)
+) -> Result<SourceJobSnapshot, String> {
+    jobs.start_authorization(&cli()?, &settings::default_config_path(), &source)
 }
 
 #[tauri::command]
-fn desktop_source_trial_sync_start(
-    app: AppHandle,
-    jobs: State<'_, source_jobs::SourceJobState>,
+async fn desktop_source_trial_sync_start(
+    jobs: State<'_, SourceJobs>,
     source: String,
     approved: bool,
-) -> Result<source_jobs::SourceJobSnapshot, String> {
-    jobs.start_trial_sync(&app, &source, approved)
+) -> Result<SourceJobSnapshot, String> {
+    jobs.start_trial_sync(&cli()?, &settings::default_config_path(), &source, approved)
 }
 
 #[tauri::command]
 fn desktop_source_setup_open(source: String) -> Result<source_jobs::SetupOpenOutcome, String> {
-    source_jobs::open_setup(&source)
+    source_jobs::open_setup(&settings::default_config_path(), &source)
+}
+
+async fn discover(source: &str, discovery: Discovery) -> Result<Value, String> {
+    source_jobs::discover(&cli()?, &settings::default_config_path(), source, discovery).await
 }
 
 #[tauri::command]
-async fn desktop_github_repositories<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    source: String,
-) -> Result<Value, String> {
-    source_jobs::list_github_repositories(&app, &source).await
+async fn desktop_github_repositories(source: String) -> Result<Value, String> {
+    discover(&source, Discovery::GithubRepositories).await
 }
 
 #[tauri::command]
-async fn desktop_discord_channels<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    source: String,
-) -> Result<Value, String> {
-    source_jobs::list_discord_channels(&app, &source).await
+async fn desktop_discord_channels(source: String) -> Result<Value, String> {
+    discover(&source, Discovery::DiscordChannels).await
 }
 
 #[tauri::command]
-async fn desktop_discord_servers<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    source: String,
-) -> Result<Value, String> {
-    source_jobs::list_discord_servers(&app, &source).await
+async fn desktop_discord_servers(source: String) -> Result<Value, String> {
+    discover(&source, Discovery::DiscordServers).await
 }
 
 #[tauri::command]
-async fn desktop_slack_workspaces<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    source: String,
-) -> Result<Value, String> {
-    source_jobs::list_slack_workspaces(&app, &source).await
+async fn desktop_slack_workspaces(source: String) -> Result<Value, String> {
+    discover(&source, Discovery::SlackWorkspaces).await
 }
 
 #[tauri::command]
-async fn desktop_buzz_communities<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    source: String,
-) -> Result<Value, String> {
-    source_jobs::list_buzz_communities(&app, &source).await
+async fn desktop_buzz_communities(source: String) -> Result<Value, String> {
+    discover(&source, Discovery::BuzzCommunities).await
 }
 
 #[tauri::command]
-fn desktop_source_initial_sync<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    jobs: State<'_, source_jobs::SourceJobState>,
+async fn desktop_source_initial_sync(
+    jobs: State<'_, SourceJobs>,
     source: String,
     budget: source_jobs::InitialSyncBudget,
     operation: source_jobs::InitialSyncOperation,
     plan_id: String,
     approved: bool,
 ) -> Result<source_jobs::InitialSyncOutcome, String> {
-    match operation {
-        source_jobs::InitialSyncOperation::Plan => jobs
-            .plan_initial_sync(&source, budget)
-            .map(source_jobs::InitialSyncOutcome::Plan),
-        source_jobs::InitialSyncOperation::Execute => jobs
-            .execute_initial_sync(&app, &source, budget, &plan_id, approved)
-            .map(source_jobs::InitialSyncOutcome::Job),
-    }
+    jobs.initial_sync(
+        &cli()?,
+        &settings::default_config_path(),
+        &source,
+        budget,
+        operation,
+        &plan_id,
+        approved,
+    )
 }
 
 #[tauri::command]
 fn desktop_source_validation_status(
-    jobs: State<'_, source_jobs::SourceJobState>,
+    jobs: State<'_, SourceJobs>,
     id: String,
-) -> Result<source_jobs::SourceJobSnapshot, String> {
+) -> Result<SourceJobSnapshot, String> {
     jobs.status(&id)
 }
 
 #[tauri::command]
 fn desktop_source_jobs_status(
-    jobs: State<'_, source_jobs::SourceJobState>,
-) -> Result<Vec<source_jobs::SourceJobSnapshot>, String> {
+    jobs: State<'_, SourceJobs>,
+) -> Result<Vec<SourceJobSnapshot>, String> {
     jobs.snapshots()
 }
 
 #[tauri::command]
 fn desktop_source_validation_cancel(
-    jobs: State<'_, source_jobs::SourceJobState>,
+    jobs: State<'_, SourceJobs>,
     id: String,
-) -> Result<source_jobs::SourceJobSnapshot, String> {
+) -> Result<SourceJobSnapshot, String> {
     jobs.cancel(&id)
 }
 
 #[tauri::command]
-async fn desktop_provider_models<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    kind: String,
-) -> Result<Value, String> {
-    provider_models::list_provider_models(&app, &kind).await
+async fn desktop_provider_models(kind: String) -> Result<Value, String> {
+    provider_models::list(&cli()?, &settings::default_config_path(), &kind).await
 }
 
 #[tauri::command]
-async fn desktop_readiness_scan(app: AppHandle) -> readiness::ReadinessSnapshot {
-    readiness::scan(&app).await
+async fn desktop_readiness_scan(app: AppHandle) -> Result<readiness::ReadinessSnapshot, String> {
+    let workspace = connector_workspace(&app);
+    Ok(readiness::scan(
+        &cli()?,
+        &settings::default_config_path(),
+        workspace.as_deref(),
+    )
+    .await)
 }
 
 #[tauri::command]
-async fn desktop_embedding_generation_migrate<R: tauri::Runtime>(
-    app: AppHandle<R>,
+async fn desktop_embedding_generation_migrate(
     from: String,
     approved: bool,
 ) -> Result<String, String> {
-    if !approved {
-        return Err("embedding generation migration requires explicit approval".into());
-    }
-    readiness::migrate_embedding_generation(&app, &from).await
+    readiness::migrate_embedding_generation(
+        &cli()?,
+        &settings::default_config_path(),
+        &from,
+        approved,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -695,11 +716,7 @@ fn ingestion_label(status: &Value) -> String {
     }
 }
 
-async fn refresh_tray(
-    backend: &BackendClient,
-    jobs: &source_jobs::SourceJobState,
-    tray: &TrayStatus,
-) {
+async fn refresh_tray(backend: &BackendClient, jobs: &SourceJobs, tray: &TrayStatus) {
     let source_label = jobs
         .snapshots()
         .map(|snapshots| source_jobs_label(&snapshots))
@@ -729,7 +746,7 @@ async fn refresh_tray(
     }
 }
 
-fn source_jobs_label(snapshots: &[source_jobs::SourceJobSnapshot]) -> String {
+fn source_jobs_label(snapshots: &[SourceJobSnapshot]) -> String {
     let active = snapshots
         .iter()
         .filter(|job| matches!(job.status, "running" | "cancelling"))
@@ -760,23 +777,22 @@ fn app_context() -> tauri::Context<Wry> {
 
 pub fn run() {
     let backend = BackendClient::new().expect("build loopback Cortana client");
+    let context = app_context();
+    let autostart =
+        shell_autostart(&context.package_info().name).expect("configure Desktop start at login");
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(backend.clone())
-        .manage(installer::InstallerState::default())
-        .manage(source_jobs::SourceJobState::default())
+        .manage(autostart)
+        .manage(Installer::default())
+        .manage(SourceJobs::default())
         .manage(updater::UpdaterState::default())
-        .manage(vault_exports::VaultExportState::default())
+        .manage(VaultExports::default())
         .invoke_handler(tauri::generate_handler![
             brain_status,
             brain_answer,
@@ -850,7 +866,7 @@ pub fn run() {
             // reopening it after the user closes it.
             show_main_window(app.handle());
             let backend = backend.clone();
-            let jobs = app.state::<source_jobs::SourceJobState>().inner().clone();
+            let jobs = app.state::<SourceJobs>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     refresh_tray(&backend, &jobs, &tray).await;
@@ -858,15 +874,19 @@ pub fn run() {
                 }
             });
             let app_handle = app.handle().clone();
-            let installer = app.state::<installer::InstallerState>().inner().clone();
+            let installer = app.state::<Installer>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 // Only a previously configured connector environment may be
                 // repaired without asking: a true first run must wait for
                 // explicit approval from System readiness.
-                if readiness::connector_needs_reconcile(&app_handle).await
+                let config_path = settings::default_config_path();
+                let connectors = connector_workspace(&app_handle);
+                if let Ok(cli) = cli()
+                    && readiness::connector_needs_reconcile(&cli, connectors.as_deref()).await
                     && settings::connector_command_configured()
-                    && let Err(error) =
-                        installer.start_with_app(Some(&app_handle), "connectors", true)
+                    && let Err(error) = installer
+                        .start(&config_path, connectors.as_deref(), "connectors", true)
+                        .await
                 {
                     eprintln!(
                         "automatic connector environment reconciliation could not start: {error}"
@@ -883,7 +903,7 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(app_context())
+        .run(context)
         .expect("run Cortana desktop");
 }
 
@@ -989,11 +1009,9 @@ mod tests {
 
     /// Mock app used by the native acceptance suite.
     ///
-    /// Registers the same plugins the production `run()` builder uses where
-    /// they are safe headlessly: the shell plugin (so sidecar commands can
-    /// spawn the real bundled CLI) and the updater plugin (configured with
-    /// empty endpoints so checks fail closed deterministically instead of
-    /// hitting the network).
+    /// Registers the updater plugin the production `run()` builder uses,
+    /// configured with empty endpoints so checks fail closed
+    /// deterministically instead of hitting the network.
     fn ipc_test_app() -> tauri::App<tauri::test::MockRuntime> {
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().plugins.0.insert(
@@ -1001,14 +1019,12 @@ mod tests {
             serde_json::json!({ "endpoints": [], "pubkey": "" }),
         );
         tauri::test::mock_builder()
-            .plugin(tauri_plugin_autostart::init(
-                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-                None,
-            ))
-            .plugin(tauri_plugin_shell::init())
             .plugin(tauri_plugin_updater::Builder::new().build())
+            .manage(
+                shell_autostart(&context.package_info().name).expect("configure start at login"),
+            )
             .manage(updater::UpdaterState::default())
-            .manage(source_jobs::SourceJobState::default())
+            .manage(SourceJobs::default())
             .invoke_handler(tauri::generate_handler![
                 desktop_schedule_get,
                 desktop_schedule_save,
@@ -1076,85 +1092,11 @@ mod tests {
         )
     }
 
-    /// Mirrors the shell plugin's sidecar resolution: next to the test
-    /// executable (up one level when cargo placed the test binary in `deps`).
-    /// `prepare:sidecar` stores the host binary in the root target directory,
-    /// while this standalone Tauri crate may use its own target directory.
-    /// Copy it into the path the shell plugin resolves so the acceptance test
-    /// exercises the real CLI rather than silently skipping it.
-    fn bundled_sidecar_available() -> bool {
-        let exe = std::env::current_exe().expect("current test executable");
-        let directory = exe.parent().expect("test executable parent");
-        let base = if directory.ends_with("deps") {
-            directory.parent().unwrap_or(directory)
-        } else {
-            directory
-        };
-        let sidecar = if cfg!(windows) {
-            base.join("cortana.exe")
-        } else {
-            base.join("cortana")
-        };
-        if sidecar.is_file() {
-            return true;
-        }
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let binaries = manifest.join("binaries");
-        let candidate = fs::read_dir(&binaries)
-            .ok()
-            .into_iter()
-            .flat_map(|entries| entries.flatten())
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.is_file()
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("cortana-"))
-            });
-        let Some(candidate) = candidate else {
-            return false;
-        };
-        if let Some(parent) = sidecar.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::copy(candidate, &sidecar).is_ok() && sidecar.is_file()
-    }
-
-    /// Bounded polling helper for source job status over IPC. The production
-    /// watcher drives the real sidecar on the global async runtime, so the
-    /// test thread only observes the typed command surface.
-    fn wait_for_terminal_job<W>(webview: &W, id: &str, timeout: std::time::Duration) -> Value
-    where
-        W: AsRef<tauri::Webview<tauri::test::MockRuntime>>,
-    {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let response = invoke_json_with(
-                webview,
-                "desktop_source_validation_status",
-                json!({ "id": id }),
-            )
-            .expect("source job status IPC");
-            let status = response["status"].as_str().expect("job status string");
-            if !matches!(status, "running" | "cancelling") {
-                return response;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "source job `{id}` did not finish within {timeout:?}: {response}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-    }
-
-    /// Temp config + data dir + filesystem source root for acceptance tests.
-    /// All side effects stay inside the temp directory; the CLI sidecar reads
-    /// the same file through the inherited `CORTANA_CONFIG` override.
+    /// Temp config + filesystem source root for acceptance tests. All side
+    /// effects stay inside the temp directory.
     struct NativeFixture {
         _temp: tempfile::TempDir,
         config: PathBuf,
-        data_dir: PathBuf,
         root: PathBuf,
     }
 
@@ -1184,9 +1126,23 @@ mod tests {
         NativeFixture {
             _temp: temp,
             config,
-            data_dir,
             root,
         }
+    }
+
+    #[test]
+    fn connector_workspace_candidates_prefer_the_tauri_resource_prefix() {
+        assert_eq!(
+            connector_workspace_candidates(Path::new(
+                "/Applications/Cortana.app/Contents/Resources"
+            )),
+            vec![
+                PathBuf::from(
+                    "/Applications/Cortana.app/Contents/Resources/resources/cortana-connectors"
+                ),
+                PathBuf::from("/Applications/Cortana.app/Contents/Resources/cortana-connectors"),
+            ]
+        );
     }
 
     #[test]
@@ -1310,407 +1266,6 @@ mod tests {
                 .is_some_and(|value| !value.is_empty())
         );
         assert!(info["autostart_enabled"].is_boolean());
-    }
-
-    #[test]
-    fn native_google_authorization_and_setup_fail_closed_before_browser_launch() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::create_dir_all(temp.path().join("cortana/notes")).expect("notes directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"work-drive\"\nkind = \"google-drive\"\nenabled = true\nproject = \"work\"\n\n[[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = {}\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-                toml_string(&temp.path().join("cortana/notes").display().to_string()),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let authorization = invoke_json_with(
-                &window,
-                "desktop_source_authorization_start",
-                json!({ "source": "work-drive" }),
-            )
-            .expect_err("OAuth must reject incomplete setup without opening a browser");
-            assert!(
-                authorization
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("save a Google token destination")
-            );
-
-            let setup = invoke_json_with(
-                &window,
-                "desktop_source_setup_open",
-                json!({ "source": "work-notes" }),
-            )
-            .expect_err("filesystem setup must fail closed without opening a browser");
-            assert!(
-                setup
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("does not have a setup handoff")
-            );
-        });
-    }
-
-    #[test]
-    fn native_discord_channel_discovery_fails_closed_for_other_kinds() {
-        let fixture = filesystem_fixture("work-notes", true);
-        with_cortana_config_override(&fixture.config, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let error = invoke_json_with(
-                &window,
-                "desktop_discord_channels",
-                json!({ "source": "work-notes" }),
-            )
-            .expect_err("non-Discord sources must fail closed before spawning the sidecar");
-            assert!(
-                error
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("only for Discord sources")
-            );
-        });
-    }
-
-    #[test]
-    fn native_discord_channel_discovery_fails_closed_without_rpc_credentials() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"community\"\nkind = \"discord\"\nenabled = true\nproject = \"work\"\ntoken = {:?}\noauth_client = {:?}\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-                temp.path().join("cortana/discord-token.json"),
-                temp.path().join("cortana/discord-client.json"),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            if !bundled_sidecar_available() {
-                eprintln!(
-                    "SKIP: bundled `cortana` sidecar is missing next to the test executable; \
-                     run `bun run desktop:test:native` to prepare it"
-                );
-                return;
-            }
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            // Discovery must fail before any network request when Discord
-            // Desktop RPC credentials are not available.
-            let error = invoke_json_with(
-                &window,
-                "desktop_discord_channels",
-                json!({ "source": "community" }),
-            )
-            .expect_err("missing RPC credentials must fail closed without network access");
-            let message = error.as_str().unwrap_or_default();
-            assert!(
-                message.contains("Discord"),
-                "unexpected discovery error: {message}"
-            );
-            assert!(!message.contains("DISCORD_TOKEN_ENV_SHOULD_FAIL"));
-        });
-    }
-
-    #[test]
-    fn native_discord_server_discovery_fails_closed_for_other_kinds() {
-        let fixture = filesystem_fixture("work-notes", true);
-        with_cortana_config_override(&fixture.config, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let error = invoke_json_with(
-                &window,
-                "desktop_discord_servers",
-                json!({ "source": "work-notes" }),
-            )
-            .expect_err("non-Discord sources must fail closed before spawning the sidecar");
-            assert!(
-                error
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("only for Discord sources")
-            );
-        });
-    }
-
-    #[test]
-    fn native_discord_server_discovery_fails_closed_without_authorization() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"community\"\nkind = \"discord\"\nenabled = true\nproject = \"work\"\ntoken = \"/tmp/cortana-test/missing-discord-token.json\"\noauth_client = \"/tmp/cortana-test/missing-oauth-client.json\"\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            if !bundled_sidecar_available() {
-                eprintln!(
-                    "SKIP: bundled `cortana` sidecar is missing next to the test executable; \
-                     run `bun run desktop:test:native` to prepare it"
-                );
-                return;
-            }
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            // Discovery must fail before any network request when no user
-            // token has been stored, and the error must point at browser
-            // authorization without ever containing a credential value.
-            let error = invoke_json_with(
-                &window,
-                "desktop_discord_servers",
-                json!({ "source": "community" }),
-            )
-            .expect_err("missing user token must fail closed without network access");
-            let message = error.as_str().unwrap_or_default();
-            assert!(
-                message.contains("Discord Desktop RPC") || message.contains("Discord OAuth"),
-                "unexpected server discovery error: {message}"
-            );
-        });
-    }
-
-    #[test]
-    fn native_discord_authorization_fails_closed_without_oauth_paths() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"community\"\nkind = \"discord\"\nenabled = true\nproject = \"work\"\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let error = invoke_json_with(
-                &window,
-                "desktop_source_authorization_start",
-                json!({ "source": "community" }),
-            )
-            .expect_err("Discord RPC must reject incomplete setup before starting");
-            assert!(
-                error.as_str().unwrap_or_default().contains("Discord"),
-                "unexpected Discord authorization error: {}",
-                error.as_str().unwrap_or_default()
-            );
-        });
-    }
-
-    #[test]
-    fn native_slack_workspace_discovery_fails_closed_for_other_kinds() {
-        let fixture = filesystem_fixture("work-notes", true);
-        with_cortana_config_override(&fixture.config, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let error = invoke_json_with(
-                &window,
-                "desktop_slack_workspaces",
-                json!({ "source": "work-notes" }),
-            )
-            .expect_err("non-Slack sources must fail closed before spawning the sidecar");
-            assert!(
-                error
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("only for Slack sources")
-            );
-        });
-    }
-
-    #[test]
-    fn native_buzz_community_discovery_fails_closed_for_other_kinds() {
-        let fixture = filesystem_fixture("work-notes", true);
-        with_cortana_config_override(&fixture.config, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let error = invoke_json_with(
-                &window,
-                "desktop_buzz_communities",
-                json!({ "source": "work-notes" }),
-            )
-            .expect_err("non-Buzz sources must fail closed before spawning the sidecar");
-            assert!(
-                error
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("only for Buzz sources")
-            );
-        });
-    }
-
-    #[test]
-    fn native_buzz_community_discovery_reads_the_real_identity_file() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        let root = temp.path().join("buzz-root");
-        fs::create_dir_all(root.join("agents")).expect("agents directory");
-        fs::write(
-            root.join("agents/teams.json"),
-            r#"[{"id": "builtin-team:welcome", "name": "Welcome Team"}]"#,
-        )
-        .expect("write identity file");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"agent-buzz\"\nkind = \"buzz\"\nenabled = true\nproject = \"agents\"\nroot = {}\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-                toml_string(&root.display().to_string()),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            if !bundled_sidecar_available() {
-                eprintln!(
-                    "SKIP: bundled `cortana` sidecar is missing next to the test executable; \
-                     run `bun run desktop:test:native` to prepare it"
-                );
-                return;
-            }
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let response = invoke_json_with(
-                &window,
-                "desktop_buzz_communities",
-                json!({ "source": "agent-buzz" }),
-            )
-            .expect("discover communities");
-            assert_eq!(
-                response["communities"][0]["id"],
-                serde_json::json!("builtin-team:welcome")
-            );
-            assert_eq!(response["truncated"], serde_json::json!(false));
-        });
-    }
-
-    #[test]
-    fn native_slack_workspace_discovery_fails_closed_without_authorization() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"team-slack\"\nkind = \"slack\"\nenabled = true\nproject = \"work\"\nchannels = [\"C0123456789\"]\ntoken_env = \"CORTANA_TEST_SLACK_BOT_TOKEN\"\ntoken = \"/tmp/cortana-test/missing-slack-token.json\"\noauth_client = \"/tmp/cortana-test/missing-oauth-client.json\"\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            if !bundled_sidecar_available() {
-                eprintln!(
-                    "SKIP: bundled `cortana` sidecar is missing next to the test executable; \
-                     run `bun run desktop:test:native` to prepare it"
-                );
-                return;
-            }
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            // Discovery must fail before any network request when no user
-            // token has been stored, and the error must point at browser
-            // authorization without ever containing a credential value or
-            // treating the bot token environment variable as a path.
-            let error = invoke_json_with(
-                &window,
-                "desktop_slack_workspaces",
-                json!({ "source": "team-slack" }),
-            )
-            .expect_err("missing user token must fail closed without network access");
-            let message = error.as_str().unwrap_or_default();
-            assert!(
-                message.contains("check browser authorization")
-                    || message.contains("requires browser authorization"),
-                "unexpected workspace discovery error: {message}"
-            );
-            assert!(!message.contains("CORTANA_TEST_SLACK_BOT_TOKEN"));
-        });
-    }
-
-    #[test]
-    fn native_slack_authorization_fails_closed_without_oauth_paths() {
-        let temp = tempfile::tempdir().expect("temporary config directory");
-        let config_path = temp.path().join("cortana/config.toml");
-        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
-        fs::write(
-            &config_path,
-            format!(
-                "data_dir = {}\n\n[[sources]]\nname = \"team-slack\"\nkind = \"slack\"\nenabled = true\nproject = \"work\"\nchannels = [\"C0123456789\"]\ntoken_env = \"CORTANA_TEST_SLACK_BOT_TOKEN\"\n",
-                toml_string(&temp.path().join("cortana/data").display().to_string()),
-            ),
-        )
-        .expect("test config");
-
-        with_cortana_config_override(&config_path, || {
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let error = invoke_json_with(
-                &window,
-                "desktop_source_authorization_start",
-                json!({ "source": "team-slack" }),
-            )
-            .expect_err("Slack OAuth must reject incomplete setup without a browser");
-            assert!(
-                error
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("save a Slack user token destination file")
-            );
-        });
     }
 
     #[test]
@@ -2025,170 +1580,6 @@ mod tests {
     }
 
     #[test]
-    fn native_services_status_reports_real_platform_state() {
-        let fixture = filesystem_fixture("work-notes", true);
-        with_cortana_config_override(&fixture.config, || {
-            if !bundled_sidecar_available() {
-                eprintln!(
-                    "SKIP: bundled `cortana` sidecar is missing next to the test executable; \
-                     run `bun run desktop:test:native` to prepare it"
-                );
-                return;
-            }
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let report =
-                invoke_json(&window, "desktop_services_status").expect("service status IPC");
-            assert_eq!(report["platform"], std::env::consts::OS);
-            assert!(report["supported"].is_boolean());
-            let services = report["services"].as_array().expect("services array");
-            let names = services
-                .iter()
-                .map(|service| service["name"].as_str().expect("service name"))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                names,
-                vec!["embedding", "server", "sync", "backup", "vault"]
-            );
-            for service in services {
-                for key in [
-                    "label",
-                    "installed",
-                    "loaded",
-                    "state",
-                    "pid",
-                    "last_exit_status",
-                ] {
-                    assert!(
-                        service.get(key).is_some(),
-                        "service report must carry `{key}`"
-                    );
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn native_source_validation_lifecycle_runs_the_real_sidecar() {
-        let fixture = filesystem_fixture("work-notes", true);
-        fs::write(
-            fixture.root.join("note-1.md"),
-            "bounded acceptance note one",
-        )
-        .expect("fixture note");
-        fs::write(
-            fixture.root.join("note-2.md"),
-            "bounded acceptance note two",
-        )
-        .expect("fixture note");
-
-        with_cortana_config_override(&fixture.config, || {
-            if !bundled_sidecar_available() {
-                eprintln!(
-                    "SKIP: bundled `cortana` sidecar is missing next to the test executable; \
-                     run `bun run desktop:test:native` to prepare it"
-                );
-                return;
-            }
-            let app = ipc_test_app();
-            let window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-                .build()
-                .expect("build mock desktop window");
-
-            let started = invoke_json_with(
-                &window,
-                "desktop_source_validation_start",
-                json!({ "source": "work-notes", "budget": "small" }),
-            )
-            .expect("start validation IPC");
-            assert_eq!(started["operation"], "validation");
-            assert_eq!(started["status"], "running");
-            assert_eq!(started["writes_indexed_data"], Value::Bool(false));
-            let id = started["id"].as_str().expect("job id").to_string();
-
-            let terminal = wait_for_terminal_job(&window, &id, std::time::Duration::from_secs(120));
-            assert_eq!(
-                terminal["status"], "succeeded",
-                "job log: {}",
-                terminal["log"]
-            );
-            assert_eq!(terminal["exit_code"], 0);
-            assert!(!terminal["completed_at_unix_seconds"].is_null());
-
-            let state_path = fixture.data_dir.join("source-validations.json");
-            let state: Value = serde_json::from_str(
-                &fs::read_to_string(&state_path).expect("read validation state"),
-            )
-            .expect("parse validation state");
-            let record = &state["sources"]["work-notes"];
-            assert_eq!(record["status"], "succeeded");
-            assert_eq!(record["complete"], Value::Bool(true));
-            assert!(record["max_documents"].as_u64().expect("max documents") >= 100);
-
-            let cancelled = invoke_json_with(
-                &window,
-                "desktop_source_validation_cancel",
-                json!({ "id": id }),
-            )
-            .expect("cancel finished job IPC");
-            assert_eq!(cancelled["status"], "succeeded");
-
-            let missing = invoke_json_with(
-                &window,
-                "desktop_source_validation_cancel",
-                json!({ "id": "source-0-0" }),
-            )
-            .expect_err("cancel of an unknown job must fail");
-            assert!(missing.as_str().unwrap_or_default().contains("not found"));
-
-            let jobs = invoke_json(&window, "desktop_source_jobs_status").expect("jobs IPC");
-            assert_eq!(jobs[0]["id"], id.as_str());
-
-            let plan = invoke_json_with(
-                &window,
-                "desktop_source_initial_sync",
-                json!({ "source": "work-notes", "budget": "small", "operation": "plan", "planId": "", "approved": false }),
-            )
-            .expect("initial sync plan IPC");
-            assert_eq!(plan["outcome"], "plan");
-            assert_eq!(plan["budget"], "small");
-            assert_eq!(plan["requires_validation"], Value::Bool(true));
-            assert_eq!(plan["validation_covers_budget"], Value::Bool(true));
-            assert_eq!(plan["validation_complete"], Value::Bool(true));
-            let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
-
-            let unapproved = invoke_json_with(
-                &window,
-                "desktop_source_initial_sync",
-                json!({ "source": "work-notes", "budget": "small", "operation": "execute", "planId": plan_id, "approved": false }),
-            )
-            .expect_err("unapproved execution must fail");
-            assert!(
-                unapproved
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("explicit plan confirmation")
-            );
-
-            let uncovered = invoke_json_with(
-                &window,
-                "desktop_source_initial_sync",
-                json!({ "source": "work-notes", "budget": "medium", "operation": "execute", "planId": plan_id, "approved": true }),
-            )
-            .expect_err("execution beyond validated limits must fail");
-            assert!(
-                uncovered
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("equal or larger limits")
-            );
-        });
-    }
-
-    #[test]
     fn native_close_policy_hides_the_main_window_unless_quitting() {
         QUITTING.store(false, Ordering::SeqCst);
         assert!(should_hide_main_window_on_close(MAIN_WINDOW, false));
@@ -2233,24 +1624,23 @@ mod tests {
 
     #[test]
     fn tray_source_job_label_uses_latest_terminal_result_per_source() {
-        let snapshot =
-            |source: &str, project: &str, status: &'static str| source_jobs::SourceJobSnapshot {
-                id: format!("source-1-{}", source.len()),
-                operation: "validation",
-                source: source.into(),
-                kind: "filesystem".into(),
-                project: project.into(),
-                acl: Vec::new(),
-                status,
-                summary: String::new(),
-                log: String::new(),
-                started_at_unix_seconds: 1,
-                completed_at_unix_seconds: Some(2),
-                exit_code: Some(0),
-                retryable: false,
-                writes_indexed_data: false,
-                budget: None,
-            };
+        let snapshot = |source: &str, project: &str, status: &'static str| SourceJobSnapshot {
+            id: format!("source-1-{}", source.len()),
+            operation: "validation",
+            source: source.into(),
+            kind: "filesystem".into(),
+            project: project.into(),
+            acl: Vec::new(),
+            status,
+            summary: String::new(),
+            log: String::new(),
+            started_at_unix_seconds: 1,
+            completed_at_unix_seconds: Some(2),
+            exit_code: Some(0),
+            retryable: false,
+            writes_indexed_data: false,
+            budget: None,
+        };
 
         let history = vec![
             snapshot("work-code", "work", "succeeded"),

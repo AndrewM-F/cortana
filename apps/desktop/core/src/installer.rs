@@ -1,3 +1,8 @@
+//! Approved installation of the local tools Cortana needs (uv, Python, the
+//! embedding runtime and the connector environment) as background jobs with
+//! fixed command plans. One installation runs at a time; cancelling kills its
+//! process group.
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -10,8 +15,14 @@ use std::{
 };
 
 use serde::Serialize;
-use tauri::AppHandle;
 use tokio::{io::AsyncReadExt, process::Command};
+
+use crate::{
+    cli::sanitize_log,
+    settings,
+    tools::{self, find_executable},
+    unix_now,
+};
 
 const MAX_LOG_BYTES: u64 = 64 * 1024;
 const MAX_JOBS: usize = 10;
@@ -37,8 +48,9 @@ struct InstallJob {
     cancelled: Arc<AtomicBool>,
 }
 
+/// The shell's installation jobs.
 #[derive(Clone, Default)]
-pub struct InstallerState {
+pub struct Installer {
     jobs: Arc<Mutex<BTreeMap<String, InstallJob>>>,
 }
 
@@ -53,17 +65,21 @@ struct CommandPlan {
     connector_command: Option<PathBuf>,
 }
 
-impl InstallerState {
-    pub(crate) fn start_with_app(
+impl Installer {
+    /// Start installing `tool`. The connector environment installs from
+    /// `connector_workspace`, the Python project this Desktop release bundles,
+    /// and records its entry point in the config at `config_path`.
+    pub async fn start(
         &self,
-        app: Option<&AppHandle>,
+        config_path: &Path,
+        connector_workspace: Option<&Path>,
         tool: &str,
         approved: bool,
     ) -> Result<InstallJobSnapshot, String> {
         if !approved {
             return Err("installation requires explicit approval".into());
         }
-        let plan = install_plan(tool, app)?;
+        let plan = install_plan(tool, connector_workspace)?;
         let mut jobs = self
             .jobs
             .lock()
@@ -82,7 +98,7 @@ impl InstallerState {
                 break;
             }
         }
-        let started_at = crate::job_support::unix_now();
+        let started_at = unix_now();
         let id = format!(
             "install-{started_at}-{}",
             NEXT_JOB.fetch_add(1, Ordering::Relaxed)
@@ -110,19 +126,20 @@ impl InstallerState {
 
         let state = self.clone();
         let connector_command = plan.connector_command.clone();
-        tauri::async_runtime::spawn(async move {
+        let config = config_path.to_path_buf();
+        tokio::spawn(async move {
             let result = match (run_plan(plan, cancelled.clone()).await, connector_command) {
                 (Ok((Some(0), log)), Some(command)) if !cancelled.load(Ordering::SeqCst) => {
-                    match crate::settings::configure_connector_command(&command) {
+                    match settings::configure_connector_command_at(&config, &command) {
                         Ok(()) => Ok((Some(0), log)),
                         Err(error) => Err(format!("{error}; connector installation output: {log}")),
                     }
                 }
                 (result, _) => result,
             };
-            state.complete(&id, result, cancelled.load(Ordering::SeqCst));
+            state.complete(&config, &id, result, cancelled.load(Ordering::SeqCst));
         });
-        audit(&snapshot, "started");
+        audit(config_path, &snapshot, "started");
         Ok(snapshot)
     }
 
@@ -153,14 +170,20 @@ impl InstallerState {
         Ok(job.snapshot.clone())
     }
 
-    fn complete(&self, id: &str, result: Result<(Option<i32>, String), String>, cancelled: bool) {
+    fn complete(
+        &self,
+        config_path: &Path,
+        id: &str,
+        result: Result<(Option<i32>, String), String>,
+        cancelled: bool,
+    ) {
         let Ok(mut jobs) = self.jobs.lock() else {
             return;
         };
         let Some(job) = jobs.get_mut(id) else {
             return;
         };
-        job.snapshot.completed_at_unix_seconds = Some(crate::job_support::unix_now());
+        job.snapshot.completed_at_unix_seconds = Some(unix_now());
         match result {
             Ok((exit_code, log)) => {
                 job.snapshot.exit_code = exit_code;
@@ -174,12 +197,12 @@ impl InstallerState {
                 };
             }
             Err(error) => {
-                job.snapshot.log = crate::job_support::sanitize_log(&error, MAX_LOG_BYTES as usize);
+                job.snapshot.log = sanitize_log(&error, MAX_LOG_BYTES as usize);
                 job.snapshot.status = if cancelled { "cancelled" } else { "failed" };
             }
         }
         job.snapshot.retryable = matches!(job.snapshot.status, "failed" | "cancelled");
-        audit(&job.snapshot, "completed");
+        audit(config_path, &job.snapshot, "completed");
     }
 }
 
@@ -191,7 +214,7 @@ async fn run_plan(
     let mut log = String::new();
     for command in plan.commands {
         if cancelled.load(Ordering::SeqCst) {
-            return Ok((last_exit_code, crate::job_support::sanitize_log(&log, MAX_LOG_BYTES as usize)));
+            return Ok((last_exit_code, sanitize_log(&log, MAX_LOG_BYTES as usize)));
         }
         let (exit_code, command_log) = run_command(&command, &cancelled).await?;
         last_exit_code = exit_code;
@@ -200,7 +223,7 @@ async fn run_plan(
                 log.push('\n');
             }
             log.push_str(&command_log);
-            log = crate::job_support::sanitize_log(&log, MAX_LOG_BYTES as usize);
+            log = sanitize_log(&log, MAX_LOG_BYTES as usize);
         }
         if cancelled.load(Ordering::SeqCst) || exit_code != Some(0) {
             break;
@@ -233,8 +256,8 @@ async fn run_command(
         .stderr
         .take()
         .ok_or_else(|| "installer stderr is unavailable".to_string())?;
-    let stdout_task = tauri::async_runtime::spawn(read_bounded(stdout));
-    let stderr_task = tauri::async_runtime::spawn(read_bounded(stderr));
+    let stdout_task = tokio::spawn(read_bounded(stdout));
+    let stderr_task = tokio::spawn(read_bounded(stderr));
     let mut cancellation_sent = false;
     let status = match tokio::time::timeout(INSTALL_COMMAND_TIMEOUT, async {
         loop {
@@ -270,7 +293,7 @@ async fn run_command(
     let stderr = stderr_task
         .await
         .map_err(|error| format!("collect installer errors: {error}"))??;
-    let log = crate::job_support::sanitize_log(
+    let log = sanitize_log(
         &format!(
             "{}{}{}",
             String::from_utf8_lossy(&stdout),
@@ -317,14 +340,14 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: R) -> Result<Vec<
     Ok(bytes)
 }
 
-fn install_plan(tool: &str, app: Option<&AppHandle>) -> Result<CommandPlan, String> {
-    install_plan_for_os(tool, std::env::consts::OS, app)
+fn install_plan(tool: &str, connector_workspace: Option<&Path>) -> Result<CommandPlan, String> {
+    install_plan_for_os(tool, std::env::consts::OS, connector_workspace)
 }
 
 fn install_plan_for_os(
     tool: &str,
     operating_system: &str,
-    app: Option<&AppHandle>,
+    connector_workspace: Option<&Path>,
 ) -> Result<CommandPlan, String> {
     match (tool, operating_system) {
         ("uv", "macos") => Ok(CommandPlan {
@@ -377,7 +400,7 @@ fn install_plan_for_os(
             summary: "Install an isolated Python 3.11 runtime with uv".into(),
             connector_command: None,
         }),
-        ("connectors", _) => connector_plan(app),
+        ("connectors", _) => connector_plan(connector_workspace),
         ("cortana", _) => Err(
             "Cortana installation is provided by the signed Desktop release and is not downloaded independently"
                 .into(),
@@ -387,22 +410,24 @@ fn install_plan_for_os(
 }
 
 fn executable_or_name(name: &str) -> PathBuf {
-    crate::readiness::find_executable(name).unwrap_or_else(|| PathBuf::from(name))
+    find_executable(name).unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn connector_plan(app: Option<&AppHandle>) -> Result<CommandPlan, String> {
-    let app = app
+fn connector_plan(connector_workspace: Option<&Path>) -> Result<CommandPlan, String> {
+    let workspace = connector_workspace
         .ok_or_else(|| "connector installation requires the Desktop resource bundle".to_string())?;
-    let resource_dir = crate::readiness::bundled_connector_resource_dir(app)?;
-    let uv = crate::readiness::find_executable("uv")
+    let uv = find_executable("uv")
         .ok_or_else(|| "install uv before installing the connector environment".to_string())?;
-    let venv_dir = connector_venv_dir()?;
-    Ok(connector_plan_for(uv, resource_dir, venv_dir))
+    let venv_dir = tools::connector_venv_dirs()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "cannot locate the current user's home directory".to_string())?;
+    Ok(connector_plan_for(uv, workspace.to_path_buf(), venv_dir))
 }
 
 fn connector_plan_for(uv: PathBuf, resource_dir: PathBuf, venv_dir: PathBuf) -> CommandPlan {
-    let python = connector_python_path(&venv_dir);
-    let connector = connector_executable_path(&venv_dir);
+    let python = tools::connector_python(&venv_dir);
+    let connector = tools::connector_executable(&venv_dir);
     let package = format!("{}[ingestion]", resource_dir.display());
     CommandPlan {
         commands: vec![
@@ -432,48 +457,6 @@ fn connector_plan_for(uv: PathBuf, resource_dir: PathBuf, venv_dir: PathBuf) -> 
     }
 }
 
-fn connector_venv_dir() -> Result<PathBuf, String> {
-    connector_venv_dir_from(
-        std::env::var_os("CORTANA_INSTALL_PREFIX").map(PathBuf::from),
-        dirs::home_dir(),
-    )
-}
-
-fn connector_venv_dir_from(
-    prefix: Option<PathBuf>,
-    home: Option<PathBuf>,
-) -> Result<PathBuf, String> {
-    if let Some(prefix) = prefix
-        && prefix.is_absolute()
-    {
-        return Ok(prefix.join("share/cortana/venv"));
-    }
-    home.map(|home| home.join(".local/share/cortana/venv"))
-        .ok_or_else(|| "cannot locate the current user's home directory".into())
-}
-
-fn connector_python_path(venv_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        return venv_dir.join("Scripts/python.exe");
-    }
-    #[cfg(not(windows))]
-    {
-        venv_dir.join("bin/python")
-    }
-}
-
-fn connector_executable_path(venv_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        return venv_dir.join("Scripts/cortana-connectors.exe");
-    }
-    #[cfg(not(windows))]
-    {
-        venv_dir.join("bin/cortana-connectors")
-    }
-}
-
 fn validate_job_id(id: &str) -> Result<(), String> {
     if id.len() > 96
         || !id
@@ -485,11 +468,9 @@ fn validate_job_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-
-
-fn audit(snapshot: &InstallJobSnapshot, phase: &str) {
+fn audit(config_path: &Path, snapshot: &InstallJobSnapshot, phase: &str) {
     let event = serde_json::json!({
-        "at_unix_seconds": crate::job_support::unix_now(),
+        "at_unix_seconds": unix_now(),
         "event": format!("installer.{phase}"),
         "job_id": snapshot.id,
         "tool": snapshot.tool,
@@ -497,56 +478,38 @@ fn audit(snapshot: &InstallJobSnapshot, phase: &str) {
         "exit_code": snapshot.exit_code,
         "log_recorded": false,
     });
-    let _ = crate::settings::append_audit_event(&crate::settings::default_config_path(), &event);
+    let _ = settings::append_audit_event(config_path, &event);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn installer_requires_approval_and_rejects_unknown_tools() {
-        let state = InstallerState::default();
-        assert!(state.start_with_app(None, "uv", false).is_err());
-        assert!(state.start_with_app(None, "anything", true).is_err());
-    }
-
-    #[test]
-    fn logs_remove_escape_and_nul_sequences() {
+    #[tokio::test]
+    async fn installer_requires_approval_and_rejects_unknown_tools() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        let installer = Installer::default();
+        let error = |result: Result<InstallJobSnapshot, String>| result.expect_err("rejected");
         assert_eq!(
-            crate::job_support::sanitize_log("safe\u{1b}[31m\0text", usize::MAX),
-            "safe[31mtext"
+            error(installer.start(&config, None, "uv", false).await),
+            "installation requires explicit approval"
         );
+        assert_eq!(
+            error(installer.start(&config, None, "anything", true).await),
+            "that tool has no supported installer"
+        );
+        assert_eq!(
+            error(installer.start(&config, None, "connectors", true).await),
+            "connector installation requires the Desktop resource bundle"
+        );
+        assert!(!config.exists(), "nothing was recorded");
     }
 
     #[test]
     fn job_ids_are_narrowly_validated() {
         assert!(validate_job_id("install-123-1").is_ok());
         assert!(validate_job_id("../other").is_err());
-    }
-
-    #[test]
-    fn connector_environment_uses_only_absolute_prefixes() {
-        let prefix = if cfg!(windows) {
-            PathBuf::from(r"C:\opt\cortana")
-        } else {
-            PathBuf::from("/opt/cortana")
-        };
-        let home = if cfg!(windows) {
-            PathBuf::from(r"C:\Users\example")
-        } else {
-            PathBuf::from("/Users/example")
-        };
-        assert_eq!(
-            connector_venv_dir_from(Some(prefix.clone()), Some(home.clone())).expect("prefix"),
-            prefix.join("share/cortana/venv")
-        );
-        assert_eq!(
-            connector_venv_dir_from(Some(PathBuf::from("relative")), Some(home.clone()))
-                .expect("home"),
-            home.join(".local/share/cortana/venv")
-        );
-        assert!(connector_venv_dir_from(None, None).is_err());
     }
 
     #[test]
@@ -558,7 +521,7 @@ mod tests {
         assert_eq!(plan.commands.len(), 2);
         assert_eq!(
             plan.connector_command,
-            Some(connector_executable_path(&venv))
+            Some(tools::connector_executable(&venv))
         );
         assert_eq!(plan.commands[0].program, uv);
         assert_eq!(plan.commands[1].program, plan.commands[0].program);
@@ -578,7 +541,7 @@ mod tests {
                 "pip".to_string(),
                 "install".to_string(),
                 "--python".to_string(),
-                connector_python_path(&venv).display().to_string(),
+                tools::connector_python(&venv).display().to_string(),
             ]
         );
         assert_eq!(

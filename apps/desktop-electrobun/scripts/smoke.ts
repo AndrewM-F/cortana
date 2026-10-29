@@ -68,9 +68,22 @@ export function parseTimeout(argv: readonly string[]): number {
   return timeoutMs
 }
 
-function killTree(pid: number): void {
+function killTree(pid: number, home: string): void {
   if (process.platform === 'win32') {
     spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    // Once the launcher has exited, /T no longer reaches its orphans: WebView2
+    // helpers keep running from their user-data folder inside the smoke home.
+    const pattern = `*${home.replaceAll("'", "''")}*`
+    spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '${pattern}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+      ],
+      { stdio: 'ignore', windowsHide: true }
+    )
     return
   }
   // The launcher leads its own process group (detached), so this reaches the
@@ -141,7 +154,7 @@ async function main() {
   })
   const timer = setTimeout(() => {
     timedOut = true
-    if (child.pid) killTree(child.pid)
+    if (child.pid) killTree(child.pid, home)
   }, timeoutMs)
   let result: { code: number | null; signal: NodeJS.Signals | null }
   try {
@@ -149,8 +162,8 @@ async function main() {
   } finally {
     clearTimeout(timer)
     // The launcher can exit before its children; never leave them behind.
-    if (child.pid) killTree(child.pid)
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
+    if (child.pid) killTree(child.pid, home)
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
   }
   const verdict = smokeVerdict(output)
   if (timedOut) throw new Error(`Smoke test timed out after ${timeoutMs} ms (verdict: ${verdict})`)

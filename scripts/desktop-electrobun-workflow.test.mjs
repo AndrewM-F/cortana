@@ -82,14 +82,16 @@ test('each OS builds the shell and smoke-launches it, Linux under a virtual disp
   )
 })
 
-test('the bridge cache is keyed by toolchain, lockfile and desktop core sources', () => {
+test('the Rust cache covers the bridge and the runtime, keyed by toolchain, lockfiles and sources', () => {
   const cache = step(job('electrobun'), 'Cache Rust build artifacts')
   const key = cache.split('          key: >-\n')[1].split('\n')[0].trim()
   const restore = cache.split('          restore-keys: |\n')[1].trim().split('\n')[0]
-  assert.match(key, /electrobun-bridge-rust-v1-\$\{\{ github\.job \}\}-/)
+  assert.match(cache, /\n            target\n            apps\/desktop\/src-tauri\/target\n/)
+  assert.match(key, /electrobun-rust-v2-\$\{\{ github\.job \}\}-/)
   assert.ok(key.includes("'rust-toolchain.toml'"), key)
-  assert.ok(key.includes("'apps/desktop/src-tauri/Cargo.lock'"), key)
-  assert.ok(key.includes("hashFiles('apps/desktop/core/**')"), key)
+  for (const lockfile of ["'Cargo.lock'", "'apps/desktop/src-tauri/Cargo.lock'"])
+    assert.ok(key.includes(lockfile), key)
+  assert.ok(key.includes("hashFiles('apps/desktop/core/**', 'src/**', 'crates/**')"), key)
   assert.ok(key.startsWith(restore), 'restore is the build identity minus the source fingerprint')
   assert.doesNotMatch(key, /github\.(sha|run_id|run_attempt)/)
 })

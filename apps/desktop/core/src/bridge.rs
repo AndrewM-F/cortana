@@ -34,11 +34,18 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
 use crate::{
-    info, links,
+    autostart::Autostart,
+    backups,
+    cli::CortanaCli,
+    info,
+    installer::Installer,
+    links, provider_models, readiness,
     runtime::{
         BackendClient, DocumentListRequest, GraphRequest, MemoryListRequest, RetrievalRequest,
     },
-    schedule, settings,
+    schedule, services, settings,
+    source_jobs::{self, Discovery, InitialSyncBudget, InitialSyncOperation, SourceJobs},
+    vault_exports::VaultExports,
 };
 
 /// Largest accepted request line, excluding the newline.
@@ -78,10 +85,40 @@ pub const COMMANDS: &[&str] = &[
     "desktop_schedule_save",
     "desktop_secret_storage_migrate",
     "desktop_settings_import_file",
+    "desktop_services_status",
+    "desktop_services_install",
+    "desktop_services_install_sync",
+    "desktop_service_action",
+    "desktop_services_action_all",
+    "desktop_database_restore_file",
+    "desktop_autostart_set",
+    "desktop_vault_export_start_at",
+    "desktop_vault_export_status",
+    "desktop_vault_export_cancel",
+    "desktop_installer_start",
+    "desktop_installer_status",
+    "desktop_installer_cancel",
+    "desktop_source_validation_start",
+    "desktop_source_connection_check_start",
+    "desktop_source_authorization_start",
+    "desktop_source_trial_sync_start",
+    "desktop_source_setup_open",
+    "desktop_github_repositories",
+    "desktop_discord_channels",
+    "desktop_discord_servers",
+    "desktop_slack_workspaces",
+    "desktop_buzz_communities",
+    "desktop_source_initial_sync",
+    "desktop_source_validation_status",
+    "desktop_source_jobs_status",
+    "desktop_source_validation_cancel",
+    "desktop_readiness_scan",
+    "desktop_embedding_generation_migrate",
+    "desktop_provider_models",
 ];
 
 /// What the host tells the bridge at spawn time.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeContext {
     /// Release version of the host shell, reported by `desktop_info`.
     pub desktop_version: String,
@@ -89,6 +126,18 @@ pub struct BridgeContext {
     pub config_path: PathBuf,
     /// Client for the local Cortana runtime, shared by the `brain_*` commands.
     pub backend: BackendClient,
+    /// The bundled `cortana` command-line runtime the host shipped beside the bridge.
+    pub cli: CortanaCli,
+    /// The host's start-at-login entry.
+    pub autostart: Autostart,
+    /// Background vault export jobs.
+    pub vault_exports: VaultExports,
+    /// The connector workspace the host bundled, when it is complete.
+    pub connector_workspace: Option<PathBuf>,
+    /// Background tool installation jobs.
+    pub installer: Installer,
+    /// Background source validation, authorization and sync jobs.
+    pub source_jobs: SourceJobs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +208,94 @@ struct ActionArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct VaultExportArgs {
+    workspaces: Vec<String>,
+    dry_run: bool,
+    approved: bool,
+    output: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallArgs {
+    tool: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnabledArgs {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedPathArgs {
+    path: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceActionArgs {
+    service: String,
+    action: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedActionArgs {
+    action: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KindArgs {
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingMigrationArgs {
+    from: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceArgs {
+    source: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceValidationArgs {
+    source: String,
+    #[serde(default)]
+    budget: Option<InitialSyncBudget>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedSourceArgs {
+    source: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct InitialSyncArgs {
+    source: String,
+    budget: InitialSyncBudget,
+    operation: InitialSyncOperation,
+    plan_id: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CandidateActionArgs {
     id: String,
@@ -167,14 +304,23 @@ struct CandidateActionArgs {
 }
 
 /// Run one command. Argument names and errors are the ones the Tauri
-/// commands use. Runtime proxy commands run concurrently on the async
-/// runtime; file and keychain commands run on its blocking pool.
+/// commands use. Runtime proxy commands and commands that run the bundled
+/// `cortana` runtime run concurrently on the async runtime; file and keychain
+/// commands run on its blocking pool.
 pub async fn dispatch(
     context: Arc<BridgeContext>,
     command: String,
     args: Map<String, Value>,
 ) -> Result<Value, String> {
-    let backend = &context.backend;
+    let BridgeContext {
+        backend,
+        cli,
+        config_path,
+        vault_exports,
+        connector_workspace,
+        installer,
+        ..
+    } = context.as_ref();
     match command.as_str() {
         "brain_status" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -238,6 +384,104 @@ pub async fn dispatch(
             let LimitArgs { limit } = parse_args(&command, args)?;
             backend.audit(limit).await
         }
+        "desktop_services_status" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            to_value(services::status(cli, config_path).await?)
+        }
+        "desktop_services_install" | "desktop_services_install_sync" => {
+            let ApprovalArgs { approved } = parse_args(&command, args)?;
+            let recurring_sync = command == "desktop_services_install_sync";
+            to_value(services::install(cli, config_path, approved, recurring_sync).await?)
+        }
+        "desktop_service_action" => {
+            let ServiceActionArgs {
+                service,
+                action,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(services::action(cli, config_path, &service, &action, approved).await?)
+        }
+        "desktop_services_action_all" => {
+            let ApprovedActionArgs { action, approved } = parse_args(&command, args)?;
+            to_value(services::action_all(cli, config_path, &action, approved).await?)
+        }
+        "desktop_installer_start" => {
+            let InstallArgs { tool, approved } = parse_args(&command, args)?;
+            let workspace = connector_workspace.as_deref();
+            to_value(
+                installer
+                    .start(config_path, workspace, &tool, approved)
+                    .await?,
+            )
+        }
+        "desktop_installer_status" => {
+            let IdArgs { id } = parse_args(&command, args)?;
+            to_value(installer.status(&id)?)
+        }
+        "desktop_installer_cancel" => {
+            let IdArgs { id } = parse_args(&command, args)?;
+            to_value(installer.cancel(&id)?)
+        }
+        "desktop_readiness_scan" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            let workspace = connector_workspace.as_deref();
+            to_value(readiness::scan(cli, config_path, workspace).await)
+        }
+        "desktop_embedding_generation_migrate" => {
+            let EmbeddingMigrationArgs { from, approved } = parse_args(&command, args)?;
+            to_value(
+                readiness::migrate_embedding_generation(cli, config_path, &from, approved).await?,
+            )
+        }
+        "desktop_provider_models" => {
+            let KindArgs { kind } = parse_args(&command, args)?;
+            provider_models::list(cli, config_path, &kind).await
+        }
+        "desktop_github_repositories"
+        | "desktop_discord_channels"
+        | "desktop_discord_servers"
+        | "desktop_slack_workspaces"
+        | "desktop_buzz_communities" => {
+            let SourceArgs { source } = parse_args(&command, args)?;
+            let discovery = match command.as_str() {
+                "desktop_github_repositories" => Discovery::GithubRepositories,
+                "desktop_discord_channels" => Discovery::DiscordChannels,
+                "desktop_discord_servers" => Discovery::DiscordServers,
+                "desktop_slack_workspaces" => Discovery::SlackWorkspaces,
+                _ => Discovery::BuzzCommunities,
+            };
+            source_jobs::discover(cli, config_path, &source, discovery).await
+        }
+        // The host picks the vault directory with a native dialog; the
+        // renderer never supplies it.
+        "desktop_vault_export_start_at" => {
+            let VaultExportArgs {
+                workspaces,
+                dry_run,
+                approved,
+                output,
+            } = parse_args(&command, args)?;
+            let picked = async { Ok(Some(output)) };
+            let started = vault_exports
+                .start(cli, config_path, workspaces, dry_run, approved, picked)
+                .await?;
+            to_value(started)
+        }
+        "desktop_vault_export_status" => {
+            let IdArgs { id } = parse_args(&command, args)?;
+            to_value(vault_exports.status(&id)?)
+        }
+        "desktop_vault_export_cancel" => {
+            let IdArgs { id } = parse_args(&command, args)?;
+            to_value(vault_exports.cancel(&id)?)
+        }
+        // The host picks the snapshot with a native dialog; the renderer
+        // never supplies this path.
+        "desktop_database_restore_file" => {
+            let ApprovedPathArgs { path, approved } = parse_args(&command, args)?;
+            let picked = async { Ok(Some(path)) };
+            to_value(backups::restore(cli, config_path, approved, picked).await?)
+        }
         _ => {
             let context = Arc::clone(&context);
             tokio::task::spawn_blocking(move || dispatch_blocking(&context, &command, args))
@@ -256,9 +500,15 @@ fn dispatch_blocking(
     match command {
         "desktop_info" => {
             let NoArgs {} = parse_args(command, args)?;
-            // Start-at-login registration belongs to the host shell and is not
-            // migrated yet; until it is, the Electrobun shell is never registered.
-            to_value(info::desktop_info(context.desktop_version.clone(), false))
+            to_value(info::desktop_info(
+                context.desktop_version.clone(),
+                context.autostart.is_enabled(),
+            ))
+        }
+        "desktop_autostart_set" => {
+            let EnabledArgs { enabled } = parse_args(command, args)?;
+            let enabled = context.autostart.set(&context.config_path, enabled)?;
+            to_value(info::desktop_info(context.desktop_version.clone(), enabled))
         }
         "desktop_settings_get" => {
             let NoArgs {} = parse_args(command, args)?;
@@ -303,6 +553,76 @@ fn dispatch_blocking(
         "desktop_schedule_get" => {
             let NoArgs {} = parse_args(command, args)?;
             to_value(schedule::load(&context.config_path)?)
+        }
+        // Source jobs read the config, then watch the CLI on the async
+        // runtime this blocking pool belongs to.
+        "desktop_source_validation_start" => {
+            let SourceValidationArgs { source, budget } = parse_args(command, args)?;
+            to_value(context.source_jobs.start_validation(
+                &context.cli,
+                &context.config_path,
+                &source,
+                budget,
+            )?)
+        }
+        "desktop_source_connection_check_start" => {
+            let SourceArgs { source } = parse_args(command, args)?;
+            to_value(context.source_jobs.start_connection_check(
+                &context.cli,
+                &context.config_path,
+                &source,
+            )?)
+        }
+        "desktop_source_authorization_start" => {
+            let SourceArgs { source } = parse_args(command, args)?;
+            to_value(context.source_jobs.start_authorization(
+                &context.cli,
+                &context.config_path,
+                &source,
+            )?)
+        }
+        "desktop_source_trial_sync_start" => {
+            let ApprovedSourceArgs { source, approved } = parse_args(command, args)?;
+            to_value(context.source_jobs.start_trial_sync(
+                &context.cli,
+                &context.config_path,
+                &source,
+                approved,
+            )?)
+        }
+        "desktop_source_initial_sync" => {
+            let InitialSyncArgs {
+                source,
+                budget,
+                operation,
+                plan_id,
+                approved,
+            } = parse_args(command, args)?;
+            to_value(context.source_jobs.initial_sync(
+                &context.cli,
+                &context.config_path,
+                &source,
+                budget,
+                operation,
+                &plan_id,
+                approved,
+            )?)
+        }
+        "desktop_source_validation_status" => {
+            let IdArgs { id } = parse_args(command, args)?;
+            to_value(context.source_jobs.status(&id)?)
+        }
+        "desktop_source_jobs_status" => {
+            let NoArgs {} = parse_args(command, args)?;
+            to_value(context.source_jobs.snapshots()?)
+        }
+        "desktop_source_validation_cancel" => {
+            let IdArgs { id } = parse_args(command, args)?;
+            to_value(context.source_jobs.cancel(&id)?)
+        }
+        "desktop_source_setup_open" => {
+            let SourceArgs { source } = parse_args(command, args)?;
+            to_value(source_jobs::open_setup(&context.config_path, &source)?)
         }
         "desktop_schedule_save" => {
             let ScheduleSaveArgs { schedule } = parse_args(command, args)?;
@@ -538,6 +858,16 @@ mod tests {
             desktop_version: "9.8.7".into(),
             config_path: directory.path().join("cortana/config.toml"),
             backend: BackendClient::new().expect("runtime client"),
+            cli: CortanaCli::new(directory.path().join("cortana")),
+            autostart: Autostart::new(
+                "cortana-desktop-bridge-test",
+                &directory.path().join("launcher"),
+            )
+            .expect("autostart entry"),
+            vault_exports: VaultExports::default(),
+            connector_workspace: None,
+            installer: Installer::default(),
+            source_jobs: SourceJobs::default(),
         }
     }
 
@@ -898,6 +1228,226 @@ mod tests {
             error(4).starts_with("parse portable settings"),
             "{}",
             error(4)
+        );
+    }
+
+    #[test]
+    fn service_commands_require_approval_and_known_names() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            concat!(
+                "{\"id\":1,\"command\":\"desktop_services_install\",\"args\":{\"approved\":false}}\n",
+                "{\"id\":2,\"command\":\"desktop_services_install_sync\",\"args\":{\"approved\":false}}\n",
+                "{\"id\":3,\"command\":\"desktop_service_action\",\"args\":{\"service\":\"shell\",\"action\":\"start\",\"approved\":true}}\n",
+                "{\"id\":4,\"command\":\"desktop_services_action_all\",\"args\":{\"action\":\"stop\",\"approved\":false}}\n",
+                "{\"id\":5,\"command\":\"desktop_services_status\"}\n",
+            )
+            .as_bytes(),
+        );
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(error(1), "service installation requires explicit approval");
+        assert_eq!(
+            error(2),
+            "recurring sync installation requires explicit approval"
+        );
+        assert_eq!(error(3), "unsupported Cortana service");
+        assert_eq!(
+            error(4),
+            "whole-app service action requires explicit approval"
+        );
+        assert!(
+            error(5).starts_with("run bundled Cortana runtime: "),
+            "the bridge runs the runtime the host named: {}",
+            error(5)
+        );
+    }
+
+    #[test]
+    fn restore_reads_only_an_approved_existing_snapshot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("missing.sqlite3");
+        let mut input = Vec::new();
+        for (id, path, approved) in [
+            (1, missing.display().to_string(), false),
+            (2, missing.display().to_string(), true),
+            (3, "relative.sqlite3".to_string(), true),
+        ] {
+            let request = json!({
+                "id": id,
+                "command": "desktop_database_restore_file",
+                "args": { "path": path, "approved": approved },
+            });
+            input.extend(serde_json::to_vec(&request).expect("encode"));
+            input.push(b'\n');
+        }
+        let replies = run(&context(&directory), &input);
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(error(1), "database restore requires explicit approval");
+        assert_eq!(error(2), "selected backup snapshot does not exist");
+        assert_eq!(error(3), "backup paths require an absolute non-root path");
+    }
+
+    #[test]
+    fn vault_exports_validate_ids_and_approval() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            concat!(
+                "{\"id\":1,\"command\":\"desktop_vault_export_start_at\",\"args\":{\"workspaces\":[\"work\"],\"dryRun\":false,\"approved\":false,\"output\":\"/tmp/vault\"}}\n",
+                "{\"id\":2,\"command\":\"desktop_vault_export_status\",\"args\":{\"id\":\"../vault\"}}\n",
+                "{\"id\":3,\"command\":\"desktop_vault_export_cancel\",\"args\":{\"id\":\"vault-1-1\"}}\n",
+            )
+            .as_bytes(),
+        );
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(error(1), "vault export requires explicit approval");
+        assert_eq!(error(2), "invalid vault export job id");
+        assert_eq!(error(3), "vault export job was not found");
+    }
+
+    #[test]
+    fn installer_commands_require_approval_and_the_bundled_workspace() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            concat!(
+                "{\"id\":1,\"command\":\"desktop_installer_start\",\"args\":{\"tool\":\"uv\",\"approved\":false}}\n",
+                "{\"id\":2,\"command\":\"desktop_installer_start\",\"args\":{\"tool\":\"connectors\",\"approved\":true}}\n",
+                "{\"id\":3,\"command\":\"desktop_installer_status\",\"args\":{\"id\":\"install-1-1\"}}\n",
+                "{\"id\":4,\"command\":\"desktop_installer_cancel\",\"args\":{\"id\":\"../x\"}}\n",
+            )
+            .as_bytes(),
+        );
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(error(1), "installation requires explicit approval");
+        assert_eq!(
+            error(2),
+            "connector installation requires the Desktop resource bundle"
+        );
+        assert_eq!(error(3), "installation job was not found");
+        assert_eq!(error(4), "invalid installation job id");
+    }
+
+    #[test]
+    fn source_commands_check_kinds_approval_and_ids_before_running() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let context = context(&directory);
+        std::fs::create_dir_all(context.config_path.parent().expect("parent")).expect("dir");
+        std::fs::write(
+            &context.config_path,
+            "[[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = \"/tmp\"\n",
+        )
+        .expect("config");
+        let replies = run(
+            &context,
+            concat!(
+                "{\"id\":1,\"command\":\"desktop_source_jobs_status\",\"args\":{}}\n",
+                "{\"id\":2,\"command\":\"desktop_github_repositories\",\"args\":{\"source\":\"work-notes\"}}\n",
+                "{\"id\":3,\"command\":\"desktop_source_initial_sync\",\"args\":{\"source\":\"work-notes\",\"budget\":\"small\",\"operation\":\"execute\",\"planId\":\"plan-1-1\",\"approved\":false}}\n",
+                "{\"id\":4,\"command\":\"desktop_source_trial_sync_start\",\"args\":{\"source\":\"work-notes\",\"approved\":false}}\n",
+                "{\"id\":5,\"command\":\"desktop_source_validation_status\",\"args\":{\"id\":\"../x\"}}\n",
+                "{\"id\":6,\"command\":\"desktop_source_validation_cancel\",\"args\":{\"id\":\"source-1-1\"}}\n",
+                "{\"id\":7,\"command\":\"desktop_source_setup_open\",\"args\":{\"source\":\"work-notes\"}}\n",
+                "{\"id\":8,\"command\":\"desktop_source_authorization_start\",\"args\":{\"source\":\"work-notes\"}}\n",
+                "{\"id\":9,\"command\":\"desktop_source_validation_start\",\"args\":{\"source\":\"work-notes\",\"budget\":\"huge\"}}\n",
+                "{\"id\":10,\"command\":\"desktop_buzz_communities\",\"args\":{\"source\":\"missing\"}}\n",
+            )
+            .as_bytes(),
+        );
+        let reply = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .unwrap_or_else(|| panic!("no reply for {id}: {replies:?}"))
+                .clone()
+        };
+        let error = |id: u64| reply(id)["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(reply(1)["value"], json!([]));
+        assert_eq!(
+            error(2),
+            "repository discovery is available only for GitHub sources"
+        );
+        assert_eq!(error(3), "initial sync requires explicit plan confirmation");
+        assert_eq!(error(4), "trial sync requires explicit approval");
+        assert_eq!(error(5), "source validation job id is invalid");
+        assert_eq!(error(6), "source job was not found");
+        assert_eq!(error(7), "this source does not have a setup handoff");
+        assert!(error(8).starts_with("browser authorization is available only"));
+        assert!(error(9).starts_with("invalid arguments for desktop_source_validation_start"));
+        assert_eq!(error(10), "configured source `missing` was not found");
+    }
+
+    #[test]
+    fn readiness_and_provider_commands_validate_before_running() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            concat!(
+                "{\"id\":1,\"command\":\"desktop_embedding_generation_migrate\",\"args\":{\"from\":\"local:model\",\"approved\":false}}\n",
+                "{\"id\":2,\"command\":\"desktop_embedding_generation_migrate\",\"args\":{\"from\":\"\",\"approved\":true}}\n",
+                "{\"id\":3,\"command\":\"desktop_provider_models\",\"args\":{\"kind\":\"chat\"}}\n",
+                "{\"id\":4,\"command\":\"desktop_readiness_scan\",\"args\":{}}\n",
+            )
+            .as_bytes(),
+        );
+        let reply = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .unwrap_or_else(|| panic!("no reply for {id}: {replies:?}"))
+                .clone()
+        };
+        assert_eq!(
+            reply(1)["error"],
+            "embedding generation migration requires explicit approval"
+        );
+        assert_eq!(
+            reply(2)["error"],
+            "embedding fingerprint must contain 1 to 512 bytes"
+        );
+        assert_eq!(
+            reply(3)["error"],
+            "provider model discovery supports only embedding and query providers"
+        );
+        // Without a runtime the scan still answers, reporting it unavailable.
+        let scan = &reply(4)["value"];
+        assert_eq!(scan["tools"][0]["id"], "cortana");
+        assert_eq!(scan["tools"][0]["available"], false);
+        assert_eq!(scan["tools_ready"], false);
+        assert!(
+            scan["core_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("reinstall")
         );
     }
 }

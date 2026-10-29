@@ -1,27 +1,31 @@
+//! Verified database backups and restores through the bundled runtime's
+//! `backup` and `restore` commands.
+//!
+//! The shell chooses the snapshot path with its native dialog. Each function
+//! takes that choice as a future, so the approval check runs before any
+//! dialog opens, and a cancelled dialog returns `Ok(None)`.
+
 use std::{
+    ffi::OsStr,
     fs,
+    future::Future,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 
 use serde::Serialize;
-use tauri::AppHandle;
-use tauri_plugin_shell::{ShellExt, process::CommandEvent};
-use tokio::time::timeout;
 
-use crate::{paths, services, settings};
+use crate::{
+    cli::CortanaCli,
+    services::{self, ServiceReport},
+    settings, unix_now,
+};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-
-use crate::job_support::terminate_process_group;
-
-fn append_bounded(buffer: &mut Vec<u8>, bytes: &[u8]) {
-    crate::job_support::append_bounded(buffer, bytes, MAX_OUTPUT_BYTES);
-}
 const MAX_DETAIL_BYTES: usize = 4 * 1024;
 /// The Desktop control plane refuses snapshots larger than this bound before
-/// restore and after backup. This keeps picker-selected paths and sidecar
+/// restore and after backup. This keeps picker-selected paths and runtime
 /// output bounded even when a machine contains an unexpectedly large index.
 pub const MAX_BACKUP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -33,70 +37,40 @@ pub struct DatabaseActionResult {
     pub detail: String,
 }
 
-pub async fn backup<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+/// Write a verified snapshot of the database to the path `pick` chooses,
+/// which must not exist yet.
+pub async fn backup(
+    cli: &CortanaCli,
+    config_path: &Path,
     approved: bool,
+    pick: impl Future<Output = Result<Option<String>, String>>,
 ) -> Result<Option<DatabaseActionResult>, String> {
     if !approved {
         return Err("database backup requires explicit approval".into());
     }
-    let Some(path) = paths::pick(app.clone(), "backup-export").await? else {
+    let Some(path) = pick.await? else {
         return Ok(None);
     };
     let path = PathBuf::from(path);
-    let snapshot = settings::load()?;
-    let config_path = PathBuf::from(snapshot.config_path);
-    if let Err(error) = validate_export_path(&path) {
-        audit(&config_path, "backup", &path, "failed", None, Some(&error));
-        return Err(error);
-    }
-
-    let args = vec![
-        "--config".to_string(),
-        config_path.display().to_string(),
-        "backup".to_string(),
-        path.display().to_string(),
-    ];
-    let output = match sidecar_output(app, &args).await {
-        Ok(output) => output,
-        Err(error) => {
-            audit(&config_path, "backup", &path, "failed", None, Some(&error));
-            return Err(error);
-        }
+    let audit = |outcome: &str, bytes: Option<u64>, detail: Option<&str>| {
+        audit(config_path, "backup", &path, outcome, bytes, detail)
     };
-    if !output.success {
-        let error = bounded_error(&output.stderr);
-        audit(&config_path, "backup", &path, "failed", None, Some(&error));
-        return Err(error);
-    }
-    let bytes = match validate_snapshot_file(&path, false) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            audit(&config_path, "backup", &path, "failed", None, Some(&error));
-            return Err(error);
-        }
+    let fail = |bytes: Option<u64>, error: String| {
+        audit("failed", bytes, Some(&error));
+        error
     };
-    let detail = bounded_output(&output.stdout);
+    validate_export_path(&path).map_err(|error| fail(None, error))?;
+    let detail = run(cli, config_path, "backup", &path, &[])
+        .await
+        .map_err(|error| fail(None, error))?;
+    let bytes = validate_snapshot_file(&path, false).map_err(|error| fail(None, error))?;
     if !detail.contains("backup verified") {
-        let error = "bundled Cortana backup returned an unexpected result".to_string();
-        audit(
-            &config_path,
-            "backup",
-            &path,
-            "failed",
+        return Err(fail(
             Some(bytes),
-            Some(&error),
-        );
-        return Err(error);
+            "bundled Cortana backup returned an unexpected result".into(),
+        ));
     }
-    audit(
-        &config_path,
-        "backup",
-        &path,
-        "succeeded",
-        Some(bytes),
-        None,
-    );
+    audit("succeeded", Some(bytes), None);
     Ok(Some(DatabaseActionResult {
         action: "backup".into(),
         path: path.display().to_string(),
@@ -105,113 +79,73 @@ pub async fn backup<R: tauri::Runtime>(
     }))
 }
 
-pub async fn restore<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+/// Replace the database with the snapshot `pick` chooses. Every Cortana
+/// service must be stopped first.
+pub async fn restore(
+    cli: &CortanaCli,
+    config_path: &Path,
     approved: bool,
+    pick: impl Future<Output = Result<Option<String>, String>>,
 ) -> Result<Option<DatabaseActionResult>, String> {
     if !approved {
         return Err("database restore requires explicit approval".into());
     }
-    let Some(path) = paths::pick(app.clone(), "backup-import").await? else {
+    let Some(path) = pick.await? else {
         return Ok(None);
     };
     let path = PathBuf::from(path);
-    let snapshot = settings::load()?;
-    let config_path = PathBuf::from(snapshot.config_path);
-    let bytes = match validate_snapshot_file(&path, true) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            audit(&config_path, "restore", &path, "failed", None, Some(&error));
-            return Err(error);
-        }
+    let audit = |outcome: &str, bytes: Option<u64>, detail: Option<&str>| {
+        audit(config_path, "restore", &path, outcome, bytes, detail)
     };
-
-    let report = match services::status(app).await {
-        Ok(report) => report,
-        Err(error) => {
-            audit(
-                &config_path,
-                "restore",
-                &path,
-                "failed",
-                Some(bytes),
-                Some(&error),
-            );
-            return Err(error);
-        }
+    let fail = |bytes: Option<u64>, error: String| {
+        audit("failed", bytes, Some(&error));
+        error
     };
-    if let Err(error) = ensure_services_stopped(&report) {
-        audit(
-            &config_path,
-            "restore",
-            &path,
-            "failed",
-            Some(bytes),
-            Some(&error),
-        );
-        return Err(error);
-    }
-
-    let args = vec![
-        "--config".to_string(),
-        config_path.display().to_string(),
-        "restore".to_string(),
-        path.display().to_string(),
-        "--force".to_string(),
-    ];
-    let output = match sidecar_output(app, &args).await {
-        Ok(output) => output,
-        Err(error) => {
-            audit(
-                &config_path,
-                "restore",
-                &path,
-                "failed",
-                Some(bytes),
-                Some(&error),
-            );
-            return Err(error);
-        }
-    };
-    if !output.success {
-        let error = bounded_error(&output.stderr);
-        audit(
-            &config_path,
-            "restore",
-            &path,
-            "failed",
-            Some(bytes),
-            Some(&error),
-        );
-        return Err(error);
-    }
-    let detail = bounded_output(&output.stdout);
+    let bytes = validate_snapshot_file(&path, true).map_err(|error| fail(None, error))?;
+    let report = services::status(cli, config_path)
+        .await
+        .map_err(|error| fail(Some(bytes), error))?;
+    ensure_services_stopped(&report).map_err(|error| fail(Some(bytes), error))?;
+    let detail = run(cli, config_path, "restore", &path, &["--force"])
+        .await
+        .map_err(|error| fail(Some(bytes), error))?;
     if !detail.contains("database restored") {
-        let error = "bundled Cortana restore returned an unexpected result".to_string();
-        audit(
-            &config_path,
-            "restore",
-            &path,
-            "failed",
+        return Err(fail(
             Some(bytes),
-            Some(&error),
-        );
-        return Err(error);
+            "bundled Cortana restore returned an unexpected result".into(),
+        ));
     }
-    audit(
-        &config_path,
-        "restore",
-        &path,
-        "succeeded",
-        Some(bytes),
-        None,
-    );
+    audit("succeeded", Some(bytes), None);
     Ok(Some(DatabaseActionResult {
         action: "restore".into(),
         path: path.display().to_string(),
         bytes,
         detail,
     }))
+}
+
+/// `cortana --config <config> <command> <path> [extra]`; its bounded stdout
+/// on success, its bounded stderr as the error otherwise.
+async fn run(
+    cli: &CortanaCli,
+    config_path: &Path,
+    command: &str,
+    path: &Path,
+    extra: &[&str],
+) -> Result<String, String> {
+    let mut args = vec![
+        "--config".as_ref(),
+        config_path.as_os_str(),
+        command.as_ref(),
+        path.as_os_str(),
+    ];
+    args.extend(extra.iter().map(OsStr::new));
+    let output = cli.run(args, MAX_OUTPUT_BYTES, COMMAND_TIMEOUT).await?;
+    if output.success {
+        Ok(bounded_text(&output.stdout, MAX_DETAIL_BYTES))
+    } else {
+        Err(bounded_error(&output.stderr))
+    }
 }
 
 fn validate_export_path(path: &Path) -> Result<(), String> {
@@ -300,7 +234,7 @@ fn reject_symlink_components(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_services_stopped(report: &services::ServiceReport) -> Result<(), String> {
+fn ensure_services_stopped(report: &ServiceReport) -> Result<(), String> {
     if !report.supported {
         return Err("restore requires supported local service control".into());
     }
@@ -311,7 +245,7 @@ fn ensure_services_stopped(report: &services::ServiceReport) -> Result<(), Strin
             matches!(
                 service.name.as_str(),
                 "embedding" | "server" | "sync" | "backup" | "vault"
-            ) && service_is_running(service)
+            ) && service.is_running()
         })
         .map(|service| service.name.as_str())
         .collect::<Vec<_>>();
@@ -323,70 +257,6 @@ fn ensure_services_stopped(report: &services::ServiceReport) -> Result<(), Strin
             running.join(", ")
         ))
     }
-}
-
-fn service_is_running(service: &services::ServiceStatus) -> bool {
-    service.state.as_deref() == Some("running") || (service.loaded && service.state.is_none())
-}
-
-async fn sidecar_output<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    args: &[String],
-) -> Result<SidecarOutput, String> {
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(args)
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
-    match timeout(COMMAND_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => append_bounded(&mut stdout, &bytes),
-                CommandEvent::Stderr(bytes) => append_bounded(&mut stderr, &bytes),
-                CommandEvent::Error(error) => {
-                    return Err(format!("run bundled Cortana runtime: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok(SidecarOutput {
-            success,
-            stdout,
-            stderr,
-        })
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            terminate_process_group(child);
-            Err("Cortana database command timed out".into())
-        }
-    }
-}
-
-struct SidecarOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-
-
-fn bounded_output(bytes: &[u8]) -> String {
-    bounded_text(bytes, MAX_DETAIL_BYTES)
 }
 
 fn bounded_error(bytes: &[u8]) -> String {
@@ -418,10 +288,7 @@ fn audit(
     detail: Option<&str>,
 ) {
     let event = serde_json::json!({
-        "at_unix_seconds": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        "at_unix_seconds": unix_now(),
         "event": format!("desktop.database.{action}"),
         "action": action,
         "path": path.display().to_string(),
@@ -436,10 +303,9 @@ fn audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn report(supported: bool, running: &[&str]) -> services::ServiceReport {
-        services::ServiceReport {
+    fn report(supported: bool, running: &[&str]) -> ServiceReport {
+        ServiceReport {
             platform: "test".into(),
             supported,
             activity: None,
@@ -512,13 +378,56 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_output_and_audit_detail_are_bounded() {
-        let mut output = Vec::new();
-        append_bounded(&mut output, &vec![b'x'; MAX_OUTPUT_BYTES + 1]);
-        assert_eq!(output.len(), MAX_OUTPUT_BYTES);
-        assert!(bounded_output(&vec![b'x'; MAX_DETAIL_BYTES + 100]).len() <= MAX_DETAIL_BYTES);
-        let event =
-            json!({"detail": bounded_text(&vec![b'x'; MAX_DETAIL_BYTES + 100], MAX_DETAIL_BYTES)});
-        assert!(event["detail"].as_str().unwrap().len() <= MAX_DETAIL_BYTES);
+    fn details_are_bounded_and_failures_readable() {
+        assert!(
+            bounded_text(&vec![b'x'; MAX_DETAIL_BYTES + 100], MAX_DETAIL_BYTES).len()
+                <= MAX_DETAIL_BYTES
+        );
+        assert_eq!(bounded_error(b"bad\x1b\0  news"), "bad news");
+        assert_eq!(bounded_error(b""), "Cortana database command failed");
+    }
+
+    #[tokio::test]
+    async fn approval_comes_before_the_dialog_and_a_cancelled_dialog_does_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        let cli = CortanaCli::new(directory.path().join("missing-cortana"));
+        let never = || async { panic!("the dialog must not open without approval") };
+        assert_eq!(
+            backup(&cli, &config, false, never())
+                .await
+                .expect_err("unapproved"),
+            "database backup requires explicit approval"
+        );
+        assert_eq!(
+            restore(&cli, &config, false, never())
+                .await
+                .expect_err("unapproved"),
+            "database restore requires explicit approval"
+        );
+        let cancelled = || async { Ok(None) };
+        assert!(
+            backup(&cli, &config, true, cancelled())
+                .await
+                .expect("cancel")
+                .is_none()
+        );
+        assert!(
+            restore(&cli, &config, true, cancelled())
+                .await
+                .expect("cancel")
+                .is_none()
+        );
+        let missing = directory.path().join("missing.sqlite3");
+        let error = restore(&cli, &config, true, async {
+            Ok(Some(missing.display().to_string()))
+        })
+        .await
+        .expect_err("missing snapshot");
+        assert_eq!(error, "selected backup snapshot does not exist");
+        let events = settings::desktop_audit_events_at(&config, 10).expect("audit");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "desktop.database.restore");
+        assert_eq!(events[0]["outcome"], "failed");
     }
 }

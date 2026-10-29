@@ -2,15 +2,21 @@
  * Stage the inputs electrobun.config.ts copies into the app bundle:
  *   build/client    <- apps/web/dist (run `bun run --cwd ../web build` first)
  *   build/sidecars  <- cortana-desktop-bridge, built with cargo from the
- *                      desktop workspace (apps/desktop/src-tauri); it lands at
- *                      Resources/app/sidecars, where packagedSidecarPath finds it
+ *                      desktop workspace (apps/desktop/src-tauri), and the
+ *                      `cortana` runtime it runs, built from the repository
+ *                      root; both land at Resources/app/sidecars, where
+ *                      packagedSidecarPath finds them
+ *   build/cortana-connectors <- the connector workspace (pyproject.toml and
+ *                      src/cortana) that scripts/prepare-desktop-resources.mjs
+ *                      prepares for the Tauri bundle; the bridge's installer
+ *                      builds the connector environment from it
  *
  * Usage: bun scripts/stage.ts [--release]
  */
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { sidecarFileName } from '@adea-ai/app-framework/app-bundle'
-import { BRIDGE_NAME } from '../src/bun/bridge'
+import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
 
 const extra = process.argv.slice(2).filter((argument) => argument !== '--release')
 if (extra.length) throw new Error(`Unknown arguments: ${extra.join(' ')}`)
@@ -18,42 +24,60 @@ const release = process.argv.includes('--release')
 const packageRoot = resolve(import.meta.dir, '..')
 const repositoryRoot = resolve(packageRoot, '../..')
 const webDist = join(repositoryRoot, 'apps/web/dist')
-const desktopManifest = join(repositoryRoot, 'apps/desktop/src-tauri/Cargo.toml')
-const binary = sidecarFileName(BRIDGE_NAME, process.platform)
+const profile = release ? 'release' : 'debug'
 
 if (!existsSync(join(webDist, 'index.html')))
   throw new Error('apps/web/dist is missing; run `bun run --cwd ../web build` first')
 
-const cargo = Bun.spawnSync({
-  cmd: [
-    'cargo',
-    'build',
-    '--locked',
-    '--manifest-path',
-    desktopManifest,
-    '-p',
+/** cargo-build one binary and return where it landed. */
+function build(manifest: string, crate: string, name: string): string {
+  const cargo = Bun.spawnSync({
+    cmd: [
+      'cargo',
+      'build',
+      '--locked',
+      '--manifest-path',
+      manifest,
+      '-p',
+      crate,
+      '--bin',
+      name,
+      ...(release ? ['--release'] : []),
+    ],
+    stdout: 'inherit',
+    stderr: 'inherit',
+  })
+  if (cargo.exitCode !== 0) throw new Error(`${name} build failed`)
+  return join(dirname(manifest), 'target', profile, sidecarFileName(name, process.platform))
+}
+
+const binaries = [
+  build(
+    join(repositoryRoot, 'apps/desktop/src-tauri/Cargo.toml'),
     'cortana-desktop-core',
-    '--bin',
-    BRIDGE_NAME,
-    ...(release ? ['--release'] : []),
-  ],
+    BRIDGE_NAME
+  ),
+  build(join(repositoryRoot, 'Cargo.toml'), 'cortana', CLI_NAME),
+]
+const resources = Bun.spawnSync({
+  cmd: ['node', join(repositoryRoot, 'scripts/prepare-desktop-resources.mjs')],
   stdout: 'inherit',
   stderr: 'inherit',
 })
-if (cargo.exitCode !== 0) throw new Error('cortana-desktop-bridge build failed')
-
-const built = join(
-  repositoryRoot,
-  'apps/desktop/src-tauri/target',
-  release ? 'release' : 'debug',
-  binary
-)
+if (resources.exitCode !== 0) throw new Error('connector workspace preparation failed')
+const connectorSource = join(repositoryRoot, 'apps/desktop/src-tauri/resources/cortana-connectors')
+const connectorDirectory = join(packageRoot, 'build/cortana-connectors')
 const clientDirectory = join(packageRoot, 'build/client')
 const sidecarDirectory = join(packageRoot, 'build/sidecars')
 rmSync(clientDirectory, { recursive: true, force: true })
 rmSync(sidecarDirectory, { recursive: true, force: true })
+rmSync(connectorDirectory, { recursive: true, force: true })
 cpSync(webDist, clientDirectory, { recursive: true })
+cpSync(connectorSource, connectorDirectory, { recursive: true })
 mkdirSync(sidecarDirectory, { recursive: true })
-copyFileSync(built, join(sidecarDirectory, binary))
-chmodSync(join(sidecarDirectory, binary), 0o755)
-console.log(`Staged ${clientDirectory} and ${join(sidecarDirectory, binary)}`)
+for (const built of binaries) {
+  const staged = join(sidecarDirectory, basename(built))
+  copyFileSync(built, staged)
+  chmodSync(staged, 0o755)
+}
+console.log(`Staged ${clientDirectory}, ${sidecarDirectory} and ${connectorDirectory}`)

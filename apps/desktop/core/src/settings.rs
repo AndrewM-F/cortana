@@ -306,11 +306,8 @@ pub fn save_at(config_path: &Path, update: SettingsUpdate) -> Result<SettingsSna
     .save(update)
 }
 
-pub fn configure_connector_command(path: &Path) -> Result<(), String> {
-    configure_connector_command_at(&default_config_path(), path)
-}
-
-fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result<(), String> {
+/// Record the installed connector environment's entry point.
+pub fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.parent().is_none()
         || path.components().any(|component| {
@@ -434,9 +431,10 @@ pub fn migrate_secrets_to_secure_storage(
     .migrate_secrets_to_secure_storage()
 }
 
-pub fn configured_source(name: &str) -> Result<SourceSettings, String> {
+/// The source named `name` in the config at `config_path`.
+pub fn configured_source(config_path: &Path, name: &str) -> Result<SourceSettings, String> {
     validate_source_name(name)?;
-    load()?
+    load_at(config_path)?
         .sources
         .into_iter()
         .find(|source| source.name == name)
@@ -447,16 +445,18 @@ pub fn bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
     bearer_for_scope_at(&default_config_path(), scope)
 }
 
-pub fn secret_value_for_env(name: &str) -> Result<Option<String>, String> {
+/// The value stored for environment variable `name` by the config at
+/// `config_path`: native secure storage, then its secrets file, then the
+/// process environment.
+pub fn secret_value_for_env(config_path: &Path, name: &str) -> Result<Option<String>, String> {
     validate_env_name(name)?;
-    let config_path = default_config_path();
-    let root = read_config(&config_path)?;
+    let root = read_config(config_path)?;
     if secret_storage_backend(&root) == "native"
         && let Some(value) = secure_storage::get(name)?
     {
         return Ok(Some(value));
     }
-    let path = secret_path(&root, &config_path)?;
+    let path = secret_path(&root, config_path)?;
     let secrets = read_secret_map(&path)?;
     Ok(secrets
         .get(name)

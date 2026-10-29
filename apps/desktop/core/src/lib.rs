@@ -6,13 +6,23 @@
 //! groups move here from the Tauri crate one at a time, keeping the Tauri
 //! commands as thin wrappers so both shells share one tested implementation.
 
+pub mod autostart;
+pub mod backups;
 pub mod bridge;
+pub mod cli;
 pub mod info;
+pub mod installer;
 pub mod links;
+pub mod provider_models;
+pub mod readiness;
 pub mod runtime;
 pub mod schedule;
 pub mod secure_storage;
+pub mod services;
 pub mod settings;
+pub mod source_jobs;
+pub mod tools;
+pub mod vault_exports;
 
 /// Seconds since the Unix epoch; 0 if the clock is before the epoch.
 pub fn unix_now() -> u64 {

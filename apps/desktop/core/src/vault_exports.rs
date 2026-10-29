@@ -1,29 +1,29 @@
+//! Derived Obsidian vault exports through the bundled runtime's
+//! `export-vault` command, run as background jobs the renderer polls.
+//!
+//! The runtime reports progress as JSON lines on stderr and the final report
+//! as JSON on stdout. One export runs at a time; cancelling asks the runtime's
+//! process group to stop.
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    future::Future,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    };
-
-use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
-use tauri_plugin_shell::{
-    ShellExt,
-    process::{CommandChild, CommandEvent},
 };
 
-use crate::{paths, settings};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    cli::{CliEvent, CliProcess, CortanaCli, append_bounded},
+    unix_now,
+};
 
 const MAX_JOBS: usize = 12;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
-
-
-
-fn append_bounded(buffer: &mut Vec<u8>, bytes: &[u8]) {
-    crate::job_support::append_bounded(buffer, bytes, MAX_OUTPUT_BYTES);
-}
 const MAX_WORKSPACES: usize = 128;
 const MAX_WORKSPACE_CHARS: usize = 256;
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
@@ -67,32 +67,38 @@ pub struct VaultExportSnapshot {
 
 struct VaultExportJob {
     snapshot: VaultExportSnapshot,
-    child: Option<CommandChild>,
+    process: Option<CliProcess>,
     stdout: Vec<u8>,
     stderr_pending: Vec<u8>,
 }
 
+/// The shell's vault export jobs.
 #[derive(Clone, Default)]
-pub struct VaultExportState {
+pub struct VaultExports {
     jobs: Arc<Mutex<BTreeMap<String, VaultExportJob>>>,
 }
 
-impl VaultExportState {
+impl VaultExports {
+    /// Start an export of `workspaces` into the vault directory `pick`
+    /// chooses; `Ok(None)` when the dialog is cancelled. A dry run reports
+    /// what would change without writing, so only a real export needs
+    /// approval, and that check runs before the dialog opens.
     pub async fn start(
         &self,
-        app: &AppHandle,
+        cli: &CortanaCli,
+        config_path: &Path,
         workspaces: Vec<String>,
         dry_run: bool,
         approved: bool,
+        pick: impl Future<Output = Result<Option<String>, String>>,
     ) -> Result<Option<VaultExportSnapshot>, String> {
         if !dry_run && !approved {
             return Err("vault export requires explicit approval".into());
         }
         let workspaces = validate_workspaces(workspaces)?;
-        let Some(output) = paths::pick(app.clone(), "vault-export").await? else {
+        let Some(output) = pick.await? else {
             return Ok(None);
         };
-        let config_path = PathBuf::from(settings::load()?.config_path);
         let mut args = vec![
             "--config".into(),
             config_path.display().to_string(),
@@ -118,17 +124,10 @@ impl VaultExportState {
             return Err("another vault export is already running".into());
         }
         prune_jobs(&mut jobs);
-        let command = app
-            .shell()
-            .sidecar("cortana")
-            .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-            .args(args)
-            .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-            .set_raw_out(true);
-        let (mut receiver, child) = command
-            .spawn()
+        let (process, mut events) = cli
+            .spawn(&args)
             .map_err(|error| format!("start vault export: {error}"))?;
-        let started = crate::job_support::unix_now();
+        let started = unix_now();
         let id = format!(
             "vault-{started}-{}",
             NEXT_JOB.fetch_add(1, Ordering::Relaxed)
@@ -151,7 +150,7 @@ impl VaultExportState {
             id.clone(),
             VaultExportJob {
                 snapshot: snapshot.clone(),
-                child: Some(child),
+                process: Some(process),
                 stdout: Vec::new(),
                 stderr_pending: Vec::new(),
             },
@@ -159,13 +158,9 @@ impl VaultExportState {
         drop(jobs);
 
         let state = self.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(event) = receiver.recv().await {
-                let terminal = matches!(event, CommandEvent::Terminated(_));
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
                 state.handle_event(&id, event);
-                if terminal {
-                    break;
-                }
             }
             state.finish_disconnected(&id);
         });
@@ -200,27 +195,27 @@ impl VaultExportState {
         Ok(job.snapshot.clone())
     }
 
-    fn handle_event(&self, id: &str, event: CommandEvent) {
+    fn handle_event(&self, id: &str, event: CliEvent) {
         let Ok(mut jobs) = self.jobs.lock() else {
             return;
         };
         let Some(job) = jobs.get_mut(id) else { return };
         match event {
-            CommandEvent::Stdout(bytes) => append_bounded(&mut job.stdout, &bytes),
-            CommandEvent::Stderr(bytes) => {
-                append_bounded(&mut job.stderr_pending, &bytes);
+            CliEvent::Stdout(bytes) => append_bounded(&mut job.stdout, &bytes, MAX_OUTPUT_BYTES),
+            CliEvent::Stderr(bytes) => {
+                append_bounded(&mut job.stderr_pending, &bytes, MAX_OUTPUT_BYTES);
                 update_progress(job);
             }
-            CommandEvent::Error(error) => {
+            CliEvent::Error(error) => {
                 job.snapshot.error = Some(bounded_text(error.as_bytes()));
             }
-            CommandEvent::Terminated(payload) => {
-                job.child = None;
-                job.snapshot.completed_at_unix_seconds = Some(crate::job_support::unix_now());
+            CliEvent::Exited(code) => {
+                job.process = None;
+                job.snapshot.completed_at_unix_seconds = Some(unix_now());
                 if job.snapshot.status == "cancelling" {
                     job.snapshot.status = "cancelled".into();
                     job.snapshot.phase = "cancelled".into();
-                } else if payload.code == Some(0) {
+                } else if code == Some(0) {
                     match serde_json::from_slice::<VaultExportReport>(&job.stdout) {
                         Ok(report) if valid_report(&job.snapshot, &report) => {
                             job.snapshot.documents_completed = report.documents;
@@ -247,7 +242,6 @@ impl VaultExportState {
                     );
                 }
             }
-            _ => {}
         }
     }
 
@@ -259,10 +253,10 @@ impl VaultExportState {
         if !matches!(job.snapshot.status.as_str(), "running" | "cancelling") {
             return;
         }
-        job.child = None;
+        job.process = None;
         job.snapshot.status = "failed".into();
         job.snapshot.phase = "failed".into();
-        job.snapshot.completed_at_unix_seconds = Some(crate::job_support::unix_now());
+        job.snapshot.completed_at_unix_seconds = Some(unix_now());
         job.snapshot.error = Some("vault export process ended without a result".into());
     }
 }
@@ -305,33 +299,17 @@ fn update_progress(job: &mut VaultExportJob) {
             job.snapshot.documents_completed = progress.documents_completed;
             job.snapshot.files_written = progress.files_written;
         } else if !line.iter().all(u8::is_ascii_whitespace) {
-            job.snapshot.error = Some(bounded_text(&line));
+            job.snapshot.error = Some(bounded_text(&line).trim().to_string());
         }
     }
 }
 
 fn request_cancellation(job: &mut VaultExportJob) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let child = job
-            .child
-            .as_ref()
-            .ok_or_else(|| "vault export process is no longer running".to_string())?;
-        let pid = child.pid();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
-            if result == 0 {
-                return Ok(());
-            }
-        }
-    }
-    let child = job
-        .child
-        .take()
-        .ok_or_else(|| "vault export process is no longer running".to_string())?;
-    child
-        .kill()
-        .map_err(|error| format!("cancel vault export: {error}"))
+    job.process
+        .as_mut()
+        .ok_or_else(|| "vault export process is no longer running".to_string())?
+        .terminate();
+    Ok(())
 }
 
 fn valid_report(snapshot: &VaultExportSnapshot, report: &VaultExportReport) -> bool {
@@ -341,7 +319,6 @@ fn valid_report(snapshot: &VaultExportSnapshot, report: &VaultExportReport) -> b
         && report.files.len() <= 100
         && report.documents >= report.files.len()
 }
-
 
 fn bounded_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(2048)])
@@ -374,7 +351,6 @@ fn prune_jobs(jobs: &mut BTreeMap<String, VaultExportJob>) {
         jobs.remove(&id);
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -410,7 +386,7 @@ mod tests {
                 report: None,
                 error: None,
             },
-            child: None,
+            process: None,
             stdout: Vec::new(),
             stderr_pending: br#"not-json
 {"phase":"writing","documents_completed":25,"files_written":4}
@@ -421,5 +397,111 @@ mod tests {
         assert_eq!(job.snapshot.phase, "writing");
         assert_eq!(job.snapshot.documents_completed, 25);
         assert_eq!(job.snapshot.files_written, 4);
+    }
+
+    #[cfg(unix)]
+    fn fake_cli(directory: &Path, script: &str) -> CortanaCli {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join("cortana");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        CortanaCli::new(path)
+    }
+
+    async fn wait_until(
+        exports: &VaultExports,
+        id: &str,
+        done: impl Fn(&VaultExportSnapshot) -> bool,
+    ) -> VaultExportSnapshot {
+        for _ in 0..200 {
+            let snapshot = exports.status(id).expect("status");
+            if done(&snapshot) {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("vault export {id} did not reach the expected state");
+    }
+
+    #[tokio::test]
+    async fn approval_and_workspaces_are_checked_before_the_dialog() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cli = CortanaCli::new(directory.path().join("missing"));
+        let config = directory.path().join("config.toml");
+        let exports = VaultExports::default();
+        let never = || async { panic!("the dialog must not open") };
+        let error = exports
+            .start(&cli, &config, vec!["work".into()], false, false, never())
+            .await
+            .expect_err("unapproved");
+        assert_eq!(error, "vault export requires explicit approval");
+        assert!(
+            exports
+                .start(&cli, &config, Vec::new(), true, false, never())
+                .await
+                .is_err()
+        );
+        let cancelled = exports
+            .start(&cli, &config, vec!["work".into()], true, false, async {
+                Ok(None)
+            })
+            .await
+            .expect("cancelled dialog");
+        assert!(cancelled.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jobs_report_progress_cancel_and_failures() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        let output = directory.path().join("vault").display().to_string();
+        let exports = VaultExports::default();
+        let running = fake_cli(
+            directory.path(),
+            r#"printf '{"phase":"writing","documents_completed":2,"files_written":1}\n' >&2; exec sleep 30"#,
+        );
+        let started = exports
+            .start(&running, &config, vec!["work".into()], true, false, async {
+                Ok(Some(output.clone()))
+            })
+            .await
+            .expect("start")
+            .expect("snapshot");
+        assert_eq!(started.status, "running");
+        let progress = wait_until(&exports, &started.id, |job| job.phase == "writing").await;
+        assert_eq!(
+            (progress.documents_completed, progress.files_written),
+            (2, 1)
+        );
+        let second = exports
+            .start(&running, &config, vec!["work".into()], true, false, async {
+                Ok(Some(output.clone()))
+            })
+            .await
+            .expect_err("one export at a time");
+        assert_eq!(second, "another vault export is already running");
+        assert_eq!(
+            exports.cancel(&started.id).expect("cancel").status,
+            "cancelling"
+        );
+        let cancelled = wait_until(&exports, &started.id, |job| job.status != "cancelling").await;
+        assert_eq!(cancelled.status, "cancelled");
+
+        let failing = fake_cli(
+            directory.path(),
+            "echo 'export failed: no index' >&2; exit 1",
+        );
+        let started = exports
+            .start(&failing, &config, vec!["work".into()], true, false, async {
+                Ok(Some(output.clone()))
+            })
+            .await
+            .expect("start")
+            .expect("snapshot");
+        let failed = wait_until(&exports, &started.id, |job| job.status != "running").await;
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error.as_deref(), Some("export failed: no index"));
+        assert!(exports.status("vault-0-0").is_err());
     }
 }

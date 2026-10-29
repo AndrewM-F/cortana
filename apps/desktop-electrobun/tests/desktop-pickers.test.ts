@@ -11,7 +11,7 @@ const authorize = (principal: string) => principal === 'app-window'
 function host(options: { folders?: string[]; files?: string[]; reply?: unknown }) {
   const services = createServiceRegistry<string>()
   const fileRequests: PickFilesRequest[] = []
-  const bridgeCalls: [string, unknown][] = []
+  const bridgeCalls: unknown[][] = []
   registerNativeUtilities({
     services,
     info: { name: 'Cortana', version: '1.0.0', platform: process.platform },
@@ -27,8 +27,8 @@ function host(options: { folders?: string[]; files?: string[]; reply?: unknown }
     services,
     authorize,
     bridge: {
-      call: async (command: string, args?: Record<string, unknown>) => {
-        bridgeCalls.push([command, args])
+      call: async (command: string, args?: Record<string, unknown>, ...rest: unknown[]) => {
+        bridgeCalls.push([command, args, ...rest])
         return (options.reply ?? { ok: true, value: { imported: true } }) as never
       },
     },
@@ -122,5 +122,73 @@ describe('desktop_settings_import', () => {
     expect(
       await failed.services.dispatch('desktop_settings_import', { path: '/etc/x' }, 'app-window')
     ).toEqual({ ok: false, code: 'invalid_input' })
+  })
+})
+
+describe('desktop_database_restore', () => {
+  test('restores the snapshot the user picked, only after approval', async () => {
+    const snapshot = join(home, 'cortana-backup.sqlite3')
+    const { services, fileRequests, bridgeCalls } = host({ files: [snapshot] })
+    expect(
+      await services.dispatch('desktop_database_restore', { approved: false }, 'app-window')
+    ).toEqual({
+      ok: false,
+      code: 'service_error',
+      error: { code: 'command_failed', message: 'database restore requires explicit approval' },
+    })
+    expect(fileRequests).toEqual([])
+    expect(
+      await services.dispatch('desktop_database_restore', { approved: true }, 'app-window')
+    ).toEqual({ ok: true, value: { imported: true } })
+    expect(fileRequests).toEqual([{ extensions: ['sqlite3'], multiple: false }])
+    expect(bridgeCalls).toEqual([
+      [
+        'desktop_database_restore_file',
+        { path: snapshot, approved: true },
+        { timeoutMs: 8 * 60_000 },
+      ],
+    ])
+    expect(await services.dispatch('desktop_database_restore', {}, 'app-window')).toEqual({
+      ok: false,
+      code: 'invalid_input',
+    })
+  })
+
+  test('does nothing when cancelled', async () => {
+    const { services, bridgeCalls } = host({})
+    expect(
+      await services.dispatch('desktop_database_restore', { approved: true }, 'app-window')
+    ).toEqual({ ok: true, value: null })
+    expect(bridgeCalls).toEqual([])
+  })
+})
+
+describe('desktop_vault_export_start', () => {
+  test('exports into the folder the user picked; a real export needs approval first', async () => {
+    const vault = join(home, 'vault')
+    const { services, bridgeCalls } = host({ folders: [vault] })
+    const request = { workspaces: ['work'], dryRun: false, approved: false }
+    expect(
+      await services.dispatch('desktop_vault_export_start', request, 'app-window')
+    ).toMatchObject({ ok: false, error: { message: 'vault export requires explicit approval' } })
+    expect(bridgeCalls).toEqual([])
+    const dryRun = { workspaces: ['work'], dryRun: true, approved: false }
+    expect(
+      await services.dispatch('desktop_vault_export_start', dryRun, 'app-window')
+    ).toMatchObject({ ok: true })
+    expect(bridgeCalls).toEqual([['desktop_vault_export_start_at', { ...dryRun, output: vault }]])
+    expect(
+      await services.dispatch('desktop_vault_export_start', { workspaces: [1] }, 'app-window')
+    ).toEqual({ ok: false, code: 'invalid_input' })
+  })
+
+  test('does nothing when cancelled', async () => {
+    const { services, bridgeCalls } = host({})
+    const request = { workspaces: ['work'], dryRun: false, approved: true }
+    expect(await services.dispatch('desktop_vault_export_start', request, 'app-window')).toEqual({
+      ok: true,
+      value: null,
+    })
+    expect(bridgeCalls).toEqual([])
   })
 })

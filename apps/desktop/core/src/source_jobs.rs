@@ -1,8 +1,15 @@
+//! Source operations that run the bundled `cortana` runtime: read-only
+//! discovery (repositories, channels, workspaces, communities) and the
+//! background jobs that validate, check, authorize and sync a configured
+//! source. The renderer names only a configured source, a fixed budget tier
+//! and, to execute an initial sync, a plan id this module issued; every
+//! command line is built here from the saved configuration.
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -12,51 +19,22 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::AppHandle;
-use tauri_plugin_shell::{
-    ShellExt,
-    process::{CommandChild, CommandEvent},
+
+use crate::{
+    cli::{CliEvent, CliProcess, CortanaCli, sanitize_log},
+    settings, unix_now,
 };
-use tokio::time::timeout;
-
-#[cfg(test)]
-use tauri_plugin_shell::process::TerminatedPayload;
-
-use crate::settings;
 
 const MAX_LOG_BYTES: usize = 64 * 1024;
-const GITHUB_REPOSITORIES_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_GITHUB_REPOSITORIES_BYTES: usize = 512 * 1024;
-const DISCORD_CHANNELS_TIMEOUT: Duration = Duration::from_secs(30);
-const DISCORD_SERVERS_TIMEOUT: Duration = Duration::from_secs(30);
-const SLACK_WORKSPACES_TIMEOUT: Duration = Duration::from_secs(30);
-// The CLI bounds every Discord RPC response at 512 KiB but the serialized
-// discovery payload can legitimately reach 100 guilds x 100 channels with
-// 100-character names (~1.7 MiB worst case). Bound the Desktop stdout at
-// 2 MiB; the payload validator still caps guilds, channels, names, and ids
-// exactly like the CLI does.
-const MAX_DISCORD_CHANNELS_BYTES: usize = 2 * 1024 * 1024;
-// Server discovery carries only guild ids and names (max 100 guilds), so
-// 512 KiB is more than the worst case; the validator still enforces the
-// same id and name bounds as the CLI.
-const MAX_DISCORD_SERVERS_BYTES: usize = 512 * 1024;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DISCOVERY_DETAIL_CHARS: usize = 2048;
 const MAX_DISCORD_GUILDS: usize = 100;
 const MAX_DISCORD_CHANNELS_PER_GUILD: usize = 100;
 const MAX_DISCORD_NAME_CHARS: usize = 100;
 const MAX_DISCORD_SNOWFLAKE_CHARS: usize = 20;
-// Slack workspace discovery carries one team id and name per source (a
-// Slack user token is scoped to exactly one workspace), but the payload
-// contract stays a bounded list; 512 KiB covers far more than the worst
-// case and the validator enforces the same id and name bounds as the CLI.
-const MAX_SLACK_WORKSPACES_BYTES: usize = 512 * 1024;
 const MAX_SLACK_TEAMS: usize = 100;
 const MAX_SLACK_TEAM_ID_CHARS: usize = 12;
 const MAX_SLACK_TEAM_NAME_CHARS: usize = 80;
-// Buzz community discovery reads only the local agents/teams.json identity
-// file, which is bounded at 512 KiB by the CLI; the payload contract stays a
-// bounded list and the validator enforces the same id and name bounds.
-const BUZZ_COMMUNITIES_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_BUZZ_COMMUNITIES_BYTES: usize = 512 * 1024;
 const MAX_BUZZ_COMMUNITIES: usize = 100;
 const MAX_BUZZ_COMMUNITY_ID_CHARS: usize = 128;
 const MAX_BUZZ_COMMUNITY_NAME_CHARS: usize = 128;
@@ -141,393 +119,161 @@ pub struct SetupOpenOutcome {
     pub opened: bool,
 }
 
-/// Discover repositories through the bundled CLI using the already-saved
-/// source configuration. The renderer supplies only a configured source name;
-/// it cannot inject a command, URL, token, or arbitrary GitHub owner.
-pub async fn list_github_repositories<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    source_name: &str,
-) -> Result<Value, String> {
-    let source = settings::configured_source(source_name)?;
-    if source.kind != "github" {
-        return Err("repository discovery is available only for GitHub sources".into());
-    }
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(["github-repositories", source.name.as_str()])
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("start GitHub repository discovery: {error}"))?;
-    let result = timeout(GITHUB_REPOSITORIES_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => {
-                    append_bounded_bytes(&mut stdout, &bytes, MAX_GITHUB_REPOSITORIES_BYTES)
-                }
-                CommandEvent::Stderr(bytes) => {
-                    append_bounded_bytes(&mut stderr, &bytes, MAX_LOG_BYTES)
-                }
-                CommandEvent::Error(error) => {
-                    return Err(format!("GitHub repository discovery failed: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok((success, stdout, stderr))
-    })
-    .await;
-    let (success, stdout, _stderr) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = terminate_source_process(child);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = terminate_source_process(child);
-            return Err("GitHub repository discovery timed out".into());
-        }
-    };
-    if !success {
-        return Err("GitHub repository discovery failed; check source authorization".into());
-    }
-    if stdout.len() >= MAX_GITHUB_REPOSITORIES_BYTES {
-        return Err("GitHub repository discovery response exceeded 512 KiB".into());
-    }
-    let value: Value = serde_json::from_slice(&stdout)
-        .map_err(|_| "GitHub repository discovery returned invalid JSON".to_string())?;
-    validate_github_repository_payload(&value)?;
-    Ok(value)
+/// Read-only discovery the bundled CLI performs for one configured source.
+/// Discovery never reads message content, starts a sync or prints a
+/// credential, and its payload is re-validated here before it reaches the
+/// renderer so a defective or compromised runtime cannot push unsafe
+/// metadata into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discovery {
+    /// Repositories visible to a GitHub source's stored token.
+    GithubRepositories,
+    /// Guilds and channels from Discord Desktop RPC.
+    DiscordChannels,
+    /// Guilds (servers) for a Discord source's stored authorization.
+    DiscordServers,
+    /// The workspace a Slack source's user token is scoped to.
+    SlackWorkspaces,
+    /// Communities in a Buzz source's read-only `agents/teams.json`.
+    BuzzCommunities,
 }
 
-/// Discover Discord guilds and channels through the bundled CLI using the
-/// already-saved source configuration. The renderer supplies only a configured
-/// source name; it cannot inject a command, URL, token, guild, or channel.
-/// Discovery is read-only: the CLI never reads message content, starts a sync,
-/// or prints a Discord credential.
-pub async fn list_discord_channels<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    source_name: &str,
-) -> Result<Value, String> {
-    let source = settings::configured_source(source_name)?;
-    if source.kind != "discord" {
-        return Err("channel discovery is available only for Discord sources".into());
+struct DiscoverySpec {
+    kind: &'static str,
+    command: &'static str,
+    label: &'static str,
+    wrong_kind: &'static str,
+    max_bytes: usize,
+    /// What to check when the CLI fails without explaining why.
+    hint: &'static str,
+    /// The prefix for the CLI's sanitized explanation, or `None` to never
+    /// show it.
+    detail_hint: Option<&'static str>,
+    validate: fn(&Value) -> Result<(), String>,
+}
+
+impl Discovery {
+    fn spec(self) -> DiscoverySpec {
+        match self {
+            Discovery::GithubRepositories => DiscoverySpec {
+                kind: "github",
+                command: "github-repositories",
+                label: "GitHub repository discovery",
+                wrong_kind: "repository discovery is available only for GitHub sources",
+                max_bytes: 512 * 1024,
+                hint: "check source authorization",
+                detail_hint: None,
+                validate: validate_github_repository_payload,
+            },
+            // The CLI bounds every Discord RPC response at 512 KiB, but the
+            // payload can reach 100 guilds x 100 channels with 100-character
+            // names (~1.7 MiB); the validator still caps every field.
+            Discovery::DiscordChannels => DiscoverySpec {
+                kind: "discord",
+                command: "discord-channels",
+                label: "Discord channel discovery",
+                wrong_kind: "channel discovery is available only for Discord sources",
+                max_bytes: 2 * 1024 * 1024,
+                hint: "check Discord Desktop is running and the RPC authorization is complete",
+                detail_hint: Some("check Discord Desktop RPC authorization"),
+                validate: validate_discord_channels_payload,
+            },
+            Discovery::DiscordServers => DiscoverySpec {
+                kind: "discord",
+                command: "discord-servers",
+                label: "Discord server discovery",
+                wrong_kind: "server discovery is available only for Discord sources",
+                max_bytes: 512 * 1024,
+                hint: "check Discord Desktop is running and RPC authorization is complete",
+                detail_hint: Some("check Discord Desktop RPC authorization"),
+                validate: validate_discord_servers_payload,
+            },
+            Discovery::SlackWorkspaces => DiscoverySpec {
+                kind: "slack",
+                command: "slack-workspaces",
+                label: "Slack workspace discovery",
+                wrong_kind: "workspace discovery is available only for Slack sources",
+                max_bytes: 512 * 1024,
+                hint: "check browser authorization",
+                detail_hint: Some("check browser authorization"),
+                validate: validate_slack_workspaces_payload,
+            },
+            Discovery::BuzzCommunities => DiscoverySpec {
+                kind: "buzz",
+                command: "buzz-communities",
+                label: "Buzz community discovery",
+                wrong_kind: "community discovery is available only for Buzz sources",
+                max_bytes: 512 * 1024,
+                hint: "check the configured Buzz data directory",
+                detail_hint: Some("check the configured Buzz data directory"),
+                validate: validate_buzz_communities_payload,
+            },
+        }
     }
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(["discord-channels", source.name.as_str()])
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("start Discord channel discovery: {error}"))?;
-    let result = timeout(DISCORD_CHANNELS_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => {
-                    append_bounded_bytes(&mut stdout, &bytes, MAX_DISCORD_CHANNELS_BYTES)
-                }
-                CommandEvent::Stderr(bytes) => {
-                    append_bounded_bytes(&mut stderr, &bytes, MAX_LOG_BYTES)
-                }
-                CommandEvent::Error(error) => {
-                    return Err(format!("Discord channel discovery failed: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok((success, stdout, stderr))
-    })
-    .await;
-    let (success, stdout, stderr) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = terminate_source_process(child);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = terminate_source_process(child);
-            return Err("Discord channel discovery timed out".into());
-        }
-    };
-    if !success {
-        let detail = crate::job_support::sanitize_log(&String::from_utf8_lossy(&stderr), usize::MAX);
-        let detail = detail.chars().take(2048).collect::<String>();
-        return Err(if detail.is_empty() {
-            "Discord channel discovery failed; check Discord Desktop is running and the RPC authorization is complete".into()
-        } else {
-            format!(
-                "Discord channel discovery failed; check Discord Desktop RPC authorization: {detail}"
-            )
+}
+
+/// Run `discovery` for the source named `source_name` in the config at
+/// `config_path`. A source of another kind fails before the CLI starts.
+pub async fn discover(
+    cli: &CortanaCli,
+    config_path: &Path,
+    source_name: &str,
+    discovery: Discovery,
+) -> Result<Value, String> {
+    let spec = discovery.spec();
+    let source = settings::configured_source(config_path, source_name)?;
+    if source.kind != spec.kind {
+        return Err(spec.wrong_kind.into());
+    }
+    let output = cli
+        .run(
+            with_config(config_path, [spec.command, source.name.as_str()]),
+            spec.max_bytes,
+            DISCOVERY_TIMEOUT,
+        )
+        .await
+        .map_err(|error| format!("{} failed: {error}", spec.label))?;
+    if !output.success {
+        let detail = sanitize_log(
+            &String::from_utf8_lossy(&output.stderr),
+            MAX_DISCOVERY_DETAIL_CHARS,
+        );
+        return Err(match spec.detail_hint {
+            Some(hint) if !detail.is_empty() => format!("{} failed; {hint}: {detail}", spec.label),
+            _ => format!("{} failed; {}", spec.label, spec.hint),
         });
     }
-    if stdout.len() >= MAX_DISCORD_CHANNELS_BYTES {
-        return Err("Discord channel discovery response exceeded 2 MiB".into());
+    if output.stdout.len() >= spec.max_bytes {
+        return Err(format!(
+            "{} response exceeded {}",
+            spec.label,
+            size_label(spec.max_bytes)
+        ));
     }
-    let value: Value = serde_json::from_slice(&stdout)
-        .map_err(|_| "Discord channel discovery returned invalid JSON".to_string())?;
-    validate_discord_channels_payload(&value)?;
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| format!("{} returned invalid JSON", spec.label))?;
+    (spec.validate)(&value)?;
     Ok(value)
 }
 
-/// Discover Discord servers (guilds) through the bundled CLI using the
-/// stored browser-authorization user token. The renderer supplies only a
-/// configured source name; it cannot inject a command, URL, or token.
-/// Discovery is read-only and the user token never crosses the IPC boundary
-/// or appears in logs.
-pub async fn list_discord_servers<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    source_name: &str,
-) -> Result<Value, String> {
-    let source = settings::configured_source(source_name)?;
-    if source.kind != "discord" {
-        return Err("server discovery is available only for Discord sources".into());
-    }
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(["discord-servers", source.name.as_str()])
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("start Discord server discovery: {error}"))?;
-    let result = timeout(DISCORD_SERVERS_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => {
-                    append_bounded_bytes(&mut stdout, &bytes, MAX_DISCORD_SERVERS_BYTES)
-                }
-                CommandEvent::Stderr(bytes) => {
-                    append_bounded_bytes(&mut stderr, &bytes, MAX_LOG_BYTES)
-                }
-                CommandEvent::Error(error) => {
-                    return Err(format!("Discord server discovery failed: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok((success, stdout, stderr))
-    })
-    .await;
-    let (success, stdout, stderr) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = terminate_source_process(child);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = terminate_source_process(child);
-            return Err("Discord server discovery timed out".into());
-        }
-    };
-    if !success {
-        let detail = crate::job_support::sanitize_log(&String::from_utf8_lossy(&stderr), usize::MAX);
-        let detail = detail.chars().take(2048).collect::<String>();
-        return Err(if detail.is_empty() {
-            "Discord server discovery failed; check Discord Desktop is running and RPC authorization is complete".into()
-        } else {
-            format!(
-                "Discord server discovery failed; check Discord Desktop RPC authorization: {detail}"
-            )
-        });
-    }
-    if stdout.len() >= MAX_DISCORD_SERVERS_BYTES {
-        return Err("Discord server discovery response exceeded 512 KiB".into());
-    }
-    let value: Value = serde_json::from_slice(&stdout)
-        .map_err(|_| "Discord server discovery returned invalid JSON".to_string())?;
-    validate_discord_servers_payload(&value)?;
-    Ok(value)
+/// `--config <path>` ahead of a CLI command, so the runtime reads the same
+/// config file this module resolved the source from.
+fn with_config<'a>(
+    config_path: &Path,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Vec<std::ffi::OsString> {
+    let mut command = vec!["--config".into(), config_path.as_os_str().to_owned()];
+    command.extend(args.into_iter().map(Into::into));
+    command
 }
 
-/// Discover the Slack workspace (team) the stored browser-authorization user
-/// token is scoped to through the bundled CLI. The renderer supplies only a
-/// configured source name; it cannot inject a command, URL, or token.
-/// Discovery is read-only and the user token never crosses the IPC boundary
-/// or appears in logs. Discord message sync uses the same Desktop RPC token
-/// and does not require a bot account.
-pub async fn list_slack_workspaces<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    source_name: &str,
-) -> Result<Value, String> {
-    let source = settings::configured_source(source_name)?;
-    if source.kind != "slack" {
-        return Err("workspace discovery is available only for Slack sources".into());
+fn size_label(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{} KiB", bytes / 1024)
     }
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(["slack-workspaces", source.name.as_str()])
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("start Slack workspace discovery: {error}"))?;
-    let result = timeout(SLACK_WORKSPACES_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => {
-                    append_bounded_bytes(&mut stdout, &bytes, MAX_SLACK_WORKSPACES_BYTES)
-                }
-                CommandEvent::Stderr(bytes) => {
-                    append_bounded_bytes(&mut stderr, &bytes, MAX_LOG_BYTES)
-                }
-                CommandEvent::Error(error) => {
-                    return Err(format!("Slack workspace discovery failed: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok((success, stdout, stderr))
-    })
-    .await;
-    let (success, stdout, stderr) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = terminate_source_process(child);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = terminate_source_process(child);
-            return Err("Slack workspace discovery timed out".into());
-        }
-    };
-    if !success {
-        let detail = crate::job_support::sanitize_log(&String::from_utf8_lossy(&stderr), usize::MAX);
-        let detail = detail.chars().take(2048).collect::<String>();
-        return Err(if detail.is_empty() {
-            "Slack workspace discovery failed; check browser authorization".into()
-        } else {
-            format!("Slack workspace discovery failed; check browser authorization: {detail}")
-        });
-    }
-    if stdout.len() >= MAX_SLACK_WORKSPACES_BYTES {
-        return Err("Slack workspace discovery response exceeded 512 KiB".into());
-    }
-    let value: Value = serde_json::from_slice(&stdout)
-        .map_err(|_| "Slack workspace discovery returned invalid JSON".to_string())?;
-    validate_slack_workspaces_payload(&value)?;
-    Ok(value)
-}
-
-/// Discover the Buzz communities recorded in the source's read-only
-/// `agents/teams.json` identity file through the bundled CLI. The renderer
-/// supplies only a configured source name; it cannot inject a command, URL,
-/// or identity data. Discovery is read-only: the CLI never runs ingestion,
-/// starts a sync, or touches the retention database or agent logs.
-pub async fn list_buzz_communities<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    source_name: &str,
-) -> Result<Value, String> {
-    let source = settings::configured_source(source_name)?;
-    if source.kind != "buzz" {
-        return Err("community discovery is available only for Buzz sources".into());
-    }
-    let command = app
-        .shell()
-        .sidecar("cortana")
-        .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-        .args(["buzz-communities", source.name.as_str()])
-        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
-        .set_raw_out(true);
-    let (mut receiver, child) = command
-        .spawn()
-        .map_err(|error| format!("start Buzz community discovery: {error}"))?;
-    let result = timeout(BUZZ_COMMUNITIES_TIMEOUT, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut success = false;
-        while let Some(event) = receiver.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) => {
-                    append_bounded_bytes(&mut stdout, &bytes, MAX_BUZZ_COMMUNITIES_BYTES)
-                }
-                CommandEvent::Stderr(bytes) => {
-                    append_bounded_bytes(&mut stderr, &bytes, MAX_LOG_BYTES)
-                }
-                CommandEvent::Error(error) => {
-                    return Err(format!("Buzz community discovery failed: {error}"));
-                }
-                CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok((success, stdout, stderr))
-    })
-    .await;
-    let (success, stdout, stderr) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = terminate_source_process(child);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = terminate_source_process(child);
-            return Err("Buzz community discovery timed out".into());
-        }
-    };
-    if !success {
-        let detail = crate::job_support::sanitize_log(&String::from_utf8_lossy(&stderr), usize::MAX);
-        let detail = detail.chars().take(2048).collect::<String>();
-        return Err(if detail.is_empty() {
-            "Buzz community discovery failed; check the configured Buzz data directory".into()
-        } else {
-            format!(
-                "Buzz community discovery failed; check the configured Buzz data directory: {detail}"
-            )
-        });
-    }
-    if stdout.len() >= MAX_BUZZ_COMMUNITIES_BYTES {
-        return Err("Buzz community discovery response exceeded 512 KiB".into());
-    }
-    let value: Value = serde_json::from_slice(&stdout)
-        .map_err(|_| "Buzz community discovery returned invalid JSON".to_string())?;
-    validate_buzz_communities_payload(&value)?;
-    Ok(value)
-}
-
-pub(crate) fn append_bounded_bytes(buffer: &mut Vec<u8>, bytes: &[u8], maximum: usize) {
-    let remaining = maximum.saturating_sub(buffer.len());
-    buffer.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
 }
 
 fn validate_github_repository_payload(value: &Value) -> Result<(), String> {
@@ -815,7 +561,8 @@ pub struct InitialSyncPlan {
 
 struct SourceJob {
     snapshot: SourceJobSnapshot,
-    child: Option<CommandChild>,
+    /// The running CLI; dropping it ends the process group.
+    process: Option<CliProcess>,
 }
 
 struct PendingPlan {
@@ -824,20 +571,25 @@ struct PendingPlan {
     created_at: u64,
 }
 
+/// One source operation at a time, a bounded history of finished ones, and
+/// the initial-sync plans awaiting confirmation.
 #[derive(Clone, Default)]
-pub struct SourceJobState {
+pub struct SourceJobs {
     jobs: Arc<Mutex<BTreeMap<String, SourceJob>>>,
     plans: Arc<Mutex<BTreeMap<String, PendingPlan>>>,
 }
 
-impl SourceJobState {
-    pub fn start_validation<R: tauri::Runtime>(
+impl SourceJobs {
+    /// Validate a source read-only, with the fixed default limits or those
+    /// of `budget`.
+    pub fn start_validation(
         &self,
-        app: &tauri::AppHandle<R>,
+        cli: &CortanaCli,
+        config_path: &Path,
         source_name: &str,
         budget: Option<InitialSyncBudget>,
     ) -> Result<SourceJobSnapshot, String> {
-        let source = settings::configured_source(source_name)?;
+        let source = settings::configured_source(config_path, source_name)?;
         // Filesystem sources are validated as a bounded sample: a root larger
         // than the requested budget records a partial validation instead of
         // failing, so an equally bounded non-reconciling initial or trial sync
@@ -865,17 +617,28 @@ impl SourceJobState {
                 ),
             ),
         };
-        self.start(app, source, "validation", args, summary, None, false)
+        self.start(
+            cli,
+            config_path,
+            source,
+            "validation",
+            args,
+            summary,
+            None,
+            false,
+        )
     }
 
-    pub fn start_connection_check<R: tauri::Runtime>(
+    pub fn start_connection_check(
         &self,
-        app: &tauri::AppHandle<R>,
+        cli: &CortanaCli,
+        config_path: &Path,
         source_name: &str,
     ) -> Result<SourceJobSnapshot, String> {
-        let source = settings::configured_source(source_name)?;
+        let source = settings::configured_source(config_path, source_name)?;
         self.start(
-            app,
+            cli,
+            config_path,
             source,
             "connection-check",
             connection_check_args(source_name),
@@ -885,50 +648,48 @@ impl SourceJobState {
         )
     }
 
-    pub fn plan_initial_sync(
+    /// Plan an initial sync (read-only, no approval needed) or execute a
+    /// plan issued earlier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initial_sync(
         &self,
+        cli: &CortanaCli,
+        config_path: &Path,
         source_name: &str,
         budget: InitialSyncBudget,
-    ) -> Result<InitialSyncPlan, String> {
-        let source = settings::configured_source(source_name)?;
-        let data_dir = settings::load()?.runtime.data_dir;
-        self.build_initial_sync_plan(&source, budget, Path::new(&data_dir))
-    }
-
-    pub fn execute_initial_sync<R: tauri::Runtime>(
-        &self,
-        app: &tauri::AppHandle<R>,
-        source_name: &str,
-        budget: InitialSyncBudget,
+        operation: InitialSyncOperation,
         plan_id: &str,
         approved: bool,
-    ) -> Result<SourceJobSnapshot, String> {
-        let source = settings::configured_source(source_name)?;
-        let data_dir = settings::load()?.runtime.data_dir;
-        self.confirm_initial_sync_execution(
-            &source,
-            budget,
-            plan_id,
-            approved,
-            Path::new(&data_dir),
-        )?;
-        let snapshot = self.start(
-            app,
-            source,
-            "initial-sync",
-            initial_sync_args(source_name, budget),
-            initial_sync_summary(budget),
-            Some(budget),
-            true,
-        )?;
-        // The plan is one-shot only for executions that actually start; a
-        // transient spawn failure must not burn it.
-        self.consume_initial_sync_plan(plan_id);
-        Ok(snapshot)
+    ) -> Result<InitialSyncOutcome, String> {
+        let source = settings::configured_source(config_path, source_name)?;
+        let data_dir = PathBuf::from(settings::load_at(config_path)?.runtime.data_dir);
+        match operation {
+            InitialSyncOperation::Plan => self
+                .build_initial_sync_plan(config_path, &source, budget, &data_dir)
+                .map(InitialSyncOutcome::Plan),
+            InitialSyncOperation::Execute => {
+                self.confirm_initial_sync_execution(&source, budget, plan_id, approved, &data_dir)?;
+                let snapshot = self.start(
+                    cli,
+                    config_path,
+                    source,
+                    "initial-sync",
+                    initial_sync_args(source_name, budget),
+                    initial_sync_summary(budget),
+                    Some(budget),
+                    true,
+                )?;
+                // The plan is one-shot only for executions that actually
+                // start; a transient spawn failure must not burn it.
+                self.consume_initial_sync_plan(plan_id);
+                Ok(InitialSyncOutcome::Job(snapshot))
+            }
+        }
     }
 
     fn build_initial_sync_plan(
         &self,
+        config_path: &Path,
         source: &settings::SourceSettings,
         budget: InitialSyncBudget,
         data_dir: &Path,
@@ -938,7 +699,7 @@ impl SourceJobState {
             validation_coverage_at(data_dir, &source.name, budget)?;
         let plan_id = format!(
             "plan-{}-{}",
-            crate::job_support::unix_now(),
+            unix_now(),
             NEXT_JOB.fetch_add(1, Ordering::Relaxed)
         );
         let mut plans = self
@@ -951,12 +712,12 @@ impl SourceJobState {
             PendingPlan {
                 source: source.name.clone(),
                 budget,
-                created_at: crate::job_support::unix_now(),
+                created_at: unix_now(),
             },
         );
         drop(plans);
         let event = serde_json::json!({
-            "at_unix_seconds": crate::job_support::unix_now(),
+            "at_unix_seconds": unix_now(),
             "event": "source.initial-sync-plan.requested",
             "source": &source.name,
             "kind": &source.kind,
@@ -970,7 +731,7 @@ impl SourceJobState {
             "source_content_recorded": false,
             "secret_values_recorded": false,
         });
-        let _ = settings::append_audit_event(&settings::default_config_path(), &event);
+        let _ = settings::append_audit_event(config_path, &event);
         Ok(InitialSyncPlan {
             source: source.name.clone(),
             kind: source.kind.clone(),
@@ -1013,17 +774,9 @@ impl SourceJobState {
                 );
             }
         }
-        let jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| "source job state is unavailable".to_string())?;
-        if jobs
-            .values()
-            .any(|job| matches!(job.snapshot.status, "running" | "cancelling"))
-        {
+        if self.active()? {
             return Err("another source operation is already running".into());
         }
-        drop(jobs);
         let mut plans = self
             .plans
             .lock()
@@ -1044,26 +797,29 @@ impl SourceJobState {
         }
     }
 
-    pub fn start_authorization<R: tauri::Runtime>(
+    /// Authorize a Google, GitHub, Discord or Slack source in the system
+    /// browser (or Discord Desktop). Incomplete setup fails before the CLI
+    /// starts, so no browser opens.
+    pub fn start_authorization(
         &self,
-        app: &tauri::AppHandle<R>,
+        cli: &CortanaCli,
+        config_path: &Path,
         source_name: &str,
     ) -> Result<SourceJobSnapshot, String> {
-        let source = settings::configured_source(source_name)?;
-        let is_google = matches!(
-            source.kind.as_str(),
-            "google-drive" | "gmail" | "google-calendar"
-        );
-        let is_github = source.kind == "github";
-        let is_discord = source.kind == "discord";
-        let is_slack = source.kind == "slack";
-        if !is_google && !is_github && !is_discord && !is_slack {
-            return Err(
-                "browser authorization is available only for Google, GitHub, Discord, and Slack sources"
-                    .into(),
-            );
-        }
-        if is_google {
+        let source = settings::configured_source(config_path, source_name)?;
+        let provider = match source.kind.as_str() {
+            "google-drive" | "gmail" | "google-calendar" => "google",
+            "github" => "github",
+            "discord" => "discord",
+            "slack" => "slack",
+            _ => {
+                return Err(
+                    "browser authorization is available only for Google, GitHub, Discord, and Slack sources"
+                        .into(),
+                );
+            }
+        };
+        if provider == "google" {
             if (source.token_path.is_none() && source.token_env.is_none())
                 || source.oauth_client_path.is_none()
             {
@@ -1076,65 +832,71 @@ impl SourceJobState {
                 let token_env = source.token_env.as_deref().ok_or_else(|| {
                     "Google token path environment variable is missing".to_string()
                 })?;
-                let value = settings::secret_value_for_env(token_env)?.ok_or_else(|| {
-                    format!("configure {token_env} with an absolute token path first")
-                })?;
-                if !std::path::Path::new(value.trim()).is_absolute() {
+                let value =
+                    settings::secret_value_for_env(config_path, token_env)?.ok_or_else(|| {
+                        format!("configure {token_env} with an absolute token path first")
+                    })?;
+                if !Path::new(value.trim()).is_absolute() {
                     return Err(format!(
                         "{token_env} must contain an absolute Google token path"
                     ));
                 }
             }
-        } else if (is_discord || is_github || is_slack)
-            && (source.token_path.is_none() || source.oauth_client_path.is_none())
-        {
-            return Err(if is_discord {
-                "save a Discord RPC token destination file and OAuth client JSON path first".into()
-            } else if is_slack {
-                "save a Slack user token destination file and OAuth client JSON path first".into()
-            } else {
-                "save a GitHub token destination file and OAuth client JSON path first".into()
-            });
+        } else if source.token_path.is_none() || source.oauth_client_path.is_none() {
+            return Err(match provider {
+                "discord" => {
+                    "save a Discord RPC token destination file and OAuth client JSON path first"
+                }
+                "slack" => {
+                    "save a Slack user token destination file and OAuth client JSON path first"
+                }
+                _ => "save a GitHub token destination file and OAuth client JSON path first",
+            }
+            .into());
         }
-        let (args, summary) = if is_github {
-            (
-                authorization_args("github", source_name),
-                "Waiting for GitHub authorization in the system browser. No repository data is being read.".into(),
-            )
-        } else if is_discord {
-            (
-                authorization_args("discord", source_name),
-                "Waiting for approval in the running Discord Desktop client. No server or channel data is being read.".into(),
-            )
-        } else if is_slack {
-            (
-                authorization_args("slack", source_name),
-                "Waiting for Slack authorization in the system browser. No workspace or message data is being read. Register the loopback redirect URI http://127.0.0.1:47521/callback in the Slack app first.".into(),
-            )
-        } else {
-            (
-                authorization_args("google", source_name),
-                "Waiting for Google authorization in the system browser. No source data is being read.".into(),
-            )
+        let summary = match provider {
+            "github" => {
+                "Waiting for GitHub authorization in the system browser. No repository data is being read."
+            }
+            "discord" => {
+                "Waiting for approval in the running Discord Desktop client. No server or channel data is being read."
+            }
+            "slack" => {
+                "Waiting for Slack authorization in the system browser. No workspace or message data is being read. Register the loopback redirect URI http://127.0.0.1:47521/callback in the Slack app first."
+            }
+            _ => {
+                "Waiting for Google authorization in the system browser. No source data is being read."
+            }
         };
-        self.start(app, source, "authorization", args, summary, None, false)
+        self.start(
+            cli,
+            config_path,
+            source,
+            "authorization",
+            authorization_args(provider, source_name),
+            summary.into(),
+            None,
+            false,
+        )
     }
 
     pub fn start_trial_sync(
         &self,
-        app: &AppHandle,
+        cli: &CortanaCli,
+        config_path: &Path,
         source_name: &str,
         approved: bool,
     ) -> Result<SourceJobSnapshot, String> {
         if !approved {
             return Err("trial sync requires explicit approval".into());
         }
-        let source = settings::configured_source(source_name)?;
+        let source = settings::configured_source(config_path, source_name)?;
         if !source.enabled {
             return Err("save and enable this source before a trial sync".into());
         }
         self.start(
-            app,
+            cli,
+            config_path,
             source,
             "trial-sync",
             trial_sync_args(source_name),
@@ -1144,10 +906,22 @@ impl SourceJobState {
         )
     }
 
+    fn active(&self) -> Result<bool, String> {
+        Ok(self
+            .jobs
+            .lock()
+            .map_err(|_| "source job state is unavailable".to_string())?
+            .values()
+            .any(|job| matches!(job.snapshot.status, "running" | "cancelling")))
+    }
+
+    /// Start the CLI and watch it on the async runtime, so the caller must
+    /// run inside one.
     #[allow(clippy::too_many_arguments)]
-    fn start<R: tauri::Runtime>(
+    fn start(
         &self,
-        app: &tauri::AppHandle<R>,
+        cli: &CortanaCli,
+        config_path: &Path,
         source: settings::SourceSettings,
         operation: &'static str,
         args: Vec<String>,
@@ -1167,16 +941,10 @@ impl SourceJobState {
         }
         prune_jobs(&mut jobs);
 
-        let command = app
-            .shell()
-            .sidecar("cortana")
-            .map_err(|error| format!("locate bundled Cortana runtime: {error}"))?
-            .args(args)
-            .env("CORTANA_DESKTOP_PROCESS_GROUP", "1");
-        let (mut receiver, child) = command
-            .spawn()
+        let (process, mut events) = cli
+            .spawn(with_config(config_path, args.iter().map(String::as_str)))
             .map_err(|error| format!("start source {operation}: {error}"))?;
-        let started_at = crate::job_support::unix_now();
+        let started_at = unix_now();
         let id = format!(
             "source-{started_at}-{}",
             NEXT_JOB.fetch_add(1, Ordering::Relaxed)
@@ -1190,7 +958,7 @@ impl SourceJobState {
             status: "running",
             summary,
             log: String::new(),
-            acl: source.acl.clone(),
+            acl: source.acl,
             started_at_unix_seconds: started_at,
             completed_at_unix_seconds: None,
             exit_code: None,
@@ -1202,22 +970,30 @@ impl SourceJobState {
             id.clone(),
             SourceJob {
                 snapshot: snapshot.clone(),
-                child: Some(child),
+                process: Some(process),
             },
         );
         drop(jobs);
-        audit(&snapshot, "started");
+        audit(config_path, &snapshot, "started");
 
         let state = self.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(event) = receiver.recv().await {
-                let terminal = matches!(event, CommandEvent::Terminated(_));
-                state.handle_event(&id, event);
-                if terminal {
-                    break;
+        let config_path = config_path.to_path_buf();
+        tokio::spawn(async move {
+            let mut exit = None;
+            while let Some(event) = events.recv().await {
+                match event {
+                    CliEvent::Stdout(bytes) | CliEvent::Stderr(bytes) => state.log(&id, &bytes),
+                    CliEvent::Error(error) => {
+                        state.log(&id, error.as_bytes());
+                        break;
+                    }
+                    CliEvent::Exited(code) => {
+                        exit = Some(code);
+                        break;
+                    }
                 }
             }
-            state.finish_disconnected(&id);
+            state.finish(&config_path, &id, exit);
         });
         Ok(snapshot)
     }
@@ -1247,6 +1023,8 @@ impl SourceJobState {
         Ok(snapshots)
     }
 
+    /// Kill a running job's whole process group, connector helpers
+    /// included, so no orphaned sync keeps running.
     pub fn cancel(&self, id: &str) -> Result<SourceJobSnapshot, String> {
         validate_job_id(id)?;
         let mut jobs = self
@@ -1261,66 +1039,23 @@ impl SourceJobState {
         }
         job.snapshot.status = "cancelling";
         job.snapshot.summary = format!("Cancelling source {}…", job.snapshot.operation);
-        if let Some(child) = job.child.take()
-            && let Err(error) = terminate_source_process(child)
-        {
-            job.snapshot.status = "failed";
-            job.snapshot.summary =
-                format!("Source {} could not be cancelled.", job.snapshot.operation);
-            job.snapshot.log =
-                crate::job_support::sanitize_log(&error.to_string(), usize::MAX);
-            job.snapshot.completed_at_unix_seconds = Some(crate::job_support::unix_now());
-            job.snapshot.retryable = true;
+        if let Some(mut process) = job.process.take() {
+            process.kill();
         }
         Ok(job.snapshot.clone())
     }
 
-    fn handle_event(&self, id: &str, event: CommandEvent) {
-        let Ok(mut jobs) = self.jobs.lock() else {
-            return;
-        };
-        let Some(job) = jobs.get_mut(id) else {
-            return;
-        };
-        match event {
-            CommandEvent::Stdout(bytes) | CommandEvent::Stderr(bytes) => {
-                append_bounded_log(&mut job.snapshot.log, &bytes);
-            }
-            CommandEvent::Error(error) => {
-                append_bounded_log(&mut job.snapshot.log, error.as_bytes());
-            }
-            CommandEvent::Terminated(payload) => {
-                job.child = None;
-                // Cancellation can fail after the child handle has already
-                // been taken. Preserve that explicit failure if the process
-                // later emits its termination event; an exit code of zero
-                // must not make a failed cancellation look successful.
-                if !matches!(job.snapshot.status, "running" | "cancelling") {
-                    return;
-                }
-                job.snapshot.exit_code = payload.code;
-                job.snapshot.completed_at_unix_seconds = Some(crate::job_support::unix_now());
-                job.snapshot.status = if job.snapshot.status == "cancelling" {
-                    "cancelled"
-                } else if payload.code == Some(0) {
-                    "succeeded"
-                } else {
-                    "failed"
-                };
-                job.snapshot.summary = terminal_summary(
-                    job.snapshot.operation,
-                    job.snapshot.status,
-                    false,
-                    &job.snapshot.kind,
-                );
-                job.snapshot.retryable = matches!(job.snapshot.status, "failed" | "cancelled");
-                audit(&job.snapshot, "completed");
-            }
-            _ => {}
+    fn log(&self, id: &str, bytes: &[u8]) {
+        if let Ok(mut jobs) = self.jobs.lock()
+            && let Some(job) = jobs.get_mut(id)
+        {
+            append_bounded_log(&mut job.snapshot.log, bytes);
         }
     }
 
-    fn finish_disconnected(&self, id: &str) {
+    /// Record how a job ended: `Some(code)` when the process exited, `None`
+    /// when its result was lost. A job that already finished is left alone.
+    fn finish(&self, config_path: &Path, id: &str, exit: Option<Option<i32>>) {
         let Ok(mut jobs) = self.jobs.lock() else {
             return;
         };
@@ -1330,39 +1065,26 @@ impl SourceJobState {
         if !matches!(job.snapshot.status, "running" | "cancelling") {
             return;
         }
-        job.child = None;
-        job.snapshot.completed_at_unix_seconds = Some(crate::job_support::unix_now());
-        job.snapshot.status = if job.snapshot.status == "cancelling" {
+        job.process = None;
+        let snapshot = &mut job.snapshot;
+        snapshot.completed_at_unix_seconds = Some(unix_now());
+        snapshot.exit_code = exit.flatten();
+        snapshot.status = if snapshot.status == "cancelling" {
             "cancelled"
+        } else if exit == Some(Some(0)) {
+            "succeeded"
         } else {
             "failed"
         };
-        job.snapshot.summary = terminal_summary(
-            job.snapshot.operation,
-            job.snapshot.status,
-            true,
-            &job.snapshot.kind,
+        snapshot.summary = terminal_summary(
+            snapshot.operation,
+            snapshot.status,
+            exit.is_none(),
+            &snapshot.kind,
         );
-        job.snapshot.retryable = true;
-        audit(&job.snapshot, "completed");
+        snapshot.retryable = snapshot.status != "succeeded";
+        audit(config_path, snapshot, "completed");
     }
-}
-
-pub(crate) fn terminate_source_process(child: CommandChild) -> Result<(), String> {
-    let pid = child.pid();
-    #[cfg(unix)]
-    if pid > 0 && pid <= i32::MAX as u32 {
-        // Source jobs opt into an isolated process group before the CLI
-        // starts any connector. Killing the negative PID includes connector
-        // helpers and avoids leaving an orphaned long-running sync behind.
-        let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-        if result == 0 {
-            return Ok(());
-        }
-    }
-    child
-        .kill()
-        .map_err(|error| format!("kill source process: {error}"))
 }
 
 fn setup_url(kind: &str) -> Result<&'static str, String> {
@@ -1383,12 +1105,14 @@ fn setup_url(kind: &str) -> Result<&'static str, String> {
     }
 }
 
-pub fn open_setup(source_name: &str) -> Result<SetupOpenOutcome, String> {
-    let source = settings::configured_source(source_name)?;
+/// Open the provider page where the user creates the credentials a source
+/// needs. Only fixed URLs open; the renderer names a configured source.
+pub fn open_setup(config_path: &Path, source_name: &str) -> Result<SetupOpenOutcome, String> {
+    let source = settings::configured_source(config_path, source_name)?;
     let url = setup_url(&source.kind)?;
     open::that_detached(url).map_err(|error| format!("open source setup page: {error}"))?;
     let event = serde_json::json!({
-        "at_unix_seconds": crate::job_support::unix_now(),
+        "at_unix_seconds": unix_now(),
         "event": "source.setup.opened",
         "source": &source.name,
         "kind": &source.kind,
@@ -1396,7 +1120,7 @@ pub fn open_setup(source_name: &str) -> Result<SetupOpenOutcome, String> {
         "url_origin": reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_string)),
         "secret_values_recorded": false,
     });
-    let _ = settings::append_audit_event(&settings::default_config_path(), &event);
+    let _ = settings::append_audit_event(config_path, &event);
     Ok(SetupOpenOutcome {
         source: source.name,
         kind: source.kind,
@@ -1541,7 +1265,7 @@ fn initial_sync_summary(budget: InitialSyncBudget) -> String {
 }
 
 fn prune_plans(plans: &mut BTreeMap<String, PendingPlan>) {
-    let cutoff = crate::job_support::unix_now().saturating_sub(PLAN_TTL_SECONDS);
+    let cutoff = unix_now().saturating_sub(PLAN_TTL_SECONDS);
     plans.retain(|_, plan| plan.created_at >= cutoff);
     while plans.len() > MAX_PENDING_PLANS {
         let oldest = plans
@@ -1759,7 +1483,7 @@ fn validate_job_id(id: &str) -> Result<(), String> {
 }
 
 fn append_bounded_log(log: &mut String, bytes: &[u8]) {
-    let line = crate::job_support::sanitize_log(&String::from_utf8_lossy(bytes), usize::MAX);
+    let line = sanitize_log(&String::from_utf8_lossy(bytes), usize::MAX);
     if line.is_empty() || log.len() >= MAX_LOG_BYTES {
         return;
     }
@@ -1774,15 +1498,14 @@ fn append_bounded_log(log: &mut String, bytes: &[u8]) {
     log.push_str(&line[..end]);
 }
 
-
-fn audit(snapshot: &SourceJobSnapshot, phase: &str) {
+fn audit(config_path: &Path, snapshot: &SourceJobSnapshot, phase: &str) {
     let event = audit_event_json(snapshot, phase);
-    let _ = settings::append_audit_event(&settings::default_config_path(), &event);
+    let _ = settings::append_audit_event(config_path, &event);
 }
 
 fn audit_event_json(snapshot: &SourceJobSnapshot, phase: &str) -> serde_json::Value {
     let mut event = serde_json::json!({
-        "at_unix_seconds": crate::job_support::unix_now(),
+        "at_unix_seconds": unix_now(),
         "event": format!("source.{}.{phase}", snapshot.operation),
         "job_id": snapshot.id,
         "source": snapshot.source,
@@ -1801,10 +1524,10 @@ fn audit_event_json(snapshot: &SourceJobSnapshot, phase: &str) -> serde_json::Va
     event
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_support;
 
     fn snapshot_for(id: &str, started_at_unix_seconds: u64) -> SourceJobSnapshot {
         SourceJobSnapshot {
@@ -1835,7 +1558,7 @@ mod tests {
 
     #[test]
     fn snapshots_return_newest_bounded_history_first() {
-        let state = SourceJobState::default();
+        let state = SourceJobs::default();
         let mut jobs = state.jobs.lock().expect("job state");
         for index in 0..(MAX_JOBS + 3) {
             let id = format!("source-{index}");
@@ -1844,7 +1567,7 @@ mod tests {
                 id,
                 SourceJob {
                     snapshot,
-                    child: None,
+                    process: None,
                 },
             );
         }
@@ -1864,7 +1587,7 @@ mod tests {
 
     #[test]
     fn snapshots_order_same_second_jobs_by_numeric_sequence() {
-        let state = SourceJobState::default();
+        let state = SourceJobs::default();
         let mut jobs = state.jobs.lock().expect("job state");
         for id in ["source-1785000000-9", "source-1785000000-10"] {
             let snapshot = snapshot_for(id, 1_785_000_000);
@@ -1872,7 +1595,7 @@ mod tests {
                 id.into(),
                 SourceJob {
                     snapshot,
-                    child: None,
+                    process: None,
                 },
             );
         }
@@ -1889,37 +1612,49 @@ mod tests {
     }
 
     #[test]
-    fn termination_event_does_not_overwrite_an_explicit_cancellation_failure() {
-        let state = SourceJobState::default();
-        let mut snapshot = snapshot_for("source-1-1", 1_785_000_000);
-        snapshot.status = "failed";
-        snapshot.summary = "Source validation could not be cancelled.".into();
-        snapshot.completed_at_unix_seconds = Some(1_785_000_001);
-        snapshot.exit_code = None;
-        snapshot.retryable = true;
-        state.jobs.lock().expect("job state").insert(
-            snapshot.id.clone(),
-            SourceJob {
-                snapshot,
-                child: None,
-            },
+    fn finishing_maps_exits_and_lost_results_once() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config = temp.path().join("config.toml");
+        let state = SourceJobs::default();
+        let insert = |id: &str, status: &'static str| {
+            let mut snapshot = snapshot_for(id, 1_785_000_000);
+            snapshot.status = status;
+            snapshot.exit_code = None;
+            snapshot.completed_at_unix_seconds = None;
+            state.jobs.lock().expect("job state").insert(
+                id.into(),
+                SourceJob {
+                    snapshot,
+                    process: None,
+                },
+            );
+        };
+        insert("source-1-1", "running");
+        insert("source-1-2", "running");
+        insert("source-1-3", "cancelling");
+        insert("source-1-4", "running");
+        state.finish(&config, "source-1-1", Some(Some(0)));
+        state.finish(&config, "source-1-2", Some(Some(3)));
+        state.finish(&config, "source-1-3", Some(None));
+        state.finish(&config, "source-1-4", None);
+        let status = |id: &str| state.status(id).expect("snapshot");
+        assert_eq!(status("source-1-1").status, "succeeded");
+        assert!(!status("source-1-1").retryable);
+        assert_eq!(status("source-1-2").status, "failed");
+        assert_eq!(status("source-1-2").exit_code, Some(3));
+        assert_eq!(status("source-1-3").status, "cancelled");
+        assert_eq!(status("source-1-4").status, "failed");
+        assert!(
+            status("source-1-4")
+                .summary
+                .contains("ended without a process result")
         );
-
-        state.handle_event(
-            "source-1-1",
-            CommandEvent::Terminated(TerminatedPayload {
-                code: Some(0),
-                signal: None,
-            }),
-        );
-
-        let snapshot = state.status("source-1-1").expect("snapshot");
-        assert_eq!(snapshot.status, "failed");
-        assert_eq!(
-            snapshot.summary,
-            "Source validation could not be cancelled."
-        );
-        assert_eq!(snapshot.exit_code, None);
+        // A late result never rewrites a finished job.
+        state.finish(&config, "source-1-2", Some(Some(0)));
+        assert_eq!(status("source-1-2").status, "failed");
+        let audit =
+            std::fs::read_to_string(temp.path().join("desktop-audit.jsonl")).expect("audit log");
+        assert_eq!(audit.lines().count(), 4, "{audit}");
     }
 
     #[test]
@@ -2220,9 +1955,10 @@ mod tests {
     #[test]
     fn initial_sync_plan_reports_validation_coverage_without_reading_credentials() {
         let temp = tempfile::tempdir().expect("temp directory");
-        let state = SourceJobState::default();
+        let state = SourceJobs::default();
         let plan = state
             .build_initial_sync_plan(
+                &temp.path().join("config.toml"),
                 &test_source("work-code", true),
                 InitialSyncBudget::Medium,
                 temp.path(),
@@ -2243,6 +1979,7 @@ mod tests {
         covered_validation_state(temp.path(), "work-code");
         let plan = state
             .build_initial_sync_plan(
+                &temp.path().join("config.toml"),
                 &test_source("work-code", true),
                 InitialSyncBudget::Small,
                 temp.path(),
@@ -2255,7 +1992,7 @@ mod tests {
     #[test]
     fn initial_sync_execution_requires_plan_confirmation_and_matching_budget() {
         let temp = tempfile::tempdir().expect("temp directory");
-        let state = SourceJobState::default();
+        let state = SourceJobs::default();
         let source = test_source("work-code", true);
 
         let error = state
@@ -2283,7 +2020,12 @@ mod tests {
         assert!(error.contains("plan was not found"));
 
         let plan = state
-            .build_initial_sync_plan(&source, InitialSyncBudget::Small, temp.path())
+            .build_initial_sync_plan(
+                &temp.path().join("config.toml"),
+                &source,
+                InitialSyncBudget::Small,
+                temp.path(),
+            )
             .expect("plan");
         let error = state
             .confirm_initial_sync_execution(
@@ -2345,7 +2087,12 @@ mod tests {
             ..source
         };
         let plan = state
-            .build_initial_sync_plan(&disabled, InitialSyncBudget::Small, temp.path())
+            .build_initial_sync_plan(
+                &temp.path().join("config.toml"),
+                &disabled,
+                InitialSyncBudget::Small,
+                temp.path(),
+            )
             .expect("disabled plan");
         let error = state
             .confirm_initial_sync_execution(
@@ -2416,7 +2163,7 @@ mod tests {
     #[test]
     fn sampled_validation_still_covers_a_non_reconciling_initial_sync_budget() {
         let temp = tempfile::tempdir().expect("temp directory");
-        let state = SourceJobState::default();
+        let state = SourceJobs::default();
         std::fs::write(
             temp.path().join("source-validations.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -2443,6 +2190,7 @@ mod tests {
         );
         let plan = state
             .build_initial_sync_plan(
+                &temp.path().join("config.toml"),
                 &test_source("work-code", true),
                 InitialSyncBudget::Medium,
                 temp.path(),
@@ -2481,10 +2229,15 @@ mod tests {
         assert!(validate_plan_id(&"p".repeat(97)).is_err());
 
         let temp = tempfile::tempdir().expect("temp directory");
-        let state = SourceJobState::default();
+        let state = SourceJobs::default();
         let source = test_source("work-code", true);
         let plan = state
-            .build_initial_sync_plan(&source, InitialSyncBudget::Large, temp.path())
+            .build_initial_sync_plan(
+                &temp.path().join("config.toml"),
+                &source,
+                InitialSyncBudget::Large,
+                temp.path(),
+            )
             .expect("plan");
         let error = state
             .confirm_initial_sync_execution(
@@ -2922,5 +2675,294 @@ mod tests {
         assert!(event.get("log").is_none());
         assert!(event.get("args").is_none());
         assert!(!format!("{event}").contains("secret output"));
+    }
+
+    fn toml_string(value: &Path) -> String {
+        let value = value.display().to_string();
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    /// A config in a fresh directory with `data_dir` beside it and the
+    /// given `[[sources]]` tables.
+    fn write_config(directory: &Path, sources: &str) -> PathBuf {
+        let config = directory.join("cortana/config.toml");
+        std::fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+        std::fs::write(
+            &config,
+            format!(
+                "data_dir = {}\n\n{sources}",
+                toml_string(&directory.join("cortana/data"))
+            ),
+        )
+        .expect("config");
+        config
+    }
+
+    /// A runtime that cannot start, proving a check failed before the CLI ran.
+    fn missing_cli() -> CortanaCli {
+        CortanaCli::new("/nonexistent/cortana")
+    }
+
+    #[test]
+    fn commands_name_the_config_and_sizes_read_naturally() {
+        let args = with_config(Path::new("/tmp/config.toml"), ["check-source", "notes"]);
+        assert_eq!(
+            args,
+            ["--config", "/tmp/config.toml", "check-source", "notes"]
+        );
+        assert_eq!(size_label(512 * 1024), "512 KiB");
+        assert_eq!(size_label(2 * 1024 * 1024), "2 MiB");
+    }
+
+    #[tokio::test]
+    async fn discovery_fails_closed_for_other_kinds_before_the_runtime_starts() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config = write_config(
+            temp.path(),
+            "[[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = \"/tmp\"\n",
+        );
+        for (discovery, expected) in [
+            (Discovery::GithubRepositories, "only for GitHub sources"),
+            (Discovery::DiscordChannels, "only for Discord sources"),
+            (Discovery::DiscordServers, "only for Discord sources"),
+            (Discovery::SlackWorkspaces, "only for Slack sources"),
+            (Discovery::BuzzCommunities, "only for Buzz sources"),
+        ] {
+            let error = discover(&missing_cli(), &config, "work-notes", discovery)
+                .await
+                .expect_err("other kinds fail closed");
+            assert!(error.contains(expected), "{discovery:?}: {error}");
+        }
+        let error = discover(
+            &missing_cli(),
+            &config,
+            "missing",
+            Discovery::GithubRepositories,
+        )
+        .await
+        .expect_err("unknown sources fail");
+        assert!(error.contains("was not found"), "{error}");
+    }
+
+    #[test]
+    fn authorization_and_setup_fail_closed_before_a_browser_opens() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config = write_config(
+            temp.path(),
+            "[[sources]]\nname = \"work-drive\"\nkind = \"google-drive\"\nenabled = true\nproject = \"work\"\n\n\
+             [[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = \"/tmp\"\n\n\
+             [[sources]]\nname = \"community\"\nkind = \"discord\"\nenabled = true\nproject = \"work\"\n\n\
+             [[sources]]\nname = \"team-slack\"\nkind = \"slack\"\nenabled = true\nproject = \"work\"\nchannels = [\"C0123456789\"]\ntoken_env = \"CORTANA_TEST_SLACK_BOT_TOKEN\"\n",
+        );
+        let jobs = SourceJobs::default();
+        for (source, expected) in [
+            ("work-drive", "save a Google token destination"),
+            ("community", "save a Discord RPC token destination file"),
+            ("team-slack", "save a Slack user token destination file"),
+            (
+                "work-notes",
+                "available only for Google, GitHub, Discord, and Slack",
+            ),
+        ] {
+            let error = jobs
+                .start_authorization(&missing_cli(), &config, source)
+                .expect_err("incomplete setup fails closed");
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        let error = open_setup(&config, "work-notes").expect_err("no setup handoff");
+        assert!(error.contains("does not have a setup handoff"), "{error}");
+        assert!(jobs.snapshots().expect("snapshots").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_runs_the_real_runtime_and_fails_closed_without_credentials() {
+        let Some(cli) = test_support::bundled_cli() else {
+            return test_support::skip(
+                "discovery_runs_the_real_runtime_and_fails_closed_without_credentials",
+            );
+        };
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("buzz-root");
+        std::fs::create_dir_all(root.join("agents")).expect("agents directory");
+        std::fs::write(
+            root.join("agents/teams.json"),
+            r#"[{"id": "builtin-team:welcome", "name": "Welcome Team"}]"#,
+        )
+        .expect("identity file");
+        let missing = temp.path().join("missing");
+        let config = write_config(
+            temp.path(),
+            &format!(
+                "[[sources]]\nname = \"agent-buzz\"\nkind = \"buzz\"\nenabled = true\nproject = \"agents\"\nroot = {}\n\n\
+                 [[sources]]\nname = \"community\"\nkind = \"discord\"\nenabled = true\nproject = \"work\"\ntoken = {}\noauth_client = {}\n\n\
+                 [[sources]]\nname = \"team-slack\"\nkind = \"slack\"\nenabled = true\nproject = \"work\"\nchannels = [\"C0123456789\"]\ntoken_env = \"CORTANA_TEST_SLACK_BOT_TOKEN\"\ntoken = {}\noauth_client = {}\n",
+                toml_string(&root),
+                toml_string(&missing.join("discord-token.json")),
+                toml_string(&missing.join("discord-client.json")),
+                toml_string(&missing.join("slack-token.json")),
+                toml_string(&missing.join("slack-client.json")),
+            ),
+        );
+
+        let communities = discover(&cli, &config, "agent-buzz", Discovery::BuzzCommunities)
+            .await
+            .expect("discover communities");
+        assert_eq!(communities["communities"][0]["id"], "builtin-team:welcome");
+        assert_eq!(communities["truncated"], false);
+
+        for discovery in [Discovery::DiscordChannels, Discovery::DiscordServers] {
+            let error = discover(&cli, &config, "community", discovery)
+                .await
+                .expect_err("missing Discord authorization fails closed");
+            assert!(error.contains("Discord"), "{discovery:?}: {error}");
+        }
+        let error = discover(&cli, &config, "team-slack", Discovery::SlackWorkspaces)
+            .await
+            .expect_err("missing Slack authorization fails closed");
+        assert!(
+            error.contains("check browser authorization")
+                || error.contains("requires browser authorization"),
+            "{error}"
+        );
+        assert!(!error.contains("CORTANA_TEST_SLACK_BOT_TOKEN"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn validation_lifecycle_runs_the_real_runtime_and_gates_initial_sync() {
+        let Some(cli) = test_support::bundled_cli() else {
+            return test_support::skip(
+                "validation_lifecycle_runs_the_real_runtime_and_gates_initial_sync",
+            );
+        };
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("notes");
+        std::fs::create_dir_all(&root).expect("notes");
+        std::fs::write(root.join("note-1.md"), "bounded acceptance note one").expect("note");
+        std::fs::write(root.join("note-2.md"), "bounded acceptance note two").expect("note");
+        let config = write_config(
+            temp.path(),
+            &format!(
+                "[query]\napi_key_env = \"CORTANA_TEST_QUERY_API_KEY\"\n\n\
+                 [[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = {}\n",
+                toml_string(&root)
+            ),
+        );
+        let jobs = SourceJobs::default();
+        let started = jobs
+            .start_validation(&cli, &config, "work-notes", Some(InitialSyncBudget::Small))
+            .expect("start validation");
+        assert_eq!(started.operation, "validation");
+        assert_eq!(started.status, "running");
+        assert!(!started.writes_indexed_data);
+        let error = jobs
+            .start_connection_check(&cli, &config, "work-notes")
+            .expect_err("one source operation at a time");
+        assert!(error.contains("already running"), "{error}");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let finished = loop {
+            let snapshot = jobs.status(&started.id).expect("status");
+            if !matches!(snapshot.status, "running" | "cancelling") {
+                break snapshot;
+            }
+            assert!(std::time::Instant::now() < deadline, "{snapshot:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!(finished.status, "succeeded", "log: {}", finished.log);
+        assert_eq!(finished.exit_code, Some(0));
+        assert!(finished.completed_at_unix_seconds.is_some());
+        let state: Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("cortana/data/source-validations.json"))
+                .expect("validation state"),
+        )
+        .expect("validation state json");
+        let record = &state["sources"]["work-notes"];
+        assert_eq!(record["status"], "succeeded");
+        assert_eq!(record["complete"], true);
+        assert!(record["max_documents"].as_u64().expect("max documents") >= 100);
+
+        assert_eq!(
+            jobs.cancel(&started.id).expect("cancel").status,
+            "succeeded"
+        );
+        assert!(
+            jobs.cancel("source-0-0")
+                .expect_err("unknown job")
+                .contains("not found")
+        );
+        assert_eq!(jobs.snapshots().expect("snapshots")[0].id, started.id);
+
+        let InitialSyncOutcome::Plan(plan) = jobs
+            .initial_sync(
+                &cli,
+                &config,
+                "work-notes",
+                InitialSyncBudget::Small,
+                InitialSyncOperation::Plan,
+                "",
+                false,
+            )
+            .expect("plan")
+        else {
+            panic!("a plan request returns a plan");
+        };
+        assert_eq!(plan.validation_covers_budget, Some(true));
+        assert_eq!(plan.validation_complete, Some(true));
+        let execute = |budget, approved| {
+            jobs.initial_sync(
+                &cli,
+                &config,
+                "work-notes",
+                budget,
+                InitialSyncOperation::Execute,
+                &plan.plan_id,
+                approved,
+            )
+        };
+        assert!(
+            execute(InitialSyncBudget::Small, false)
+                .expect_err("unapproved")
+                .contains("explicit plan confirmation")
+        );
+        assert!(
+            execute(InitialSyncBudget::Medium, true)
+                .expect_err("beyond the validated limits")
+                .contains("equal or larger limits")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_kills_the_running_job() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let script = directory.path().join("fake-cortana");
+        std::fs::write(&script, "#!/bin/sh\necho started\nexec sleep 30\n").expect("script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("permissions");
+        }
+        let config = write_config(
+            directory.path(),
+            "[[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = \"/tmp\"\n",
+        );
+        let jobs = SourceJobs::default();
+        let started = jobs
+            .start_connection_check(&CortanaCli::new(&script), &config, "work-notes")
+            .expect("start");
+        let cancelling = jobs.cancel(&started.id).expect("cancel");
+        assert_eq!(cancelling.status, "cancelling");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let finished = loop {
+            let snapshot = jobs.status(&started.id).expect("status");
+            if snapshot.status != "cancelling" {
+                break snapshot;
+            }
+            assert!(std::time::Instant::now() < deadline, "{snapshot:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(finished.status, "cancelled");
+        assert!(finished.retryable);
+        assert!(finished.summary.contains("Connection check was cancelled"));
     }
 }
