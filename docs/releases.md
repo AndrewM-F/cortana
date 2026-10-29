@@ -601,8 +601,9 @@ The desktop pipeline follows a protected direct-to-`main` policy:
   stable `Electrobun / Desktop` aggregate for main-targeted pull requests. It
   depends on independent jobs that run concurrently: `security_audit` (pinned
   `cargo-audit` over the bridge lockfile), `desktop_test` and `desktop_clippy`
-  for the `apps/desktop/core` bridge, and the Electrobun build, launch smoke and
-  release payload on macOS, Windows and Linux.
+  for the `apps/desktop/core` bridge, and the Electrobun build and launch smoke
+  on macOS, Windows and Linux. The release payload is built and qualified by the
+  release lane's dev cut on every push to main.
 - **Repository quality is owned by Code Foundry Validation / CI.** The desktop
   jobs do not rerun the root `type-check` or `build` scripts: Code Foundry
   Validation / CI already runs the Python, Rust, and web checks on the same PR

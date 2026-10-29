@@ -77,9 +77,9 @@ tags, and both sidecars (`cortana-desktop-bridge`, `cortana`), which installer q
 update staging require. The `release:*` scripts are the ones the framework's reusable release
 workflows call.
 
-On ready pull requests, the `Electrobun release payload` jobs in `.github/workflows/desktop.yml`
-build the release payload on each OS, stage it under those names and check that each installer
-embeds exactly its archive. They use no secrets and create no tags or releases.
+Pull requests build and smoke-launch the dev shell on each OS. The release payload is built,
+staged, inspected and installer-qualified on all three OSes by the release lane, which cuts a dev
+release on every push to main.
 
 Publishing runs on the framework's reusable `desktop-release-control.yml`,
 `desktop-release-assets.yml` and `desktop-release-finalize.yml`, called from the workflows of the

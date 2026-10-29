@@ -28,7 +28,7 @@ test('the lane runs for ready main PRs and manual dispatch with least privilege'
   assert.match(workflow, /\n  workflow_dispatch:\n/)
   assert.doesNotMatch(workflow, /\n  push:|pull_request_target:/)
   assert.match(workflow, /^permissions:\n  contents: read\n/m)
-  const lane = job('electrobun') + job('electrobun_release') + job('electrobun_aggregate')
+  const lane = job('electrobun') + job('electrobun_aggregate')
   assert.doesNotMatch(lane, /secrets\./)
   assert.doesNotMatch(lane, /: write\b/)
   assert.match(job('electrobun'), /    permissions:\n      contents: read\n/)
@@ -45,11 +45,9 @@ test('the lane runs for ready main PRs and manual dispatch with least privilege'
 })
 
 test('every action is pinned to a full commit SHA', () => {
-  const uses = [
-    ...(job('electrobun') + job('electrobun_release') + job('electrobun_aggregate')).matchAll(
-      /uses: (\S+)/g
-    ),
-  ].map((match) => match[1])
+  const uses = [...(job('electrobun') + job('electrobun_aggregate')).matchAll(/uses: (\S+)/g)].map(
+    (match) => match[1]
+  )
   assert.ok(uses.length > 0)
   for (const reference of uses) {
     if (reference.startsWith('./')) continue
@@ -103,20 +101,13 @@ test('the desktop aggregate gates every lane and rejects unexpected skips', () =
   assert.match(aggregate, /name: Electrobun \/ Desktop/)
   assert.match(
     aggregate,
-    /needs:\s+\[changes, security_audit, desktop_test, desktop_clippy, electrobun, electrobun_release\]/
+    /needs:\s+\[changes, security_audit, desktop_test, desktop_clippy, electrobun\]/
   )
   assert.match(aggregate, /!cancelled\(\)/)
   assert.match(aggregate, /github\.event\.pull_request\.draft == false/)
   assert.match(aggregate, /needs\.changes\.outputs\.desktop == 'true'/)
   assert.doesNotMatch(workflow, /\n  aggregate:\n|Tauri 2 \/ Linux/)
-  for (const id of [
-    'changes',
-    'security_audit',
-    'desktop_test',
-    'desktop_clippy',
-    'electrobun',
-    'electrobun_release',
-  ]) {
+  for (const id of ['changes', 'security_audit', 'desktop_test', 'desktop_clippy', 'electrobun']) {
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`), id)
     assert.ok(aggregate.includes(`needs.${id}.result == 'cancelled'`), id)
   }
@@ -131,36 +122,17 @@ test('the desktop aggregate gates every lane and rejects unexpected skips', () =
   }
 })
 
-test('each OS builds, stages and inspects the release payload without secrets', () => {
-  const release = job('electrobun_release')
-  const header = release.split('    steps:')[0]
-  assert.match(header, /needs: changes\n/)
-  assert.match(header, /needs\.changes\.outputs\.desktop == 'true'/)
-  assert.match(header, /    permissions:\n      contents: read\n/)
-  for (const [runner, platform] of [
-    ['macos-latest', 'macos-arm64'],
-    ['windows-latest', 'windows-x64'],
-    ['ubuntu-24.04', 'linux-x64'],
-  ])
-    assert.match(release, new RegExp(`- runner: ${runner}\\n\\s+platform: ${platform}\\n`), runner)
-  assert.doesNotMatch(release, /continue-on-error|GH_TOKEN|github\.token/)
+test('release payloads are built and qualified by the release lane, not on pull requests', () => {
+  assert.doesNotMatch(workflow, /electrobun_release|build:release/)
+  const assets = readFileSync(
+    new URL('../.github/workflows/desktop-release-assets.yml', import.meta.url),
+    'utf8'
+  )
   assert.match(
-    step(release, 'Build the release payload'),
-    /run: bun run desktop:electrobun:build:release\n?$/
+    assets,
+    /uses: adea-ai\/app-framework\/\.github\/workflows\/desktop-release-assets\.yml@[0-9a-f]{40}/
   )
-  const stage = step(release, 'Stage and inspect the release payload')
-  assert.match(stage, /working-directory: apps\/desktop-electrobun/)
-  assert.match(stage, /RELEASE_TAG="v\$\(jq -er \.version \.\.\/web\/package\.json\)"/)
-  assert.match(stage, /bun run release:stage-build "\$PLATFORM" "\$RUNNER_TEMP\/staged"/)
-  assert.match(stage, /bun run release:inspect "\$PLATFORM" "\$RUNNER_TEMP\/staged"/)
-  assert.ok(
-    release.indexOf('Build the release payload') < release.indexOf('Stage and inspect'),
-    'build before staging'
-  )
-  assert.equal(
-    rootPackage.scripts['desktop:electrobun:build:release'],
-    'bun run --cwd apps/desktop-electrobun build:release'
-  )
+  assert.match(assets, /platforms: '\["macos-arm64","windows-x64","linux-x64"\]'/)
 })
 
 function requiresDesktop(paths) {

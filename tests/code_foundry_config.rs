@@ -270,7 +270,6 @@ fn job_block<'a>(workflow: &'a str, job_id: &str) -> &'a str {
         "desktop_clippy",
         "release",
         "electrobun",
-        "electrobun_release",
         "electrobun_aggregate",
     ] {
         if other != job_id
@@ -351,9 +350,8 @@ fn desktop_bridge_checks_are_gated() {
     );
     assert!(
         aggregate.contains("needs:")
-            && aggregate.contains(
-                "[changes, security_audit, desktop_test, desktop_clippy, electrobun, electrobun_release]"
-            ),
+            && aggregate
+                .contains("[changes, security_audit, desktop_test, desktop_clippy, electrobun]"),
         "aggregate job must depend on the detector and every desktop job:\n{aggregate}"
     );
     assert!(
@@ -371,7 +369,6 @@ fn desktop_bridge_checks_are_gated() {
         "desktop_test",
         "desktop_clippy",
         "electrobun",
-        "electrobun_release",
     ] {
         for outcome in ["failure", "cancelled"] {
             let token = format!("needs.{job_id}.result == '{outcome}'");
