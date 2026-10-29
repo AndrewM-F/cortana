@@ -689,9 +689,12 @@ dependencies = [
  "dirs 6.0.0",
  "fs2",
  "keyring",
+ "open",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml 0.9.12+spec-1.1.0",
  "url",
 ]

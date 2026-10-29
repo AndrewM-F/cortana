@@ -30,7 +30,7 @@ pub async fn install_core<R: tauri::Runtime>(
     if !approved {
         return Err("service installation requires explicit approval".into());
     }
-    let schedule = schedule::load()?;
+    let schedule = schedule::load(&settings::default_config_path())?;
     if schedule.backup_interval_seconds
         == schedule::ScheduleSettings::default().backup_interval_seconds
     {
@@ -65,7 +65,7 @@ pub async fn install_sync<R: tauri::Runtime>(
     if !approved {
         return Err("recurring sync installation requires explicit approval".into());
     }
-    let schedule = schedule::load()?;
+    let schedule = schedule::load(&settings::default_config_path())?;
     if schedule == schedule::ScheduleSettings::default() {
         return services::install_sync(app, approved).await;
     }

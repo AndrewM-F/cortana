@@ -8,6 +8,9 @@
 
 pub mod bridge;
 pub mod info;
+pub mod links;
+pub mod runtime;
+pub mod schedule;
 pub mod secure_storage;
 pub mod settings;
 

@@ -12,6 +12,7 @@ declare module 'electrobun/bun' {
     openExternal(url: string): boolean
     openFileDialog(options?: {
       startingFolder?: string
+      allowedFileTypes?: string
       canChooseFiles?: boolean
       canChooseDirectory?: boolean
       allowsMultipleSelection?: boolean

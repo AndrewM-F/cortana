@@ -419,8 +419,19 @@ pub fn import_portable(path: &Path) -> Result<PortableImport, String> {
     import_portable_at(&default_config_path(), path)
 }
 
-pub fn migrate_secrets_to_secure_storage() -> Result<SecretStorageMigration, String> {
-    SettingsStore::default().migrate_secrets_to_secure_storage()
+/// Move managed secret values into the OS credential store. The renderer
+/// must pass the user's explicit approval.
+pub fn migrate_secrets_to_secure_storage(
+    config_path: &Path,
+    approved: bool,
+) -> Result<SecretStorageMigration, String> {
+    if !approved {
+        return Err("secure-storage migration requires explicit approval".into());
+    }
+    SettingsStore {
+        config_path: config_path.to_path_buf(),
+    }
+    .migrate_secrets_to_secure_storage()
 }
 
 pub fn configured_source(name: &str) -> Result<SourceSettings, String> {
@@ -487,7 +498,7 @@ pub fn desktop_audit_events(limit: usize) -> Result<Vec<serde_json::Value>, Stri
     desktop_audit_events_at(&default_config_path(), limit)
 }
 
-fn desktop_audit_events_at(
+pub fn desktop_audit_events_at(
     config_path: &Path,
     limit: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -816,7 +827,7 @@ fn export_portable_at(config_path: &Path, path: &Path) -> Result<PortableExport,
     })
 }
 
-fn import_portable_at(config_path: &Path, path: &Path) -> Result<PortableImport, String> {
+pub fn import_portable_at(config_path: &Path, path: &Path) -> Result<PortableImport, String> {
     validate_portable_path(path, true)?;
     let metadata =
         fs::metadata(path).map_err(|error| format!("inspect portable settings: {error}"))?;

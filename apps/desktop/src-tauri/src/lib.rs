@@ -1,13 +1,9 @@
 use std::{
     collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use reqwest::{Client, Method, Url, redirect::Policy};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{
     AppHandle, Manager, State, Wry,
@@ -17,8 +13,12 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 
 use cortana_desktop_core::{
-    info::{BACKEND_ORIGIN, DesktopInfo},
-    settings,
+    info::DesktopInfo,
+    links,
+    runtime::{
+        BackendClient, DocumentListRequest, GraphRequest, MemoryListRequest, RetrievalRequest,
+    },
+    schedule, settings,
 };
 
 mod backups;
@@ -27,7 +27,6 @@ mod job_support;
 mod paths;
 mod provider_models;
 mod readiness;
-mod schedule;
 mod scheduled_services;
 mod services;
 mod source_jobs;
@@ -35,255 +34,7 @@ mod updater;
 mod vault_exports;
 
 const MAIN_WINDOW: &str = "main";
-const MAX_QUERY_LENGTH: usize = 16_384;
-const MAX_SCOPE_LENGTH: usize = 256;
-const MAX_DOCUMENT_CURSOR_LENGTH: usize = 1024;
-const MAX_DOCUMENT_ID_LENGTH: usize = 128;
-const MAX_BACKEND_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const PROJECT_URL: &str = "https://github.com/adea-ai/cortana";
-const STATUS_WARMUP_MESSAGE: &str = "Cortana is warming up; live status will be available shortly";
 static QUITTING: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone)]
-struct BackendClient {
-    http: Client,
-}
-
-impl BackendClient {
-    fn new() -> Result<Self, reqwest::Error> {
-        Ok(Self {
-            http: Client::builder()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(65))
-                // The backend is fixed to loopback. Never follow a redirect
-                // that could forward scoped bearer credentials to another
-                // origin if a local service is compromised or misconfigured.
-                .redirect(Policy::none())
-                .build()?,
-        })
-    }
-
-    async fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<Value, String> {
-        let url = Url::parse(&format!("{BACKEND_ORIGIN}{path}"))
-            .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
-        self.request_url(method, url, body).await
-    }
-
-    async fn request_url(
-        &self,
-        method: Method,
-        url: Url,
-        body: Option<Value>,
-    ) -> Result<Value, String> {
-        let scope = required_scope_for_path(url.path());
-        let mut request = self.http.request(method, url);
-        if let Some(token) = desktop_bearer_for_scope(scope)? {
-            request = request.bearer_auth(token);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| format!("Cortana runtime is unavailable: {error}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                && response
-                    .content_length()
-                    .is_some_and(|length| length <= STATUS_WARMUP_MESSAGE.len() as u64 + 64)
-            {
-                let body = response.text().await.unwrap_or_default();
-                if body.trim() == STATUS_WARMUP_MESSAGE {
-                    return Err(STATUS_WARMUP_MESSAGE.into());
-                }
-            }
-            return Err(format!(
-                "Cortana runtime request failed with status {}",
-                status.as_u16()
-            ));
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_BACKEND_RESPONSE_BYTES as u64)
-        {
-            return Err(format!(
-                "Cortana runtime response exceeded the {MAX_BACKEND_RESPONSE_BYTES} byte Desktop safety limit"
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| format!("read Cortana runtime response: {error}"))?
-        {
-            if body.len().saturating_add(chunk.len()) > MAX_BACKEND_RESPONSE_BYTES {
-                return Err(format!(
-                    "Cortana runtime response exceeded the {MAX_BACKEND_RESPONSE_BYTES} byte Desktop safety limit"
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body)
-            .map_err(|error| format!("Cortana runtime returned an invalid response: {error}"))
-    }
-}
-
-fn required_scope_for_path(path: &str) -> &'static str {
-    match path {
-        "/metrics" | "/v1/audit" | "/v1/auth/reload" => "admin",
-        "/v1/status" => "status",
-        "/v1/memory"
-        | "/v1/memory/recall"
-        | "/v1/memory/forget"
-        | "/v1/memory/export"
-        | "/v1/memory/derived"
-        | "/v1/memory/reflect"
-        | "/v1/memory/candidates"
-        | "/v1/memory/consolidation/pause"
-        | "/v1/memory/consolidation/resume"
-        | "/v1/memory/consolidation/status" => "memory",
-        path if path.starts_with("/v1/memory/candidates/") => "memory",
-        _ => "query",
-    }
-}
-
-#[cfg(test)]
-mod backend_tests {
-    use super::{
-        MemoryListRequest, STATUS_WARMUP_MESSAGE, required_scope_for_path,
-        validate_memory_candidate_id, validate_memory_list_request,
-    };
-
-    #[test]
-    fn warmup_message_is_stable_and_bounded() {
-        assert_eq!(
-            STATUS_WARMUP_MESSAGE,
-            "Cortana is warming up; live status will be available shortly"
-        );
-        assert!(STATUS_WARMUP_MESSAGE.len() < 256);
-    }
-
-    #[test]
-    fn memory_routes_request_memory_scoped_desktop_credentials() {
-        assert_eq!(required_scope_for_path("/v1/memory/reflect"), "memory");
-        assert_eq!(required_scope_for_path("/v1/memory/derived"), "memory");
-        assert_eq!(
-            required_scope_for_path("/v1/memory/consolidation/pause"),
-            "memory"
-        );
-        assert_eq!(
-            required_scope_for_path("/v1/memory/consolidation/status"),
-            "memory"
-        );
-        assert_eq!(
-            required_scope_for_path("/v1/memory/candidates/id/consolidate"),
-            "memory"
-        );
-        assert_eq!(required_scope_for_path("/v1/search"), "query");
-    }
-
-    #[test]
-    fn memory_review_inputs_are_bounded_before_loopback_requests() {
-        validate_memory_list_request(&MemoryListRequest {
-            project: Some("work".into()),
-            limit: 100,
-            query: None,
-            status: None,
-        })
-        .expect("bounded list");
-        assert!(
-            validate_memory_list_request(&MemoryListRequest {
-                project: Some("work".into()),
-                limit: 1001,
-                query: None,
-                status: None,
-            })
-            .is_err()
-        );
-        validate_memory_candidate_id("8bfe64fb-e8c9-4d49-84ae-144434c432ee")
-            .expect("uuid candidate id");
-        assert!(validate_memory_candidate_id("../audit").is_err());
-        assert!(validate_memory_candidate_id("candidate/id").is_err());
-    }
-}
-
-/// Desktop is the owner-local control plane. If a named auth principal carries
-/// both `admin` and the requested scope, prefer it for loopback requests so the
-/// UI does not accidentally render a narrow agent's ACL as the whole corpus.
-/// Fall back to the requested scope when no shared-scope owner credential is
-/// configured.
-fn desktop_bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
-    if scope != "admin"
-        && let Ok(snapshot) = settings::load()
-    {
-        for principal in snapshot
-            .auth_principals
-            .iter()
-            .filter(|principal| principal_supports_owner_scope(principal, scope))
-        {
-            if let Ok(Some(token)) = settings::secret_value_for_env(&principal.token_env) {
-                return Ok(Some(token));
-            }
-        }
-    }
-    settings::bearer_for_scope(scope)
-}
-
-fn principal_supports_owner_scope(
-    principal: &settings::AuthPrincipalSettings,
-    scope: &str,
-) -> bool {
-    principal.scopes.iter().any(|value| value == "admin")
-        && principal.scopes.iter().any(|value| value == scope)
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RetrievalRequest {
-    query: String,
-    project: Option<String>,
-    source: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DocumentListRequest {
-    project: Option<String>,
-    source: Option<String>,
-    query: Option<String>,
-    cursor: Option<String>,
-    limit: usize,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GraphRequest {
-    project: Option<String>,
-    source: Option<String>,
-    query: Option<String>,
-    cursor: Option<String>,
-    focus_document_id: Option<String>,
-    edge_kind: Option<String>,
-    origin: Option<String>,
-    min_confidence: Option<f32>,
-    limit: usize,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MemoryListRequest {
-    project: Option<String>,
-    limit: usize,
-    query: Option<String>,
-    status: Option<String>,
-}
 
 #[derive(Clone)]
 struct TrayStatus {
@@ -295,7 +46,7 @@ struct TrayStatus {
 
 #[tauri::command]
 async fn brain_status(backend: State<'_, BackendClient>) -> Result<Value, String> {
-    backend.request(Method::GET, "/v1/status", None).await
+    backend.status().await
 }
 
 #[tauri::command]
@@ -303,14 +54,7 @@ async fn brain_answer(
     backend: State<'_, BackendClient>,
     request: RetrievalRequest,
 ) -> Result<Value, String> {
-    validate_retrieval_request(&request)?;
-    backend
-        .request(
-            Method::POST,
-            "/v1/answer",
-            Some(serde_json::to_value(request).map_err(|error| error.to_string())?),
-        )
-        .await
+    backend.answer(request).await
 }
 
 #[tauri::command]
@@ -318,48 +62,12 @@ async fn brain_context(
     backend: State<'_, BackendClient>,
     request: RetrievalRequest,
 ) -> Result<Value, String> {
-    validate_retrieval_request(&request)?;
-    let mut value = serde_json::to_value(request).map_err(|error| error.to_string())?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| "invalid context request".to_string())?;
-    object.insert("limit".into(), 20.into());
-    object.insert("max_tokens".into(), 8_000.into());
-    backend
-        .request(Method::POST, "/v1/context", Some(value))
-        .await
+    backend.context(request).await
 }
 
 #[tauri::command]
 async fn brain_reflect(backend: State<'_, BackendClient>, request: Value) -> Result<Value, String> {
-    backend
-        .request(Method::POST, "/v1/memory/reflect", Some(request))
-        .await
-}
-
-async fn brain_memory_list(
-    backend: State<'_, BackendClient>,
-    path: &str,
-    request: MemoryListRequest,
-) -> Result<Value, String> {
-    validate_memory_list_request(&request)?;
-    let mut url = Url::parse(BACKEND_ORIGIN)
-        .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
-    url.set_path(path);
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("limit", &request.limit.to_string());
-        if let Some(project) = request.project {
-            query.append_pair("project", &project);
-        }
-        if let Some(search) = request.query {
-            query.append_pair("query", &search);
-        }
-        if let Some(status) = request.status {
-            query.append_pair("status", &status);
-        }
-    }
-    backend.request_url(Method::GET, url, None).await
+    backend.reflect(request).await
 }
 
 #[tauri::command]
@@ -367,7 +75,7 @@ async fn brain_memory_candidates(
     backend: State<'_, BackendClient>,
     request: MemoryListRequest,
 ) -> Result<Value, String> {
-    brain_memory_list(backend, "/v1/memory/candidates", request).await
+    backend.memory_candidates(request).await
 }
 
 #[tauri::command]
@@ -375,7 +83,7 @@ async fn brain_memory_derived(
     backend: State<'_, BackendClient>,
     request: MemoryListRequest,
 ) -> Result<Value, String> {
-    brain_memory_list(backend, "/v1/memory/derived", request).await
+    backend.memory_derived(request).await
 }
 
 #[tauri::command]
@@ -383,7 +91,7 @@ async fn brain_memory_export(
     backend: State<'_, BackendClient>,
     request: MemoryListRequest,
 ) -> Result<Value, String> {
-    brain_memory_list(backend, "/v1/memory/export", request).await
+    backend.memory_export(request).await
 }
 
 #[tauri::command]
@@ -393,68 +101,7 @@ async fn brain_memory_candidate_action(
     action: String,
     request: Option<Value>,
 ) -> Result<Value, String> {
-    validate_memory_candidate_id(&id)?;
-    let base = format!("/v1/memory/candidates/{id}");
-    match action.as_str() {
-        "classify" => {
-            backend
-                .request(Method::POST, &format!("{base}/classify"), None)
-                .await
-        }
-        "reject" => {
-            backend
-                .request(Method::POST, &format!("{base}/cancel"), None)
-                .await
-        }
-        "redact" => {
-            backend
-                .request(Method::POST, &format!("{base}/redact"), None)
-                .await
-        }
-        "approve" | "working" | "supersede" | "retry" | "edit-approve" => {
-            let mut request =
-                request.ok_or_else(|| "candidate action request required".to_string())?;
-            let object = request
-                .as_object_mut()
-                .ok_or_else(|| "candidate action request must be an object".to_string())?;
-            if action == "edit-approve" {
-                let edit = object
-                    .remove("edit")
-                    .filter(|value| !value.is_null())
-                    .ok_or_else(|| "edit-approve requires an edit".to_string())?;
-                backend
-                    .request(Method::POST, &format!("{base}/edit"), Some(edit))
-                    .await?;
-            } else {
-                object.remove("edit");
-            }
-            if action == "working" {
-                backend
-                    .request(Method::POST, &format!("{base}/working"), None)
-                    .await?;
-            }
-            if action == "retry" {
-                backend
-                    .request(Method::POST, &format!("{base}/retry"), None)
-                    .await?;
-            }
-            let policy = object
-                .remove("policy")
-                .ok_or_else(|| "candidate action policy required".to_string())?;
-            backend
-                .request(
-                    Method::POST,
-                    &format!("{base}/consolidate"),
-                    Some(serde_json::json!({
-                        "policy": policy,
-                        "explicit_approval": true,
-                        "action": if action == "supersede" { Some("supersede") } else { None }
-                    })),
-                )
-                .await
-        }
-        _ => Err("unsupported memory candidate action".into()),
-    }
+    backend.memory_candidate_action(id, action, request).await
 }
 
 #[tauri::command]
@@ -462,23 +109,7 @@ async fn brain_memory_consolidation_control(
     backend: State<'_, BackendClient>,
     action: String,
 ) -> Result<Value, String> {
-    let path = match action.as_str() {
-        "pause" => "/v1/memory/consolidation/pause",
-        "resume" => "/v1/memory/consolidation/resume",
-        "status" => "/v1/memory/consolidation/status",
-        _ => return Err("unsupported memory consolidation control".into()),
-    };
-    backend
-        .request(
-            if action == "status" {
-                Method::GET
-            } else {
-                Method::POST
-            },
-            path,
-            None,
-        )
-        .await
+    backend.memory_consolidation_control(action).await
 }
 
 #[tauri::command]
@@ -486,27 +117,7 @@ async fn brain_documents(
     backend: State<'_, BackendClient>,
     request: DocumentListRequest,
 ) -> Result<Value, String> {
-    validate_document_list_request(&request)?;
-    let mut url = Url::parse(BACKEND_ORIGIN)
-        .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
-    url.set_path("/v1/documents");
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("limit", &request.limit.to_string());
-        if let Some(project) = request.project {
-            query.append_pair("project", &project);
-        }
-        if let Some(source) = request.source {
-            query.append_pair("source", &source);
-        }
-        if let Some(document_query) = request.query {
-            query.append_pair("query", &document_query);
-        }
-        if let Some(cursor) = request.cursor {
-            query.append_pair("cursor", &cursor);
-        }
-    }
-    backend.request_url(Method::GET, url, None).await
+    backend.documents(request).await
 }
 
 #[tauri::command]
@@ -514,60 +125,17 @@ async fn brain_graph(
     backend: State<'_, BackendClient>,
     request: GraphRequest,
 ) -> Result<Value, String> {
-    validate_graph_request(&request)?;
-    let mut url = Url::parse(BACKEND_ORIGIN)
-        .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
-    url.set_path("/v1/graph");
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("limit", &request.limit.to_string());
-        if let Some(project) = request.project {
-            query.append_pair("project", &project);
-        }
-        if let Some(source) = request.source {
-            query.append_pair("source", &source);
-        }
-        if let Some(document_query) = request.query {
-            query.append_pair("query", &document_query);
-        }
-        if let Some(cursor) = request.cursor {
-            query.append_pair("cursor", &cursor);
-        }
-        if let Some(focus_document_id) = request.focus_document_id {
-            query.append_pair("focus_document_id", &focus_document_id);
-        }
-        if let Some(edge_kind) = request.edge_kind {
-            query.append_pair("edge_kind", &edge_kind);
-        }
-        if let Some(origin) = request.origin {
-            query.append_pair("origin", &origin);
-        }
-        if let Some(min_confidence) = request.min_confidence {
-            query.append_pair("min_confidence", &min_confidence.to_string());
-        }
-    }
-    backend.request_url(Method::GET, url, None).await
+    backend.graph(request).await
 }
 
 #[tauri::command]
 async fn brain_document(backend: State<'_, BackendClient>, id: String) -> Result<Value, String> {
-    validate_document_id(&id)?;
-    backend
-        .request(Method::GET, &format!("/v1/documents/{id}"), None)
-        .await
+    backend.document(id).await
 }
 
 #[tauri::command]
 async fn brain_audit(backend: State<'_, BackendClient>, limit: usize) -> Result<Value, String> {
-    if !(1..=500).contains(&limit) {
-        return Err("runtime audit limit must be between 1 and 500".into());
-    }
-    let mut url = Url::parse(BACKEND_ORIGIN)
-        .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
-    url.set_path("/v1/audit");
-    url.query_pairs_mut()
-        .append_pair("limit", &limit.to_string());
-    backend.request_url(Method::GET, url, None).await
+    backend.audit(limit).await
 }
 
 #[tauri::command]
@@ -577,231 +145,17 @@ fn desktop_audit(limit: usize) -> Result<Vec<Value>, String> {
 
 #[tauri::command]
 fn desktop_project_open() -> Result<(), String> {
-    open::that(PROJECT_URL).map_err(|error| format!("open Cortana project page: {error}"))
+    links::open_project()
 }
 
 #[tauri::command]
 fn desktop_secret_file_open() -> Result<(), String> {
-    let path = settings::load()?.secret_file_path;
-    if !std::path::Path::new(&path).is_file() {
-        return Err("secret file is unavailable".into());
-    }
-    open::that_detached(&path).map_err(|error| format!("open secret file: {error}"))?;
-    let event = serde_json::json!({
-        "at_unix_seconds": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        "event": "desktop.secret_file.opened",
-        "secret_values_recorded": false,
-    });
-    let _ = settings::append_audit_event(&settings::default_config_path(), &event);
-    Ok(())
-}
-
-fn validate_external_url(url: &str) -> Result<(), String> {
-    let parsed = Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("external links must not contain embedded credentials".into());
-    }
-    match parsed.scheme() {
-        "http" | "https" => Ok(()),
-        "mailto" => Ok(()),
-        "slack" => validate_slack_url(&parsed),
-        "notes" => validate_notes_url(&parsed),
-        "buzz" => validate_buzz_url(&parsed),
-        "file" => {
-            if parsed
-                .host_str()
-                .is_some_and(|host| !host.is_empty() && host != "localhost")
-            {
-                return Err("file links must be local paths".into());
-            }
-            if parsed.query().is_some() || parsed.fragment().is_some() {
-                return Err("file links must not contain query or fragment data".into());
-            }
-            parsed
-                .to_file_path()
-                .map_err(|_| "file links must contain an absolute local path".to_string())?;
-            Ok(())
-        }
-        _ => Err(format!("unsupported URL scheme: {}", parsed.scheme())),
-    }
-}
-
-fn validate_slack_url(url: &Url) -> Result<(), String> {
-    if url.host_str() != Some("channel") || !url.path().is_empty() || url.fragment().is_some() {
-        return Err("Slack links must target a channel deep link".into());
-    }
-    let mut team = None;
-    let mut channel = None;
-    let mut message = None;
-    for (key, value) in url.query_pairs() {
-        let slot = match key.as_ref() {
-            "team" => &mut team,
-            "id" => &mut channel,
-            "message" => &mut message,
-            _ => return Err("Slack links contain unsupported query data".into()),
-        };
-        if slot.replace(value.into_owned()).is_some() {
-            return Err("Slack links must not repeat query fields".into());
-        }
-    }
-    let channel = channel.ok_or_else(|| "Slack links must include a channel id".to_string())?;
-    if !valid_slack_identifier(&channel) {
-        return Err("Slack links contain an invalid channel id".into());
-    }
-    let message =
-        message.ok_or_else(|| "Slack links must include a message timestamp".to_string())?;
-    if !valid_slack_timestamp(&message) {
-        return Err("Slack links contain an invalid message timestamp".into());
-    }
-    if team
-        .as_deref()
-        .is_some_and(|value| !value.is_empty() && !valid_slack_identifier(value))
-    {
-        return Err("Slack links contain an invalid team id".into());
-    }
-    Ok(())
-}
-
-fn validate_notes_url(url: &Url) -> Result<(), String> {
-    if url
-        .host_str()
-        .is_none_or(|host| !host.eq_ignore_ascii_case("shownote"))
-        || !url.path().is_empty()
-        || url.fragment().is_some()
-    {
-        return Err("Apple Notes links must target a note deep link".into());
-    }
-    let mut identifier = None;
-    for (key, value) in url.query_pairs() {
-        if key != "identifier" || identifier.replace(value.into_owned()).is_some() {
-            return Err("Apple Notes links contain unsupported query data".into());
-        }
-    }
-    let identifier =
-        identifier.ok_or_else(|| "Apple Notes links must include a note identifier".to_string())?;
-    validate_custom_link_value(&identifier, 1024, true)
-        .then_some(())
-        .ok_or_else(|| "Apple Notes links contain an invalid note identifier".into())
-}
-
-fn validate_buzz_url(url: &Url) -> Result<(), String> {
-    if url
-        .host_str()
-        .is_none_or(|host| !host.eq_ignore_ascii_case("persona"))
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("Buzz links must target a persona deep link".into());
-    }
-    if contains_forbidden_encoded_path_byte(url.path()) {
-        return Err("Buzz links contain an invalid encoded path segment".into());
-    }
-    let segments = url
-        .path_segments()
-        .ok_or_else(|| "Buzz links must contain persona path segments".to_string())?
-        .collect::<Vec<_>>();
-    if segments.len() != 2
-        || segments
-            .iter()
-            .any(|segment| !validate_custom_link_value(segment, 256, false))
-    {
-        return Err("Buzz links contain invalid persona data".into());
-    }
-    Ok(())
-}
-
-fn contains_forbidden_encoded_path_byte(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            index += 1;
-            continue;
-        }
-        if index + 2 >= bytes.len() {
-            return true;
-        }
-        let Some(high) = (bytes[index + 1] as char).to_digit(16) else {
-            return true;
-        };
-        let Some(low) = (bytes[index + 2] as char).to_digit(16) else {
-            return true;
-        };
-        let decoded = (high * 16 + low) as u8;
-        if decoded == b'/' || decoded == b'\\' || decoded < 0x20 || decoded == 0x7f {
-            return true;
-        }
-        index += 3;
-    }
-    false
-}
-
-fn validate_custom_link_value(value: &str, maximum_length: usize, allow_slash: bool) -> bool {
-    !value.is_empty()
-        && value.len() <= maximum_length
-        && (allow_slash || !value.contains('/'))
-        && !value.chars().any(|character| character.is_control())
-}
-
-fn valid_slack_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-fn valid_slack_timestamp(value: &str) -> bool {
-    if value.is_empty() || value.len() > 64 {
-        return false;
-    }
-    if let Some((whole, fraction)) = value.split_once('.') {
-        !whole.is_empty()
-            && !fraction.is_empty()
-            && whole.bytes().all(|byte| byte.is_ascii_digit())
-            && fraction.bytes().all(|byte| byte.is_ascii_digit())
-    } else {
-        value.bytes().all(|byte| byte.is_ascii_digit())
-    }
+    links::open_secret_file(&settings::default_config_path())
 }
 
 #[tauri::command]
 fn desktop_url_open(url: String) -> Result<(), String> {
-    validate_external_url(&url)?;
-    let parsed = Url::parse(&url).map_err(|error| format!("invalid URL: {error}"))?;
-    if parsed.scheme() == "file" {
-        let target = configured_file_target(&parsed)?;
-        return open::that_detached(target).map_err(|error| format!("open local source: {error}"));
-    }
-    open::that_detached(url).map_err(|error| format!("open external URL: {error}"))
-}
-
-fn configured_file_target(url: &Url) -> Result<PathBuf, String> {
-    let target = url
-        .to_file_path()
-        .map_err(|_| "file links must contain an absolute local path".to_string())?;
-    let target =
-        fs::canonicalize(&target).map_err(|error| format!("resolve local source path: {error}"))?;
-    let settings = settings::load()?;
-    let roots = settings
-        .sources
-        .iter()
-        .filter(|source| source.kind == "filesystem")
-        .filter_map(|source| source.root.as_deref())
-        .map(Path::new)
-        .filter_map(|root| fs::canonicalize(root).ok())
-        .collect::<Vec<_>>();
-    if is_within_filesystem_root(&target, &roots) {
-        return Ok(target);
-    }
-    Err("local source links must stay inside a configured filesystem source root".into())
-}
-
-fn is_within_filesystem_root(target: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| target.starts_with(root))
+    links::open_url(&settings::default_config_path(), &url)
 }
 
 #[tauri::command]
@@ -861,14 +215,14 @@ async fn desktop_services_install_sync<R: tauri::Runtime>(
 
 #[tauri::command]
 fn desktop_schedule_get() -> Result<schedule::ScheduleSettings, String> {
-    schedule::load()
+    schedule::load(&settings::default_config_path())
 }
 
 #[tauri::command]
 fn desktop_schedule_save(
     schedule: schedule::ScheduleSettings,
 ) -> Result<schedule::ScheduleSettings, String> {
-    schedule::save(schedule)
+    schedule::save(&settings::default_config_path(), schedule)
 }
 
 #[tauri::command]
@@ -973,10 +327,7 @@ fn desktop_settings_save(
 fn desktop_secret_storage_migrate(
     approved: bool,
 ) -> Result<settings::SecretStorageMigration, String> {
-    if !approved {
-        return Err("secure-storage migration requires explicit approval".into());
-    }
-    settings::migrate_secrets_to_secure_storage()
+    settings::migrate_secrets_to_secure_storage(&settings::default_config_path(), approved)
 }
 
 #[tauri::command]
@@ -1211,179 +562,6 @@ async fn desktop_path_pick<R: tauri::Runtime>(
     paths::pick(app, &kind).await
 }
 
-fn validate_retrieval_request(request: &RetrievalRequest) -> Result<(), String> {
-    let query = request.query.trim();
-    if query.is_empty() {
-        return Err("query must not be empty".into());
-    }
-    if query.len() > MAX_QUERY_LENGTH {
-        return Err(format!(
-            "query exceeds the {MAX_QUERY_LENGTH} byte desktop safety limit"
-        ));
-    }
-    for (name, value) in [
-        ("project", request.project.as_deref()),
-        ("source", request.source.as_deref()),
-    ] {
-        if value.is_some_and(|value| {
-            value.is_empty()
-                || value.len() > MAX_SCOPE_LENGTH
-                || value.chars().any(|character| character.is_control())
-        }) {
-            return Err(format!("{name} must contain 1 to {MAX_SCOPE_LENGTH} bytes"));
-        }
-    }
-    Ok(())
-}
-
-fn validate_document_list_request(request: &DocumentListRequest) -> Result<(), String> {
-    if !(1..=100).contains(&request.limit) {
-        return Err("document page limit must be between 1 and 100".into());
-    }
-    for (name, value) in [
-        ("project", request.project.as_deref()),
-        ("source", request.source.as_deref()),
-    ] {
-        if value.is_some_and(|value| {
-            value.is_empty()
-                || value.len() > MAX_SCOPE_LENGTH
-                || value.chars().any(|character| character.is_control())
-        }) {
-            return Err(format!("{name} must contain 1 to {MAX_SCOPE_LENGTH} bytes"));
-        }
-    }
-    if request.query.as_ref().is_some_and(|query| {
-        query.len() > MAX_SCOPE_LENGTH
-            || query.trim().is_empty()
-            || query.chars().any(|character| character.is_control())
-    }) {
-        return Err(format!("query must contain 1 to {MAX_SCOPE_LENGTH} bytes"));
-    }
-    if request
-        .cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.is_empty() || cursor.len() > MAX_DOCUMENT_CURSOR_LENGTH)
-    {
-        return Err("invalid document cursor".into());
-    }
-    Ok(())
-}
-
-fn validate_graph_request(request: &GraphRequest) -> Result<(), String> {
-    validate_document_list_request(&DocumentListRequest {
-        project: request.project.clone(),
-        source: request.source.clone(),
-        query: request.query.clone(),
-        cursor: request.cursor.clone(),
-        limit: request.limit,
-    })?;
-    if let Some(id) = request.focus_document_id.as_deref() {
-        validate_document_id(id)?;
-        if request.cursor.is_some() || request.query.is_some() {
-            return Err("graph focus cannot be combined with cursor or query".into());
-        }
-    }
-    if request.edge_kind.as_deref().is_some_and(|kind| {
-        !matches!(
-            kind,
-            "contains"
-                | "references"
-                | "backlink"
-                | "nearby"
-                | "same-thread"
-                | "authored-by"
-                | "mentions"
-                | "temporal"
-                | "semantically-related"
-                | "supports"
-                | "contradicts"
-                | "reinforces"
-                | "supersedes"
-                | "observes"
-                | "derives"
-                | "depends-on"
-                | "defines"
-                | "calls"
-                | "imports"
-        )
-    }) {
-        return Err("unsupported graph edge kind".into());
-    }
-    if request
-        .origin
-        .as_deref()
-        .is_some_and(|origin| !matches!(origin, "explicit" | "derived" | "inferred"))
-    {
-        return Err("unsupported graph relationship origin".into());
-    }
-    if request
-        .min_confidence
-        .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
-    {
-        return Err("minimum confidence must be between zero and one".into());
-    }
-    Ok(())
-}
-
-fn validate_memory_list_request(request: &MemoryListRequest) -> Result<(), String> {
-    if !(1..=1000).contains(&request.limit) {
-        return Err("memory list limit must be between 1 and 1000".into());
-    }
-    if request
-        .query
-        .as_ref()
-        .is_some_and(|value| value.len() > 256 || value.chars().any(char::is_control))
-    {
-        return Err("memory candidate query exceeds its safe bound".into());
-    }
-    if request.status.as_ref().is_some_and(|value| {
-        !matches!(
-            value.as_str(),
-            "pending"
-                | "approved"
-                | "auto-retained"
-                | "rejected"
-                | "expired"
-                | "failed"
-                | "dead-letter"
-        )
-    }) {
-        return Err("invalid memory candidate status".into());
-    }
-    if request.project.as_ref().is_some_and(|value| {
-        value.is_empty()
-            || value.len() > MAX_SCOPE_LENGTH
-            || value.chars().any(|character| character.is_control())
-    }) {
-        return Err(format!(
-            "project must contain 1 to {MAX_SCOPE_LENGTH} bytes"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_memory_candidate_id(id: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > MAX_DOCUMENT_ID_LENGTH
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Err("invalid memory candidate id".into());
-    }
-    Ok(())
-}
-
-fn validate_document_id(id: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > MAX_DOCUMENT_ID_LENGTH
-        || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("invalid document id".into());
-    }
-    Ok(())
-}
-
 fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let window = app.get_webview_window(MAIN_WINDOW).or_else(|| {
         let config = app
@@ -1527,7 +705,7 @@ async fn refresh_tray(
         .map(|snapshots| source_jobs_label(&snapshots))
         .unwrap_or_else(|_| "Source jobs: unavailable".to_string());
     let _ = tray.source_jobs.set_text(source_label);
-    match backend.request(Method::GET, "/v1/status", None).await {
+    match backend.status().await {
         Ok(status) => {
             let documents = status
                 .get("documents")
@@ -1755,7 +933,13 @@ mod tests {
     }
 
     use serde_json::json;
-    use std::{env, ffi::OsString, sync::Mutex};
+    use std::{
+        env,
+        ffi::OsString,
+        fs,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
 
     /// Process-wide environment mutation is a global side effect in Rust tests.
     ///
@@ -2625,197 +1809,6 @@ mod tests {
                 );
             }
         });
-    }
-
-    fn principal(scopes: &[&str]) -> settings::AuthPrincipalSettings {
-        settings::AuthPrincipalSettings {
-            principal: "owner".into(),
-            token_env: "OWNER_TOKEN".into(),
-            scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
-            acl: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn owner_preference_requires_the_requested_scope_too() {
-        assert!(!principal_supports_owner_scope(
-            &principal(&["admin"]),
-            "query"
-        ));
-        assert!(principal_supports_owner_scope(
-            &principal(&["admin", "query"]),
-            "query"
-        ));
-        assert!(!principal_supports_owner_scope(
-            &principal(&["admin", "status"]),
-            "query"
-        ));
-    }
-
-    #[test]
-    fn retrieval_request_enforces_bounded_non_empty_inputs() {
-        let valid = RetrievalRequest {
-            query: "bounded ingestion".into(),
-            project: Some("work".into()),
-            source: None,
-        };
-        assert!(validate_retrieval_request(&valid).is_ok());
-
-        let empty = RetrievalRequest {
-            query: "   ".into(),
-            project: None,
-            source: None,
-        };
-        assert_eq!(
-            validate_retrieval_request(&empty).unwrap_err(),
-            "query must not be empty"
-        );
-
-        let oversized = RetrievalRequest {
-            query: "q".repeat(MAX_QUERY_LENGTH + 1),
-            project: None,
-            source: None,
-        };
-        assert!(
-            validate_retrieval_request(&oversized)
-                .unwrap_err()
-                .contains("desktop safety limit")
-        );
-    }
-
-    #[test]
-    fn document_requests_enforce_fixed_bounded_identifiers() {
-        let valid = DocumentListRequest {
-            project: Some("work".into()),
-            source: None,
-            query: Some("release".into()),
-            cursor: Some("opaque-cursor".into()),
-            limit: 50,
-        };
-        assert!(validate_document_list_request(&valid).is_ok());
-        assert!(
-            validate_document_list_request(&DocumentListRequest { limit: 0, ..valid }).is_err()
-        );
-        let invalid_query = DocumentListRequest {
-            project: None,
-            source: None,
-            query: Some("x".repeat(MAX_SCOPE_LENGTH + 1)),
-            cursor: None,
-            limit: 50,
-        };
-        assert!(validate_document_list_request(&invalid_query).is_err());
-        let padded_query = DocumentListRequest {
-            project: None,
-            source: None,
-            query: Some(format!(" {} ", "x".repeat(MAX_SCOPE_LENGTH))),
-            cursor: None,
-            limit: 50,
-        };
-        assert!(validate_document_list_request(&padded_query).is_err());
-        let control_query = DocumentListRequest {
-            project: None,
-            source: None,
-            query: Some("\u{0000}".into()),
-            cursor: None,
-            limit: 50,
-        };
-        assert!(validate_document_list_request(&control_query).is_err());
-        let whitespace_query = DocumentListRequest {
-            project: None,
-            source: None,
-            query: Some("   ".into()),
-            cursor: None,
-            limit: 50,
-        };
-        assert!(validate_document_list_request(&whitespace_query).is_err());
-        let invalid_scope = DocumentListRequest {
-            project: Some("work\u{0000}personal".into()),
-            source: None,
-            query: None,
-            cursor: None,
-            limit: 50,
-        };
-        assert!(validate_document_list_request(&invalid_scope).is_err());
-        assert!(validate_document_id(&"a".repeat(64)).is_ok());
-        assert!(validate_document_id("../store.sqlite3").is_err());
-
-        let focused_graph = GraphRequest {
-            project: Some("work".into()),
-            source: None,
-            query: None,
-            cursor: None,
-            focus_document_id: Some("a".repeat(64)),
-            edge_kind: Some("references".into()),
-            origin: Some("explicit".into()),
-            min_confidence: None,
-            limit: 100,
-        };
-        assert!(validate_graph_request(&focused_graph).is_ok());
-        assert!(
-            validate_graph_request(&GraphRequest {
-                focus_document_id: Some("../store.sqlite3".into()),
-                ..focused_graph
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validates_external_url_schemes_for_open_bridge() {
-        assert!(validate_external_url("https://example.com").is_ok());
-        assert!(validate_external_url("http://127.0.0.1").is_ok());
-        assert!(validate_external_url("https://user:password@example.com").is_err());
-        assert!(validate_external_url("mailto:help@example.com").is_ok());
-        assert!(validate_external_url("mailto://user:password@example.com").is_err());
-        assert!(
-            validate_external_url("slack://channel?team=&id=C123ABC&message=1712345678.000100")
-                .is_ok()
-        );
-        assert!(validate_external_url("slack://channel?id=C123ABC").is_err());
-        assert!(validate_external_url("slack://channel?id=C123ABC&message=1&message=2").is_err());
-        assert!(
-            validate_external_url(
-                "slack://channel?id=C123ABC&message=1&redirect=https://evil.example"
-            )
-            .is_err()
-        );
-        assert!(validate_external_url("slack://channel?id=C123ABC&message=.").is_err());
-        assert!(
-            validate_external_url("notes://showNote?identifier=x-coredata%3A%2F%2Fnote-1").is_ok()
-        );
-        assert!(validate_external_url("notes://showNote?identifier=").is_err());
-        assert!(validate_external_url("notes://showNote?identifier=x&extra=1").is_err());
-        assert!(validate_external_url("buzz://persona/npub123/session%3A1").is_ok());
-        assert!(validate_external_url("buzz://persona/npub123/session/extra").is_err());
-        assert!(validate_external_url("buzz://persona/npub123/").is_err());
-        assert!(validate_external_url("buzz://persona/npub%2F123/session").is_err());
-        assert!(validate_external_url("buzz://persona/npub%00/session").is_err());
-        assert!(validate_external_url("file:///tmp/cv.pdf").is_ok());
-        assert!(validate_external_url("file://user@localhost/tmp/cv.pdf").is_err());
-        assert!(validate_external_url("file://remote.example/cv.pdf").is_err());
-        assert!(validate_external_url("file:///tmp/cv.pdf?download=1").is_err());
-        assert!(validate_external_url("ftp://example.com").is_err());
-        assert!(validate_external_url("javascript:alert(1)").is_err());
-    }
-
-    #[test]
-    fn local_file_targets_are_contained_by_configured_roots() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let root = temp.path().join("source");
-        let outside = temp.path().join("outside.txt");
-        std::fs::create_dir_all(&root).expect("source root");
-        let inside = root.join("note.md");
-        std::fs::write(&inside, "note").expect("inside file");
-        std::fs::write(&outside, "private").expect("outside file");
-        let roots = vec![fs::canonicalize(&root).expect("canonical root")];
-        assert!(is_within_filesystem_root(
-            &fs::canonicalize(&inside).expect("canonical inside"),
-            &roots
-        ));
-        assert!(!is_within_filesystem_root(
-            &fs::canonicalize(&outside).expect("canonical outside"),
-            &roots
-        ));
     }
 
     #[test]

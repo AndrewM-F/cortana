@@ -26,9 +26,9 @@ describe('host smoke hook', () => {
     const requests: string[] = []
     const passed = await runDesktopSmoke({
       bridge: {
-        request: async (command) => {
+        call: async (command: string) => {
           requests.push(command)
-          return { ok: true, value: info }
+          return { ok: true as const, value: info }
         },
       },
       expectedVersion: '1.2.3',
@@ -41,13 +41,13 @@ describe('host smoke hook', () => {
 
   test('fails on a bridge error, a malformed reply or another version', async () => {
     for (const [reply, version] of [
-      [{ ok: false as const, error: 'bridge missing' }, '1.2.3'],
+      [{ ok: false as const, reason: 'unavailable' as const, error: 'bridge missing' }, '1.2.3'],
       [{ ok: true as const, value: { desktop_version: '1.2.3' } }, '1.2.3'],
       [{ ok: true as const, value: info }, '9.9.9'],
     ] as const) {
       const lines: string[] = []
       const passed = await runDesktopSmoke({
-        bridge: { request: async () => reply },
+        bridge: { call: async () => reply },
         expectedVersion: version,
         write: (line) => lines.push(line),
       })

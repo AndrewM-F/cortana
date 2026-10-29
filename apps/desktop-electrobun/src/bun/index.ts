@@ -1,12 +1,13 @@
 import { BrowserWindow, Utils } from 'electrobun/bun'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { readPackagedVersion } from '@adea-ai/app-framework/app-bundle'
 import { startDesktopHostWithRetry } from '@adea-ai/app-framework/desktop-host'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
 import { registerNativeUtilities } from '@adea-ai/app-framework/native-utilities'
 import { appConfig } from '../app-config'
-import { createBridgeProcess } from './bridge'
-import { bridgeBinaryPath } from './bridge-binary'
+import { bridgeExecutable, createBridge } from './bridge'
+import { registerPickerServices } from './desktop-pickers'
 import { registerBridgeServices } from './desktop-services'
 import {
   SMOKE_RENDERER_PREFIX,
@@ -26,9 +27,7 @@ const dataDirectory = Utils.paths.userData
 mkdirSync(dataDirectory, { recursive: true, mode: 0o700 })
 const authorize = (principal: string) => principal === 'app-window'
 const services = createServiceRegistry<string>()
-const version = JSON.parse(
-  readFileSync(join(import.meta.dir, '..', '..', 'version.json'), 'utf8')
-).version
+const { version } = readPackagedVersion(import.meta.dir)
 
 registerNativeUtilities({
   services,
@@ -42,16 +41,25 @@ registerNativeUtilities({
       canChooseDirectory: true,
       allowsMultipleSelection: false,
     }),
+  pickFiles: ({ startingFolder, extensions, multiple }) =>
+    Utils.openFileDialog({
+      ...(startingFolder === undefined ? {} : { startingFolder }),
+      allowedFileTypes: extensions === undefined ? '*' : extensions.join(','),
+      canChooseFiles: true,
+      canChooseDirectory: false,
+      allowsMultipleSelection: multiple,
+    }),
 })
 
-// The Rust desktop logic runs in the bridge process; the host owns its life.
-const bridge = createBridgeProcess({
-  command: [bridgeBinaryPath(appDirectory), '--desktop-version', version],
+// The Rust desktop logic runs in the bridge sidecar; the host owns its life.
+const bridge = createBridge({
+  executable: bridgeExecutable(import.meta.dir),
+  desktopVersion: version,
   log: (line) => console.error(line),
 })
 bridge.start()
-process.on('exit', () => bridge.stop())
 registerBridgeServices({ services, bridge, authorize })
+registerPickerServices({ services, bridge, authorize })
 if (smoke) {
   setTimeout(() => {
     console.log(`${SMOKE_RESULT_PREFIX}timeout`)

@@ -5,7 +5,7 @@
  * answered with a well-formed reply, 1 otherwise, 2 when the watchdog fires.
  * scripts/smoke.ts launches the built app and waits for that line.
  */
-import type { BridgeReply } from './bridge'
+import type { Sidecar } from '@adea-ai/app-framework/sidecar'
 
 export const SMOKE_ENV = 'CORTANA_DESKTOP_SMOKE'
 export const SMOKE_RESULT_PREFIX = 'CORTANA_DESKTOP_SMOKE_RESULT='
@@ -31,14 +31,16 @@ function isDesktopInfo(value: unknown): value is DesktopInfo {
 
 /** Ask the bridge for `desktop_info` and report it; resolves true on success. */
 export async function runDesktopSmoke(options: {
-  bridge: { request(command: string, args?: Record<string, unknown>): Promise<BridgeReply> }
+  bridge: Pick<Sidecar, 'call'>
   expectedVersion: string
   write(line: string): void
 }): Promise<boolean> {
   options.write(`${SMOKE_STAGE_PREFIX}desktop-info`)
-  const reply = await options.bridge.request('desktop_info', {})
+  const reply = await options.bridge.call('desktop_info')
   if (!reply.ok) {
-    options.write(`${SMOKE_RESULT_PREFIX}fail ${JSON.stringify({ error: reply.error })}`)
+    options.write(
+      `${SMOKE_RESULT_PREFIX}fail ${JSON.stringify({ reason: reply.reason, error: reply.error })}`
+    )
     return false
   }
   if (!isDesktopInfo(reply.value) || reply.value.desktop_version !== options.expectedVersion) {

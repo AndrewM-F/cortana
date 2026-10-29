@@ -1,3 +1,5 @@
+//! The recurring sync and backup intervals the desktop service scheduler uses.
+
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
@@ -30,8 +32,9 @@ impl Default for ScheduleSettings {
     }
 }
 
-pub fn load() -> Result<ScheduleSettings, String> {
-    let path = schedule_path()?;
+/// Read the service schedule kept next to `config_path`; defaults when absent.
+pub fn load(config_path: &Path) -> Result<ScheduleSettings, String> {
+    let path = schedule_path(config_path)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -59,10 +62,10 @@ pub fn load() -> Result<ScheduleSettings, String> {
     Ok(settings)
 }
 
-pub fn save(settings: ScheduleSettings) -> Result<ScheduleSettings, String> {
+pub fn save(config_path: &Path, settings: ScheduleSettings) -> Result<ScheduleSettings, String> {
     validate(&settings)?;
-    let _config_lock = settings::lock_config_file(&settings::default_config_path())?;
-    let path = schedule_path()?;
+    let _config_lock = settings::lock_config_file(config_path)?;
+    let path = schedule_path(config_path)?;
     let parent = path
         .parent()
         .ok_or_else(|| "service schedule path has no parent".to_string())?;
@@ -96,16 +99,13 @@ pub fn save(settings: ScheduleSettings) -> Result<ScheduleSettings, String> {
     drop(file);
     fs::rename(&temporary, &path).map_err(|error| format!("replace service schedule: {error}"))?;
     let event = serde_json::json!({
-        "at_unix_seconds": SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        "at_unix_seconds": crate::unix_now(),
         "event": "service.schedule.updated",
         "sync_interval_seconds": settings.sync_interval_seconds,
         "backup_interval_seconds": settings.backup_interval_seconds,
         "secret_values_recorded": false,
     });
-    settings::append_audit_event(&settings::default_config_path(), &event)?;
+    settings::append_audit_event(config_path, &event)?;
     Ok(settings)
 }
 
@@ -127,9 +127,8 @@ fn validate(settings: &ScheduleSettings) -> Result<(), String> {
     Ok(())
 }
 
-fn schedule_path() -> Result<PathBuf, String> {
-    let config = settings::default_config_path();
-    let parent = config
+fn schedule_path(config_path: &Path) -> Result<PathBuf, String> {
+    let parent = config_path
         .parent()
         .ok_or_else(|| "configuration path has no parent".to_string())?;
     Ok(parent.join("service-schedule.toml"))

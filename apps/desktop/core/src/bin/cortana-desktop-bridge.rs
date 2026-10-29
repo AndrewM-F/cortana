@@ -6,6 +6,7 @@ use std::{io, process::ExitCode};
 
 use cortana_desktop_core::{
     bridge::{self, BridgeContext},
+    runtime::BackendClient,
     settings,
 };
 
@@ -19,11 +20,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let backend = match BackendClient::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("cortana-desktop-bridge: build the Cortana runtime client: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let context = BridgeContext {
         desktop_version,
         config_path: settings::default_config_path(),
+        backend,
     };
-    match bridge::serve(&context, io::stdin().lock(), io::stdout().lock()) {
+    match bridge::serve(context, io::stdin().lock(), io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         // The host closed stdout: it is gone, so there is nobody to answer.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,

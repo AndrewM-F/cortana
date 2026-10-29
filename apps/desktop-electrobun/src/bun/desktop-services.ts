@@ -1,5 +1,6 @@
 import type { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
-import type { BridgeReply } from './bridge'
+import { registerSidecarServices } from '@adea-ai/app-framework/sidecar-services'
+import type { Sidecar } from '@adea-ai/app-framework/sidecar'
 
 /**
  * Tauri command names the Electrobun shell serves through the Rust bridge.
@@ -10,40 +11,46 @@ export const BRIDGE_COMMANDS = [
   'desktop_info',
   'desktop_settings_get',
   'desktop_settings_save',
+  'brain_status',
+  'brain_answer',
+  'brain_context',
+  'brain_reflect',
+  'brain_memory_candidates',
+  'brain_memory_candidate_action',
+  'brain_memory_consolidation_control',
+  'brain_memory_derived',
+  'brain_memory_export',
+  'brain_documents',
+  'brain_document',
+  'brain_graph',
+  'brain_audit',
+  'desktop_audit',
+  'desktop_project_open',
+  'desktop_secret_file_open',
+  'desktop_url_open',
+  'desktop_schedule_get',
+  'desktop_schedule_save',
+  'desktop_secret_storage_migrate',
 ] as const
 
-const MAX_ARGUMENT_KEYS = 32
-
-/** Accept the renderer's `invokeDesktop` arguments: absent, null, or a plain object. */
-export function parseCommandArgs(value: unknown): Record<string, unknown> {
-  if (value === undefined || value === null) return {}
-  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid input')
-  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
-    throw new Error('Invalid input')
-  if (Object.keys(value).length > MAX_ARGUMENT_KEYS) throw new Error('Invalid input')
-  return value as Record<string, unknown>
-}
+/** The bridge's own request line limit (`MAX_REQUEST_BYTES` in bridge.rs). */
+export const BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024
 
 /**
- * Register each bridge command as a framework service of the same name. The
- * service value is the bridge's `{ok, value | error}` reply: the framework
- * registry reduces a thrown error to a bare `service_failed` code, so command
- * errors travel as data to keep the readable message the Tauri shell shows.
+ * Register each bridge command as a framework service of the same name, so
+ * `invokeDesktop(command, args)` reaches it unchanged. A Rust error arrives in
+ * the renderer as a `service_error` carrying the bridge's readable message.
  */
 export function registerBridgeServices<Principal>(options: {
   services: ReturnType<typeof createServiceRegistry<Principal>>
-  bridge: { request(command: string, args: Record<string, unknown>): Promise<BridgeReply> }
+  bridge: Pick<Sidecar, 'call'>
   authorize(principal: Principal): boolean
-  commands?: readonly string[]
 }): () => void {
-  const unregister = (options.commands ?? BRIDGE_COMMANDS).map((command) =>
-    options.services.register(command, {
-      parse: parseCommandArgs,
-      authorize: (principal) => options.authorize(principal),
-      run: (_principal, args) => options.bridge.request(command, args),
-    })
-  )
-  return () => {
-    for (const remove of unregister) remove()
-  }
+  return registerSidecarServices({
+    services: options.services,
+    sidecar: options.bridge,
+    commands: BRIDGE_COMMANDS,
+    authorize: (principal) => options.authorize(principal),
+    maxBodyBytes: BRIDGE_MAX_REQUEST_BYTES,
+  })
 }

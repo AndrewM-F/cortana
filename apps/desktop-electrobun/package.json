@@ -14,7 +14,7 @@
     "smoke": "bun scripts/smoke.ts"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.9.0/adea-ai-app-framework-0.9.0.tgz"
+    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.13.0/adea-ai-app-framework-0.13.0.tgz"
   },
   "devDependencies": {
     "electrobun": "2.0.5"

@@ -16,8 +16,8 @@ export default {
     bun: { entrypoint: 'src/bun/index.ts' },
     views: {},
     // scripts/stage.ts fills build/client (the apps/web build) and
-    // build/bridge (the cortana-desktop-bridge binary) before packaging.
-    copy: { 'build/client': 'client', 'build/bridge': 'bridge' },
+    // build/sidecars (the cortana-desktop-bridge binary) before packaging.
+    copy: { 'build/client': 'client', 'build/sidecars': 'sidecars' },
     ...profile.build,
     mac: { ...profile.build.mac, createDmg: false },
   },

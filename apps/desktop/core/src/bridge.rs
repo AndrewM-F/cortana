@@ -1,5 +1,6 @@
 //! Line-delimited JSON bridge between a non-Tauri desktop host and the
-//! shared desktop logic.
+//! shared desktop logic. It implements the `@adea-ai/app-framework/sidecar`
+//! protocol, so the Electrobun host runs it with the framework sidecar host.
 //!
 //! The host writes one request per line on the bridge's stdin:
 //!
@@ -16,7 +17,7 @@
 //!
 //! Command names and argument names match the Tauri commands, so the renderer
 //! calls both shells with the same `invokeDesktop(command, args)`. Requests
-//! are processed in order. A request line larger than [`MAX_REQUEST_BYTES`] is
+//! run concurrently and replies arrive as each finishes. A request line larger than [`MAX_REQUEST_BYTES`] is
 //! discarded and answered with an error (with `id: null`, since the id cannot
 //! be trusted), and a reply larger than [`MAX_RESPONSE_BYTES`] is replaced by
 //! an error. stdout carries only protocol lines; diagnostics go to stderr.
@@ -25,17 +26,27 @@
 use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 
-use crate::{info, settings};
+use crate::{
+    info, links,
+    runtime::{
+        BackendClient, DocumentListRequest, GraphRequest, MemoryListRequest, RetrievalRequest,
+    },
+    schedule, settings,
+};
 
 /// Largest accepted request line, excluding the newline.
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest reply line the bridge will write, excluding the newline.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Requests served at once; the reader waits for a free slot beyond this.
+const MAX_IN_FLIGHT: usize = 32;
 /// Largest JavaScript-safe integer; request ids above it are rejected so the
 /// host can round-trip them as numbers.
 const MAX_REQUEST_ID: u64 = (1 << 53) - 1;
@@ -46,6 +57,27 @@ pub const COMMANDS: &[&str] = &[
     "desktop_info",
     "desktop_settings_get",
     "desktop_settings_save",
+    "brain_status",
+    "brain_answer",
+    "brain_context",
+    "brain_reflect",
+    "brain_memory_candidates",
+    "brain_memory_candidate_action",
+    "brain_memory_consolidation_control",
+    "brain_memory_derived",
+    "brain_memory_export",
+    "brain_documents",
+    "brain_document",
+    "brain_graph",
+    "brain_audit",
+    "desktop_audit",
+    "desktop_project_open",
+    "desktop_secret_file_open",
+    "desktop_url_open",
+    "desktop_schedule_get",
+    "desktop_schedule_save",
+    "desktop_secret_storage_migrate",
+    "desktop_settings_import_file",
 ];
 
 /// What the host tells the bridge at spawn time.
@@ -55,6 +87,8 @@ pub struct BridgeContext {
     pub desktop_version: String,
     /// Cortana config file the settings commands read and write.
     pub config_path: PathBuf,
+    /// Client for the local Cortana runtime, shared by the `brain_*` commands.
+    pub backend: BackendClient,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,9 +110,145 @@ struct SettingsSaveArgs {
     update: settings::SettingsUpdate,
 }
 
-/// Run one command. Errors are the same user-facing strings the Tauri
-/// commands return.
-pub fn dispatch(
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestArgs<T> {
+    request: T,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdArgs {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitArgs {
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathArgs {
+    path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalArgs {
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleSaveArgs {
+    schedule: schedule::ScheduleSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UrlArgs {
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionArgs {
+    action: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateActionArgs {
+    id: String,
+    action: String,
+    request: Option<Value>,
+}
+
+/// Run one command. Argument names and errors are the ones the Tauri
+/// commands use. Runtime proxy commands run concurrently on the async
+/// runtime; file and keychain commands run on its blocking pool.
+pub async fn dispatch(
+    context: Arc<BridgeContext>,
+    command: String,
+    args: Map<String, Value>,
+) -> Result<Value, String> {
+    let backend = &context.backend;
+    match command.as_str() {
+        "brain_status" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            backend.status().await
+        }
+        "brain_answer" => {
+            let RequestArgs { request } =
+                parse_args::<RequestArgs<RetrievalRequest>>(&command, args)?;
+            backend.answer(request).await
+        }
+        "brain_context" => {
+            let RequestArgs { request } =
+                parse_args::<RequestArgs<RetrievalRequest>>(&command, args)?;
+            backend.context(request).await
+        }
+        "brain_reflect" => {
+            let RequestArgs { request } = parse_args::<RequestArgs<Value>>(&command, args)?;
+            backend.reflect(request).await
+        }
+        "brain_memory_candidates" => {
+            let RequestArgs { request } =
+                parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
+            backend.memory_candidates(request).await
+        }
+        "brain_memory_derived" => {
+            let RequestArgs { request } =
+                parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
+            backend.memory_derived(request).await
+        }
+        "brain_memory_export" => {
+            let RequestArgs { request } =
+                parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
+            backend.memory_export(request).await
+        }
+        "brain_memory_candidate_action" => {
+            let CandidateActionArgs {
+                id,
+                action,
+                request,
+            } = parse_args(&command, args)?;
+            backend.memory_candidate_action(id, action, request).await
+        }
+        "brain_memory_consolidation_control" => {
+            let ActionArgs { action } = parse_args(&command, args)?;
+            backend.memory_consolidation_control(action).await
+        }
+        "brain_documents" => {
+            let RequestArgs { request } =
+                parse_args::<RequestArgs<DocumentListRequest>>(&command, args)?;
+            backend.documents(request).await
+        }
+        "brain_graph" => {
+            let RequestArgs { request } = parse_args::<RequestArgs<GraphRequest>>(&command, args)?;
+            backend.graph(request).await
+        }
+        "brain_document" => {
+            let IdArgs { id } = parse_args(&command, args)?;
+            backend.document(id).await
+        }
+        "brain_audit" => {
+            let LimitArgs { limit } = parse_args(&command, args)?;
+            backend.audit(limit).await
+        }
+        _ => {
+            let context = Arc::clone(&context);
+            tokio::task::spawn_blocking(move || dispatch_blocking(&context, &command, args))
+                .await
+                .map_err(|error| format!("desktop bridge command failed: {error}"))?
+        }
+    }
+}
+
+/// Commands that touch local files, the OS credential store or other apps.
+fn dispatch_blocking(
     context: &BridgeContext,
     command: &str,
     args: Map<String, Value>,
@@ -97,6 +267,46 @@ pub fn dispatch(
         "desktop_settings_save" => {
             let SettingsSaveArgs { update } = parse_args(command, args)?;
             to_value(settings::save_at(&context.config_path, update)?)
+        }
+        "desktop_audit" => {
+            let LimitArgs { limit } = parse_args(command, args)?;
+            to_value(settings::desktop_audit_events_at(
+                &context.config_path,
+                limit,
+            )?)
+        }
+        "desktop_project_open" => {
+            let NoArgs {} = parse_args(command, args)?;
+            to_value(links::open_project()?)
+        }
+        "desktop_secret_file_open" => {
+            let NoArgs {} = parse_args(command, args)?;
+            to_value(links::open_secret_file(&context.config_path)?)
+        }
+        "desktop_url_open" => {
+            let UrlArgs { url } = parse_args(command, args)?;
+            to_value(links::open_url(&context.config_path, &url)?)
+        }
+        "desktop_secret_storage_migrate" => {
+            let ApprovalArgs { approved } = parse_args(command, args)?;
+            to_value(settings::migrate_secrets_to_secure_storage(
+                &context.config_path,
+                approved,
+            )?)
+        }
+        // The host picks the file with a native dialog; the renderer never
+        // supplies this path.
+        "desktop_settings_import_file" => {
+            let PathArgs { path } = parse_args(command, args)?;
+            to_value(settings::import_portable_at(&context.config_path, &path)?)
+        }
+        "desktop_schedule_get" => {
+            let NoArgs {} = parse_args(command, args)?;
+            to_value(schedule::load(&context.config_path)?)
+        }
+        "desktop_schedule_save" => {
+            let ScheduleSaveArgs { schedule } = parse_args(command, args)?;
+            to_value(schedule::save(&context.config_path, schedule)?)
         }
         _ => Err(format!(
             "unknown desktop bridge command: {}",
@@ -122,8 +332,8 @@ fn printable(value: &str) -> String {
         .collect()
 }
 
-/// Answer one request line with one reply value.
-pub fn handle_line(context: &BridgeContext, line: &[u8]) -> Value {
+/// Parse one request line, or produce the failure reply for it.
+fn parse_request(line: &[u8]) -> Result<Request, Value> {
     let request = match serde_json::from_slice::<Request>(line) {
         Ok(request) => request,
         Err(error) => {
@@ -132,16 +342,29 @@ pub fn handle_line(context: &BridgeContext, line: &[u8]) -> Value {
                 .ok()
                 .and_then(|value| value.get("id").and_then(Value::as_u64))
                 .filter(|id| *id <= MAX_REQUEST_ID);
-            return failure(id, format!("invalid desktop bridge request: {error}"));
+            return Err(failure(
+                id,
+                format!("invalid desktop bridge request: {error}"),
+            ));
         }
     };
     if request.id > MAX_REQUEST_ID {
-        return failure(None, "desktop bridge request id is out of range".into());
+        return Err(failure(
+            None,
+            "desktop bridge request id is out of range".into(),
+        ));
     }
     if request.command.is_empty() || request.command.len() > MAX_COMMAND_LENGTH {
-        return failure(Some(request.id), "invalid desktop bridge command".into());
+        return Err(failure(
+            Some(request.id),
+            "invalid desktop bridge command".into(),
+        ));
     }
-    match dispatch(context, &request.command, request.args.unwrap_or_default()) {
+    Ok(request)
+}
+
+async fn respond(context: Arc<BridgeContext>, request: Request) -> Value {
+    match dispatch(context, request.command, request.args.unwrap_or_default()).await {
         Ok(value) => json!({ "id": request.id, "ok": true, "value": value }),
         Err(error) => failure(Some(request.id), error),
     }
@@ -151,32 +374,83 @@ fn failure(id: Option<u64>, error: String) -> Value {
     json!({ "id": id, "ok": false, "error": error })
 }
 
-/// Serve requests until `reader` reaches end of input.
-pub fn serve<R: BufRead, W: Write>(
-    context: &BridgeContext,
+/// Serve requests until `reader` reaches end of input, then finish the
+/// requests still in flight. Replies are written as each command finishes,
+/// so they can arrive in any order; the host matches them by id.
+pub fn serve<R: BufRead, W: Write + Send + 'static>(
+    context: BridgeContext,
     mut reader: R,
-    mut writer: W,
+    writer: W,
 ) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let context = Arc::new(context);
+    let writer = Arc::new(Mutex::new(writer));
+    let write_error: Arc<Mutex<Option<io::Error>>> = Arc::default();
+    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     loop {
-        let reply = match read_frame(&mut reader, MAX_REQUEST_BYTES)? {
-            Frame::Eof => return Ok(()),
-            Frame::Oversized => failure(
-                None,
-                format!("desktop bridge request exceeded {MAX_REQUEST_BYTES} bytes"),
-            ),
-            Frame::Line(line) => {
-                let line = line.strip_suffix(b"\r").unwrap_or(&line);
-                if line.iter().all(u8::is_ascii_whitespace) {
-                    continue;
-                }
-                handle_line(context, line)
+        if let Some(error) = take(&write_error) {
+            return Err(error);
+        }
+        let line = match read_frame(&mut reader, MAX_REQUEST_BYTES)? {
+            Frame::Eof => break,
+            Frame::Oversized => {
+                write_reply(
+                    &writer,
+                    &failure(
+                        None,
+                        format!("desktop bridge request exceeded {MAX_REQUEST_BYTES} bytes"),
+                    ),
+                )?;
+                continue;
+            }
+            Frame::Line(line) => line,
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let request = match parse_request(line) {
+            Ok(request) => request,
+            Err(reply) => {
+                write_reply(&writer, &reply)?;
+                continue;
             }
         };
-        write_reply(&mut writer, &reply)?;
+        let slot = runtime
+            .block_on(Arc::clone(&slots).acquire_owned())
+            .map_err(io::Error::other)?;
+        let (context, writer, write_error) = (
+            Arc::clone(&context),
+            Arc::clone(&writer),
+            Arc::clone(&write_error),
+        );
+        runtime.spawn(async move {
+            let reply = respond(context, request).await;
+            if let Err(error) = write_reply(&writer, &reply) {
+                write_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get_or_insert(error);
+            }
+            drop(slot);
+        });
     }
+    // Holding every slot means every spawned request has replied.
+    let _drained = runtime
+        .block_on(slots.acquire_many(MAX_IN_FLIGHT as u32))
+        .map_err(io::Error::other)?;
+    take(&write_error).map_or(Ok(()), Err)
 }
 
-fn write_reply<W: Write>(writer: &mut W, reply: &Value) -> io::Result<()> {
+fn take(slot: &Mutex<Option<io::Error>>) -> Option<io::Error> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+fn write_reply<W: Write>(writer: &Mutex<W>, reply: &Value) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(reply).map_err(io::Error::other)?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         let id = reply.get("id").and_then(Value::as_u64);
@@ -187,6 +461,9 @@ fn write_reply<W: Write>(writer: &mut W, reply: &Value) -> io::Result<()> {
         .map_err(io::Error::other)?;
     }
     bytes.push(b'\n');
+    let mut writer = writer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     writer.write_all(&bytes)?;
     writer.flush()
 }
@@ -260,13 +537,29 @@ mod tests {
         BridgeContext {
             desktop_version: "9.8.7".into(),
             config_path: directory.path().join("cortana/config.toml"),
+            backend: BackendClient::new().expect("runtime client"),
         }
     }
 
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("output").write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Replies in the order the bridge wrote them.
     fn run(context: &BridgeContext, input: &[u8]) -> Vec<Value> {
-        let mut output = Vec::new();
-        serve(context, Cursor::new(input.to_vec()), &mut output).expect("serve");
-        output
+        let output = Output::default();
+        serve(context.clone(), Cursor::new(input.to_vec()), output.clone()).expect("serve");
+        let bytes = output.0.lock().expect("output").clone();
+        bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).expect("reply is JSON"))
@@ -366,14 +659,19 @@ mod tests {
             b"{\"id\":1,\"command\":\"desktop_quit\"}\n{\"id\":2,\"command\":\"desktop_info\",\"args\":{\"extra\":1}}\n{\"id\":3,\"command\":\"desktop_info\"}\n",
         );
         assert_eq!(replies.len(), 3);
-        assert_eq!(replies[0]["ok"], false);
+        let reply = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .unwrap_or_else(|| panic!("no reply {id}: {replies:?}"))
+        };
+        assert_eq!(reply(1)["ok"], false);
         assert_eq!(
-            replies[0]["error"],
+            reply(1)["error"],
             "unknown desktop bridge command: desktop_quit"
         );
-        assert_eq!(replies[1]["id"], 2);
-        assert_eq!(replies[1]["ok"], false);
-        assert_eq!(replies[2]["ok"], true, "the bridge keeps serving");
+        assert_eq!(reply(2)["ok"], false);
+        assert_eq!(reply(3)["ok"], true, "the bridge keeps serving");
     }
 
     #[test]
@@ -431,9 +729,10 @@ mod tests {
 
     #[test]
     fn oversized_replies_become_errors() {
-        let mut output = Vec::new();
+        let output = Mutex::new(Vec::new());
         let reply = json!({ "id": 3, "ok": true, "value": "x".repeat(MAX_RESPONSE_BYTES) });
-        write_reply(&mut output, &reply).expect("write");
+        write_reply(&output, &reply).expect("write");
+        let output = output.into_inner().expect("output");
         let written: Value = serde_json::from_slice(&output).expect("JSON");
         assert_eq!(written["id"], 3);
         assert_eq!(written["ok"], false);
@@ -443,15 +742,162 @@ mod tests {
     #[test]
     fn every_listed_command_dispatches() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let context = context(&directory);
+        let context = Arc::new(context(&directory));
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        // An unexpected argument stops every command before it does any work,
+        // which proves the name is routed without touching files or the network.
+        let mut args = Map::new();
+        args.insert("unexpected".into(), Value::Bool(true));
         for command in COMMANDS {
-            let result = dispatch(&context, command, Map::new());
-            if let Err(error) = result {
-                assert!(
-                    !error.starts_with("unknown desktop bridge command"),
-                    "{command}: {error}"
-                );
-            }
+            let error = runtime
+                .block_on(dispatch(
+                    Arc::clone(&context),
+                    (*command).into(),
+                    args.clone(),
+                ))
+                .expect_err(command);
+            assert!(
+                error.starts_with(&format!("invalid arguments for {command}")),
+                "{command}: {error}"
+            );
         }
+    }
+
+    #[test]
+    fn runtime_commands_validate_before_any_request() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            b"{\"id\":1,\"command\":\"brain_answer\",\"args\":{\"request\":{\"query\":\"  \"}}}\n{\"id\":2,\"command\":\"brain_document\",\"args\":{\"id\":\"../store\"}}\n{\"id\":3,\"command\":\"brain_audit\",\"args\":{\"limit\":0}}\n",
+        );
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(error(1), "query must not be empty");
+        assert_eq!(error(2), "invalid document id");
+        assert_eq!(error(3), "runtime audit limit must be between 1 and 500");
+    }
+
+    #[test]
+    fn audit_open_and_migration_commands_fail_closed_without_side_effects() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            concat!(
+                "{\"id\":1,\"command\":\"desktop_audit\",\"args\":{\"limit\":10}}\n",
+                "{\"id\":2,\"command\":\"desktop_audit\",\"args\":{\"limit\":0}}\n",
+                "{\"id\":3,\"command\":\"desktop_url_open\",\"args\":{\"url\":\"javascript:alert(1)\"}}\n",
+                "{\"id\":4,\"command\":\"desktop_secret_file_open\"}\n",
+            )
+            .as_bytes(),
+        );
+        let reply = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .unwrap_or_else(|| panic!("no reply {id}: {replies:?}"))
+                .clone()
+        };
+        assert_eq!(reply(1)["value"], json!([]), "no audit log yet");
+        assert_eq!(
+            reply(2)["error"],
+            "desktop audit limit must be between 1 and 500"
+        );
+        assert_eq!(reply(3)["error"], "unsupported URL scheme: javascript");
+        assert_eq!(reply(4)["error"], "secret file is unavailable");
+        let migration = run(
+            &context(&directory),
+            b"{\"id\":5,\"command\":\"desktop_secret_storage_migrate\",\"args\":{\"approved\":false}}\n",
+        );
+        assert_eq!(
+            migration[0]["error"],
+            "secure-storage migration requires explicit approval"
+        );
+    }
+
+    #[test]
+    fn schedule_round_trips_and_rejects_aggressive_intervals() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let context = context(&directory);
+        let defaults = run(
+            &context,
+            b"{\"id\":1,\"command\":\"desktop_schedule_get\"}\n",
+        );
+        assert_eq!(
+            defaults[0]["value"],
+            json!({ "sync_interval_seconds": 900, "backup_interval_seconds": 86400 })
+        );
+        let saved = run(
+            &context,
+            b"{\"id\":2,\"command\":\"desktop_schedule_save\",\"args\":{\"schedule\":{\"sync_interval_seconds\":600,\"backup_interval_seconds\":3600}}}\n",
+        );
+        assert_eq!(saved[0]["ok"], true, "{}", saved[0]);
+        let reloaded = run(
+            &context,
+            b"{\"id\":3,\"command\":\"desktop_schedule_get\"}\n",
+        );
+        assert_eq!(reloaded[0]["value"]["sync_interval_seconds"], 600);
+        let rejected = run(
+            &context,
+            b"{\"id\":4,\"command\":\"desktop_schedule_save\",\"args\":{\"schedule\":{\"sync_interval_seconds\":1,\"backup_interval_seconds\":3600}}}\n",
+        );
+        assert!(
+            rejected[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("recurring sync interval must be between")),
+            "{}",
+            rejected[0]
+        );
+    }
+
+    #[test]
+    fn settings_import_reads_only_absolute_json_files() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let context = context(&directory);
+        let text = directory.path().join("cortana-settings.txt");
+        let missing = directory.path().join("missing.json");
+        let invalid = directory.path().join("invalid.json");
+        std::fs::write(&text, "{}").expect("text file");
+        std::fs::write(&invalid, "not json").expect("invalid file");
+        let mut input = Vec::new();
+        for (id, path) in [
+            (1, PathBuf::from("relative.json")),
+            (2, text),
+            (3, missing),
+            (4, invalid),
+        ] {
+            let request = json!({
+                "id": id,
+                "command": "desktop_settings_import_file",
+                "args": { "path": path },
+            });
+            input.extend(serde_json::to_vec(&request).expect("encode"));
+            input.push(b'\n');
+        }
+        let replies = run(&context, &input);
+        let error = |id: u64| {
+            replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .and_then(|reply| reply["error"].as_str())
+                .unwrap_or_else(|| panic!("no error for {id}: {replies:?}"))
+                .to_string()
+        };
+        assert_eq!(
+            error(1),
+            "portable settings require an absolute non-root path"
+        );
+        assert_eq!(error(2), "portable settings must use a .json file");
+        assert_eq!(error(3), "portable settings file does not exist");
+        assert!(
+            error(4).starts_with("parse portable settings"),
+            "{}",
+            error(4)
+        );
     }
 }

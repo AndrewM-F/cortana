@@ -1,3 +1,4 @@
+import type { ServiceResult } from '@adea-ai/app-framework/service-registry'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 
 /**
@@ -20,10 +21,7 @@ export function detectDesktopShell(
 
 /** The part of the framework desktop client this transport uses. */
 export type FrameworkServiceClient = {
-  invoke(
-    name: string,
-    input: unknown
-  ): Promise<{ ok: true; value: unknown } | { ok: false; code: string }>
+  invoke(name: string, input: unknown): Promise<ServiceResult>
 }
 
 const frameworkFailures: Record<string, string> = {
@@ -31,21 +29,6 @@ const frameworkFailures: Record<string, string> = {
   invalid_input: 'received invalid arguments',
   unauthorized: 'is not allowed from this window',
   service_failed: 'failed',
-}
-
-/**
- * Electrobun bridge services reply with the Rust bridge's `{ok, value | error}`
- * envelope so command errors keep the readable message the Tauri shell
- * returns as a rejected string.
- */
-function unwrapBridgeReply<T>(command: string, reply: unknown): T {
-  if (typeof reply === 'object' && reply !== null) {
-    const record = reply as { ok?: unknown; value?: unknown; error?: unknown }
-    if (record.ok === true) return record.value as T
-    if (record.ok === false && typeof record.error === 'string' && record.error)
-      throw new Error(record.error)
-  }
-  throw new Error(`Desktop command ${command} returned an invalid reply`)
 }
 
 /**
@@ -75,8 +58,9 @@ export function createDesktopInvoker(options: {
       throw error
     })
     const result = await (await framework).invoke(command, args ?? {})
-    if (!result.ok)
-      throw new Error(`Desktop command ${command} ${frameworkFailures[result.code] ?? 'failed'}`)
-    return unwrapBridgeReply<T>(command, result.value)
+    if (result.ok) return result.value as T
+    // A bridge error keeps the readable message the Tauri shell rejects with.
+    if (result.code === 'service_error') throw new Error(result.error.message)
+    throw new Error(`Desktop command ${command} ${frameworkFailures[result.code] ?? 'failed'}`)
   }
 }
