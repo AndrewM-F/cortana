@@ -211,8 +211,9 @@ fn single_canonical_validation_caller() {
     );
 }
 
-/// Every runtime reference in the generated caller pins the adopted tag and
-/// the caller never triggers on push, so no push+pull_request duplicate runs.
+/// Every runtime reference in the generated caller pins the adopted tag. The
+/// shared validation lane stays pull-request-only while the separate CodeQL
+/// lane scans every main push regardless of its commit subject.
 #[test]
 fn validation_caller_pins_runtime_and_has_no_push_trigger() {
     let caller = read(".github/workflows/validation.yml");
@@ -238,6 +239,24 @@ fn validation_caller_pins_runtime_and_has_no_push_trigger() {
     assert!(
         caller.contains("push:\n    branches: [main]"),
         "caller must keep the main push trigger for default-branch CodeQL:\n{caller}"
+    );
+    let codeql_job = job_block(&caller, "default-branch-codeql");
+    let codeql_header = job_header(codeql_job);
+    assert!(
+        codeql_header.contains("github.event_name == 'push'"),
+        "default-branch CodeQL must run on push events:\n{codeql_header}"
+    );
+    assert!(
+        !codeql_header.contains("github.event.head_commit.message")
+            && !codeql_header.contains("chore(main): release"),
+        "default-branch CodeQL must not skip pushes based on commit subject:\n{codeql_header}"
+    );
+    assert!(
+        codeql_job.contains(&format!(
+            "uses: 0xPlayerOne/code-foundry/.github/workflows/codeql.yml@{}",
+            runtime_ref()
+        )),
+        "default-branch CodeQL must use the pinned shared workflow:\n{codeql_job}"
     );
     assert!(
         caller.lines().any(|line| line.trim() == "pull_request:"),
@@ -634,14 +653,17 @@ fn release_caller_targets_main_without_staging_preflight() {
             "release job must keep the required input"
         );
     }
-    // The direct workflow has no staging credential. The runtime declares only
-    // CODE_FOUNDRY_TOKEN and NPM_TOKEN on its release workflow.
-    for secret in ["CODE_FOUNDRY_TOKEN", "NPM_TOKEN"] {
-        assert!(
-            release_job.contains(&format!("{secret}: ${{{{ secrets.{secret} }}}}")),
-            "release job must keep the required secret mapping"
-        );
-    }
+    // The direct workflow has no staging credential. This repository does not
+    // publish through the shared npm release job, so only the runtime token is
+    // forwarded and no npm publishing token is needed.
+    assert!(
+        release_job.contains("CODE_FOUNDRY_TOKEN: ${{ secrets.CODE_FOUNDRY_TOKEN }}"),
+        "release job must keep the required runtime token mapping"
+    );
+    assert!(
+        !release_job.contains("NPM_TOKEN"),
+        "release job must not forward an inactive npm publishing token"
+    );
     assert!(
         !release_job.contains("STAGING_DEPLOY_KEY"),
         "direct release job must not pass a staging credential"

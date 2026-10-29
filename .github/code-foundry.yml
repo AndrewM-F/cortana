@@ -10,7 +10,7 @@ codeql: auto
 dependency_review: auto
 package_manager: bun
 runtime_repository: 0xPlayerOne/code-foundry
-runtime_ref: v1.49.0
+runtime_ref: v1.51.1
 rust_sccache: true
 rust_nextest: true
 # These lanes exercise nearly every code path (installer, release-packaging,
@@ -69,8 +69,12 @@ coverage_report:
 # Daily release window and four-day batch soak for the stable update channel.
 release_batching_schedule: '23 12 * * *'
 release_batching_prerelease: true
+release_defer_publication: true
+release_prerelease: true
 # Desktop dev/daily cuts and stable promotion are repository-owned: desktop-release-control.yml.
 monorepo_tool: vite-plus
 
 # Preserve the existing application formatter explicitly.
 formatter: oxfmt
+release_qualification_receipts: false
+npm_publish_auth: auto
