@@ -5,10 +5,10 @@ import { dirname } from 'node:path'
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite'
 import solid from 'vite-plugin-solid'
 import tailwindcss from '@tailwindcss/vite'
+import { tailwindSources } from '@adea-ai/ui/vite'
 import { fileURLToPath, URL } from 'node:url'
 
 import { themeBootSource } from './src/themeBoot.ts'
-import { selectiveUiSourcePlugin } from './tooling/ui-tailwind-sources.ts'
 
 // The shared library owns font choices. Bun resolves its assets outside the
 // checkout, so development serves only those dependency directories.
@@ -43,7 +43,12 @@ function themeBoot(): Plugin {
 export default defineConfig({
   plugins: [
     themeBoot(),
-    selectiveUiSourcePlugin(fileURLToPath(new URL('.', import.meta.url))),
+    tailwindSources({
+      name: 'cortana',
+      webRoot: fileURLToPath(new URL('.', import.meta.url)),
+      entrypoints: ['src/main.tsx'],
+      styleEntry: 'src/shadcn.css',
+    }),
     solid(),
     tailwindcss(),
   ],

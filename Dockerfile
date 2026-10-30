@@ -15,7 +15,7 @@ COPY .oxlintrc.json ./
 COPY apps/web apps/web
 COPY scripts/check-web-ui-contract.mjs scripts/check-web-ui-contract.mjs
 COPY scripts/check-web-bundle-budget.mjs scripts/check-web-bundle-budget.mjs
-COPY scripts/contract-ast.mjs scripts/source-parser.mjs scripts/source-parser.d.mts scripts/
+COPY scripts/contract-ast.mjs scripts/
 RUN cd apps/web \
     && bun run typecheck \
     && bun ../../scripts/check-web-ui-contract.mjs \
