@@ -515,3 +515,30 @@ test('cache identities change for lockfiles and toolchains while source edits re
   }
   assert.ok(evaluate(primary).length < 512, 'GitHub cache key limit')
 })
+
+test('main keeps the desktop caches warm for pull requests', () => {
+  const warm = readFileSync(
+    new URL('../.github/workflows/desktop-cache-warm.yml', import.meta.url),
+    'utf8'
+  )
+  // Pull requests restore only main-scoped caches; desktop.yml itself never runs on push.
+  assert.doesNotMatch(workflow, /\n  push:/)
+  assert.match(warm, /push:\n    branches: \[main\]\n    paths:\n/)
+  for (const input of [
+    'rust-toolchain.toml',
+    'Cargo.lock',
+    'apps/desktop/core/Cargo.lock',
+    'bun.lock',
+    '.github/workflows/desktop.yml',
+  ])
+    assert.ok(warm.includes(`      - '${input}'\n`), input)
+  assert.match(warm, /schedule:\n    - cron: /)
+  assert.match(warm, /^permissions: \{\}\n/m)
+  assert.match(warm, /    permissions:\n      actions: write\n    steps:/)
+  assert.match(warm, /if: vars\.CI_BILLING_PAUSED != 'true'/)
+  assert.match(warm, /run: gh workflow run desktop\.yml --repo "\$GITHUB_REPOSITORY" --ref main\n/)
+  // The dispatched run saves what pull requests restore: every cache job keys on
+  // the same identity in both events.
+  for (const id of [...cacheJobs, 'electrobun'])
+    assert.match(job(id), /github\.event_name == 'workflow_dispatch'/, id)
+})

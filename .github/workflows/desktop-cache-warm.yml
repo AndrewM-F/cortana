@@ -1,0 +1,41 @@
+name: Desktop cache warm
+
+# Pull requests can only restore caches saved on main, and desktop.yml runs on
+# pull requests and dispatches only, so every desktop PR compiled the Rust
+# bridge and the Electrobun sidecars from scratch (about eight minutes on
+# Windows). This dispatches desktop.yml on main whenever the build identity
+# (toolchain, lockfiles, the lane itself) changes and once a day, so its jobs
+# save main-scoped caches that pull requests restore: the exact key while
+# sources match, and the toolchain-and-lockfile prefix otherwise.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust-toolchain.toml'
+      - 'Cargo.lock'
+      - 'apps/desktop/core/Cargo.lock'
+      - 'bun.lock'
+      - '.github/workflows/desktop.yml'
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: desktop-cache-warm-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    name: Dispatch the desktop lane on main
+    if: vars.CI_BILLING_PAUSED != 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch desktop.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run desktop.yml --repo "$GITHUB_REPOSITORY" --ref main
