@@ -72,7 +72,7 @@ export function UtilityView(props: {
 }) {
   const titles = () => TITLES[props.kind]
   return (
-    <main tabIndex={-1} id="main-content" class="utility-view" data-m7-utility-view={props.kind}>
+    <div class="utility-view" data-m7-utility-view={props.kind}>
       <PageHeader>
         <PageHeaderContent>
           <Text variant="overline">{titles().eyebrow}</Text>
@@ -115,7 +115,7 @@ export function UtilityView(props: {
           />
         </Show>
       </div>
-    </main>
+    </div>
   )
 }
 
@@ -402,7 +402,10 @@ function IndexView(props: {
         <EmptyState
           headingLevel={2}
           {...(props.statusError
-            ? { icon: <AlertTriangle aria-hidden="true" />, announceAs: 'alert' as const }
+            ? {
+                icon: <AlertTriangle aria-hidden="true" />,
+                announceAs: 'alert' as const,
+              }
             : { busy: true, announceAs: 'status' as const })}
           title={props.statusError ? 'Index unavailable' : 'Loading index'}
           detail={

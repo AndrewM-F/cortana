@@ -91,13 +91,11 @@ import type {
 } from '../types'
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { NumberField, FieldGroup } from '@adea-ai/ui/components/ui/field'
+import { SettingsRow, SettingsSection } from '@adea-ai/ui/components/composites/settings'
 import {
-  SettingsLayout,
-  SettingsRow,
-  SettingsSection,
-  type SettingsNavigationGroup,
-} from '@adea-ai/ui/components/composites/settings'
-import { TabsContent } from '@adea-ai/ui/components/ui/tabs'
+  ApplicationSettingsPanel,
+  defineSettingsSections,
+} from '@adea-ai/app-framework/app-settings'
 import {
   PageHeader,
   PageHeaderActions,
@@ -119,13 +117,19 @@ const SourcesSection = lazy(() =>
   }))
 )
 const AccessSection = lazy(() =>
-  import('./settings/AccessSection').then((module) => ({ default: module.AccessSection }))
+  import('./settings/AccessSection').then((module) => ({
+    default: module.AccessSection,
+  }))
 )
 const AuditSection = lazy(() =>
-  import('./settings/AuditSection').then((module) => ({ default: module.AuditSection }))
+  import('./settings/AuditSection').then((module) => ({
+    default: module.AuditSection,
+  }))
 )
 const WorkspaceSection = lazy(() =>
-  import('./settings/WorkspaceSection').then((module) => ({ default: module.WorkspaceSection }))
+  import('./settings/WorkspaceSection').then((module) => ({
+    default: module.WorkspaceSection,
+  }))
 )
 const NativeMemorySection = lazy(() =>
   import('./settings/NativeMemorySection').then((module) => ({
@@ -133,13 +137,19 @@ const NativeMemorySection = lazy(() =>
   }))
 )
 const EmbeddingSection = lazy(() =>
-  import('./settings/ProviderSections').then((module) => ({ default: module.EmbeddingSection }))
+  import('./settings/ProviderSections').then((module) => ({
+    default: module.EmbeddingSection,
+  }))
 )
 const QuerySection = lazy(() =>
-  import('./settings/ProviderSections').then((module) => ({ default: module.QuerySection }))
+  import('./settings/ProviderSections').then((module) => ({
+    default: module.QuerySection,
+  }))
 )
 const IngestionSection = lazy(() =>
-  import('./settings/IngestionSection').then((module) => ({ default: module.IngestionSection }))
+  import('./settings/IngestionSection').then((module) => ({
+    default: module.IngestionSection,
+  }))
 )
 type Section =
   | 'readiness'
@@ -154,23 +164,6 @@ type Section =
   | 'ingestion'
   | 'advanced'
 const sectionLabel = (item: Section) => item[0].toUpperCase() + item.slice(1)
-// The navigation groups the everyday runtime controls above the provider,
-// access and storage configuration.
-const SETTINGS_NAV_GROUPS: SettingsNavigationGroup[] = [
-  {
-    label: 'Runtime',
-    items: (['services', 'workspaces', 'sources', 'readiness'] as const).map((value) => ({
-      value,
-      label: sectionLabel(value),
-    })),
-  },
-  {
-    label: 'Configuration',
-    items: (
-      ['access', 'audit', 'embedding', 'query', 'ingestion', 'advanced', 'memory'] as const
-    ).map((value) => ({ value, label: sectionLabel(value) })),
-  },
-]
 function SettingsViewContent(incoming: {
   /** Shell-owned settings snapshot. Standalone renders fetch their own copy. */
   desktopSettings?: DesktopSettings
@@ -459,7 +452,12 @@ function SettingsViewContent(incoming: {
   }
   const discard = async () => {
     if (!dirty() || saving()) return
-    if (!(await confirm('Discard unsaved Cortana settings changes?', { destructive: true }))) return
+    if (
+      !(await confirm('Discard unsaved Cortana settings changes?', {
+        destructive: true,
+      }))
+    )
+      return
     setSaving(true)
     setError('')
     try {
@@ -565,25 +563,294 @@ function SettingsViewContent(incoming: {
   // Component bodies run once under Solid, so React-style early returns must
   // be reactive branches: render the unavailable and loading states through
   // Switch/Match instead of gated `return` statements.
+  // The navigation groups the everyday runtime controls above the provider,
+  // access and storage configuration.
+  const settingsSections = defineSettingsSections([
+    {
+      id: 'services',
+      label: sectionLabel('services'),
+      group: 'Runtime',
+      render: () => (
+        <>
+          <ServicesSection
+            settings={settings()!}
+            dirty={dirty()}
+            services={props.services}
+            onServices={props.onServices}
+            servicesError={props.servicesError}
+            onServicesError={props.onServicesError}
+            desktopInfo={props.desktopInfo}
+            onDesktopInfo={props.onDesktopInfo}
+            serviceActivity={props.serviceActivity}
+            onServiceActivity={props.onServiceActivity}
+            onRestarted={() =>
+              setSettings((current) =>
+                current
+                  ? {
+                      ...current,
+                      restart_required: false,
+                    }
+                  : current
+              )
+            }
+          />
+        </>
+      ),
+    },
+    {
+      id: 'workspaces',
+      label: sectionLabel('workspaces'),
+      group: 'Runtime',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading workspace settings…</p>}>
+            <WorkspaceSection settings={settings()!} update={update} />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'sources',
+      label: sectionLabel('sources'),
+      group: 'Runtime',
+      render: () => (
+        <>
+          <Suspense
+            fallback={
+              <SettingsSection
+                bodyLayout="content"
+                title="Ingestion sources"
+                description="Loading source workflows…"
+              >
+                <p role="status">Loading source configuration…</p>
+              </SettingsSection>
+            }
+          >
+            <SourcesSection
+              settings={settings()!}
+              update={update}
+              sourceSummaries={props.sourceSummaries}
+              canValidate={!dirty() && !saving()}
+              secretValues={secretValues()}
+              onSecret={stageSecrets}
+              clearedSecrets={clearedSecrets()}
+              onClearSecret={(name) => {
+                setClearedSecrets((current) => new Set(current).add(name))
+                setSecretValues((current) => ({
+                  ...current,
+                  [name]: '',
+                }))
+                setDirty(true)
+                setSaved(false)
+              }}
+              onJob={props.onJob}
+              sourceJobs={props.sourceJobs}
+              onPersistSources={persistConnectedSources}
+            />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'readiness',
+      label: sectionLabel('readiness'),
+      group: 'Runtime',
+      render: () => (
+        <>
+          <ReadinessSection
+            autoScan={settings()!.needs_setup}
+            readiness={setupReadiness()}
+            onResult={setSetupReadiness}
+            onOpenServices={() => setSection('services')}
+            job={installerJob()}
+            onJob={setInstallerJob}
+            readinessActivity={props.readinessActivity}
+            onReadinessScan={props.onReadinessScan}
+            pollInstaller={props.installerJob === undefined}
+          />
+        </>
+      ),
+    },
+    {
+      id: 'access',
+      label: sectionLabel('access'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading access settings…</p>}>
+            <AccessSection
+              settings={settings()!}
+              update={update}
+              secretValues={secretValues()}
+              onSecret={stageSecrets}
+              clearedSecrets={clearedSecrets()}
+              onClearSecret={(name) => {
+                setClearedSecrets((current) => new Set(current).add(name))
+                setSecretValues((current) => ({
+                  ...current,
+                  [name]: '',
+                }))
+                setDirty(true)
+                setSaved(false)
+              }}
+            />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'audit',
+      label: sectionLabel('audit'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading audit trail…</p>}>
+            <AuditSection />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'embedding',
+      label: sectionLabel('embedding'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading embedding settings…</p>}>
+            <EmbeddingSection
+              settings={settings()!}
+              secretValues={secretValues()}
+              onSecret={stageSecrets}
+              clearedSecrets={clearedSecrets()}
+              onClearSecret={(name) => {
+                setClearedSecrets((current) => new Set(current).add(name))
+                setSecretValues((current) => ({
+                  ...current,
+                  [name]: '',
+                }))
+                setDirty(true)
+                setSaved(false)
+              }}
+              update={update}
+              advertisedModels={
+                advertisedModelsFor('embedding')?.models.map((model) => ({
+                  value: model.id,
+                  label: model.id,
+                })) ?? null
+              }
+              modelsLoading={modelsLoading() === 'embedding'}
+              modelsError={modelsError().embedding}
+              modelsTruncated={advertisedModelsFor('embedding')?.truncated ?? false}
+              onRefreshModels={() => void refreshProviderModels('embedding')}
+            />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'query',
+      label: sectionLabel('query'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading query settings…</p>}>
+            <QuerySection
+              settings={settings()!}
+              secrets={settings()!.secrets}
+              secretValues={secretValues()}
+              onSecret={stageSecrets}
+              clearedSecrets={clearedSecrets()}
+              onClearSecret={(name) => {
+                setClearedSecrets((current) => new Set(current).add(name))
+                setSecretValues((current) => ({
+                  ...current,
+                  [name]: '',
+                }))
+                setDirty(true)
+                setSaved(false)
+              }}
+              update={update}
+              advertisedModels={
+                advertisedModelsFor('query')?.models.map((model) => ({
+                  value: model.id,
+                  label: model.id,
+                })) ?? null
+              }
+              modelsLoading={modelsLoading() === 'query'}
+              modelsError={modelsError().query}
+              modelsTruncated={advertisedModelsFor('query')?.truncated ?? false}
+              onRefreshModels={() => void refreshProviderModels('query')}
+            />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'ingestion',
+      label: sectionLabel('ingestion'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading ingestion settings…</p>}>
+            <IngestionSection settings={settings()!} update={update} />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'advanced',
+      label: sectionLabel('advanced'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense
+            fallback={
+              <SettingsSection
+                bodyLayout="content"
+                title="Local runtime"
+                description="Loading runtime controls…"
+              >
+                <p role="status">Loading local runtime settings…</p>
+              </SettingsSection>
+            }
+          >
+            <AdvancedSettingsSection settings={settings()!} update={update} dirty={dirty()} />
+          </Suspense>
+        </>
+      ),
+    },
+    {
+      id: 'memory',
+      label: sectionLabel('memory'),
+      group: 'Configuration',
+      render: () => (
+        <>
+          <Suspense fallback={<p role="status">Loading memory settings…</p>}>
+            <NativeMemorySection settings={settings()!} update={update} />
+          </Suspense>
+        </>
+      ),
+    },
+  ])
   const restartFailed = () =>
     Boolean(settings()?.restart_required) && props.serviceActivity?.status === 'failed'
   return (
     <SolidSwitch>
       <Match when={!isDesktopApp && !props.desktopSettings}>
         <>
-          <main tabIndex={-1} id="main-content" class="settings-view">
+          <div tabIndex={-1} class="settings-view">
             <EmptyState
               headingLevel={1}
               icon={<Settings2 aria-hidden="true" />}
               title="Desktop settings"
               detail="Install Cortana Desktop to manage local models, secrets, workspaces, and services."
             />
-          </main>
+          </div>
         </>
       </Match>
       <Match when={!settings()}>
         <>
-          <main tabIndex={-1} id="main-content" class="settings-view">
+          <div tabIndex={-1} class="settings-view">
             <EmptyState
               headingLevel={1}
               icon={<Settings2 aria-hidden="true" />}
@@ -595,12 +862,12 @@ function SettingsViewContent(incoming: {
               actionLabel="Retry settings"
               actionTooltip="Load the local settings again."
             />
-          </main>
+          </div>
         </>
       </Match>
       <Match when={true}>
         <>
-          <main tabIndex={-1} id="main-content" class="settings-view">
+          <div tabIndex={-1} class="settings-view">
             <PageHeader>
               <PageHeaderContent>
                 <Text variant="overline">
@@ -658,207 +925,16 @@ function SettingsViewContent(incoming: {
                 onOpen={setSection}
               />
             )}
-            <SettingsLayout
-              aria-label="Settings sections"
-              groups={SETTINGS_NAV_GROUPS}
-              value={section()}
-              onChange={(value) => setSection(value as Section)}
-            >
-              <form id="settings-form" class="settings-form" onSubmit={submit}>
-                <TabsContent value="readiness">
-                  <ReadinessSection
-                    autoScan={settings()!.needs_setup}
-                    readiness={setupReadiness()}
-                    onResult={setSetupReadiness}
-                    onOpenServices={() => setSection('services')}
-                    job={installerJob()}
-                    onJob={setInstallerJob}
-                    readinessActivity={props.readinessActivity}
-                    onReadinessScan={props.onReadinessScan}
-                    pollInstaller={props.installerJob === undefined}
-                  />
-                </TabsContent>
-                <TabsContent value="services">
-                  <ServicesSection
-                    settings={settings()!}
-                    dirty={dirty()}
-                    services={props.services}
-                    onServices={props.onServices}
-                    servicesError={props.servicesError}
-                    onServicesError={props.onServicesError}
-                    desktopInfo={props.desktopInfo}
-                    onDesktopInfo={props.onDesktopInfo}
-                    serviceActivity={props.serviceActivity}
-                    onServiceActivity={props.onServiceActivity}
-                    onRestarted={() =>
-                      setSettings((current) =>
-                        current
-                          ? {
-                              ...current,
-                              restart_required: false,
-                            }
-                          : current
-                      )
-                    }
-                  />
-                </TabsContent>
-                <TabsContent value="access">
-                  <Suspense fallback={<p role="status">Loading access settings…</p>}>
-                    <AccessSection
-                      settings={settings()!}
-                      update={update}
-                      secretValues={secretValues()}
-                      onSecret={stageSecrets}
-                      clearedSecrets={clearedSecrets()}
-                      onClearSecret={(name) => {
-                        setClearedSecrets((current) => new Set(current).add(name))
-                        setSecretValues((current) => ({
-                          ...current,
-                          [name]: '',
-                        }))
-                        setDirty(true)
-                        setSaved(false)
-                      }}
-                    />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="audit">
-                  <Suspense fallback={<p role="status">Loading audit trail…</p>}>
-                    <AuditSection />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="workspaces">
-                  <Suspense fallback={<p role="status">Loading workspace settings…</p>}>
-                    <WorkspaceSection settings={settings()!} update={update} />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="sources">
-                  <Suspense
-                    fallback={
-                      <SettingsSection
-                        bodyLayout="content"
-                        title="Ingestion sources"
-                        description="Loading source workflows…"
-                      >
-                        <p role="status">Loading source configuration…</p>
-                      </SettingsSection>
-                    }
-                  >
-                    <SourcesSection
-                      settings={settings()!}
-                      update={update}
-                      sourceSummaries={props.sourceSummaries}
-                      canValidate={!dirty() && !saving()}
-                      secretValues={secretValues()}
-                      onSecret={stageSecrets}
-                      clearedSecrets={clearedSecrets()}
-                      onClearSecret={(name) => {
-                        setClearedSecrets((current) => new Set(current).add(name))
-                        setSecretValues((current) => ({
-                          ...current,
-                          [name]: '',
-                        }))
-                        setDirty(true)
-                        setSaved(false)
-                      }}
-                      onJob={props.onJob}
-                      sourceJobs={props.sourceJobs}
-                      onPersistSources={persistConnectedSources}
-                    />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="embedding">
-                  <Suspense fallback={<p role="status">Loading embedding settings…</p>}>
-                    <EmbeddingSection
-                      settings={settings()!}
-                      secretValues={secretValues()}
-                      onSecret={stageSecrets}
-                      clearedSecrets={clearedSecrets()}
-                      onClearSecret={(name) => {
-                        setClearedSecrets((current) => new Set(current).add(name))
-                        setSecretValues((current) => ({
-                          ...current,
-                          [name]: '',
-                        }))
-                        setDirty(true)
-                        setSaved(false)
-                      }}
-                      update={update}
-                      advertisedModels={
-                        advertisedModelsFor('embedding')?.models.map((model) => ({
-                          value: model.id,
-                          label: model.id,
-                        })) ?? null
-                      }
-                      modelsLoading={modelsLoading() === 'embedding'}
-                      modelsError={modelsError().embedding}
-                      modelsTruncated={advertisedModelsFor('embedding')?.truncated ?? false}
-                      onRefreshModels={() => void refreshProviderModels('embedding')}
-                    />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="query">
-                  <Suspense fallback={<p role="status">Loading query settings…</p>}>
-                    <QuerySection
-                      settings={settings()!}
-                      secrets={settings()!.secrets}
-                      secretValues={secretValues()}
-                      onSecret={stageSecrets}
-                      clearedSecrets={clearedSecrets()}
-                      onClearSecret={(name) => {
-                        setClearedSecrets((current) => new Set(current).add(name))
-                        setSecretValues((current) => ({
-                          ...current,
-                          [name]: '',
-                        }))
-                        setDirty(true)
-                        setSaved(false)
-                      }}
-                      update={update}
-                      advertisedModels={
-                        advertisedModelsFor('query')?.models.map((model) => ({
-                          value: model.id,
-                          label: model.id,
-                        })) ?? null
-                      }
-                      modelsLoading={modelsLoading() === 'query'}
-                      modelsError={modelsError().query}
-                      modelsTruncated={advertisedModelsFor('query')?.truncated ?? false}
-                      onRefreshModels={() => void refreshProviderModels('query')}
-                    />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="memory">
-                  <Suspense fallback={<p role="status">Loading memory settings…</p>}>
-                    <NativeMemorySection settings={settings()!} update={update} />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="ingestion">
-                  <Suspense fallback={<p role="status">Loading ingestion settings…</p>}>
-                    <IngestionSection settings={settings()!} update={update} />
-                  </Suspense>
-                </TabsContent>
-                <TabsContent value="advanced">
-                  <Suspense
-                    fallback={
-                      <SettingsSection
-                        bodyLayout="content"
-                        title="Local runtime"
-                        description="Loading runtime controls…"
-                      >
-                        <p role="status">Loading local runtime settings…</p>
-                      </SettingsSection>
-                    }
-                  >
-                    <AdvancedSettingsSection
-                      settings={settings()!}
-                      update={update}
-                      dirty={dirty()}
-                    />
-                  </Suspense>
-                </TabsContent>
-              </form>
-            </SettingsLayout>
+            <ApplicationSettingsPanel
+              sections={settingsSections}
+              section={section()}
+              onSectionChange={(value) => setSection(value as Section)}
+              wrap={(panels) => (
+                <form id="settings-form" class="settings-form" onSubmit={submit}>
+                  {panels}
+                </form>
+              )}
+            />
             {(error() || saved() || settings()!.restart_required) && (
               <Alert
                 class="absolute right-6 bottom-4 left-6 md:left-auto md:max-w-xl"
@@ -905,7 +981,7 @@ function SettingsViewContent(incoming: {
                   )}
               </Alert>
             )}
-          </main>
+          </div>
         </>
       </Match>
     </SolidSwitch>

@@ -5271,7 +5271,7 @@ test('the top bar toggle collapses the Sources sidebar and the rail keeps the ap
       expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
     )
     // The rail stays collapsed: it carries the app mark and the search entry.
-    const rail = screen.getByRole('navigation', { name: 'Primary navigation' })
+    const rail = screen.getByRole('navigation', { name: 'Cortana navigation' })
     expect(rail.querySelector('img[src="/app-icon.svg"]')).not.toBeNull()
     expect(within(rail).getByRole('button', { name: 'Search knowledge' })).toBeTruthy()
     // The toggle controls the sidebar, not the rail.
@@ -5321,29 +5321,29 @@ test('mobile About and Updates restore focus to the live navigation trigger', as
       value: () => [{ width: 1, height: 1 }] as unknown as DOMRectList,
     })
     fireEvent.click(navigationTrigger)
-    await screen.findByRole('dialog', { name: 'Primary navigation' })
+    await screen.findByRole('dialog', { name: 'Cortana navigation' })
     await openSidebarDestination('About')
     const about = await screen.findByRole('dialog', { name: 'About Cortana' })
     await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Primary navigation' }) === null).toBe(true)
+      expect(screen.queryByRole('dialog', { name: 'Cortana navigation' }) === null).toBe(true)
     )
     fireEvent.click(within(about).getByRole('button', { name: 'Close' }))
     await waitFor(() => expect(navigationTrigger === document.activeElement).toBe(true))
 
     fireEvent.click(navigationTrigger)
-    await screen.findByRole('dialog', { name: 'Primary navigation' })
+    await screen.findByRole('dialog', { name: 'Cortana navigation' })
     const updates = await openUpdaterFromMenu()
     await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Primary navigation' }) === null).toBe(true)
+      expect(screen.queryByRole('dialog', { name: 'Cortana navigation' }) === null).toBe(true)
     )
     fireEvent.click(within(updates).getByRole('button', { name: 'Close' }))
     await waitFor(() => expect(navigationTrigger === document.activeElement).toBe(true))
 
     fireEvent.click(navigationTrigger)
-    const navigation = await screen.findByRole('dialog', { name: 'Primary navigation' })
+    const navigation = await screen.findByRole('dialog', { name: 'Cortana navigation' })
     fireEvent.keyDown(navigation, { key: 'Escape' })
     await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Primary navigation' }) === null).toBe(true)
+      expect(screen.queryByRole('dialog', { name: 'Cortana navigation' }) === null).toBe(true)
     )
     expect(screen.queryByRole('dialog', { name: 'About Cortana' }) === null).toBe(true)
     if (originalRects) Object.defineProperty(navigationTrigger, 'getClientRects', originalRects)
@@ -5376,11 +5376,11 @@ test('mobile support launch pending after sheet close is cleared when the app un
     )
     const navigationTrigger = screen.getByRole('button', { name: 'Toggle navigation' })
     fireEvent.click(navigationTrigger)
-    await screen.findByRole('dialog', { name: 'Primary navigation' })
+    await screen.findByRole('dialog', { name: 'Cortana navigation' })
     navigationTrigger.setAttribute('aria-hidden', 'true')
     await openSidebarDestination('About')
     await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Primary navigation' }) === null).toBe(true)
+      expect(screen.queryByRole('dialog', { name: 'Cortana navigation' }) === null).toBe(true)
     )
     app.unmount()
     await new Promise((resolve) => setTimeout(resolve, 50))

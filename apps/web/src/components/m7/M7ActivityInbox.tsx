@@ -259,7 +259,7 @@ export function M7ActivityInbox(props: M7ActivityInboxProps) {
     attention().length === 0 && activeJobs().length === 0 && completedJobs().length === 0
 
   return (
-    <main tabIndex={-1} id="main-content" class="utility-view" data-m7-activity-inbox>
+    <div class="utility-view" data-m7-activity-inbox>
       <PageHeader>
         <PageHeaderContent>
           <Text variant="overline">Attention</Text>
@@ -368,6 +368,6 @@ export function M7ActivityInbox(props: M7ActivityInboxProps) {
           </Button>
         </div>
       </div>
-    </main>
+    </div>
   )
 }

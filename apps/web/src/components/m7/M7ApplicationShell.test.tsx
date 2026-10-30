@@ -1,9 +1,48 @@
 import { afterEach, expect, test } from 'bun:test'
 import { cleanup, render, screen } from 'solid-testing-library'
 
-import { M7ApplicationHeader, M7ShellProvider } from './M7ApplicationShell'
+import { M7ApplicationShell, M7ShellProvider } from './M7ApplicationShell'
 
 afterEach(cleanup)
+
+function renderShell() {
+  return render(() => (
+    <M7ShellProvider sidebarOpen={() => true} onSidebarOpenChange={() => {}}>
+      <M7ApplicationShell
+        header={{
+          query: '',
+          loading: false,
+          searchRef: { current: null },
+          searchTriggerRef: { current: null },
+          searchOpen: false,
+          onSearchOpenChange: () => {},
+          canGoBack: false,
+          canGoForward: false,
+          onQueryChange: () => {},
+          onSubmit: () => {},
+          onReflect: () => {},
+          onHistoryBack: () => {},
+          onHistoryForward: () => {},
+          onOpenSources: () => {},
+          onOpenFilters: () => {},
+          onOpenHistory: () => {},
+          onOpenContext: () => {},
+          onOpenCommands: () => {},
+          hasSidebar: true,
+          location: 'Knowledge',
+          systemActions: <span>System</span>,
+        }}
+        navigation={{ view: 'knowledge', onNavigate: () => {}, onOpenGraph: () => {} }}
+        workspaces={[]}
+        workspace=""
+        onWorkspaceChange={() => {}}
+        status={<span>Status</span>}
+      >
+        <p>Content</p>
+      </M7ApplicationShell>
+    </M7ShellProvider>
+  ))
+}
 
 /**
  * The header's controls must stay in the order the bar draws them.
@@ -18,33 +57,7 @@ afterEach(cleanup)
  * bar; this test keeps the structure that makes them agree.
  */
 test('the header keeps its controls in the order the bar draws them', () => {
-  render(() => (
-    <M7ShellProvider sidebarOpen={() => true} onSidebarOpenChange={() => {}}>
-      <M7ApplicationHeader
-        query=""
-        loading={false}
-        searchRef={{ current: null }}
-        searchTriggerRef={{ current: null }}
-        searchOpen={false}
-        onSearchOpenChange={() => {}}
-        canGoBack={false}
-        canGoForward={false}
-        onQueryChange={() => {}}
-        onSubmit={() => {}}
-        onReflect={() => {}}
-        onHistoryBack={() => {}}
-        onHistoryForward={() => {}}
-        onOpenSources={() => {}}
-        onOpenFilters={() => {}}
-        onOpenHistory={() => {}}
-        onOpenContext={() => {}}
-        onOpenCommands={() => {}}
-        hasSidebar={true}
-        location="Knowledge"
-        systemActions={<span>System</span>}
-      />
-    </M7ShellProvider>
-  ))
+  renderShell()
 
   const bar = document.querySelector('[data-slot="shell-top-bar"]')
   expect(bar).not.toBeNull()
@@ -69,4 +82,12 @@ test('the header keeps its controls in the order the bar draws them', () => {
   // It is not in the shared centre slot, which the bar moves to a second row
   // on a narrow bar while the DOM keeps it before the trailing group.
   expect(document.querySelector('[data-slot="shell-top-bar-search"]')).toBeNull()
+})
+
+test('the shared shell hosts the views in its main landmark', () => {
+  renderShell()
+
+  expect(screen.getByRole('main').textContent).toContain('Content')
+  expect(screen.getByRole('navigation', { name: 'Cortana navigation' })).not.toBeNull()
+  expect(screen.getByText('Status')).not.toBeNull()
 })

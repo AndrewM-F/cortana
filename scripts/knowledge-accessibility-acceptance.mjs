@@ -248,11 +248,11 @@ async function run() {
     await waitForInitialKeyboardTarget(page)
     await page.keyboard.press('Tab')
     ensure(
-      (await page.locator(':focus').getAttribute('href')) === '#main-content',
-      'first keyboard stop is not the main-content skip link'
+      (await page.locator(':focus').getAttribute('href')) === '#app-main',
+      'first keyboard stop is not the main skip link'
     )
     await page.keyboard.press('Enter')
-    ensure(new URL(page.url()).hash === '#main-content', 'skip link did not reach main content')
+    ensure(new URL(page.url()).hash === '#app-main', 'skip link did not reach main content')
     const knowledgeAxe = await assertAxe(page, 'knowledge')
     progress.axe.push(knowledgeAxe)
     progress.completed_cases.push('axe-knowledge')

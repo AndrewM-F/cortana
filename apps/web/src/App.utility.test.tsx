@@ -150,7 +150,7 @@ function deferred<T>() {
 }
 function railButton(label: string) {
   const rail = screen.getByRole('navigation', {
-    name: 'Primary navigation',
+    name: 'Cortana navigation',
   })
   return within(rail).getByRole('button', {
     name: label,
@@ -785,7 +785,7 @@ test('shadcn Inbox shares the responsive utility-page spacing contract', () => {
       level: 1,
       name: 'Inbox',
     })
-    .closest('main')
+    .closest('.utility-view')
   expect(inbox?.className).toContain('utility-view')
   expect(inbox?.querySelector('[data-slot="page-header"]')).toBeTruthy()
   expect(inbox?.querySelector('[data-m7-activity-body][data-utility-body]')).toBeTruthy()

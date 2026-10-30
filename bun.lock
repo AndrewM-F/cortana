@@ -30,7 +30,7 @@
       "name": "@cortana/desktop-electrobun",
       "version": "0.0.0",
       "dependencies": {
-        "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.16.4/adea-ai-app-framework-0.16.4.tgz",
+        "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.17.1/adea-ai-app-framework-0.17.1.tgz",
       },
       "devDependencies": {
         "electrobun": "2.0.5",
@@ -40,7 +40,7 @@
       "name": "@cortana/web",
       "version": "0.71.2", // x-release-please-version
       "dependencies": {
-        "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.16.4/adea-ai-app-framework-0.16.4.tgz",
+        "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.17.1/adea-ai-app-framework-0.17.1.tgz",
         "@adea-ai/themes": "0.10.18",
         "@adea-ai/ui": "0.147.1",
         "lucide-solid": "^1.51.0",
@@ -59,7 +59,7 @@
     "seroval": "1.6.8",
   },
   "packages": {
-    "@adea-ai/app-framework": ["@adea-ai/app-framework@https://github.com/adea-ai/app-framework/releases/download/v0.16.4/adea-ai-app-framework-0.16.4.tgz", { "dependencies": { "tar": "^7.5.22" }, "peerDependencies": { "@adea-ai/ui": "^0.146.10 || ^0.147.0", "lucide-solid": "^1.51.0", "solid-js": "^1.9.15" }, "bin": { "adea-cut-release": "./dist/cli/release-cut-cli.js", "adea-finalize-release": "./dist/cli/release-finalize-cli.js", "adea-patch-electrobun-shortcuts": "./dist/cli/electrobun-shortcut-patch-cli.js", "adea-patch-windows-runtime": "./dist/cli/windows-runtime-patch-cli.js", "adea-plan-release-assets": "./dist/cli/release-assets-plan-cli.js", "adea-promote-release": "./dist/cli/release-promote-cli.js", "adea-publish-release": "./dist/cli/release-publish-cli.js", "adea-qualify-installer": "./dist/cli/installer-qualification-cli.js", "adea-select-retained-build": "./dist/cli/retained-release-build-cli.js", "adea-sign-release": "./dist/cli/release-sign-cli.js", "adea-sign-release-descriptors": "./dist/cli/release-descriptor-staging-cli.js", "create-adea-app": "./dist/cli/create-application-cli.js" } }, "sha512-4navZr4vQ8uOkn7u8MP+RKDOyIJwScCl+UDUAdljrQSmxlIekoo4xM4OFRADJ95sMJJzJ4slP20i0o7rUakWgg=="],
+    "@adea-ai/app-framework": ["@adea-ai/app-framework@https://github.com/adea-ai/app-framework/releases/download/v0.17.1/adea-ai-app-framework-0.17.1.tgz", { "dependencies": { "tar": "^7.5.22" }, "peerDependencies": { "@adea-ai/ui": "^0.146.10 || ^0.147.0", "lucide-solid": "^1.51.0", "solid-js": "^1.9.15" }, "bin": { "adea-cut-release": "./dist/cli/release-cut-cli.js", "adea-finalize-release": "./dist/cli/release-finalize-cli.js", "adea-patch-electrobun-shortcuts": "./dist/cli/electrobun-shortcut-patch-cli.js", "adea-patch-windows-runtime": "./dist/cli/windows-runtime-patch-cli.js", "adea-plan-release-assets": "./dist/cli/release-assets-plan-cli.js", "adea-promote-release": "./dist/cli/release-promote-cli.js", "adea-publish-release": "./dist/cli/release-publish-cli.js", "adea-qualify-installer": "./dist/cli/installer-qualification-cli.js", "adea-select-retained-build": "./dist/cli/retained-release-build-cli.js", "adea-sign-release": "./dist/cli/release-sign-cli.js", "adea-sign-release-descriptors": "./dist/cli/release-descriptor-staging-cli.js", "create-adea-app": "./dist/cli/create-application-cli.js" } }, "sha512-6g7d9A/iZiybdnUO/tRDWZo9Mg6jOL1d7fwvtmxILKQ3BAaoJi+Ihy0v9A3SGy+DuKGccxM9+i9jXztgRd3hfg=="],
 
     "@adea-ai/themes": ["@adea-ai/themes@0.10.18", "", {}, "sha512-iNI/r3ScAqpjR87Ex2NLnh/b2iMIQ4yQJJV88wrxZewxKE9myn68UQ/2RH0PORtSiaeSU+v0VOfaYg6KYuhFdQ=="],
 

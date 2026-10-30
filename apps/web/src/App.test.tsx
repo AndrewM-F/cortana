@@ -209,7 +209,7 @@ test('the shadcn renderer composes the real application shell and state', async 
   expect(shell).not.toBeNull()
   expect(
     screen.getByRole('navigation', {
-      name: 'Primary navigation',
+      name: 'Cortana navigation',
     })
   ).not.toBeNull()
   expect(
@@ -244,7 +244,7 @@ test('the shadcn renderer composes the real application shell and state', async 
     })
   )
   // The loading surface must preserve the main landmark too.
-  expect(screen.getByRole('main').id).toBe('main-content')
+  expect(screen.getByRole('main').id).toBe('app-main')
   // The activity inbox renders through async effects; a single macrotask
   // flush races it under parallel CI load, so wait for the heading.
   await waitFor(
@@ -360,7 +360,7 @@ test('source settings focus handoff completes after the mobile sources sheet clo
     expect(screen.queryByRole('dialog', { name: 'Sources and documents' })).toBeNull()
   )
   await waitFor(() => {
-    const settings = document.querySelector('main.settings-view:not([aria-busy])')
+    const settings = document.querySelector('.settings-view:not([aria-busy])')
     // Check identity without serializing the entire DOM on a retry.
     expect(settings !== null && document.activeElement === settings).toBe(true)
   })
@@ -376,7 +376,7 @@ test('a pending settings focus retry yields to newer keyboard input', async () =
   fireEvent.pointerUp(await screen.findByRole('menuitem', { name: 'Open sources' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Source settings' }))
 
-  const settings = document.querySelector('main.settings-view')
+  const settings = document.querySelector('.settings-view')
   expect(settings).not.toBeNull()
   // Model the transient aria-busy placeholder while the lazy settings view mounts.
   settings!.setAttribute('aria-busy', 'true')
@@ -397,7 +397,7 @@ test('mobile navigation dismisses after selecting the current destination', asyn
   expect(window.innerWidth).toBe(320)
   expect(
     screen.queryByRole('navigation', {
-      name: 'Primary navigation',
+      name: 'Cortana navigation',
     })
   ).toBeNull()
   fireEvent.click(
@@ -411,7 +411,7 @@ test('mobile navigation dismisses after selecting the current destination', asyn
   await waitFor(() =>
     expect(
       screen.getByRole('navigation', {
-        name: 'Primary navigation',
+        name: 'Cortana navigation',
       })
     ).not.toBeNull()
   )
@@ -535,10 +535,10 @@ test('provides a keyboard skip link to the active main surface', async () => {
   render(() => <App />)
   await flushAppBootstrap()
   const skipLink = screen.getByRole('link', {
-    name: 'Skip to main content',
+    name: 'Skip to content',
   })
-  expect(skipLink.getAttribute('href')).toBe('#main-content')
-  expect(document.getElementById('main-content')).toBeTruthy()
+  expect(skipLink.getAttribute('href')).toBe('#app-main')
+  expect(document.getElementById('app-main')).toBeTruthy()
 })
 test('workspace and source selection scopes the source tree and document requests', async () => {
   state.documentsCalls = []

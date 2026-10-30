@@ -404,7 +404,7 @@ async function headerControlOrders(page) {
         await skipLink.press('Enter')
         if (
           !(await page
-            .locator('#main-content')
+            .locator('#app-main')
             .evaluate((element) => element === document.activeElement))
         ) {
           throw new Error('The shared skip link did not focus main content')
@@ -481,10 +481,10 @@ async function headerControlOrders(page) {
         await page.getByRole('button', { name: 'Knowledge', exact: true }).click()
         await page.locator('[data-mobile="true"]').waitFor({ state: 'detached' })
         await navigationTrigger.click()
-        await page.getByRole('dialog', { name: 'Primary navigation' }).waitFor()
+        await page.getByRole('dialog', { name: 'Cortana navigation' }).waitFor()
         await setViewportAndWaitForLayout(page, { width: 1024, height: 1000 })
         await page
-          .getByRole('dialog', { name: 'Primary navigation' })
+          .getByRole('dialog', { name: 'Cortana navigation' })
           .waitFor({ state: 'detached' })
         // Focus stays on the toggle, which is the sidebar toggle at desktop width.
         await page.waitForFunction(() =>
@@ -494,7 +494,7 @@ async function headerControlOrders(page) {
         )
         await auditAccessibility(page, 'navigation mobile to desktop transition')
         await setViewportAndWaitForLayout(page, { width, height: 1000 })
-        if (await page.getByRole('dialog', { name: 'Primary navigation' }).count()) {
+        if (await page.getByRole('dialog', { name: 'Cortana navigation' }).count()) {
           throw new Error('Navigation reopened after returning to mobile width')
         }
       }
@@ -927,7 +927,7 @@ async function headerControlOrders(page) {
   await compactPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
   const compactLayout = await compactPage.evaluate(() => {
     const source = document.querySelector('[data-m7-source-panel]')
-    const workspace = document.querySelector('#main-content')
+    const workspace = document.querySelector('#app-main')
     if (!workspace) return null
     return {
       sourcePosition: source ? getComputedStyle(source).position : 'unmounted',

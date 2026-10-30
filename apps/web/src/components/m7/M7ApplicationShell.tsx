@@ -1,16 +1,6 @@
 import { Kbd } from '@adea-ai/ui/components/ui/kbd'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import {
-  createContext,
-  createEffect,
-  createSignal,
-  For,
-  onCleanup,
-  onMount,
-  Show,
-  useContext,
-  type JSX,
-} from 'solid-js'
+import { createContext, createSignal, For, onCleanup, Show, useContext, type JSX } from 'solid-js'
 
 import { createMediaQuery } from '@/lib/mediaQuery'
 import {
@@ -25,9 +15,6 @@ import {
   Megaphone,
   MessageCircle,
   MoreVertical,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelLeftIcon,
   RefreshCw,
   Search,
   Settings2,
@@ -56,8 +43,6 @@ import {
   PopoverTrigger,
 } from '@adea-ai/ui/components/ui/popover'
 import { Activity } from 'lucide-solid'
-import { ShellRail } from '@adea-ai/ui/components/layout/shell-rail'
-import { ShellTopBar } from '@adea-ai/ui/components/layout/shell-top-bar'
 import { WorkspaceSwitcher } from '@adea-ai/ui/components/composites/workspace-switcher'
 import {
   Breadcrumb,
@@ -85,7 +70,7 @@ import {
   SheetTitle,
 } from '@adea-ai/ui/components/ui/sheet'
 import { isDesktopApp } from '@/api'
-import { TooltipProvider } from '@adea-ai/ui/components/ui/tooltip'
+import { ApplicationShell } from '@adea-ai/app-framework/app-shell'
 import { shortcutLabel } from '@/shortcuts'
 import { systemStatusAnchorRect } from '@/components/m7/systemStatusAnchor'
 import type { M7ActivityInbox } from '@/components/m7/M7ActivityInbox'
@@ -99,13 +84,6 @@ type CortanaNavigationValue = {
   sidebarOpen: () => boolean
   setSidebarOpen: (open: boolean) => void
   isMobile: () => boolean
-  openMobile: () => boolean
-  setOpenMobile: (open: boolean) => void
-  toggleNavigation: () => void
-  mobileTriggerRef: { current: HTMLButtonElement | null }
-  mobileFinalFocusRef: { current: HTMLElement | null }
-  mobileAfterCloseActionRef: { current: (() => void) | null }
-  mobileAfterCloseFrameRef: { current: number | null }
 }
 
 const CortanaNavigationContext = createContext<CortanaNavigationValue>()
@@ -176,261 +154,220 @@ export type M7HeaderProps = {
 
 const navigationItems = [
   { view: 'knowledge' as const, label: 'Knowledge', icon: BookOpenText },
-  { view: 'conversations' as const, label: 'Conversations', icon: MessageCircle },
+  {
+    view: 'conversations' as const,
+    label: 'Conversations',
+    icon: MessageCircle,
+  },
 ]
 
-export function M7ApplicationHeader(props: M7HeaderProps) {
+/** The toolbar slots Cortana fills in the shared shell. */
+function headerSlots(props: M7HeaderProps) {
   const actionsRef = { current: null as HTMLButtonElement | null }
   const [systemOpen, setSystemOpen] = createSignal(false)
   const [statusTrigger, setStatusTrigger] = createSignal<HTMLElement>()
   const navigation = useCortanaNavigation()
-  // Wide windows toggle the Sources sidebar; narrow ones open the navigation
-  // drawer, which is the only way to reach the rail's destinations there.
-  const toggleVisible = () => navigation.isMobile() || props.hasSidebar
-  const sidebarExpanded = () =>
-    navigation.isMobile() ? navigation.openMobile() : navigation.sidebarOpen()
-  const toggleLabel = () =>
-    navigation.isMobile()
-      ? 'Toggle navigation'
-      : navigation.sidebarOpen()
-        ? 'Collapse sidebar'
-        : 'Expand sidebar'
-  return (
-    <ShellTopBar
-      draggable={false}
-      sidebarOpen={!navigation.isMobile() && props.hasSidebar && navigation.sidebarOpen()}
-      sidebarWidth={props.sidebarWidth}
-      navigation={
-        <Show when={!navigation.isMobile()}>
-          <div class="flex items-center gap-1" role="group" aria-label="Search history">
-            <Button
-              tooltip={
-                props.canGoBack ? 'Return to the previous search query' : 'No previous search query'
-              }
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Previous search query"
-              disabled={!props.canGoBack}
-              onClick={props.onHistoryBack}
-            >
-              <ArrowLeft aria-hidden="true" />
-            </Button>
-            <Button
-              tooltip={
-                props.canGoForward ? 'Return to the next search query' : 'No next search query'
-              }
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Next search query"
-              disabled={!props.canGoForward}
-              onClick={props.onHistoryForward}
-            >
-              <ArrowRight aria-hidden="true" />
-            </Button>
-          </div>
-        </Show>
-      }
-      sidebarToggle={
-        <Show when={toggleVisible()}>
+  return {
+    navigation: (
+      <Show when={!navigation.isMobile()}>
+        <div class="flex items-center gap-1" role="group" aria-label="Search history">
           <Button
-            tooltip={toggleLabel()}
-            ref={(element: HTMLButtonElement) => (navigation.mobileTriggerRef.current = element)}
+            tooltip={
+              props.canGoBack ? 'Return to the previous search query' : 'No previous search query'
+            }
             variant="ghost"
             size="icon-sm"
-            aria-label={toggleLabel()}
-            aria-expanded={sidebarExpanded()}
-            aria-controls={navigation.isMobile() ? 'm7-primary-navigation' : 'm7-sources-sidebar'}
-            onClick={navigation.toggleNavigation}
+            aria-label="Previous search query"
+            disabled={!props.canGoBack}
+            onClick={props.onHistoryBack}
           >
-            <Show
-              when={navigation.isMobile()}
-              fallback={
-                <Show
-                  when={navigation.sidebarOpen()}
-                  fallback={<PanelLeftOpen aria-hidden="true" />}
-                >
-                  <PanelLeftClose aria-hidden="true" />
-                </Show>
-              }
-            >
-              <PanelLeftIcon aria-hidden="true" />
-            </Show>
+            <ArrowLeft aria-hidden="true" />
           </Button>
-        </Show>
-      }
-      workspace={
-        // Mobile switches workspaces through the drawer's rows; the strip
-        // switcher yields the search its width back on small screens.
-        <Show when={props.workspaces && props.onWorkspaceChange && !navigation.isMobile()}>
-          <WorkspaceSwitcher
-            value={props.workspace}
-            workspaces={(props.workspaces ?? []).map((item) => ({
-              id: item.id,
-              name: item.name,
-              mark: <WorkspaceLogo workspace={item} size="small" />,
-            }))}
-            onValueChange={(id) => props.onWorkspaceChange?.(id)}
-            onManage={props.onManageWorkspaces}
-            manageLabel="Manage workspaces…"
-            label="Workspaces"
-          />
-        </Show>
-      }
-      breadcrumb={
-        <Show when={!navigation.isMobile()}>
-          <Breadcrumb class="hidden min-w-0 lg:block">
-            <BreadcrumbList class="flex-nowrap">
-              <BreadcrumbItem class="min-w-0">
-                <BreadcrumbPage class="min-w-0">
-                  <span class="block truncate">{props.location}</span>
-                </BreadcrumbPage>
-              </BreadcrumbItem>
-            </BreadcrumbList>
-          </Breadcrumb>
-        </Show>
-      }
-      actions={
-        <>
+          <Button
+            tooltip={
+              props.canGoForward ? 'Return to the next search query' : 'No next search query'
+            }
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Next search query"
+            disabled={!props.canGoForward}
+            onClick={props.onHistoryForward}
+          >
+            <ArrowRight aria-hidden="true" />
+          </Button>
+        </div>
+      </Show>
+    ),
+    workspace: (
+      // Mobile switches workspaces through the drawer's rows; the strip
+      // switcher yields the search its width back on small screens.
+      <Show when={props.workspaces && props.onWorkspaceChange && !navigation.isMobile()}>
+        <WorkspaceSwitcher
+          value={props.workspace}
+          workspaces={(props.workspaces ?? []).map((item) => ({
+            id: item.id,
+            name: item.name,
+            mark: <WorkspaceLogo workspace={item} size="small" />,
+          }))}
+          onValueChange={(id) => props.onWorkspaceChange?.(id)}
+          onManage={props.onManageWorkspaces}
+          manageLabel="Manage workspaces…"
+          label="Workspaces"
+        />
+      </Show>
+    ),
+    title: (
+      <Show when={!navigation.isMobile()}>
+        <Breadcrumb class="hidden min-w-0 lg:block">
+          <BreadcrumbList class="flex-nowrap">
+            <BreadcrumbItem class="min-w-0">
+              <BreadcrumbPage class="min-w-0">
+                <span class="block truncate">{props.location}</span>
+              </BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+      </Show>
+    ),
+    actions: (
+      <>
+        <Popover
+          open={props.searchOpen}
+          onOpenChange={props.onSearchOpenChange}
+          placement="bottom-end"
+        >
+          <PopoverTrigger
+            as={Button}
+            ref={(el: HTMLButtonElement) => (props.searchTriggerRef.current = el)}
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Search and reflect"
+            aria-keyshortcuts="Control+K Meta+K"
+            tooltip={`Search your knowledge or reflect on this objective (${shortcutLabel('MOD K')}).`}
+          >
+            <Show when={props.loading} fallback={<Search aria-hidden="true" />}>
+              <Spinner size="md" label="Searching" />
+            </Show>
+          </PopoverTrigger>
+          <PopoverContent class="w-96 max-w-full" aria-label="Search and reflect">
+            <PopoverTitle>Search</PopoverTitle>
+            <form
+              class="flex min-w-0 flex-col gap-2"
+              onSubmit={(event) => {
+                props.onSubmit(event)
+                props.onSearchOpenChange(false)
+              }}
+            >
+              <InputGroup>
+                <InputGroupAddon>
+                  <Search aria-hidden="true" />
+                </InputGroupAddon>
+                <InputGroupInput
+                  ref={(el) => (props.searchRef.current = el)}
+                  aria-label="Search your knowledge"
+                  value={props.query}
+                  onInput={(event) => props.onQueryChange(event.target.value)}
+                />
+                <InputGroupAddon align="end">
+                  <Show when={!navigation.isMobile()}>
+                    <Kbd>{shortcutLabel('MOD K')}</Kbd>
+                  </Show>
+                </InputGroupAddon>
+              </InputGroup>
+              <Button
+                tooltip="Reflect on this objective"
+                type="button"
+                size="xs"
+                class="self-end"
+                aria-label="Reflect on this objective"
+                onClick={() => {
+                  props.onReflect()
+                  props.onSearchOpenChange(false)
+                }}
+                disabled={props.loading || !props.query.trim()}
+              >
+                <Sparkles aria-hidden="true" />
+                <span>Reflect</span>
+              </Button>
+            </form>
+          </PopoverContent>
+        </Popover>
+        <Show when={props.systemActions}>
           <Popover
-            open={props.searchOpen}
-            onOpenChange={props.onSearchOpenChange}
-            placement="bottom-end"
+            open={systemOpen()}
+            onOpenChange={setSystemOpen}
+            anchorRef={() =>
+              statusTrigger()?.closest<HTMLElement>('[data-slot="shell-top-bar"]') ?? undefined
+            }
+            getAnchorRect={(bar) => systemStatusAnchorRect(statusTrigger(), bar)}
           >
             <PopoverTrigger
               as={Button}
-              ref={(el: HTMLButtonElement) => (props.searchTriggerRef.current = el)}
+              ref={setStatusTrigger}
               variant="ghost"
               size="icon-sm"
-              aria-label="Search and reflect"
-              aria-keyshortcuts="Control+K Meta+K"
-              tooltip={`Search your knowledge or reflect on this objective (${shortcutLabel('MOD K')}).`}
+              aria-label="System status"
+              tooltip="Review source jobs, service health, installation, and update status."
             >
-              <Show when={props.loading} fallback={<Search aria-hidden="true" />}>
-                <Spinner size="md" label="Searching" />
-              </Show>
+              <Activity aria-hidden="true" />
             </PopoverTrigger>
-            <PopoverContent class="w-96 max-w-full" aria-label="Search and reflect">
-              <PopoverTitle>Search</PopoverTitle>
-              <form
-                class="flex min-w-0 flex-col gap-2"
-                onSubmit={(event) => {
-                  props.onSubmit(event)
-                  props.onSearchOpenChange(false)
-                }}
-              >
-                <InputGroup>
-                  <InputGroupAddon>
-                    <Search aria-hidden="true" />
-                  </InputGroupAddon>
-                  <InputGroupInput
-                    ref={(el) => (props.searchRef.current = el)}
-                    aria-label="Search your knowledge"
-                    value={props.query}
-                    onInput={(event) => props.onQueryChange(event.target.value)}
-                  />
-                  <InputGroupAddon align="end">
-                    <Show when={!navigation.isMobile()}>
-                      <Kbd>{shortcutLabel('MOD K')}</Kbd>
-                    </Show>
-                  </InputGroupAddon>
-                </InputGroup>
-                <Button
-                  tooltip="Reflect on this objective"
-                  type="button"
-                  size="xs"
-                  class="self-end"
-                  aria-label="Reflect on this objective"
-                  onClick={() => {
-                    props.onReflect()
-                    props.onSearchOpenChange(false)
-                  }}
-                  disabled={props.loading || !props.query.trim()}
-                >
-                  <Sparkles aria-hidden="true" />
-                  <span>Reflect</span>
-                </Button>
-              </form>
+            <PopoverContent
+              class="system-status-popover max-w-full"
+              aria-label="System status details"
+              onClick={(event: MouseEvent) => {
+                if ((event.target as HTMLElement).closest('button, a')) setSystemOpen(false)
+              }}
+            >
+              <PopoverTitle>System status</PopoverTitle>
+              <div class="flex flex-col items-start gap-2">{props.systemActions}</div>
             </PopoverContent>
           </Popover>
-          <Show when={props.systemActions}>
-            <Popover
-              open={systemOpen()}
-              onOpenChange={setSystemOpen}
-              anchorRef={() =>
-                statusTrigger()?.closest<HTMLElement>('[data-slot="shell-top-bar"]') ?? undefined
-              }
-              getAnchorRect={(bar) => systemStatusAnchorRect(statusTrigger(), bar)}
-            >
-              <PopoverTrigger
-                as={Button}
-                ref={setStatusTrigger}
-                variant="ghost"
-                size="icon-sm"
-                aria-label="System status"
-                tooltip="Review source jobs, service health, installation, and update status."
+        </Show>
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger
+            as={Button}
+            ref={(el: HTMLButtonElement) => (actionsRef.current = el)}
+            variant="outline"
+            size="icon-sm"
+            aria-label="Actions"
+            tooltip="Open workspace actions and search history."
+          >
+            <MoreVertical aria-hidden="true" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Workspace</DropdownMenuLabel>
+              <DropdownMenuItem onSelect={() => props.onOpenSources(actionsRef.current)}>
+                Open sources
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={props.onOpenFilters}>Filter documents</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => props.onOpenContext(actionsRef.current)}>
+                Open agent context
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={props.onOpenHistory}>Open conversations</DropdownMenuItem>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Search history</DropdownMenuLabel>
+              <DropdownMenuItem disabled={!props.canGoBack} onSelect={props.onHistoryBack}>
+                Previous query
+              </DropdownMenuItem>
+              <DropdownMenuItem disabled={!props.canGoForward} onSelect={props.onHistoryForward}>
+                Next query
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                keyshortcuts="Control+P Meta+P"
+                onSelect={() => props.onOpenCommands(actionsRef.current)}
               >
-                <Activity aria-hidden="true" />
-              </PopoverTrigger>
-              <PopoverContent
-                class="system-status-popover max-w-full"
-                aria-label="System status details"
-                onClick={(event: MouseEvent) => {
-                  if ((event.target as HTMLElement).closest('button, a')) setSystemOpen(false)
-                }}
-              >
-                <PopoverTitle>System status</PopoverTitle>
-                <div class="flex flex-col items-start gap-2">{props.systemActions}</div>
-              </PopoverContent>
-            </Popover>
-          </Show>
-          <DropdownMenu modal={false}>
-            <DropdownMenuTrigger
-              as={Button}
-              ref={(el: HTMLButtonElement) => (actionsRef.current = el)}
-              variant="outline"
-              size="icon-sm"
-              aria-label="Actions"
-              tooltip="Open workspace actions and search history."
-            >
-              <MoreVertical aria-hidden="true" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Workspace</DropdownMenuLabel>
-                <DropdownMenuItem onSelect={() => props.onOpenSources(actionsRef.current)}>
-                  Open sources
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={props.onOpenFilters}>Filter documents</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => props.onOpenContext(actionsRef.current)}>
-                  Open agent context
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={props.onOpenHistory}>
-                  Open conversations
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Search history</DropdownMenuLabel>
-                <DropdownMenuItem disabled={!props.canGoBack} onSelect={props.onHistoryBack}>
-                  Previous query
-                </DropdownMenuItem>
-                <DropdownMenuItem disabled={!props.canGoForward} onSelect={props.onHistoryForward}>
-                  Next query
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  keyshortcuts="Control+P Meta+P"
-                  onSelect={() => props.onOpenCommands(actionsRef.current)}
-                >
-                  Command palette
-                  <DropdownMenuShortcut>{shortcutLabel('MOD P')}</DropdownMenuShortcut>
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </>
-      }
-    />
-  )
+                Command palette
+                <DropdownMenuShortcut>{shortcutLabel('MOD P')}</DropdownMenuShortcut>
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </>
+    ),
+  }
 }
 
 export type M7StatusBarProps = { children: JSX.Element; demo: boolean }
@@ -530,7 +467,18 @@ function mobileMenuIcon(item: AccountMenuItem) {
   return <Icon aria-hidden="true" />
 }
 
-export function M7ApplicationNavigation(props: {
+// A drawer item is gone once the drawer closes; focus has returned to the drawer's
+// toggle by then, so the dialog restores focus there.
+function dialogOpener(opener: HTMLButtonElement | undefined) {
+  return opener?.isConnected
+    ? opener
+    : document.activeElement instanceof HTMLButtonElement
+      ? document.activeElement
+      : opener
+}
+
+/** The rail, rail footer and narrow-window drawer Cortana fills in the shared shell. */
+function navigationSlots(props: {
   navigation: M7NavigationProps
   workspaces: WorkspaceOption[]
   workspace: string
@@ -539,30 +487,32 @@ export function M7ApplicationNavigation(props: {
   const activeWorkspace = () => props.workspaces.find((item) => item.id === props.workspace)
   const currentView = () => props.navigation.view
   const utilitiesActive = () => currentView() === 'index' || currentView() === 'settings'
-  const {
-    isMobile,
-    mobileAfterCloseActionRef,
-    mobileAfterCloseFrameRef,
-    mobileFinalFocusRef,
-    mobileTriggerRef,
-    openMobile,
-    setOpenMobile,
-  } = useCortanaNavigation()
-
-  const dismissMobile = () => {
-    mobileFinalFocusRef.current = mobileTriggerRef.current
-    setOpenMobile(false)
-  }
+  const { isMobile } = useCortanaNavigation()
+  let closeDrawer: (() => void) | undefined
+  let pendingFrame: number | null = null
+  onCleanup(() => {
+    if (pendingFrame !== null) window.cancelAnimationFrame(pendingFrame)
+  })
+  // A destination chosen in the drawer runs once the drawer has closed and returned focus
+  // to its toggle, so a dialog it opens restores focus there.
   const runNavigation = (action: () => void) => {
-    if (!isMobile()) {
+    if (!isMobile() || !closeDrawer) {
       action()
       return
     }
-    mobileAfterCloseActionRef.current = action
-    dismissMobile()
+    closeDrawer()
+    const startedAt = Date.now()
+    const runWhenClosed = () => {
+      pendingFrame = null
+      const drawerOpen = document.querySelector('[data-mobile="true"][role="dialog"]')
+      if (!drawerOpen || Date.now() - startedAt >= 1_000) {
+        action()
+        return
+      }
+      pendingFrame = window.requestAnimationFrame(runWhenClosed)
+    }
+    pendingFrame = window.requestAnimationFrame(runWhenClosed)
   }
-  const dialogOpener = (opener: HTMLButtonElement | undefined) =>
-    isMobile() ? (mobileTriggerRef.current ?? opener) : opener
   const menuItems = (): AccountMenuItem[] =>
     createAppMenuItems({
       primaryItem: {
@@ -637,7 +587,7 @@ export function M7ApplicationNavigation(props: {
   )
 
   const mobileRail = () => (
-    <SideRail id="m7-primary-navigation" collapsed={false} aria-label="Primary navigation">
+    <SideRail collapsed={false} aria-label="Cortana navigation">
       <SideRailHeader>
         <WorkspaceGlyph workspace={activeWorkspace()} size="large" />
         <span class="min-w-0 flex-1 pr-2 text-left">
@@ -699,97 +649,41 @@ export function M7ApplicationNavigation(props: {
     </SideRail>
   )
 
-  const desktopRail = () => (
-    <ShellRail
-      id="m7-primary-navigation"
-      aria-label="Primary navigation"
-      mark={<img src="/app-icon.svg" alt="" class="size-9" />}
-      onSearch={props.navigation.onSearch}
-      searchLabel="Search knowledge"
-      searchKeyshortcuts="Meta+K Control+K"
-      searchKeys={shortcutLabel('MOD K').split(' ')}
-      footer={
-        <>
-          <SideRailItem
-            as="button"
-            type="button"
-            label="Inbox"
-            active={props.navigation.view === 'inbox'}
-            onClick={() => props.navigation.onNavigate('inbox')}
-          >
-            <Inbox aria-hidden="true" />
-          </SideRailItem>
-          <AccountMenu
-            items={menuItems()}
-            platform={isDesktopApp ? 'desktop' : 'web'}
-            authenticated={false}
-            showSession={false}
-            label="User settings"
-            railTrigger
-            placement="right-end"
-            gutter={4}
-            hideArrow
-            data-active={utilitiesActive() ? '' : undefined}
-          />
-        </>
-      }
-    >
-      {destinations()}
-    </ShellRail>
-  )
-
-  return (
-    <>
-      <Show when={!isMobile()}>{desktopRail()}</Show>
-      <Sheet open={openMobile()} onOpenChange={setOpenMobile}>
-        <SheetContent
-          data-mobile="true"
-          side="start"
-          closeButton={false}
-          class="w-72 max-w-full"
-          onCloseAutoFocus={(event: Event) => {
-            const target = mobileFinalFocusRef.current ?? mobileTriggerRef.current
-            if (target) {
-              event.preventDefault()
-              target.focus()
-            }
-            if (mobileAfterCloseActionRef.current) {
-              let attempts = 0
-              const startedAt = Date.now()
-              const runWhenAvailable = () => {
-                mobileAfterCloseFrameRef.current = null
-                if (!mobileAfterCloseActionRef.current) return
-                const trigger = mobileTriggerRef.current
-                if (
-                  !openMobile() &&
-                  trigger?.isConnected &&
-                  !trigger.matches(':disabled') &&
-                  !trigger.closest('[inert], [aria-hidden="true"]')
-                ) {
-                  const action = mobileAfterCloseActionRef.current
-                  mobileAfterCloseActionRef.current = null
-                  action()
-                  return
-                }
-                if (++attempts >= 60 || Date.now() - startedAt >= 1_000) {
-                  mobileAfterCloseActionRef.current = null
-                  return
-                }
-                mobileAfterCloseFrameRef.current = window.requestAnimationFrame(runWhenAvailable)
-              }
-              mobileAfterCloseFrameRef.current = window.requestAnimationFrame(runWhenAvailable)
-            }
-          }}
+  return {
+    rail: destinations(),
+    footer: (
+      <>
+        <SideRailItem
+          as="button"
+          type="button"
+          label="Inbox"
+          active={props.navigation.view === 'inbox'}
+          onClick={() => props.navigation.onNavigate('inbox')}
         >
-          <SheetHeader class="sr-only">
-            <SheetTitle>Primary navigation</SheetTitle>
-            <SheetDescription>Choose a workspace or application destination.</SheetDescription>
-          </SheetHeader>
-          {mobileRail()}
-        </SheetContent>
-      </Sheet>
-    </>
-  )
+          <Inbox aria-hidden="true" />
+        </SideRailItem>
+        <AccountMenu
+          items={menuItems()}
+          platform={isDesktopApp ? 'desktop' : 'web'}
+          authenticated={false}
+          showSession={false}
+          label="User settings"
+          railTrigger
+          placement="right-end"
+          gutter={4}
+          hideArrow
+          data-active={utilitiesActive() ? '' : undefined}
+        />
+      </>
+    ),
+    drawer: (close: () => void) => {
+      closeDrawer = close
+      onCleanup(() => {
+        if (closeDrawer === close) closeDrawer = undefined
+      })
+      return mobileRail()
+    },
+  }
 }
 
 export function M7ShellProvider(props: {
@@ -799,57 +693,76 @@ export function M7ShellProvider(props: {
   onSidebarOpenChange: (open: boolean) => void
 }) {
   const isMobile = createMediaQuery(() => '(max-width: 799px)')
-  const [openMobile, setOpenMobile] = createSignal(false)
-  createEffect(() => {
-    if (!isMobile()) setOpenMobile(false)
-  })
-  const mobileTriggerRef: { current: HTMLButtonElement | null } = { current: null }
-  const mobileFinalFocusRef: { current: HTMLElement | null } = { current: null }
-  const mobileAfterCloseActionRef: { current: (() => void) | null } = { current: null }
-  const mobileAfterCloseFrameRef: { current: number | null } = { current: null }
-  onCleanup(() => {
-    mobileAfterCloseActionRef.current = null
-    if (mobileAfterCloseFrameRef.current !== null) {
-      window.cancelAnimationFrame(mobileAfterCloseFrameRef.current)
-      mobileAfterCloseFrameRef.current = null
-    }
-  })
-  // Wide windows collapse the Sources sidebar (the rail is always the icon
-  // column); narrow windows open the navigation drawer.
-  const toggleNavigation = () => {
-    if (!isMobile()) return props.onSidebarOpenChange(!props.sidebarOpen())
-    if (!openMobile()) mobileFinalFocusRef.current = mobileTriggerRef.current
-    setOpenMobile(!openMobile())
-  }
-  const handleKeyDown = (event: KeyboardEvent) => {
-    if (event.key.toLowerCase() === 'b' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault()
-      toggleNavigation()
-    }
-  }
-
-  onMount(() => window.addEventListener('keydown', handleKeyDown))
-  onCleanup(() => window.removeEventListener('keydown', handleKeyDown))
-
   return (
-    <TooltipProvider openDelay={150}>
-      <CortanaNavigationContext.Provider
-        value={{
-          sidebarOpen: props.sidebarOpen,
-          setSidebarOpen: props.onSidebarOpenChange,
-          isMobile,
-          openMobile,
-          setOpenMobile,
-          toggleNavigation,
-          mobileTriggerRef,
-          mobileFinalFocusRef,
-          mobileAfterCloseActionRef,
-          mobileAfterCloseFrameRef,
-        }}
-      >
-        <div class="m7-shell-provider min-h-0 overflow-hidden">{props.children}</div>
-      </CortanaNavigationContext.Provider>
-    </TooltipProvider>
+    <CortanaNavigationContext.Provider
+      value={{
+        sidebarOpen: props.sidebarOpen,
+        setSidebarOpen: props.onSidebarOpenChange,
+        isMobile,
+      }}
+    >
+      {props.children}
+    </CortanaNavigationContext.Provider>
+  )
+}
+
+/**
+ * Cortana in the framework's shared shell: the rail, toolbar and narrow-window drawer are
+ * the framework's; the destinations, toolbar controls and views are Cortana's.
+ */
+export function M7ApplicationShell(props: {
+  header: M7HeaderProps
+  navigation: M7NavigationProps
+  workspaces: WorkspaceOption[]
+  workspace: string
+  onWorkspaceChange: (workspace: string) => void
+  status: JSX.Element
+  children: JSX.Element
+}) {
+  const navigation = useCortanaNavigation()
+  const toolbar = headerSlots(props.header)
+  const rail = navigationSlots({
+    navigation: props.navigation,
+    get workspaces() {
+      return props.workspaces
+    },
+    get workspace() {
+      return props.workspace
+    },
+    onWorkspaceChange: props.onWorkspaceChange,
+  })
+  return (
+    <ApplicationShell
+      class="m7-production-shell"
+      name="Cortana"
+      mark={<img src="/app-icon.svg" alt="" class="size-9" />}
+      destinations={[]}
+      activeDestination={props.navigation.view}
+      onNavigate={(view) => props.navigation.onNavigate(view as AppView)}
+      rail={rail.rail}
+      footer={rail.footer}
+      drawer={rail.drawer}
+      onSearch={props.navigation.onSearch}
+      searchLabel="Search knowledge"
+      searchKeys={shortcutLabel('MOD K').split(' ')}
+      draggable={false}
+      pane={
+        props.header.hasSidebar
+          ? {
+              open: navigation.sidebarOpen(),
+              onOpenChange: navigation.setSidebarOpen,
+              width: props.header.sidebarWidth,
+              id: 'm7-sources-sidebar',
+            }
+          : undefined
+      }
+      title={toolbar.title}
+      navigation={toolbar.navigation}
+      workspace={toolbar.workspace}
+      actions={toolbar.actions}
+      status={props.status}
+      content={props.children}
+    />
   )
 }
 
@@ -857,8 +770,7 @@ export type M7ShellProviderProps = { children: JSX.Element }
 
 export type M7ShellComponents = {
   ActivityInbox: typeof M7ActivityInbox
-  ApplicationHeader: typeof M7ApplicationHeader
-  ApplicationNavigation: typeof M7ApplicationNavigation
+  ApplicationShell: typeof M7ApplicationShell
   CommandPalette: typeof M7CommandPalette
   PanelBoundary: typeof M7PanelBoundary
   ShellProvider: typeof M7ShellProvider

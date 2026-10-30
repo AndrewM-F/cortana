@@ -35,7 +35,7 @@ test('waits for the rendered skip link before the initial keyboard check', async
   }
 
   expect(await waitForInitialKeyboardTarget(page)).toBe(skipLink)
-  expect(calls).toEqual(['a[href="#main-content"]', { state: 'visible' }])
+  expect(calls).toEqual(['a[href="#app-main"]', { state: 'visible' }])
 })
 
 test('waits for the browser layout after changing viewport dimensions', async () => {

@@ -1,5 +1,5 @@
 export async function waitForInitialKeyboardTarget(page) {
-  const skipLink = page.locator('a[href="#main-content"]')
+  const skipLink = page.locator('a[href="#app-main"]')
   await skipLink.waitFor({ state: 'visible' })
   return skipLink
 }

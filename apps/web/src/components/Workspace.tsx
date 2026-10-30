@@ -169,12 +169,7 @@ export function Workspace(props: {
     tabs.filter(({ id }) => id === 'document' || hasResults() || props.loading)
 
   return (
-    <main
-      tabIndex={-1}
-      id="main-content"
-      class="workspace m7-knowledge-workspace"
-      data-m7-knowledge-workspace=""
-    >
+    <div class="workspace m7-knowledge-workspace" data-m7-knowledge-workspace="">
       <Show when={props.tab !== 'graph'}>
         <Tabs
           class="h-topbar shrink-0 justify-end"
@@ -303,7 +298,7 @@ export function Workspace(props: {
           <DocumentView active={active()!} evidence={props.evidence} onSelect={props.onSelect} />
         </Match>
       </Switch>
-    </main>
+    </div>
   )
 }
 
@@ -713,7 +708,11 @@ const ANSWER_ENTRY_CLASS =
   'flex flex-col gap-1.5 border-t border-border py-3 first-of-type:border-t-0'
 
 function ReflectionView(props: { response: ReflectResponse }) {
-  const statements = (): Array<{ text: string; ids: string[]; evidenceIds?: string[] }> => [
+  const statements = (): Array<{
+    text: string
+    ids: string[]
+    evidenceIds?: string[]
+  }> => [
     ...props.response.claims.map((item) => ({
       text: item.text,
       ids: item.supporting_memory_ids,
