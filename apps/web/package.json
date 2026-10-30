@@ -11,8 +11,8 @@
   },
   "dependencies": {
     "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.18.0/adea-ai-app-framework-0.18.0.tgz",
-    "@adea-ai/themes": "0.10.18",
-    "@adea-ai/ui": "0.147.1",
+    "@adea-ai/themes": "0.11.2",
+    "@adea-ai/ui": "0.147.12",
     "lucide-solid": "^1.51.0",
     "simple-icons": "^16.33.0",
     "solid-js": "^1.9.15"
