@@ -542,3 +542,27 @@ test('main keeps the desktop caches warm for pull requests', () => {
   for (const id of [...cacheJobs, 'electrobun'])
     assert.match(job(id), /github\.event_name == 'workflow_dispatch'/, id)
 })
+
+test('main keeps the validation unit caches warm for pull requests', () => {
+  const warm = readFileSync(
+    new URL('../.github/workflows/validation-cache-warm.yml', import.meta.url),
+    'utf8'
+  )
+  const validation = readFileSync(
+    new URL('../.github/workflows/validation.yml', import.meta.url),
+    'utf8'
+  )
+  // Code Foundry saves caches on push only; the warm lane must be push-triggered.
+  assert.match(warm, /push:\n    branches: \[main\]\n    paths:\n/)
+  assert.doesNotMatch(warm, /schedule:|workflow_dispatch:/)
+  for (const input of ['rust-toolchain.toml', 'Cargo.lock', 'bun.lock', 'uv.lock'])
+    assert.ok(warm.includes(`      - '${input}'\n`), input)
+  assert.match(warm, /^permissions: \{\}\n/m)
+  assert.match(warm, /if: vars\.CI_BILLING_PAUSED != 'true'/)
+  assert.match(warm, /unit-only: true\n/)
+  // The warm lane runs the same runtime as pull request validation.
+  const ref = /code-foundry\/\.github\/workflows\/validation\.yml@(\S+)/.exec(validation)?.[1]
+  assert.ok(ref)
+  assert.ok(warm.includes(`code-foundry/.github/workflows/test.yml@${ref}\n`))
+  assert.ok(warm.includes(`runtime-ref: ${ref}\n`))
+})

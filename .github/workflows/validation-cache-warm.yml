@@ -1,0 +1,42 @@
+name: Validation cache warm
+
+# Pull requests can only restore caches saved on main, and Code Foundry
+# Validation runs its unit lane on pull requests only, so every PR rebuilt the
+# Bun install, the uv environment and the Rust test targets from scratch (the
+# evaluation tests alone compiled for three minutes). Code Foundry saves its
+# caches on push events only, so this runs the same reusable unit lane on main
+# whenever the build identity changes. Pull requests then restore the exact
+# install keys and the `rust-build-v2-` and `rust-sccache-` prefixes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust-toolchain.toml'
+      - '.mise.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'bun.lock'
+      - 'uv.lock'
+      - '.github/workflows/validation-cache-warm.yml'
+
+permissions: {}
+
+concurrency:
+  group: validation-cache-warm-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit cache warm
+    if: vars.CI_BILLING_PAUSED != 'true'
+    permissions:
+      contents: read
+    uses: 0xPlayerOne/code-foundry/.github/workflows/test.yml@v1.51.1
+    with:
+      runtime-repository: 0xPlayerOne/code-foundry
+      runtime-ref: v1.51.1
+      runner: ubuntu-latest
+      unit-runner: ubuntu-latest
+      performance-runner: ubuntu-latest
+      unit-only: true
+      artifact-prefix: cache-warm
