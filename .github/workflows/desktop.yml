@@ -381,7 +381,11 @@ jobs:
           (github.event_name == 'workflow_dispatch' ||
            !startsWith(github.event.pull_request.head.ref, 'release-please--branches--main'))
         env:
-          JOB_RESULTS: ${{ join(needs.*.result, ' ') }}
+          # The worktree isolation job is selected separately and checked above.
+          JOB_RESULTS: >-
+            ${{ needs.changes.result }} ${{ needs.security_audit.result }}
+            ${{ needs.desktop_test.result }} ${{ needs.desktop_clippy.result }}
+            ${{ needs.electrobun.result }}
         run: |
           for result in $JOB_RESULTS; do
             [ "$result" = success ] || exit 1

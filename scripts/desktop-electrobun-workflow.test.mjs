@@ -120,6 +120,12 @@ test('the desktop aggregate gates every lane and rejects unexpected skips', () =
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`), id)
     assert.ok(aggregate.includes(`needs.${id}.result == 'cancelled'`), id)
   }
+  // The worktree job is skipped unless worktree setup changed and has its own required step,
+  // so the all-success loop must not see its skipped result.
+  const selected = step(aggregate, 'Require all selected desktop jobs to succeed')
+  assert.doesNotMatch(selected, /join\(needs\.\*\.result|needs\.worktree_target_isolation/)
+  for (const id of ['changes', 'security_audit', 'desktop_test', 'desktop_clippy', 'electrobun'])
+    assert.ok(selected.includes(`needs.${id}.result`), id)
   const run = step(aggregate, 'Require all selected desktop jobs to succeed').split(
     '        run: |\n'
   )[1]

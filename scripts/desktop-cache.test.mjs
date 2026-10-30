@@ -302,7 +302,8 @@ test('selected desktop audits reject unexpected skipped jobs', () => {
     aggregate.indexOf('      - name: Require all selected desktop jobs to succeed')
   )
   assert.match(step, /needs\.changes\.outputs\.desktop == 'true'/)
-  assert.match(step, /JOB_RESULTS: \$\{\{ join\(needs\.\*\.result, ' '\) \}\}/)
+  // desktop-electrobun-workflow.test.mjs pins which job results feed JOB_RESULTS.
+  assert.match(step, /JOB_RESULTS: >-\n/)
   const run = step.split('        run: |\n')[1].split('      - name:')[0]
   for (const results of [
     'success success success',
