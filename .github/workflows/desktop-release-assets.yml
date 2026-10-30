@@ -16,10 +16,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   assets:
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@f1e3e2a1eca520edb687a542ffa1f32ead6ac864 # v0.18.0
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@07cbf14c25296c35e3f4cd3f4d8ba1f238ccb623 # v0.20.0
     permissions:
       contents: write
-      actions: read
+      actions: write
     with:
       tag: ${{ inputs.tag }}
       app-directory: apps/desktop-electrobun
@@ -32,5 +32,7 @@ jobs:
       prepare-command: rustup toolchain install
       build-timeout-minutes: 90
       release-signing-key-id: cortana-desktop-2026
+      # Daily runs dispatch finalization; a token-started run never triggers workflow_run.
+      finalize-workflow: desktop-release-finalize.yml
     secrets:
       ADEA_RELEASE_SIGNING_KEY: ${{ secrets.DESKTOP_UPDATE_SIGNING_KEY }}

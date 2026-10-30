@@ -8,11 +8,12 @@ app-framework release workflows. `apps/desktop-electrobun/release-config.json` i
 configuration; its `releaseWorkflows` names the two callers whose runs carry release provenance.
 Each caller pins the framework workflow it calls to a full commit SHA.
 
-- `.github/workflows/desktop-release-control.yml` (`releaseWorkflows.control`) cuts a dev
-  release on every push to main and, at 12:33 UTC, cuts the daily release and then promotes the
-  newest qualified daily to stable once it has soaked for `soakHours` (96). It runs only while
-  `CI_BILLING_PAUSED` is not `true`; setting `STABLE_PROMOTION_HELD=true` holds promotion. A
-  manual dispatch runs one operation: `dev`, `daily` or `promote`.
+- `.github/workflows/desktop-release-control.yml` (`releaseWorkflows.control`) runs the
+  schedule every framework app shares: a dev release on every push to main and, at 12:23 UTC,
+  the daily release followed by promotion of the newest qualified daily once `soakHours` (96)
+  have passed since the last stable, so stable moves about every four days.
+  `CI_BILLING_PAUSED=true` skips the push and schedule cuts; `STABLE_PROMOTION_HELD=true` holds
+  promotion. A manual dispatch runs one operation: `dev`, `daily` or `stable`.
 - `.github/workflows/desktop-release-assets.yml` (`releaseWorkflows.assets`) is dispatched by
   each cut with the tag. It builds the macOS ARM64, Windows x64 and Linux x64 installers and
   update archives with both Rust sidecars (or reuses a retained build of the same source),
@@ -20,7 +21,8 @@ Each caller pins the framework workflow it calls to a full commit SHA.
   descriptors with the `DESKTOP_UPDATE_SIGNING_KEY` secret (key id `cortana-desktop-2026`), and
   publishes the tested bytes.
 - `.github/workflows/desktop-release-finalize.yml` publishes the Release Please draft for a
-  daily tag after its assets run succeeds on main. Dev tags never finalize. To retry, dispatch
+  daily tag. The daily assets run dispatches it with its own run ID and attempt once it
+  succeeds; dev tags never finalize. To retry, dispatch
   it from main with the tag and the successful assets run ID and attempt.
 
 Dev tags are `v<source version>-dev.<first-parent commit count>`. Daily tags are the Release

@@ -101,44 +101,33 @@ test('the assets caller keeps the dispatch shape the framework verifies', () => 
   assert.match(call, /platforms: '\["macos-arm64","windows-x64","linux-x64"\]'/)
   assert.match(call, /renderer: native\n/)
   assert.match(call, /prepare-command: rustup toolchain install\n/)
-  assert.match(call, /permissions:\n      contents: write\n      actions: read\n/)
+  assert.match(call, /permissions:\n      contents: write\n      actions: write\n/)
 })
 
-test('the control caller cuts dev on push, daily then stable on schedule, behind the billing pause', () => {
+test('the control caller runs the shared framework schedule', () => {
+  // dev on every main push, daily at 12:23 UTC then stable promotion after the soak; the
+  // framework workflow plans the operations, so the caller only names the app.
   const control = caller.control
   assert.match(control, /^  push:\n    branches: \[main\]$/m)
-  assert.match(control, /^  schedule:\n    - cron: /m)
-  assert.match(control, /options: \[dev, daily, promote\]/)
+  assert.match(control, /^  schedule:\n    - cron: '23 12 \* \* \*'\n  workflow_dispatch:/m)
+  assert.match(control, /options: \[dev, daily, stable\]/)
   assert.match(control, /cancel-in-progress: false/)
-  for (const [id, channel] of [
-    ['dev', 'dev'],
-    ['daily', 'daily'],
-    ['stable', 'stable'],
-  ]) {
-    const call = job(control, id)
-    assert.match(call, /vars\.CI_BILLING_PAUSED != 'true'/, id)
-    assert.match(call, new RegExp(`channel: ${channel}\\n`), id)
-    assert.match(call, /app-directory: apps\/desktop-electrobun\n/, id)
-  }
-  assert.match(job(control, 'dev'), /github\.event_name == 'push'/)
-  assert.match(job(control, 'daily'), /github\.event_name == 'schedule'/)
-  const stable = job(control, 'stable')
-  assert.match(stable, /needs: daily\n/)
-  assert.match(stable, /needs\.daily\.result == 'success'/)
-  assert.match(stable, /stable-promotion-held: \$\{\{ vars\.STABLE_PROMOTION_HELD == 'true' \}\}/)
+  const call = job(control, 'release')
+  assert.match(call, /permissions:\n      contents: write\n      actions: write\n/)
+  assert.match(
+    call,
+    /with:\n      app-directory: apps\/desktop-electrobun\n      bun-version: 1\.4\.4\n$/
+  )
+  assert.equal([...control.matchAll(/^  [a-z-]+:\n    uses:/gm)].length, 1)
 })
 
-test('finalize follows successful main daily assets runs and skips dev tags', () => {
-  const finalize = caller.finalize
-  assert.match(
-    finalize,
-    /workflow_run:\n    workflows: \[Desktop release assets\]\n    types: \[completed\]/
-  )
-  const gate = job(finalize, 'finalize')
-  assert.match(gate, /github\.event\.workflow_run\.conclusion == 'success'/)
-  assert.match(gate, /github\.event\.workflow_run\.event == 'workflow_dispatch'/)
-  assert.match(gate, /github\.event\.workflow_run\.head_branch == 'main'/)
-  assert.match(gate, /!contains\(github\.event\.workflow_run\.display_title, '-dev\.'\)/)
+test('daily assets runs dispatch finalization, which only runs on dispatch', () => {
+  const call = job(caller.assets, 'assets')
+  assert.match(call, /finalize-workflow: desktop-release-finalize\.yml\n/)
+  assert.match(caller.finalize, /^on:\n  workflow_dispatch:\n    inputs:\n      tag:\n/m)
+  assert.doesNotMatch(caller.finalize, /workflow_run/)
+  for (const input of ['tag', 'run_id', 'run_attempt'])
+    assert.match(caller.finalize, new RegExp(`^      ${input}:$`, 'm'))
 })
 
 test('the generic release updater can advance both Bun workspace versions', () => {

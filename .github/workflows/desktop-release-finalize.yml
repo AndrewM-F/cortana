@@ -1,11 +1,8 @@
 name: Desktop release finalize
-# Publishes the qualified Release Please draft after a successful daily assets run.
-# Dev tags and runs outside main never finalize. To retry, dispatch from main with
-# the tag and the successful Desktop release assets run ID and attempt.
+# Publishes the qualified Release Please draft. A daily Desktop release assets run
+# dispatches it with its own run ID and attempt; to retry, dispatch from main with the
+# tag and the successful assets run ID and attempt.
 on:
-  workflow_run:
-    workflows: [Desktop release assets]
-    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -26,13 +23,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   finalize:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'workflow_dispatch' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       !contains(github.event.workflow_run.display_title, '-dev.'))
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-finalize.yml@f1e3e2a1eca520edb687a542ffa1f32ead6ac864 # v0.18.0
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-finalize.yml@07cbf14c25296c35e3f4cd3f4d8ba1f238ccb623 # v0.20.0
     permissions:
       contents: write
       actions: read
