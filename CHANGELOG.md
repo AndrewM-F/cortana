@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.71.4](https://github.com/adea-ai/cortana/compare/v0.71.3...v0.71.4) (2026-10-30)
+
+
+### Bug Fixes
+
+* **ci:** keep the skipped worktree isolation job out of the desktop gate loop ([#2679](https://github.com/adea-ai/cortana/issues/2679)) ([c399ee7](https://github.com/adea-ai/cortana/commit/c399ee732bf41b49fdcefc75ab58bc0bbd1026f2))
+* **deps:** update adea-ai design system ([#2648](https://github.com/adea-ai/cortana/issues/2648)) ([4f39f01](https://github.com/adea-ai/cortana/commit/4f39f016bb5ae55beb8bb995f577645cff2cd77a))
+* **web:** return drawer dialog focus to the toolbar toggle; follow the shell in the visual audit ([#2672](https://github.com/adea-ai/cortana/issues/2672)) ([8fd386d](https://github.com/adea-ai/cortana/commit/8fd386d1c770dfd1a0aa20bf7b9b3e5fdc4701a8))
+
+
+### Performance
+
+* **desktop:** build the two sidecar workspaces concurrently ([#2685](https://github.com/adea-ai/cortana/issues/2685)) ([db3ec1a](https://github.com/adea-ai/cortana/commit/db3ec1a7d7f042c12cb4c73391902ef98ed423d2))
+* **test:** print happy-dom nodes as markup in failed matchers ([#2677](https://github.com/adea-ai/cortana/issues/2677)) ([dbe2657](https://github.com/adea-ai/cortana/commit/dbe2657c000201e4b6c4adafb2e5aa6857325c45))
+
+
+### CI
+
+* **desktop:** warm the desktop caches on main ([#2682](https://github.com/adea-ai/cortana/issues/2682)) ([75efe21](https://github.com/adea-ai/cortana/commit/75efe2117aa2e20b0c65584ba62e54e1517cab5a))
+* **release:** run the shared framework release schedule on app-framework 0.20.0 ([#2675](https://github.com/adea-ai/cortana/issues/2675)) ([10a1861](https://github.com/adea-ai/cortana/commit/10a1861db47cacadfd585975de51ff012a98537f))
+* update Code Foundry to v1.53.3 ([#2688](https://github.com/adea-ai/cortana/issues/2688)) ([18858f0](https://github.com/adea-ai/cortana/commit/18858f0d7a22a65c90a3f50e7803a01622be9ef9))
+* **visual:** shard the browser audit across four runners ([#2681](https://github.com/adea-ai/cortana/issues/2681)) ([fc75aba](https://github.com/adea-ai/cortana/commit/fc75abaf7357aef699b08be614246dc80c60fc6f))
+* warm the validation unit caches on main ([#2684](https://github.com/adea-ai/cortana/issues/2684)) ([9deeb78](https://github.com/adea-ai/cortana/commit/9deeb78004258eca258ee6a4cdeb2a95aec6bcad))
+
+
+### Maintenance
+
+* **deps:** pin app-framework v0.18.0 everywhere and keep the pins together ([#2673](https://github.com/adea-ai/cortana/issues/2673)) ([542f0aa](https://github.com/adea-ai/cortana/commit/542f0aaf68f1a553c4114cebec04d7fe9f0ed5b5))
+* prune Tauri-era leftovers ([#2686](https://github.com/adea-ai/cortana/issues/2686)) ([b669fa3](https://github.com/adea-ai/cortana/commit/b669fa3bc40a83f9039a9c44268e59ff26e094cd))
+* **test:** use ui's shared Solid test transform; update framework to 0.21.2 ([#2680](https://github.com/adea-ai/cortana/issues/2680)) ([019d917](https://github.com/adea-ai/cortana/commit/019d91791f938053ff53ccf51a21c842a7d8b802))
+* use the framework updater, toolchain identity and release steps ([#2678](https://github.com/adea-ai/cortana/issues/2678)) ([ae53014](https://github.com/adea-ai/cortana/commit/ae530148895aabc317f3ed3c5c08ce564be3e6d2))
+* **web:** use ui's shared Tailwind source plugin ([#2683](https://github.com/adea-ai/cortana/issues/2683)) ([b401d94](https://github.com/adea-ai/cortana/commit/b401d94d1169f5bf70627b2aedd18d655d94f715))
+
 ## [0.71.3](https://github.com/adea-ai/cortana/compare/v0.71.2...v0.71.3) (2026-10-30)
 
 
