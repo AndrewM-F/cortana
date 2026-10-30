@@ -32,7 +32,7 @@ jobs:
        github.event.workflow_run.event == 'workflow_dispatch' &&
        github.event.workflow_run.head_branch == 'main' &&
        !contains(github.event.workflow_run.display_title, '-dev.'))
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-finalize.yml@3d5ee2ba412aeda46de28c08ed5ebcdcbf1eb18d
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-finalize.yml@74e35ca7e15d2a736605ddadc1c34bdf47e57422
     permissions:
       contents: write
       actions: read

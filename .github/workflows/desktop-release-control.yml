@@ -22,7 +22,7 @@ concurrency:
 jobs:
   dev:
     if: vars.CI_BILLING_PAUSED != 'true' && (github.event_name == 'push' || inputs.operation == 'dev')
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@3d5ee2ba412aeda46de28c08ed5ebcdcbf1eb18d
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@74e35ca7e15d2a736605ddadc1c34bdf47e57422
     permissions:
       contents: write
       actions: write
@@ -32,7 +32,7 @@ jobs:
       bun-version: 1.4.4
   daily:
     if: vars.CI_BILLING_PAUSED != 'true' && (github.event_name == 'schedule' || inputs.operation == 'daily')
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@3d5ee2ba412aeda46de28c08ed5ebcdcbf1eb18d
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@74e35ca7e15d2a736605ddadc1c34bdf47e57422
     permissions:
       contents: write
       actions: write
@@ -46,7 +46,7 @@ jobs:
       vars.CI_BILLING_PAUSED != 'true' && !cancelled() &&
       ((github.event_name == 'schedule' && needs.daily.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.operation == 'promote'))
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@3d5ee2ba412aeda46de28c08ed5ebcdcbf1eb18d
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@74e35ca7e15d2a736605ddadc1c34bdf47e57422
     permissions:
       contents: write
       actions: write
