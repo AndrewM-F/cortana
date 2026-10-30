@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.71.2](https://github.com/adea-ai/cortana/compare/v0.71.1...v0.71.2) (2026-10-30)
+
+
+### Bug Fixes
+
+* enforce connector boundary contracts ([#2661](https://github.com/adea-ai/cortana/issues/2661)) ([16c5618](https://github.com/adea-ai/cortana/commit/16c56188912167a1d364971daf107eea3b06b26e))
+* rerun custom checks on ready PR updates ([#2664](https://github.com/adea-ai/cortana/issues/2664)) ([54211b9](https://github.com/adea-ai/cortana/commit/54211b9c80f422c91d92b2562dcdb838c3889415))
+
+
+### Tests
+
+* characterize GitHub source identity lifecycle ([#2663](https://github.com/adea-ai/cortana/issues/2663)) ([80de6bb](https://github.com/adea-ai/cortana/commit/80de6bb79f402fe08119b965da0c6ff3b1084e61))
+
+
+### Maintenance
+
+* **desktop:** pin app-framework v0.16.4 and qualify upgrades ([#2667](https://github.com/adea-ai/cortana/issues/2667)) ([cb1744d](https://github.com/adea-ai/cortana/commit/cb1744d7064147cf7ecfa2cb79131658c649016d))
+* migrate classic TypeScript API consumers ([#2659](https://github.com/adea-ai/cortana/issues/2659)) ([110a588](https://github.com/adea-ai/cortana/commit/110a5886794e40aaaef5ca72012a3df58dd700c9))
+* update Bun types to 1.4.4 ([#2665](https://github.com/adea-ai/cortana/issues/2665)) ([e71bb8c](https://github.com/adea-ai/cortana/commit/e71bb8c01c2b15bfca84fcccf292efd23e21ff54))
+* **web:** use shared update state mapping ([#2642](https://github.com/adea-ai/cortana/issues/2642)) ([0218e12](https://github.com/adea-ai/cortana/commit/0218e125d1577532de172917e583eb1ecb48258d))
+
 ## [0.71.1](https://github.com/adea-ai/cortana/compare/v0.71.0...v0.71.1) (2026-10-29)
 
 
