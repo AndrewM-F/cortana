@@ -48,18 +48,27 @@ test('release-config names the desktop release callers', () => {
   assert.match(caller.assets, /^name: Desktop release assets$/m)
 })
 
-test('callers pin the framework reusable workflows by full commit SHA', () => {
+test('callers pin the framework reusable workflows to the release the packages install', () => {
+  // adea-update-app-framework moves the tarball and these pins together; a half-done
+  // update leaves a commit labelled with another version, or two commits.
+  const version = /app-framework-(\d+\.\d+\.\d+)\.tgz/.exec(read('apps/web/package.json'))?.[1]
+  assert.ok(version, 'apps/web installs an app-framework release tarball')
   const pins = new Set()
   for (const [id, source] of Object.entries(caller)) {
-    const uses = [...source.matchAll(/^\s+uses: (\S+)$/gm)].map((match) => match[1])
+    const uses = [...source.matchAll(/^\s+uses: (.+)$/gm)].map((match) => match[1])
     assert.ok(uses.length > 0, `${id} calls no reusable workflow`)
     for (const reference of uses) {
       const pinned =
-        /^adea-ai\/app-framework\/\.github\/workflows\/desktop-release-(control|assets|finalize)\.yml@([0-9a-f]{40})$/.exec(
+        /^adea-ai\/app-framework\/\.github\/workflows\/desktop-release-(control|assets|finalize)\.yml@([0-9a-f]{40}) # v(\S+)$/.exec(
           reference
         )
       assert.ok(pinned, reference)
       assert.equal(pinned[1], id, `${id} calls ${reference}`)
+      assert.equal(
+        pinned[3],
+        version,
+        `${id} pins v${pinned[3]} but the packages install v${version}`
+      )
       pins.add(pinned[2])
     }
   }

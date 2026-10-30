@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   assets:
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@74e35ca7e15d2a736605ddadc1c34bdf47e57422
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-assets.yml@f1e3e2a1eca520edb687a542ffa1f32ead6ac864 # v0.18.0
     permissions:
       contents: write
       actions: read

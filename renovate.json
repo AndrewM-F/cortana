@@ -37,7 +37,7 @@
       "separateMajorMinor": true,
       "schedule": ["at any time"],
       "labels": ["dependencies", "design-system"],
-      "matchPackageNames": ["/^@adea-ai//"]
+      "matchPackageNames": ["/^@adea-ai//", "!@adea-ai/app-framework"]
     },
     {
       "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: GitHub refuses to attach it to a draft PR, and every PR must open as a draft because the code-foundry gates only run on the ready-for-review transition.",
@@ -59,6 +59,11 @@
       "groupName": "external major dependencies",
       "labels": ["dependencies", "major"],
       "matchPackageNames": ["!/^@adea-ai//"]
+    },
+    {
+      "description": "The app-framework tarball URL, its bun.lock entry and the reusable-workflow commit pins must name one release, so a bot must not move any of them alone. Update all three with `bunx adea-update-app-framework [version]`, which takes only a published release with a verified tarball and needs a frozen install to pass.",
+      "matchPackageNames": ["@adea-ai/app-framework", "adea-ai/app-framework"],
+      "enabled": false
     },
     {
       "description": "Code Foundry runtime pins are sync-managed (runtime_ref in code-foundry.yml) and must not be independently upgraded; a bump branched before a sync can resurrect legacy caller files when merged.",
