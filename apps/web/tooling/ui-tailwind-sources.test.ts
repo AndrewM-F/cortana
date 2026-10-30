@@ -20,6 +20,7 @@ import { build as viteBuild, createServer, normalizePath, resolveConfig, type Pl
 
 import {
   collectUiSourceFiles,
+  frameworkSourceRoots,
   formatUiSourceDirectives,
   missingRenderedUiSources,
   selectiveUiSourcePlugin,
@@ -762,6 +763,7 @@ describe("Cortana's own client graph", () => {
         repositoryRoot: resolve(webRoot, '../..'),
         uiPackageRoot: uiRoot,
         uiSourceRoot: resolve(uiRoot, 'src'),
+        sourcePackageRoots: await frameworkSourceRoots(resolveId, entrypoint),
         resolveId,
       })
     ).map((file) => relative(uiRoot, file).replaceAll('\\', '/'))

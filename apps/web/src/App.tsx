@@ -143,9 +143,9 @@ const SettingsView = lazy(() =>
     default: module.SettingsView,
   }))
 )
-const loadAboutDialog = () => import('@adea-ai/ui/components/composites/about-dialog')
+const loadAboutDialog = () => import('@adea-ai/app-framework/app-about')
 const AboutDialog = lazy(() =>
-  loadAboutDialog().then((module) => ({ default: module.AboutDialog }))
+  loadAboutDialog().then((module) => ({ default: module.ApplicationAbout }))
 )
 // The update composite (and its markdown changelog renderer) only renders on
 // demand; keeping the import lazy keeps the composite out of the boot graph.
@@ -2615,12 +2615,14 @@ function CortanaApplication() {
                   <AboutDialog
                     open={aboutOpen()}
                     onOpenChange={setAboutOpen}
-                    appName="Cortana"
-                    appIcon="/app-icon.svg"
-                    version={desktopInfo()?.desktop_version}
-                    platform={isDesktopApp ? 'desktop' : 'web'}
-                    copyright="Copyright © 2026 Cortana contributors"
-                    sourceUrl="https://github.com/adea-ai/cortana"
+                    identity={{
+                      name: 'Cortana',
+                      icon: '/app-icon.svg',
+                      version: desktopInfo()?.desktop_version,
+                      platform: isDesktopApp ? 'desktop' : 'web',
+                      copyright: 'Copyright © 2026 Cortana contributors',
+                      sourceUrl: 'https://github.com/adea-ai/cortana',
+                    }}
                     openExternal={openExternal}
                     restoreFocusRef={() => aboutOpenerRef.current}
                   />

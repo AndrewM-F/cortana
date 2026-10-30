@@ -1,14 +1,4 @@
-import {
-  HelpCenter,
-  type HelpLink,
-  type HelpShortcut,
-} from '@adea-ai/ui/components/composites/help-center'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from '@adea-ai/ui/components/ui/dialog'
+import { ApplicationHelp, type HelpLink, type HelpShortcut } from '@adea-ai/app-framework/app-help'
 import { createMemo } from 'solid-js'
 
 import { shortcutLabel } from '../shortcuts'
@@ -49,44 +39,17 @@ const PROJECT_LINKS: readonly HelpLink[] = [
   },
 ]
 
-/**
- * The account menu's Help Center destination: the shared help page (real
- * keyboard shortcuts plus the project's resources) in a compact dialog sized
- * to its cards — not a full utility view.
- */
+/** The account menu's Help Center destination: the framework's shared help dialog. */
 export function HelpCenterDialog(props: HelpCenterDialogProps) {
-  const appName = () => props.appName ?? 'Cortana'
   const shortcuts = createMemo(workspaceShortcuts)
   return (
-    <Dialog
+    <ApplicationHelp
       open={props.open}
-      onOpenChange={(next) => {
-        if (!next) props.onClose()
-      }}
-    >
-      <DialogContent
-        size="sm"
-        aria-label="Help Center"
-        onKeyDown={(event: KeyboardEvent) => {
-          // Link help tooltips cannot trap Escape in this popup.
-          if (event.key === 'Escape' && !event.defaultPrevented) {
-            event.preventDefault()
-            props.onClose()
-          }
-        }}
-      >
-        <div class="flex flex-col gap-1">
-          <DialogTitle>Help Center</DialogTitle>
-          <DialogDescription>Keyboard shortcuts and resources for {appName()}.</DialogDescription>
-        </div>
-        <HelpCenter
-          appName={appName()}
-          shortcuts={shortcuts()}
-          links={PROJECT_LINKS}
-          showHeader={false}
-          openExternal={props.openExternal}
-        />
-      </DialogContent>
-    </Dialog>
+      onClose={props.onClose}
+      appName={props.appName ?? 'Cortana'}
+      shortcuts={shortcuts()}
+      links={PROJECT_LINKS}
+      openExternal={props.openExternal}
+    />
   )
 }

@@ -7,7 +7,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
   defaultExport,
   directRuntimeExports,
@@ -43,6 +43,8 @@ export interface SourceDiscoveryOptions {
   repositoryRoot: string
   uiPackageRoot: string
   uiSourceRoot: string
+  /** Source roots of installed packages (such as the app framework) whose shared views render UI modules. */
+  sourcePackageRoots?: string[]
   resolveId(specifier: string, importer: string): Promise<string | undefined>
 }
 
@@ -71,7 +73,12 @@ function inside(path: string, root: string): boolean {
   )
 }
 
-function isWorkspaceSourceFile(path: string, repositoryRoot: string): boolean {
+function isWorkspaceSourceFile(
+  path: string,
+  repositoryRoot: string,
+  sourcePackageRoots: readonly string[] = []
+): boolean {
+  if (sourcePackageRoots.some((root) => inside(path, root))) return true
   if (!inside(path, repositoryRoot)) return false
   const segments = relative(repositoryRoot, path).split(sep)
   return (
@@ -155,6 +162,7 @@ function modifierExport(file: string, name: string, cache: Map<string, ParsedMod
 export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Promise<string[]> {
   const repositoryRoot = realpathSync(options.repositoryRoot)
   const uiSourceRoot = realpathSync(options.uiSourceRoot)
+  const sourcePackageRoots = (options.sourcePackageRoots ?? []).map((root) => realpathSync(root))
   const entrypoints = (
     Array.isArray(options.entrypoint) ? options.entrypoint : [options.entrypoint]
   ).map((entrypoint) => realpathSync(entrypoint))
@@ -188,7 +196,10 @@ export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Pro
         `[cortana-ui-tailwind-sources] '${specifier}' resolved outside published UI source: ${target}`
       )
     }
-    if (inside(target, uiSourceRoot) || isWorkspaceSourceFile(target, repositoryRoot)) {
+    if (
+      inside(target, uiSourceRoot) ||
+      isWorkspaceSourceFile(target, repositoryRoot, sourcePackageRoots)
+    ) {
       await visit(target, selection)
       return
     }
@@ -295,7 +306,11 @@ export async function collectUiSourceFiles(options: SourceDiscoveryOptions): Pro
   const visit = async (path: string, selection: Selection): Promise<void> => {
     const file = modulePath(path)
     if (!isCodeFile(file)) return
-    if (!inside(file, uiSourceRoot) && !isWorkspaceSourceFile(file, repositoryRoot)) return
+    if (
+      !inside(file, uiSourceRoot) &&
+      !isWorkspaceSourceFile(file, repositoryRoot, sourcePackageRoots)
+    )
+      return
     const key = `${file}\0${selection.kind === 'named' ? selection.names.join(',') : selection.kind}`
     if (visited.has(key)) return
     visited.add(key)
@@ -419,6 +434,48 @@ function writeIfChanged(path: string, content: string) {
   writeFileSync(path, content)
 }
 
+/**
+ * The framework package's published `src` directory holding `file`: the
+ * nearest `src` ancestor whose parent is the @adea-ai/app-framework package.
+ * Its views live in subdirectories (`src/views`) and import across `src`.
+ */
+function frameworkSourceRoot(file: string): string {
+  for (
+    let directory = dirname(file);
+    dirname(directory) !== directory;
+    directory = dirname(directory)
+  ) {
+    if (basename(directory) !== 'src') continue
+    try {
+      const manifest = JSON.parse(readFileSync(resolve(directory, '../package.json'), 'utf8')) as {
+        name?: unknown
+      }
+      if (manifest.name === '@adea-ai/app-framework') return directory
+    } catch {
+      // Not the package root; keep walking up.
+    }
+  }
+  return dirname(file)
+}
+
+/**
+ * The framework's shared views (Help Center and friends) import shared UI
+ * modules from its published source, so its graph counts as Cortana's.
+ */
+export async function frameworkSourceRoots(
+  resolveId: (specifier: string, importer: string) => Promise<string | undefined>,
+  entrypoint: string
+): Promise<string[]> {
+  const framework = await resolveId('@adea-ai/app-framework/app-help', entrypoint)
+  if (!framework) return []
+  const root = frameworkSourceRoot(realpathSync(modulePath(framework)))
+  if (basename(root) !== 'src')
+    throw new Error(
+      `[cortana-ui-tailwind-sources] @adea-ai/app-framework resolved outside its published source: ${root}`
+    )
+  return [root]
+}
+
 export interface UiSourcePaths {
   entrypoint: string
   repositoryRoot: string
@@ -459,6 +516,7 @@ export function selectiveUiSourcePlugin(webRoot: string): Plugin {
   const paths = uiSourcePaths(webRoot)
   let uiRoot = ''
   let uiSourceRoot = ''
+  let sourcePackageRoots: string[] = []
   let repositoryRoot = ''
   let generatedFiles: string[] = []
 
@@ -468,6 +526,7 @@ export function selectiveUiSourcePlugin(webRoot: string): Plugin {
       repositoryRoot,
       uiPackageRoot: uiRoot,
       uiSourceRoot,
+      sourcePackageRoots,
       resolveId,
     })
     writeIfChanged(
@@ -497,6 +556,7 @@ export function selectiveUiSourcePlugin(webRoot: string): Plugin {
         throw new Error('[cortana-ui-tailwind-sources] unable to resolve @adea-ai/ui/package.json')
       uiRoot = realpathSync(dirname(modulePath(manifest)))
       uiSourceRoot = realpathSync(resolve(uiRoot, 'src'))
+      sourcePackageRoots = await frameworkSourceRoots(resolveId, paths.entrypoint)
       // Bun links the package here; a hoisted install may not, while the
       // generated directives reference the package through this stable path.
       if (!existsSync(paths.stablePackagePath)) {
