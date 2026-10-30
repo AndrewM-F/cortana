@@ -69,6 +69,11 @@
       "description": "Code Foundry runtime pins are sync-managed (runtime_ref in code-foundry.yml) and must not be independently upgraded; a bump branched before a sync can resurrect legacy caller files when merged.",
       "matchPackageNames": ["/^0xPlayerOne\\/code-foundry/"],
       "enabled": false
+    },
+    {
+      "description": "Keep workflow-file updates separate so a rejected workflow push cannot block package and lockfile updates.",
+      "matchFileNames": [".github/workflows/**"],
+      "groupName": "workflow dependencies"
     }
   ]
 }
