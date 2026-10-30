@@ -467,14 +467,13 @@ function mobileMenuIcon(item: AccountMenuItem) {
   return <Icon aria-hidden="true" />
 }
 
-// A drawer item is gone once the drawer closes; focus has returned to the drawer's
-// toggle by then, so the dialog restores focus there.
+// A drawer item is gone once the drawer closes, so the dialog returns focus to the
+// drawer's toggle in the toolbar instead.
 function dialogOpener(opener: HTMLButtonElement | undefined) {
-  return opener?.isConnected
-    ? opener
-    : document.activeElement instanceof HTMLButtonElement
-      ? document.activeElement
-      : opener
+  if (opener?.isConnected) return opener
+  return (
+    document.querySelector<HTMLButtonElement>('[data-slot="shell-top-bar-toggle"] button') ?? opener
+  )
 }
 
 /** The rail, rail footer and narrow-window drawer Cortana fills in the shared shell. */

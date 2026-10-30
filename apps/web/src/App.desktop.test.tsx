@@ -4982,7 +4982,7 @@ test('the title bar carries the workspace picker with its own mark', async () =>
   expect(picker.closest('[data-slot="shell-top-bar"]')).not.toBeNull()
   expect(picker.querySelector('[data-workspace-logo]')).not.toBeNull()
   expect(
-    document.querySelector('#m7-primary-navigation [aria-label^="Switch workspace"]')
+    document.querySelector('[data-slot="shell-rail"] [aria-label^="Switch workspace"]')
   ).toBeNull()
   // The switcher sits beside the sidebar toggle, left of the divider that
   // separates the window's controls from the view's.

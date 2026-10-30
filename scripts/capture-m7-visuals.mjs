@@ -395,7 +395,7 @@ async function headerControlOrders(page) {
       const { context, page } = await openPage(theme, width)
       if (theme === primaryTheme && width === 320) {
         await page.keyboard.press('Tab')
-        const skipLink = page.getByRole('link', { name: 'Skip to main content', exact: true })
+        const skipLink = page.getByRole('link', { name: 'Skip to content', exact: true })
         if (!(await skipLink.evaluate((element) => element === document.activeElement))) {
           throw new Error('The shared skip link is not the first keyboard stop')
         }
@@ -560,7 +560,7 @@ async function headerControlOrders(page) {
           await sourcesDialog.getByRole('button', { name: action, exact: true }).click()
           await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor()
           await sourcesDialog.waitFor({ state: 'detached' })
-          await page.waitForFunction(() => document.activeElement?.matches('main.settings-view'))
+          await page.waitForFunction(() => document.activeElement?.matches('.settings-view'))
           await openDestination(page, width, 'Knowledge')
           if (await sourcesDialog.count())
             throw new Error(`${action} left Sources open after returning to Knowledge`)
@@ -585,7 +585,7 @@ async function headerControlOrders(page) {
 
       if (theme === primaryTheme && width === 1440) {
         const collapsedMetrics = await page.evaluate(() => {
-          const rail = document.querySelector('#m7-primary-navigation[data-collapsed="true"]')
+          const rail = document.querySelector('[data-slot="shell-rail"][data-collapsed="true"]')
           const destination = Array.from(rail?.querySelectorAll('button') ?? []).find(
             (element) => element.textContent?.trim() === 'Knowledge'
           )
@@ -617,7 +617,7 @@ async function headerControlOrders(page) {
         await screenshot(page, `sidebar-collapsed-${theme}-1440`)
         await page.getByRole('button', { name: 'Expand sidebar' }).click()
         await page.getByRole('button', { name: 'Collapse sidebar' }).waitFor()
-        await page.locator('#m7-primary-navigation[data-collapsed="true"]').waitFor()
+        await page.locator('[data-slot="shell-rail"][data-collapsed="true"]').waitFor()
 
         const knowledgeSearch = await openSearchMenu(page)
         await knowledgeSearch.fill('How do releases work?')
@@ -812,13 +812,13 @@ async function headerControlOrders(page) {
         await auditAccessibility(page, 'settings backup and recovery')
         await screenshot(page, `settings-backup-recovery-${theme}-1440`)
 
-        const collapsedSidebar = page.locator('#m7-primary-navigation[data-collapsed="true"]')
+        const collapsedSidebar = page.locator('[data-slot="shell-rail"][data-collapsed="true"]')
         await collapsedSidebar.waitFor()
         // The merged title bar spans the full window width and the rail starts
         // flush under it: the strip owns the row the window controls sit in,
         // and no gutter may open between the strip's bottom edge and the rail.
         await page.waitForFunction(() => {
-          const sidebar = document.querySelector('#m7-primary-navigation[data-collapsed="true"]')
+          const sidebar = document.querySelector('[data-slot="shell-rail"][data-collapsed="true"]')
           const header = document.querySelector('.m7-production-shell [data-slot="shell-top-bar"]')
           if (!sidebar || !header) return false
           const sidebarBox = sidebar.getBoundingClientRect()
