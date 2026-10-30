@@ -1,0 +1,3 @@
+# Isolated Python harness dependencies; production Python dependencies are unchanged.
+numpy==2.4.6
+Pillow==13.0.0

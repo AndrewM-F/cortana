@@ -97,5 +97,13 @@
     "adea/require-action-button-tooltip": "error"
   },
   "overrides": [],
-  "ignorePatterns": ["node_modules/**", "apps/web/dist/**", "coverage/**", "target/**"]
+  "ignorePatterns": [
+    "node_modules/**",
+    "apps/web/dist/**",
+    "coverage/**",
+    "target/**",
+    "design/b1-canvas/project/support.js",
+    "design/b1-canvas/harness/legacy/**",
+    "design/b1-canvas/harness/kn-main-capture.mjs"
+  ]
 }
