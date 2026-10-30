@@ -31,7 +31,7 @@
     "typecheck": "vp run orch:typecheck"
   },
   "devDependencies": {
-    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.21.2/adea-ai-app-framework-0.21.2.tgz",
+    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.21.9/adea-ai-app-framework-0.21.9.tgz",
     "@adea-ai/ui": "0.149.0",
     "@axe-core/playwright": "^4.13.0",
     "@babel/core": "^8.0.6",
