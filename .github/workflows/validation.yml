@@ -46,7 +46,7 @@ jobs:
         with:
           persist-credentials: false
           repository: 0xPlayerOne/code-foundry
-          ref: v1.53.3
+          ref: v1.53.4
           path: .github/.code-foundry
           sparse-checkout: |
             src/lib
@@ -82,14 +82,14 @@ jobs:
       packages: read
       pull-requests: read
       security-events: write
-    uses: 0xPlayerOne/code-foundry/.github/workflows/validation.yml@v1.53.3
+    uses: 0xPlayerOne/code-foundry/.github/workflows/validation.yml@v1.53.4
     with:
       mode: ${{ needs.mode.outputs.mode }}
       runtime-repository: 0xPlayerOne/code-foundry
       # Source PRs validate their proposed runtime commit. A Release Please PR
       # uses its main base, keeping version-only metadata out of the runtime
       # content identity. Scheduled audits use a separate default-branch caller.
-      runtime-ref: v1.53.3
+      runtime-ref: v1.53.4
       ci-runner: ubuntu-latest
       test-runner: ubuntu-latest
       unit-runner: ubuntu-latest
@@ -122,10 +122,10 @@ jobs:
       contents: read
       packages: read
       security-events: write
-    uses: 0xPlayerOne/code-foundry/.github/workflows/codeql.yml@v1.53.3
+    uses: 0xPlayerOne/code-foundry/.github/workflows/codeql.yml@v1.53.4
     with:
       runtime-repository: 0xPlayerOne/code-foundry
-      runtime-ref: v1.53.3
+      runtime-ref: v1.53.4
       runner: ubuntu-latest
       rust-shards: '["src","crates","tests","apps/desktop/core"]'
       rust-threads: '4'

@@ -2827,6 +2827,42 @@ mod tests {
         assert!(!error.contains("CORTANA_TEST_SLACK_BOT_TOKEN"), "{error}");
     }
 
+    #[test]
+    fn a_running_operation_blocks_every_other_start() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("notes");
+        std::fs::create_dir_all(&root).expect("notes");
+        let config = write_config(
+            temp.path(),
+            &format!(
+                "[[sources]]\nname = \"work-notes\"\nkind = \"filesystem\"\nenabled = true\nproject = \"work\"\nroot = {}\n",
+                toml_string(&root)
+            ),
+        );
+        let jobs = SourceJobs::default();
+        let mut running = snapshot_for("source-1-1", 1_785_000_000);
+        running.status = "running";
+        running.completed_at_unix_seconds = None;
+        running.exit_code = None;
+        jobs.jobs.lock().expect("job state").insert(
+            running.id.clone(),
+            SourceJob {
+                snapshot: running,
+                process: None,
+            },
+        );
+        // The check runs before any process starts, so the CLI is never spawned.
+        let cli = CortanaCli::new(temp.path().join("unused-cortana"));
+        let error = jobs
+            .start_connection_check(&cli, &config, "work-notes")
+            .expect_err("one source operation at a time");
+        assert!(error.contains("already running"), "{error}");
+        let error = jobs
+            .start_validation(&cli, &config, "work-notes", None)
+            .expect_err("one source operation at a time");
+        assert!(error.contains("already running"), "{error}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn validation_lifecycle_runs_the_real_runtime_and_gates_initial_sync() {
         let Some(cli) = test_support::bundled_cli() else {
@@ -2854,11 +2890,6 @@ mod tests {
         assert_eq!(started.operation, "validation");
         assert_eq!(started.status, "running");
         assert!(!started.writes_indexed_data);
-        let error = jobs
-            .start_connection_check(&cli, &config, "work-notes")
-            .expect_err("one source operation at a time");
-        assert!(error.contains("already running"), "{error}");
-
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         let finished = loop {
             let snapshot = jobs.status(&started.id).expect("status");
