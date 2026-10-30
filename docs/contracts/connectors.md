@@ -25,6 +25,8 @@ The Rust core accepts one JSONL `Document` per line:
 `source` and `source_id` are stable identity; title, URI, content, and metadata are replaceable
 attributes. Connector output must be UTF-8, bounded per line, free of credential values, and
 terminated by an explicit completion result. External-command connectors cannot write SQLite.
+Before ingestion, Cortana rejects empty or duplicate source IDs across the snapshot, including
+rows with different upstream source names that normalize to the same configured source.
 The reusable SDK contract also requires stable IDs, ACLs, progress counters, cursor/completeness,
 cancellation and typed errors, deterministic configuration fingerprints, and a versioned manifest.
 

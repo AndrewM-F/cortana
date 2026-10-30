@@ -5189,6 +5189,7 @@ fn validate_connector_spool(
     let reader = std::io::BufReader::new(std::fs::File::open(spool)?);
     let mut documents = 0_usize;
     let mut content_bytes = 0_u64;
+    let mut source_ids = BTreeSet::new();
     for line in reader.lines() {
         control.check(&source.name)?;
         let line = line?;
@@ -5211,6 +5212,17 @@ fn validate_connector_spool(
             "source {} exceeds the {} byte budget",
             source.name,
             control.limits.max_bytes
+        );
+        anyhow::ensure!(
+            !document.source_id.trim().is_empty(),
+            "connector {} emitted an empty source identity",
+            source.name
+        );
+        // All rows are normalized to the configured source before storage.
+        anyhow::ensure!(
+            source_ids.insert(document.source_id),
+            "connector {} emitted a duplicate source identity",
+            source.name
         );
     }
     tracing::info!(
