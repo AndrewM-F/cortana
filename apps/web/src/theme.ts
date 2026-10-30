@@ -18,27 +18,6 @@ export const DEFAULT_THEME = 'adea-dark'
 export const APPEARANCE_STORAGE_KEY = 'cortana.appearance'
 
 /**
- * Preferences stored before the shared catalogue landed. Each legacy id maps to
- * the catalogue theme that replaces it, so an existing `cortana.workspace-themes
- * .v1` value keeps resolving instead of silently resetting everyone to the
- * default. Mappings were chosen by nearest hue/character; users can re-pick.
- */
-export const LEGACY_THEME_MAP: Readonly<Record<string, ThemeMode>> = {
-  blue: 'nord',
-  accessible: 'adea-dark-high-contrast',
-  forest: 'everforest-dark',
-  plum: 'dracula',
-  sand: 'solarized-dark',
-  graphite: 'adea-dark',
-  teal: 'catppuccin-macchiato',
-  rose: 'rosepine-moon',
-  slate: 'aardvark-ink',
-  indigo: 'tokyonight-night',
-  emerald: 'kanagawa',
-  amber: 'gruvbox-dark',
-}
-
-/**
  * Whether the catalogue holds a dark theme under this id. Answered from the id
  * index, so the 34-theme catalogue stays out of the startup chunk; the provider
  * loads it when a stored theme needs it.
@@ -47,11 +26,9 @@ export function isDarkThemeId(value: string): boolean {
   return catalogueThemeAppearance(value) === 'dark'
 }
 
-/** Resolve a stored preference to a catalogue id: identity, legacy map, or default. */
+/** Resolve a stored preference to a dark catalogue id, or the default. */
 export function normalizeThemeId(value: string | null | undefined): ThemeMode {
-  if (!value) return DEFAULT_THEME
-  if (isDarkThemeId(value)) return value
-  return LEGACY_THEME_MAP[value] ?? DEFAULT_THEME
+  return value && isDarkThemeId(value) ? value : DEFAULT_THEME
 }
 
 /**

@@ -52,7 +52,6 @@ afterEach(async () => {
 afterEach(() => {
   window.localStorage.removeItem('cortana.workspace-selection.v1')
   window.localStorage.removeItem('cortana.source-selection.v1')
-  window.localStorage.removeItem('cortana.theme.v1')
   window.localStorage.removeItem('cortana.workspace-themes.v1')
   window.localStorage.removeItem('cortana.device-theme.v1')
   window.localStorage.removeItem('cortana.appearance')
@@ -4259,7 +4258,6 @@ test('settings navigation opens workspace and services first and exposes native 
 })
 test('settings uses the shared catalogue default and exposes theme controls per workspace', async () => {
   const user = userEvent.setup()
-  window.localStorage.setItem('cortana.theme.v1', 'accessible')
   render(() => <App />)
   await waitFor(() =>
     expect(
@@ -4367,7 +4365,7 @@ test('workspace theme controls persist and apply per workspace', async () => {
 test('device default theme applies to workspaces without an override and clears overrides', async () => {
   window.localStorage.setItem(
     'cortana.workspace-themes.v1',
-    JSON.stringify({ personal: 'graphite' })
+    JSON.stringify({ personal: 'adea-dark' })
   )
   render(() => <App />)
   await waitFor(() =>
@@ -4412,9 +4410,9 @@ test('device default theme applies to workspaces without an override and clears 
   await waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('nord'))
   expect(screen.getByText('Workspaces without their own theme use Nord.')).toBeTruthy()
   expect(within(workTheme).getByRole('option', { name: 'Device default · Nord' })).toBeTruthy()
-  // The legacy map is read as before and is not rewritten by the default.
+  // The per-workspace map is not rewritten by the default.
   expect(window.localStorage.getItem('cortana.workspace-themes.v1')).toBe(
-    JSON.stringify({ personal: 'graphite' })
+    JSON.stringify({ personal: 'adea-dark' })
   )
   // Switching workspace applies its override, else the device default.
   fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
@@ -4432,7 +4430,7 @@ test('device default theme applies to workspaces without an override and clears 
   // Choosing Device default clears the override again.
   fireEvent.change(workTheme, { target: { value: '' } })
   expect(JSON.parse(window.localStorage.getItem('cortana.workspace-themes.v1') || '{}')).toEqual({
-    personal: 'graphite',
+    personal: 'adea-dark',
   })
   await waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('nord'))
   fireEvent.change(personalTheme, { target: { value: '' } })

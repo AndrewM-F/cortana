@@ -59,7 +59,7 @@ function writeMap(map: Record<string, string>): void {
   notifyThemeChange()
 }
 
-/** Stored ids resolve through the legacy map, so pre-catalogue values keep working. */
+/** Stored ids normalize to dark catalogue ids. */
 export function readWorkspaceThemePreferences(): WorkspaceThemeMap {
   return Object.fromEntries(
     Object.entries(readMap()).map(([workspaceId, theme]) => [workspaceId, normalizeThemeId(theme)])

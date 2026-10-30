@@ -74,30 +74,30 @@ test('clearing an override returns the workspace to the device default', () => {
 })
 
 test('the device default never touches the per-workspace map', () => {
-  const legacy = JSON.stringify({ work: 'blue', personal: 'plum' })
-  window.localStorage.setItem(WORKSPACE_THEME_KEY, legacy)
-  // A default that differs from every legacy mapping, so a legacy override that
-  // fell through to it would be visible.
+  const stored = JSON.stringify({ work: 'nord', personal: 'dracula' })
+  window.localStorage.setItem(WORKSPACE_THEME_KEY, stored)
+  // A default that differs from every override, so an override that fell
+  // through to it would be visible.
   writeDeviceThemePreference('tokyonight-night')
-  expect(window.localStorage.getItem(WORKSPACE_THEME_KEY)).toBe(legacy)
+  expect(window.localStorage.getItem(WORKSPACE_THEME_KEY)).toBe(stored)
   expect(window.localStorage.getItem(DEVICE_THEME_KEY)).toBe('tokyonight-night')
-  // Saved overrides keep resolving through the legacy map, ahead of the default.
+  // Saved overrides resolve ahead of the default.
   expect(resolveWorkspaceTheme('work')).toBe('nord')
   expect(resolveWorkspaceTheme('personal')).toBe('dracula')
   expect(resolveWorkspaceTheme('other')).toBe('tokyonight-night')
 })
 
-test('setting and clearing an override keeps other legacy entries as stored', () => {
-  window.localStorage.setItem(WORKSPACE_THEME_KEY, JSON.stringify({ personal: 'forest' }))
+test('setting and clearing an override keeps other entries as stored', () => {
+  window.localStorage.setItem(WORKSPACE_THEME_KEY, JSON.stringify({ personal: 'everforest-dark' }))
   writeWorkspaceThemePreference('work', 'dracula')
-  // Entries the user did not touch are not normalized to catalogue ids.
+  // Entries the user did not touch are left as stored.
   expect(JSON.parse(window.localStorage.getItem(WORKSPACE_THEME_KEY) ?? '{}')).toEqual({
-    personal: 'forest',
+    personal: 'everforest-dark',
     work: 'dracula',
   })
   clearWorkspaceThemePreference('work')
   expect(window.localStorage.getItem(WORKSPACE_THEME_KEY)).toBe(
-    JSON.stringify({ personal: 'forest' })
+    JSON.stringify({ personal: 'everforest-dark' })
   )
   expect(resolveWorkspaceTheme('personal')).toBe('everforest-dark')
 })
@@ -120,9 +120,6 @@ test('an invalid stored device default falls back instead of throwing', () => {
   expect(readDeviceThemePreference()).toBeNull()
   window.localStorage.setItem(DEVICE_THEME_KEY, '')
   expect(readDeviceThemePreference()).toBeNull()
-  // A pre-catalogue id resolves through the legacy map.
-  window.localStorage.setItem(DEVICE_THEME_KEY, 'forest')
-  expect(readDeviceThemePreference()).toBe('everforest-dark')
 })
 
 test('device default changes notify theme listeners', () => {

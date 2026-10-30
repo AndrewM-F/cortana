@@ -1,12 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { builtinThemes, themesForAppearance } from '@adea-ai/ui/lib/themes'
-import {
-  DEFAULT_THEME,
-  isDarkThemeId,
-  LEGACY_THEME_MAP,
-  normalizeThemeId,
-  themeDisplayName,
-} from './theme'
+import { DEFAULT_THEME, isDarkThemeId, normalizeThemeId, themeDisplayName } from './theme'
 
 describe('normalizeThemeId', () => {
   test('falls back to the default for absent and unknown values', () => {
@@ -21,22 +15,9 @@ describe('normalizeThemeId', () => {
     expect(normalizeThemeId('adea-dark')).toBe('adea-dark')
   })
 
-  test('maps every pre-catalogue id onto its replacement', () => {
-    expect(normalizeThemeId('graphite')).toBe('adea-dark')
-    expect(normalizeThemeId('rose')).toBe('rosepine-moon')
-    expect(normalizeThemeId('accessible')).toBe('adea-dark-high-contrast')
-    for (const replacement of Object.values(LEGACY_THEME_MAP)) {
-      expect(normalizeThemeId(replacement)).toBe(replacement)
-    }
-  })
-
-  test('legacy replacements stay valid dark catalogue ids', () => {
-    // Guards against catalogue drift: a renamed or removed theme would silently
-    // reset every workspace holding the old id.
-    const darkIds = new Set(themesForAppearance('dark').map((theme) => theme.id))
-    for (const replacement of Object.values(LEGACY_THEME_MAP)) {
-      expect(darkIds.has(replacement)).toBe(true)
-    }
+  test('falls back to the default for a light catalogue id', () => {
+    const light = themesForAppearance('light')[0]!
+    expect(normalizeThemeId(light.id)).toBe(DEFAULT_THEME)
   })
 })
 
