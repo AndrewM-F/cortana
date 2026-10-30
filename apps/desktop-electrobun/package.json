@@ -25,7 +25,7 @@
     "release:finalize": "bun node_modules/@adea-ai/app-framework/dist/cli/release-finalize-cli.js"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.21.0/adea-ai-app-framework-0.21.0.tgz"
+    "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.21.2/adea-ai-app-framework-0.21.2.tgz"
   },
   "devDependencies": {
     "electrobun": "2.0.5"
