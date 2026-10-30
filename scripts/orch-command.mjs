@@ -1,7 +1,7 @@
 // Run cached Bun tasks with the same environment on POSIX and Windows.
 // Keeping the toolchain id in the command text fingerprints it before replay.
 import { spawnSync } from 'node:child_process'
-import { runtimeExecutable } from './orch-toolchain.mjs'
+import { runtimeExecutable } from '@adea-ai/app-framework/toolchain-identity'
 
 const [expected, ...args] = process.argv.slice(2)
 if (!expected || expected === 'unidentified' || args.length === 0) {

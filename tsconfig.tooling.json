@@ -10,5 +10,5 @@
     "strict": true,
     "types": ["bun"]
   },
-  "include": ["vite.config.ts", "scripts/orch-toolchain.mjs"]
+  "include": ["vite.config.ts"]
 }

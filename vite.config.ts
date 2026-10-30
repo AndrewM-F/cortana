@@ -1,7 +1,7 @@
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite-plus'
-import { expectedId } from './scripts/orch-toolchain.mjs'
+import { expectedId } from '@adea-ai/app-framework/toolchain-identity'
 
 const root = dirname(fileURLToPath(import.meta.url))
 const toolchain = expectedId(root)
@@ -36,7 +36,7 @@ export default defineConfig({
   run: {
     tasks: {
       'orch:toolchain': {
-        command: `node scripts/orch-toolchain.mjs --expect ${toolchain}`,
+        command: `node node_modules/@adea-ai/app-framework/dist/cli/toolchain-identity-cli.js --expect ${toolchain}`,
         cache: false,
       },
       'orch:build': {

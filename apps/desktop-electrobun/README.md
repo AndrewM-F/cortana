@@ -52,8 +52,9 @@ first run to System readiness.
 
 ## Updates
 
-`src/bun/desktop-updates.ts` serves the six `desktop_update_*` commands on the framework update
-system, with the command names, arguments and snapshot shape the renderer expects:
+`src/bun/index.ts` serves the six `desktop_update_*` commands from the framework desktop
+updater (`@adea-ai/app-framework/desktop-updater`), with the command names, arguments and
+snapshot shape the renderer expects:
 
 - the channel (`stable`, `pre-release` or `dev`) persists in `update-channel.json` in the app
   data directory and is read again for every check; `pre-release` follows the daily feed;

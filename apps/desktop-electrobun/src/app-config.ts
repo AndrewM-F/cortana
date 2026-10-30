@@ -18,6 +18,9 @@ export const appConfig = {
   urlSchemes: [],
 } as const
 
+/** Where Cortana's signed desktop releases are published. */
+export const RELEASE_REPOSITORY = 'adea-ai/cortana'
+
 /**
  * Where the framework's update helper ships, relative to `Resources/app`;
  * electrobun.config.ts copies it there and the updater runs it.

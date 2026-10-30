@@ -5,7 +5,13 @@ import { readPackagedVersion } from '@adea-ai/app-framework/app-bundle'
 import { startDesktopHostWithRetry } from '@adea-ai/app-framework/desktop-host'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
 import { registerNativeUtilities } from '@adea-ai/app-framework/native-utilities'
-import { appConfig } from '../app-config'
+import {
+  createDesktopUpdater,
+  registerUpdateServices,
+} from '@adea-ai/app-framework/desktop-updater'
+import changelog from '../../../../CHANGELOG.md' with { type: 'text' }
+import releaseConfig from '../../release-config.json' with { type: 'json' }
+import { RELEASE_REPOSITORY, UPDATE_HELPER, appConfig } from '../app-config'
 import {
   appLauncher,
   bridgeExecutable,
@@ -16,7 +22,6 @@ import {
 } from './bridge'
 import { registerPickerServices } from './desktop-pickers'
 import { registerBridgeServices } from './desktop-services'
-import { createDesktopUpdater, registerUpdateServices } from './desktop-updates'
 import {
   SMOKE_RENDERER_PREFIX,
   SMOKE_RESULT_PREFIX,
@@ -77,9 +82,14 @@ registerUpdateServices({
   services,
   authorize,
   updater: await createDesktopUpdater({
+    release: releaseConfig,
+    repository: RELEASE_REPOSITORY,
+    renderer: appConfig.renderer,
     entryDirectory: import.meta.dir,
     dataDirectory,
     currentVersion: version,
+    changelog,
+    helperScript: UPDATE_HELPER,
     quit: () => Utils.quit(),
     log: (line) => console.error(line),
   }),
