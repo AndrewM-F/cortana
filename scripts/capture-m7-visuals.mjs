@@ -45,6 +45,19 @@ const themes = requestedThemes.map((requestedTheme) => {
   return resolvedTheme
 })
 const primaryTheme = themes[0]
+// --shard k/n splits the audit across n runs: shard 1 audits the primary theme and
+// runs the theme-independent checks, and shards 2..n split the other themes.
+const [shardIndex, shardCount] = (args.get('--shard') ?? '1/1').split('/').map(Number)
+if (!(shardCount >= 1 && shardIndex >= 1 && shardIndex <= shardCount)) {
+  throw new Error(`Invalid --shard ${args.get('--shard')}`)
+}
+const leadShard = shardIndex === 1
+const shardThemes =
+  shardCount === 1
+    ? themes
+    : leadShard
+      ? [primaryTheme]
+      : themes.slice(1).filter((_, index) => index % (shardCount - 1) === shardIndex - 2)
 const consoleErrors = []
 let screenshotCount = 0
 
@@ -390,7 +403,7 @@ async function headerControlOrders(page) {
 }
 
 {
-  for (const theme of themes) {
+  for (const theme of shardThemes) {
     for (const width of widths) {
       const { context, page } = await openPage(theme, width)
       if (theme === primaryTheme && width === 320) {
@@ -849,7 +862,7 @@ async function headerControlOrders(page) {
     }
   }
 
-  for (const width of widths) {
+  for (const width of leadShard ? widths : []) {
     const { context, page } = await openPage(primaryTheme, width)
     const search = await openSearchMenu(page)
     await search.fill('How do releases work?')
@@ -871,7 +884,7 @@ async function headerControlOrders(page) {
     await context.close()
   }
 
-  for (const theme of themes) {
+  for (const theme of shardThemes) {
     for (const width of widths) {
       if (theme === primaryTheme && width === 1440) continue
       const { context, page } = await openPage(theme, width)
@@ -883,94 +896,96 @@ async function headerControlOrders(page) {
     }
   }
 
-  for (const state of [
-    'setup',
-    'busy',
-    'success',
-    'warning',
-    'failure',
-    'cancelled',
-    'retry',
-    'recovery',
-  ]) {
-    const { context, page } = await openPage(primaryTheme, 1440, state)
-    await openSettings(page, 1440)
-    if (state === 'success') {
-      await page.getByRole('tab', { name: 'Services', exact: true }).click()
-      await page.getByRole('heading', { name: 'Services', exact: true }).waitFor()
+  if (leadShard) {
+    for (const state of [
+      'setup',
+      'busy',
+      'success',
+      'warning',
+      'failure',
+      'cancelled',
+      'retry',
+      'recovery',
+    ]) {
+      const { context, page } = await openPage(primaryTheme, 1440, state)
+      await openSettings(page, 1440)
+      if (state === 'success') {
+        await page.getByRole('tab', { name: 'Services', exact: true }).click()
+        await page.getByRole('heading', { name: 'Services', exact: true }).waitFor()
+      }
+      await auditAccessibility(page, `${state} settings state`)
+      await screenshot(page, `settings-state-${state}-${primaryTheme}-1440`)
+      await context.close()
     }
-    await auditAccessibility(page, `${state} settings state`)
-    await screenshot(page, `settings-state-${state}-${primaryTheme}-1440`)
-    await context.close()
-  }
 
-  const zoomContext = await browser.newContext({
-    viewport: { width: 720, height: 500 },
-    deviceScaleFactor: 2,
-  })
-  const zoomPage = await zoomContext.newPage()
-  await zoomPage.goto(`${baseUrl}/?demo=1&renderer=shadcn`, { waitUntil: 'domcontentloaded' })
-  await zoomPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
-  await openSettings(zoomPage, 720)
-  await auditAccessibility(zoomPage, 'settings at 200% zoom')
-  const horizontalOverflow = await zoomPage.evaluate(
-    () => document.documentElement.scrollWidth > document.documentElement.clientWidth
-  )
-  if (horizontalOverflow) throw new Error('The production shadcn shell overflows at 200% zoom')
-  await zoomContext.close()
+    const zoomContext = await browser.newContext({
+      viewport: { width: 720, height: 500 },
+      deviceScaleFactor: 2,
+    })
+    const zoomPage = await zoomContext.newPage()
+    await zoomPage.goto(`${baseUrl}/?demo=1&renderer=shadcn`, { waitUntil: 'domcontentloaded' })
+    await zoomPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
+    await openSettings(zoomPage, 720)
+    await auditAccessibility(zoomPage, 'settings at 200% zoom')
+    const horizontalOverflow = await zoomPage.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth
+    )
+    if (horizontalOverflow) throw new Error('The production shadcn shell overflows at 200% zoom')
+    await zoomContext.close()
 
-  const compactContext = await browser.newContext({ viewport: { width: 790, height: 800 } })
-  const compactPage = await compactContext.newPage()
-  await compactPage.goto(`${baseUrl}/?demo=1&renderer=shadcn`, {
-    waitUntil: 'domcontentloaded',
-  })
-  await compactPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
-  const compactLayout = await compactPage.evaluate(() => {
-    const source = document.querySelector('[data-m7-source-panel]')
-    const workspace = document.querySelector('#app-main')
-    if (!workspace) return null
-    return {
-      sourcePosition: source ? getComputedStyle(source).position : 'unmounted',
-      sourceRight: source ? source.getBoundingClientRect().right : -1,
-      workspaceWidth: workspace.getBoundingClientRect().width,
+    const compactContext = await browser.newContext({ viewport: { width: 790, height: 800 } })
+    const compactPage = await compactContext.newPage()
+    await compactPage.goto(`${baseUrl}/?demo=1&renderer=shadcn`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await compactPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
+    const compactLayout = await compactPage.evaluate(() => {
+      const source = document.querySelector('[data-m7-source-panel]')
+      const workspace = document.querySelector('#app-main')
+      if (!workspace) return null
+      return {
+        sourcePosition: source ? getComputedStyle(source).position : 'unmounted',
+        sourceRight: source ? source.getBoundingClientRect().right : -1,
+        workspaceWidth: workspace.getBoundingClientRect().width,
+      }
+    })
+    if (
+      !compactLayout ||
+      !['fixed', 'unmounted'].includes(compactLayout.sourcePosition) ||
+      compactLayout.sourceRight > 1 ||
+      compactLayout.workspaceWidth < 700
+    ) {
+      throw new Error('The 781–799px compact shell leaves the source pane in the workspace flow')
     }
-  })
-  if (
-    !compactLayout ||
-    !['fixed', 'unmounted'].includes(compactLayout.sourcePosition) ||
-    compactLayout.sourceRight > 1 ||
-    compactLayout.workspaceWidth < 700
-  ) {
-    throw new Error('The 781–799px compact shell leaves the source pane in the workspace flow')
-  }
-  await compactContext.close()
+    await compactContext.close()
 
-  const motionContext = await browser.newContext({
-    viewport: { width: 768, height: 800 },
-    reducedMotion: 'reduce',
-  })
-  const motionPage = await motionContext.newPage()
-  await motionPage.goto(`${baseUrl}/?demo=1`, {
-    waitUntil: 'domcontentloaded',
-  })
-  await motionPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
-  const navigationTrigger = motionPage.getByRole('button', { name: 'Toggle navigation' })
-  await navigationTrigger.focus()
-  await navigationTrigger.press('Enter')
-  const mobileNavigation = motionPage.locator('[data-mobile="true"]')
-  await mobileNavigation.waitFor()
-  const animationDuration = await mobileNavigation.evaluate(
-    (element) => getComputedStyle(element).animationDuration
-  )
-  if (Number.parseFloat(animationDuration) > 0.00002) {
-    throw new Error(`Reduced-motion navigation animation remained ${animationDuration}`)
+    const motionContext = await browser.newContext({
+      viewport: { width: 768, height: 800 },
+      reducedMotion: 'reduce',
+    })
+    const motionPage = await motionContext.newPage()
+    await motionPage.goto(`${baseUrl}/?demo=1`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await motionPage.locator('[data-m7-production-shell-ready]').waitFor({ state: 'attached' })
+    const navigationTrigger = motionPage.getByRole('button', { name: 'Toggle navigation' })
+    await navigationTrigger.focus()
+    await navigationTrigger.press('Enter')
+    const mobileNavigation = motionPage.locator('[data-mobile="true"]')
+    await mobileNavigation.waitFor()
+    const animationDuration = await mobileNavigation.evaluate(
+      (element) => getComputedStyle(element).animationDuration
+    )
+    if (Number.parseFloat(animationDuration) > 0.00002) {
+      throw new Error(`Reduced-motion navigation animation remained ${animationDuration}`)
+    }
+    await motionPage.keyboard.press('Escape')
+    await mobileNavigation.waitFor({ state: 'detached' })
+    await motionPage.waitForFunction(
+      () => document.activeElement?.getAttribute('aria-label') === 'Toggle navigation'
+    )
+    await motionContext.close()
   }
-  await motionPage.keyboard.press('Escape')
-  await mobileNavigation.waitFor({ state: 'detached' })
-  await motionPage.waitForFunction(
-    () => document.activeElement?.getAttribute('aria-label') === 'Toggle navigation'
-  )
-  await motionContext.close()
 }
 
 // The System status popover follows the header when the bar wraps or unwraps
@@ -978,7 +993,7 @@ async function headerControlOrders(page) {
 // window or moving the trigger, so only an observer on the bar notices it; a
 // popover that waits for floating-ui's one-second layout-shift fallback fails
 // the half-second budget below.
-{
+if (leadShard) {
   const popoverContext = await browser.newContext({
     viewport: { width: 390, height: 1000 },
     reducedMotion: 'reduce',
@@ -1070,7 +1085,7 @@ async function headerControlOrders(page) {
 // #2599 recorded is the bar's centre slot: its control was drawn on the
 // second row and still tabbed before the trailing group, so the focus dropped
 // to the second row and returned to the first.
-{
+if (leadShard) {
   const keyboardContext = await browser.newContext({
     viewport: { width: 320, height: 1000 },
     reducedMotion: 'reduce',
