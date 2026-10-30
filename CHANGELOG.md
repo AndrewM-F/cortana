@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.71.3](https://github.com/adea-ai/cortana/compare/v0.71.2...v0.71.3) (2026-10-30)
+
+
+### Maintenance
+
+* **web:** run Cortana in the framework shell and settings panel ([#2670](https://github.com/adea-ai/cortana/issues/2670)) ([1079eae](https://github.com/adea-ai/cortana/commit/1079eaed5f74d7c17c1387e45f5690f23d3d8e53))
+* **web:** use the framework's About and Help Center views ([#2669](https://github.com/adea-ai/cortana/issues/2669)) ([16233bd](https://github.com/adea-ai/cortana/commit/16233bdf92fac0b53783289d9d9b12867f59184a))
+
 ## [0.71.2](https://github.com/adea-ai/cortana/compare/v0.71.1...v0.71.2) (2026-10-30)
 
 
