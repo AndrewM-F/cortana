@@ -1,3 +1,4 @@
+import { toUpdateState } from '@adea-ai/app-framework/update-state'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { FileText } from 'lucide-solid'
@@ -76,7 +77,7 @@ import { Workspace, type WorkspaceTab } from './components/Workspace'
 import { ActionButton as Button } from '@adea-ai/ui/components/composites/action-button'
 import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
 import { StatusBarItem } from '@adea-ai/ui/components/layout/status-bar'
-import type { UpdateAdapter, UpdateState } from '@adea-ai/ui/components/composites/update-dialog'
+import type { UpdateAdapter } from '@adea-ai/ui/components/composites/update-dialog'
 import { buildAgentContext, estimateTokens } from './context'
 import { embeddingLabel } from './operations'
 import {
@@ -209,21 +210,6 @@ function searchScope(nextSource: string, nextWorkspace: string, query: string) {
 }
 function contextScope(nextQuery: string, nextWorkspace: string, nextSource: string) {
   return `${nextWorkspace}\u0000${nextSource}\u0000${nextQuery}`
-}
-function toUpdateState(update: DesktopUpdate): UpdateState {
-  return {
-    phase: update.phase,
-    currentVersion: update.current_version,
-    availableVersion: update.available_version,
-    changelog: update.changelog,
-    releaseNotes: update.release_notes,
-    releaseDate: update.release_date,
-    downloadedBytes: update.downloaded_bytes,
-    totalBytes: update.total_bytes,
-    error: update.error,
-    releaseUrl: update.github_url,
-    restartRequired: update.restart_required,
-  }
 }
 function openExternal(url: string): Promise<void> {
   if (isDesktopApp) return openDesktopUrl(url)
