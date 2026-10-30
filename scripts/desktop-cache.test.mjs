@@ -120,6 +120,9 @@ test('the bridge checks stay independent and the aggregate still gates every one
     )
     assert.doesNotMatch(header, /continue-on-error/)
   }
+  const worktreeJob = job('worktree_target_isolation')
+  assert.match(worktreeJob, /needs\.changes\.outputs\.worktree_setup == 'true'/)
+  assert.match(worktreeJob, /bash scripts\/test-cargo-worktree-isolation\.sh/)
   assert.match(workflow, /^env:\n  CORTANA_DESKTOP_TARGET: x86_64-unknown-linux-gnu$/m)
   const aggregate = job('electrobun_aggregate')
   assert.match(aggregate, /name: Electrobun \/ Desktop/)
@@ -128,6 +131,11 @@ test('the bridge checks stay independent and the aggregate still gates every one
     aggregate.indexOf('    if:')
   )
   assert.ok(aggregateNeeds.length > 0)
+  assert.match(aggregateNeeds, /worktree_target_isolation/)
+  assert.match(aggregate, /needs\.worktree_target_isolation\.result == 'failure'/)
+  assert.match(aggregate, /needs\.worktree_target_isolation\.result == 'cancelled'/)
+  assert.match(aggregate, /needs\.changes\.outputs\.worktree_setup == 'true'/)
+  assert.match(aggregate, /test "\$\{\{ needs\.worktree_target_isolation\.result \}\}" = success/)
   for (const id of jobs) {
     assert.match(aggregateNeeds, new RegExp(`\\b${id}\\b`))
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`))
@@ -401,12 +409,34 @@ test('actual Git diffs preserve native validation across renames, deletions and 
     'renderer test'
   )
   const testOnly = git('rev-parse', 'HEAD')
-  assert.deepEqual(run(empty, testOnly), { status: 0, output: 'desktop=false\n' })
+  assert.deepEqual(run(empty, testOnly), {
+    status: 0,
+    output: 'desktop=false\nworktree_setup=false\n',
+  })
+  write('scripts/setup-worktree.sh', '# setup')
+  git('add', 'scripts')
+  git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.com',
+    'commit',
+    '-qm',
+    'setup script'
+  )
+  const setup = git('rev-parse', 'HEAD')
+  assert.deepEqual(run(testOnly, setup), {
+    status: 0,
+    output: 'desktop=false\nworktree_setup=true\n',
+  })
   write('apps/web/src/native\nbridge.ts', '// production bridge')
   git('add', 'apps')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'bridge')
   const native = git('rev-parse', 'HEAD')
-  assert.deepEqual(run(testOnly, native), { status: 0, output: 'desktop=true\n' })
+  assert.deepEqual(run(setup, native), {
+    status: 0,
+    output: 'desktop=true\nworktree_setup=false\n',
+  })
   renameSync(
     join(root, 'apps/web/src/native\nbridge.ts'),
     join(root, 'apps/web/src/Bridge.test.ts')
@@ -421,11 +451,17 @@ test('actual Git diffs preserve native validation across renames, deletions and 
     '-qm',
     'rename production into test'
   )
-  assert.deepEqual(run(native, 'HEAD'), { status: 0, output: 'desktop=true\n' })
+  assert.deepEqual(run(native, 'HEAD'), {
+    status: 0,
+    output: 'desktop=true\nworktree_setup=false\n',
+  })
   const invalid = run('missing-base', 'HEAD')
   assert.notEqual(invalid.status, 0)
   assert.equal(invalid.output, '')
-  assert.deepEqual(run('', '', 'workflow_dispatch'), { status: 0, output: 'desktop=true\n' })
+  assert.deepEqual(run('', '', 'workflow_dispatch'), {
+    status: 0,
+    output: 'desktop=true\nworktree_setup=true\n',
+  })
 })
 
 test('cache identities change for lockfiles and toolchains while source edits reuse only compatible targets', (t) => {

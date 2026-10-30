@@ -45,12 +45,13 @@ setting (build scripts and proc macros must be fully compiled even for
 the HTTP, SQLite, and crypto crates that the eval latency gates exercise (the
 annotated list in the root `Cargo.toml`), and the same cold check measured
 **33.6 s** (sccache disabled, fresh target dir, 0.58.8-era sources, macOS
-arm64). `scripts/setup-worktree.sh` symlinks `target/` (and the desktop
-bridge's separate target dir) into `~/.cache/cortana` — or `$CORTANA_BUILD_CACHE`
-— so dependency artifacts are shared across every worktree while workspace
-crates still incremental-build per worktree. Concurrent builds serialize on
-Cargo's target lock rather than corrupting output; `cargo clean` in one
-worktree clears the shared cache for all. `test:eval` is the regression gate
+arm64). `scripts/setup-worktree.sh` leaves the root and desktop bridge Cargo
+target directories local to each worktree. The old shared target directory
+could let a later build replace another checkout's executable after Cargo's
+lock was released. The setup refuses existing target symlinks without removing
+them or their contents; check their destinations and remove only the links before
+rerunning setup. An explicit `CARGO_TARGET_DIR` override remains the caller's
+responsibility. `test:eval` is the regression gate
 for the optimized-dependency list: its latency budgets must stay green
 whenever that list changes.
 
@@ -59,7 +60,7 @@ Two optional local tools:
 - `sccache` as `rustc-wrapper` (`brew install sccache`, then add
   `rustc-wrapper = "sccache"` under `[build]` in `~/.cargo/config.toml`) —
   note it only caches non-incremental compiles, so it helps release and
-  desktop builds, not the dev-profile loop covered by the shared target dir.
+  desktop builds, not the dev-profile incremental loop.
 - `cargo nextest run` (`brew install cargo-nextest`) executes Rust tests as
   parallel processes instead of per-binary batches; especially effective for
   the `assert_cmd`-driven `tests/cli.rs` suite (604 tests in ~21s locally).

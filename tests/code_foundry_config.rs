@@ -358,7 +358,7 @@ fn desktop_bridge_checks_are_gated() {
         }
     }
 
-    // The aggregate fans out to the detector, the bridge jobs and the
+    // The aggregate fans out to the detector, worktree isolation, bridge jobs and the
     // Electrobun lanes. It runs after needs for ready PRs and manual
     // dispatches, stays dormant for drafts, fails only on dependency failure
     // or cancellation, and treats skipped release PR jobs as acceptable.
@@ -370,7 +370,7 @@ fn desktop_bridge_checks_are_gated() {
     assert!(
         aggregate.contains("needs:")
             && aggregate
-                .contains("[changes, security_audit, desktop_test, desktop_clippy, electrobun]"),
+                .contains("[changes, worktree_target_isolation, security_audit, desktop_test, desktop_clippy, electrobun]"),
         "aggregate job must depend on the detector and every desktop job:\n{aggregate}"
     );
     assert!(
@@ -384,6 +384,7 @@ fn desktop_bridge_checks_are_gated() {
     );
     for job_id in [
         "changes",
+        "worktree_target_isolation",
         "security_audit",
         "desktop_test",
         "desktop_clippy",

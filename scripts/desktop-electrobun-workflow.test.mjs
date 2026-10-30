@@ -101,13 +101,22 @@ test('the desktop aggregate gates every lane and rejects unexpected skips', () =
   assert.match(aggregate, /name: Electrobun \/ Desktop/)
   assert.match(
     aggregate,
-    /needs:\s+\[changes, security_audit, desktop_test, desktop_clippy, electrobun\]/
+    /needs:\s+\[changes, worktree_target_isolation, security_audit, desktop_test, desktop_clippy, electrobun\]/
   )
   assert.match(aggregate, /!cancelled\(\)/)
   assert.match(aggregate, /github\.event\.pull_request\.draft == false/)
   assert.match(aggregate, /needs\.changes\.outputs\.desktop == 'true'/)
+  assert.match(aggregate, /needs\.changes\.outputs\.worktree_setup == 'true'/)
+  assert.match(aggregate, /needs\.worktree_target_isolation\.result.*= success/)
   assert.doesNotMatch(workflow, /\n  aggregate:\n|Tauri 2 \/ Linux/)
-  for (const id of ['changes', 'security_audit', 'desktop_test', 'desktop_clippy', 'electrobun']) {
+  for (const id of [
+    'changes',
+    'worktree_target_isolation',
+    'security_audit',
+    'desktop_test',
+    'desktop_clippy',
+    'electrobun',
+  ]) {
     assert.ok(aggregate.includes(`needs.${id}.result == 'failure'`), id)
     assert.ok(aggregate.includes(`needs.${id}.result == 'cancelled'`), id)
   }
