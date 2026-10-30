@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Curated project skills for Cortana's Rust, Python, and Tauri/React codebase.",
+  "description": "Curated project skills for Cortana's Rust, Python, and Electrobun/Solid codebase.",
   "sources": {
     "agent-hq": "adea-ai/agent-hq/.agents/skills",
     "control-plane": "adea-ai/control-plane/.agents/skills"

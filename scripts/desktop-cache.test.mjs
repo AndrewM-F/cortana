@@ -147,7 +147,6 @@ test('the bridge checks stay independent and the aggregate still gates every one
   )
   assert.match(job('desktop_clippy'), /run: bun run desktop:core:clippy/)
   assert.match(job('security_audit'), /cargo audit --file apps\/desktop\/core\/Cargo.lock/)
-  assert.doesNotMatch(workflow, /src-tauri|third_party|Tauri 2/)
   assert.doesNotMatch(workflow, /CARGO_PROFILE_|CARGO_BUILD_JOBS|pull_request_target:/)
 })
 

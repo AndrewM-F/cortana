@@ -108,7 +108,7 @@ test('the desktop aggregate gates every lane and rejects unexpected skips', () =
   assert.match(aggregate, /needs\.changes\.outputs\.desktop == 'true'/)
   assert.match(aggregate, /needs\.changes\.outputs\.worktree_setup == 'true'/)
   assert.match(aggregate, /needs\.worktree_target_isolation\.result.*= success/)
-  assert.doesNotMatch(workflow, /\n  aggregate:\n|Tauri 2 \/ Linux/)
+  assert.doesNotMatch(workflow, /\n  aggregate:\n/)
   for (const id of [
     'changes',
     'worktree_target_isolation',

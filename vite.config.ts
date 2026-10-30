@@ -30,7 +30,7 @@ const input = [
   '!node_modules/.vite-temp',
   '!node_modules/.vite-temp/**',
 ]
-// Native Python/Rust and Tauri checks keep their existing commands and caches.
+// Native Python/Rust and desktop checks keep their existing commands and caches.
 // The web bundler and its contract/budget checks stay in the package script.
 export default defineConfig({
   run: {
@@ -42,7 +42,7 @@ export default defineConfig({
       'orch:build': {
         command: `${prefix}run --cwd apps/web build`,
         dependsOn: preflight,
-        cache: { input, output: ['apps/web/dist/**'], env: ['NODE_ENV', 'VITE_*', 'TAURI_ENV_*'] },
+        cache: { input, output: ['apps/web/dist/**'], env: ['NODE_ENV', 'VITE_*'] },
       },
       'orch:typecheck': {
         command: `${prefix}check -p tsconfig.tooling.json && ${prefix}run --cwd apps/web typecheck && ${prefix}run --cwd apps/desktop-electrobun typecheck`,

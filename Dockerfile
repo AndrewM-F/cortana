@@ -8,7 +8,7 @@ FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-builder
 COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /src
 COPY package.json bun.lock bunfig.toml ./
-# The container serves the web app; keep the Tauri workspace out of this install.
+# The container serves the web app; keep the desktop workspaces out of this install.
 COPY apps/web/package.json apps/web/package.json
 RUN bun install --frozen-lockfile
 COPY .oxlintrc.json ./

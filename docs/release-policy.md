@@ -33,6 +33,3 @@ names this app, repository and platform, and is newer than the running version.
 Code Foundry's generic stable promoter stays disabled in `.github/code-foundry.yml`, and the
 Release Please caller (`release.yml`) keeps `defer-publication: true`, so its drafts become
 visible only through finalize. Keep both when syncing Code Foundry.
-
-Releases published by the retired Tauri lane, including `-daily.` tags and their `latest.json`
-updater manifests, stay published; nothing deletes historical tags or assets.

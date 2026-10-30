@@ -2,7 +2,7 @@
 
 This directory contains the coding-agent skills that are shared with Cortana
 contributors and automation. The set is intentionally curated for Cortana's
-Rust core, Python connector boundaries, and Tauri/React UI.
+Rust core, Python connector boundaries, and Electrobun/Solid UI.
 
 ## Included
 

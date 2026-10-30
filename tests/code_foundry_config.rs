@@ -402,10 +402,6 @@ fn desktop_bridge_checks_are_gated() {
         !aggregate.contains("!= 'success'"),
         "aggregate must treat skipped dependencies as acceptable, not fail on them:\n{aggregate}"
     );
-    assert!(
-        !desktop.contains("Tauri") && !desktop.contains("src-tauri"),
-        "the desktop workflow must not keep Tauri jobs"
-    );
     for step in ["Install cargo-audit", "Audit desktop Rust dependencies"] {
         assert!(
             desktop.contains(&format!("- name: {step}")),
