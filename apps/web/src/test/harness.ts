@@ -31,6 +31,18 @@ globalThis.getComputedStyle = ((element: Element, pseudoElt?: string | null) => 
   })
 }) as typeof getComputedStyle
 
+// A failed matcher prints its received value. Bun walks a happy-dom node's
+// whole object graph (window, document, every listener) to print it, which
+// costs tens of seconds per failed `waitFor` attempt such as
+// `expect(queryByRole(...)).toBeNull()` while an element is still leaving.
+// Print nodes as their markup instead.
+Object.defineProperty(Node.prototype, Symbol.for('nodejs.util.inspect.custom'), {
+  configurable: true,
+  value(this: Node) {
+    return this instanceof Element ? this.outerHTML.slice(0, 500) : `#${this.nodeName}`
+  },
+})
+
 const { configure } = await import('@testing-library/dom')
 
 // Cold Bun workers and the first happy-dom render can exceed Testing
