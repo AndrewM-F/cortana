@@ -31,10 +31,15 @@ const profile = release ? 'release' : 'debug'
 if (!existsSync(join(webDist, 'index.html')))
   throw new Error('apps/web/dist is missing; run `bun run --cwd ../web build` first')
 
+async function run(cmd: string[], failure: string) {
+  const child = Bun.spawn({ cmd, stdout: 'inherit', stderr: 'inherit' })
+  if ((await child.exited) !== 0) throw new Error(failure)
+}
+
 /** cargo-build one binary and return where it landed. */
-function build(manifest: string, crate: string, name: string): string {
-  const cargo = Bun.spawnSync({
-    cmd: [
+async function build(manifest: string, crate: string, name: string): Promise<string> {
+  await run(
+    [
       'cargo',
       'build',
       '--locked',
@@ -46,23 +51,27 @@ function build(manifest: string, crate: string, name: string): string {
       name,
       ...(release ? ['--release'] : []),
     ],
-    stdout: 'inherit',
-    stderr: 'inherit',
-  })
-  if (cargo.exitCode !== 0) throw new Error(`${name} build failed`)
+    `${name} build failed`
+  )
   return join(dirname(manifest), 'target', profile, sidecarFileName(name, process.platform))
 }
 
-const binaries = [
-  build(join(repositoryRoot, 'apps/desktop/core/Cargo.toml'), 'cortana-desktop-core', BRIDGE_NAME),
-  build(join(repositoryRoot, 'Cargo.toml'), 'cortana', CLI_NAME),
-]
-const resources = Bun.spawnSync({
-  cmd: ['node', join(repositoryRoot, 'scripts/prepare-desktop-resources.mjs')],
-  stdout: 'inherit',
-  stderr: 'inherit',
-})
-if (resources.exitCode !== 0) throw new Error('connector workspace preparation failed')
+// The two workspaces keep separate target directories, so their builds (and
+// the connector workspace preparation) run concurrently.
+const [binaries] = await Promise.all([
+  Promise.all([
+    build(
+      join(repositoryRoot, 'apps/desktop/core/Cargo.toml'),
+      'cortana-desktop-core',
+      BRIDGE_NAME
+    ),
+    build(join(repositoryRoot, 'Cargo.toml'), 'cortana', CLI_NAME),
+  ]),
+  run(
+    ['node', join(repositoryRoot, 'scripts/prepare-desktop-resources.mjs')],
+    'connector workspace preparation failed'
+  ),
+])
 const connectorDirectory = join(packageRoot, 'build/cortana-connectors')
 const clientDirectory = join(packageRoot, 'build/client')
 const sidecarDirectory = join(packageRoot, 'build/sidecars')
