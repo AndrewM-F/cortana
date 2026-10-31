@@ -225,12 +225,12 @@ echo false`,
   return result.stdout.trim() === 'true'
 }
 
-test('PR2609 keyboard tests and visual evidence do not require native compilation', () => {
+test('renderer keyboard tests and visual evidence do not require native compilation', () => {
   assert.equal(
     requiresDesktop([
       'apps/web/src/components/m7/M7ApplicationHeader.test.tsx',
-      'docs/verification/issue-2568-topbar-keyboard-order/keyboard-order.md',
-      'docs/verification/issue-2568-topbar-keyboard-order/header-keyboard-order-320-100.png',
+      'docs/verification/keyboard-order.md',
+      'docs/verification/header-keyboard-order.png',
       'scripts/capture-m7-visuals.mjs',
     ]),
     false
