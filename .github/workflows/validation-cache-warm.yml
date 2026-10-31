@@ -31,10 +31,10 @@ jobs:
     if: vars.CI_BILLING_PAUSED != 'true'
     permissions:
       contents: read
-    uses: 0xPlayerOne/code-foundry/.github/workflows/test.yml@v1.53.10
+    uses: 0xPlayerOne/code-foundry/.github/workflows/test.yml@v1.53.11
     with:
       runtime-repository: 0xPlayerOne/code-foundry
-      runtime-ref: v1.53.10
+      runtime-ref: v1.53.11
       runner: ubuntu-latest
       unit-runner: ubuntu-latest
       performance-runner: ubuntu-latest
