@@ -11,7 +11,12 @@
     "schedule": ["before 10am on monday"]
   },
   "vulnerabilityAlerts": {
-    "labels": ["security"]
+    "description": "Security fixes skip the line: their own branch outside every group (so a fix is never held behind a batch), no schedule window and no release-age wait, still opened as a draft so the gates run on draft to ready. A packageRules entry with enabled=false still suppresses fixes for what it matches.",
+    "labels": ["security"],
+    "schedule": ["at any time"],
+    "minimumReleaseAge": null,
+    "groupName": null,
+    "draftPR": true
   },
   "packageRules": [
     {
@@ -47,7 +52,7 @@
       "matchPackageNames": ["!/^@adea-ai//"]
     },
     {
-      "description": "Pinned GitHub action SHAs are audited supply-chain controls (scripts/desktop-cache.test.mjs enforces the install-action pin); a digest bump is its own reviewed change, so it must not ride the external non-major group. Placed after the group rule so the null groupName clears it.",
+      "description": "Pinned GitHub action SHAs are audited supply-chain controls (scripts/desktop-cache.test.mjs enforces the install-action pin in .github/actions/desktop-sccache); a digest bump is its own reviewed change, so it must not ride the external non-major group. Placed after the group rule so the null groupName clears it. This only reaches composite actions outside .github/workflows/**: workflow-file pins are disabled by the last rule and move with adea-update-app-framework, Code Foundry sync or a reviewed PR.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["digest", "pin"],
       "groupName": null,
@@ -71,9 +76,9 @@
       "enabled": false
     },
     {
-      "description": "Keep workflow-file updates separate so a rejected workflow push cannot block package and lockfile updates.",
+      "description": "Renovate never updates workflow files: the runner's token cannot push .github/workflows/** changes, so GitHub rejects the ref and every update riding the branch is lost. Workflow pins are updated by adea-update-app-framework (framework), Code Foundry sync (Code Foundry runtime) or a reviewed PR. Kept last so no later rule re-enables them; this also suppresses vulnerability-fix PRs for workflow files.",
       "matchFileNames": [".github/workflows/**"],
-      "groupName": "workflow dependencies"
+      "enabled": false
     }
   ]
 }
