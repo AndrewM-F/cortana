@@ -45,9 +45,10 @@ The hosted side holds only accounts, configuration, and relay brokering.
 
 - The lane and proposal routes exist only when `cortana serve --addon-root <data-root>` runs from an
   installed add-on; a standalone Cortana server is unchanged.
-- Release signing, artifact digests, and the version pin in the cross-product compatibility matrix
-  belong to the release lane. The packaging template in `packaging/app-library/` carries a
-  placeholder digest that the release lane fills and signs.
+- The release lane signs one manifest per platform artifact with the dedicated add-on key
+  `cortana-addon-2026` (`packaging/app-library/signing-key.json`) and publishes both beside the
+  desktop release. Adea pins the contract versions in its compatibility matrix. The packaging
+  template in `packaging/app-library/` is the unsigned shape with a placeholder digest.
 - Uninstall deletes the owner's Cortana data with the add-on. The host offers `memory export` and
   `backup` before removal; nothing is kept behind.
 - The candidate review queue (`memory_candidates`) stays Cortana's own review surface. The proposal

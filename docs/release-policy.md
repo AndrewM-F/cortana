@@ -34,3 +34,14 @@ names this app, repository and platform, and is newer than the running version.
 Code Foundry's generic stable promoter stays disabled in `.github/code-foundry.yml`, and the
 Release Please caller (`release.yml`) keeps `defer-publication: true`, so its drafts become
 visible only through finalize. Keep both when syncing Code Foundry.
+
+## App Library add-on
+
+Each local desktop release also publishes the App Library add-on for the platform it builds
+([contract](contracts/app-library-add-on.md#release-signing)). After `release:publish` stages the
+R2 tree, the shared `release-local-desktop.sh` runs `scripts/sign-addon-manifest.mjs`. It copies
+the release build's `cortana` runtime to `cortana/<tag>/cortana-addon-<tag>-<platform>` (`.exe` on
+Windows), signs `<asset>.addon.json` beside it with `CORTANA_ADDON_SIGNING_KEY` (key id
+`cortana-addon-2026`, separate from the desktop update key), and uploads both as immutable objects
+before `release.json`. A `--yes` run refuses before building while the key or its public half in
+`packaging/app-library/signing-key.json` is missing.

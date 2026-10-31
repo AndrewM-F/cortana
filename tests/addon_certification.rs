@@ -31,8 +31,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{Duration, Utc};
 use cortana::{
     addon::{
-        AddonAvailability, AddonHost, AddonManifest, SignedAddonManifest, TrustedAddonKey,
-        VerifiedAddonManifest, verify_signed_manifest,
+        AddonAvailability, AddonError, AddonHost, AddonManifest, AddonSigningKeyConfig,
+        SignedAddonManifest, TrustedAddonKey, VerifiedAddonManifest, verify_signed_manifest,
     },
     api::{self, AppState},
     auth::AuthPolicy,
@@ -394,6 +394,27 @@ fn packaging_unsigned_or_foreign_manifests_never_install() {
             .to_bytes(),
     );
     assert!(verify_signed_manifest(&self_signed, &trusted_keys()).is_err());
+}
+
+#[test]
+fn packaging_release_key_config_trusts_nothing_until_its_public_key_is_published() {
+    let config: AddonSigningKeyConfig = serde_json::from_str(
+        &fs::read_to_string("packaging/app-library/signing-key.json").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config.key_id, "cortana-addon-2026");
+    if config.public_key.is_empty() {
+        assert_eq!(config.trusted_key(), Err(AddonError::UntrustedKey));
+        // A manifest self-signed under the release key ID finds no key to pass.
+        let mut self_signed = signed_manifest();
+        self_signed.key_id = config.key_id.clone();
+        assert_eq!(
+            verify_signed_manifest(&self_signed, &[]),
+            Err(AddonError::UntrustedKey)
+        );
+    } else {
+        assert_eq!(config.trusted_key().unwrap().key_id, config.key_id);
+    }
 }
 
 // ---- context provider / context bundle -----------------------------------

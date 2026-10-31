@@ -26,6 +26,26 @@ Verification order is fail-closed: structure (`manifest_invalid`, `transport_not
 `incompatible`), then key trust (`untrusted_key`), then signature (`signature_invalid`). The
 trusted key set comes from the host build, never from the catalog record.
 
+### Release signing
+
+The manifest digest is the lowercase hex SHA-256 of the manifest serialized as compact JSON in the
+field order of the table above (`AddonManifest::digest`). The signature is base64 of the 64-byte
+Ed25519 signature over that 64-character ASCII digest. `artifact_digest` is the lowercase hex
+SHA-256 of the artifact bytes, and the host refuses an artifact that does not match it
+(`VerifiedAddonManifest::verify_artifact`, `integrity_failure`).
+
+The release key is `packaging/app-library/signing-key.json`: one `key_id` (`cortana-addon-2026`)
+and its raw 32-byte Ed25519 public key in base64. The public key stays empty until the owner
+publishes it; an empty or malformed key trusts nothing, so nothing can be signed or installed. The
+`sign-addon-manifest` binary (`crates/core`) reads the PKCS#8 PEM private key from
+`CORTANA_ADDON_SIGNING_KEY`, signs `AddonManifest::current(<version>, <artifact digest>)`, and
+writes the manifest only after it verifies against the configured public key and the artifact.
+
+Each release publishes, per platform, `cortana/<tag>/cortana-addon-<tag>-<platform>` (the
+`cortana` runtime; `.exe` on Windows) and its signed manifest
+`cortana/<tag>/cortana-addon-<tag>-<platform>.addon.json` under `https://adea.dev/releases/`. The
+template above is the unsigned shape; the release lane writes the signed copies.
+
 Permissions: `context-read`, `memory-propose`, `memory-write-approved`, `loopback-service`,
 `supervised-process`, `connector-egress`.
 

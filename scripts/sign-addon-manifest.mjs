@@ -1,0 +1,123 @@
+#!/usr/bin/env node
+// Sign and stage the App Library add-on for one desktop release platform. The
+// shared release-local-desktop.sh runs it for cortana after release:publish
+// has staged the R2 tree, and runs `--check` before building.
+//
+//   node scripts/sign-addon-manifest.mjs --check
+//   node scripts/sign-addon-manifest.mjs <tag> <platform> <staged-tree>
+//
+// The add-on artifact is the `cortana` runtime that `build:release`
+// (scripts/stage.ts --release) leaves in apps/desktop-electrobun/build/sidecars.
+// It is copied into the staged tree as <app>/<tag>/cortana-addon-<tag>-<platform>
+// (`.exe` on Windows), its signed cortana.addon.v1 manifest is written beside it
+// as <asset>.addon.json by the sign-addon-manifest binary (crates/core), and both
+// join upload-plan.json as immutable objects ahead of release.json, so they are
+// uploaded before anything advertises the release. The private key reaches only
+// the signing process, through CORTANA_ADDON_SIGNING_KEY.
+
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { constants, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+export const SIGNING_KEY_CONFIG = 'packaging/app-library/signing-key.json'
+const PLATFORMS = new Set(['macos-arm64', 'windows-x64', 'linux-x64'])
+const IMMUTABLE = 'public, max-age=31536000, immutable'
+
+/** The add-on's release asset names for one tag and platform. */
+export function addonAssetNames(tag, platform) {
+  if (!/^v\d+\.\d+\.\d+(?:-dev\.\d+)?$/.test(tag)) throw new Error(`invalid release tag ${tag}`)
+  if (!PLATFORMS.has(platform)) throw new Error(`invalid release platform ${platform}`)
+  const artifact = `cortana-addon-${tag}-${platform}${platform === 'windows-x64' ? '.exe' : ''}`
+  return { artifact, manifest: `${artifact}.addon.json` }
+}
+
+/** Refuse unless the key and its public half are both present, before anything is built. */
+export function assertSigningConfigured(root, env) {
+  const config = JSON.parse(readFileSync(join(root, SIGNING_KEY_CONFIG), 'utf8'))
+  if (!config.public_key)
+    throw new Error(`${SIGNING_KEY_CONFIG} has no public key for ${config.key_id}`)
+  if (!env.CORTANA_ADDON_SIGNING_KEY) throw new Error('CORTANA_ADDON_SIGNING_KEY is not set')
+}
+
+/** The default signer: crates/core's sign-addon-manifest, which verifies before it writes. */
+function signWithCargo(root, artifact, version, manifest) {
+  const result = spawnSync(
+    'cargo',
+    [
+      'run',
+      '--locked',
+      '--quiet',
+      '-p',
+      'cortana-core',
+      '--bin',
+      'sign-addon-manifest',
+      '--',
+      join(root, SIGNING_KEY_CONFIG),
+      artifact,
+      version,
+      manifest,
+    ],
+    { cwd: root, stdio: 'inherit' }
+  )
+  if (result.status !== 0) throw new Error('signing the add-on manifest failed')
+}
+
+function describe(out, key, contentType) {
+  const bytes = readFileSync(join(out, key))
+  return {
+    key,
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    contentType,
+    cacheControl: IMMUTABLE,
+  }
+}
+
+/**
+ * Copy the built add-on artifact into the staged tree, sign its manifest beside it, and add
+ * both to the upload plan after the other immutable assets and before release.json.
+ */
+export function stageAddon({ root = repositoryRoot, tag, platform, out, sign = signWithCargo }) {
+  const names = addonAssetNames(tag, platform)
+  const { app } = JSON.parse(
+    readFileSync(join(root, 'apps/desktop-electrobun/release-config.json'), 'utf8')
+  ).releaseFeed
+  const built = join(
+    root,
+    'apps/desktop-electrobun/build/sidecars',
+    platform === 'windows-x64' ? 'cortana.exe' : 'cortana'
+  )
+  const artifactKey = `${app}/${tag}/${names.artifact}`
+  const manifestKey = `${app}/${tag}/${names.manifest}`
+  const planPath = join(out, 'upload-plan.json')
+  const plan = JSON.parse(readFileSync(planPath, 'utf8'))
+  mkdirSync(dirname(join(out, artifactKey)), { recursive: true, mode: 0o700 })
+  copyFileSync(built, join(out, artifactKey), constants.COPYFILE_EXCL)
+  sign(root, join(out, artifactKey), tag.slice(1), join(out, manifestKey))
+  const objects = [
+    describe(out, artifactKey, 'application/octet-stream'),
+    describe(out, manifestKey, 'application/json'),
+  ]
+  const at = plan.objects.findIndex((item) => item.cacheControl !== IMMUTABLE)
+  plan.objects.splice(at === -1 ? plan.objects.length : at, 0, ...objects)
+  writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`)
+  return objects
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [first, platform, out] = process.argv.slice(2)
+  try {
+    assertSigningConfigured(repositoryRoot, process.env)
+    if (first !== '--check') {
+      if (!out) throw new Error('usage: sign-addon-manifest.mjs <tag> <platform> <staged-tree>')
+      for (const object of stageAddon({ tag: first, platform, out: resolve(out) }))
+        console.log(`staged ${object.key} (${object.size} bytes, sha256 ${object.sha256})`)
+    }
+  } catch (error) {
+    console.error(`refusing: ${error.message}`)
+    process.exit(1)
+  }
+}

@@ -21,8 +21,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{SecondsFormat, Utc};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::{
     contracts::{CONTEXT_CONTRACT_VERSION, stable_json_digest},
@@ -190,6 +192,41 @@ impl VerifiedAddonManifest {
     pub fn digest(&self) -> &str {
         &self.digest
     }
+
+    /// The artifact bytes must be exactly the ones the signed manifest names.
+    pub fn verify_artifact(&self, artifact: &[u8]) -> std::result::Result<(), AddonError> {
+        if artifact_digest(artifact) == self.manifest.artifact_digest {
+            Ok(())
+        } else {
+            Err(AddonError::IntegrityFailure)
+        }
+    }
+}
+
+/// The add-on release signing key, as `packaging/app-library/signing-key.json`
+/// names it: one key ID and its raw 32-byte Ed25519 public key in base64. The
+/// public key stays empty until the owner publishes it, and an empty or
+/// malformed key trusts nothing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddonSigningKeyConfig {
+    pub key_id: String,
+    pub public_key: String,
+}
+
+impl AddonSigningKeyConfig {
+    pub fn trusted_key(&self) -> std::result::Result<TrustedAddonKey, AddonError> {
+        let public_key = BASE64
+            .decode(self.public_key.as_bytes())
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .filter(|bytes| VerifyingKey::from_bytes(bytes).is_ok())
+            .ok_or(AddonError::UntrustedKey)?;
+        Ok(TrustedAddonKey {
+            key_id: self.key_id.clone(),
+            public_key,
+        })
+    }
 }
 
 /// Stable, machine-readable add-on failure reasons, in the order the
@@ -246,6 +283,69 @@ pub fn verify_signed_manifest(
         manifest: signed.manifest.clone(),
         digest,
     })
+}
+
+/// SHA-256 of a release artifact in the form `artifact_digest` carries:
+/// 64 lowercase hex characters.
+pub fn artifact_digest(artifact: &[u8]) -> String {
+    Sha256::digest(artifact)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// DER prefix of an Ed25519 PKCS#8 v1 private key; the 32-byte seed follows.
+const ED25519_PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+/// An Ed25519 private key from PKCS#8 PEM, the form `node:crypto` and
+/// `openssl genpkey` write. Errors never echo key material.
+pub fn signing_key_from_pkcs8_pem(pem: &str) -> Result<SigningKey> {
+    let body: Zeroizing<String> = Zeroizing::new(
+        pem.trim()
+            .strip_prefix("-----BEGIN PRIVATE KEY-----")
+            .and_then(|rest| rest.strip_suffix("-----END PRIVATE KEY-----"))
+            .context("the signing key is not a PKCS#8 PEM private key")?
+            .split_whitespace()
+            .collect(),
+    );
+    let der = Zeroizing::new(
+        BASE64
+            .decode(body.as_bytes())
+            .ok()
+            .context("the signing key PEM is not valid base64")?,
+    );
+    ensure!(
+        der.len() == 48 && der[..16] == ED25519_PKCS8_PREFIX,
+        "the signing key is not an Ed25519 PKCS#8 private key"
+    );
+    let mut seed = Zeroizing::new([0_u8; 32]);
+    seed.copy_from_slice(&der[16..]);
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Sign the manifest for one release artifact: this build's manifest for
+/// `version`, naming the artifact's digest, signed over the manifest digest.
+/// The result must verify against the configured trusted key and the artifact
+/// before it is returned, so a configuration without a public key, or a
+/// signing key other than the configured one, is refused.
+pub fn sign_artifact_manifest(
+    artifact: &[u8],
+    version: &str,
+    config: &AddonSigningKeyConfig,
+    signing_key: &SigningKey,
+) -> std::result::Result<SignedAddonManifest, AddonError> {
+    let trusted = config.trusted_key()?;
+    let manifest = AddonManifest::current(version, &artifact_digest(artifact));
+    let signature = signing_key.sign(manifest.digest().as_bytes());
+    let signed = SignedAddonManifest {
+        manifest,
+        key_id: config.key_id.clone(),
+        signature: BASE64.encode(signature.to_bytes()),
+    };
+    verify_signed_manifest(&signed, &[trusted])?.verify_artifact(artifact)?;
+    Ok(signed)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -529,8 +629,6 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::{Signer, SigningKey};
-
     use super::*;
 
     fn signing_key() -> SigningKey {
@@ -582,6 +680,98 @@ mod tests {
             verify_signed_manifest(&garbage, &trusted()),
             Err(AddonError::SignatureInvalid)
         );
+    }
+
+    /// A release key made for this test only, as PKCS#8 PEM and as a key.
+    fn throwaway_release_key() -> (String, SigningKey) {
+        let mut seed = [0_u8; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let mut der = ED25519_PKCS8_PREFIX.to_vec();
+        der.extend_from_slice(&seed);
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            BASE64.encode(der)
+        );
+        (pem, SigningKey::from_bytes(&seed))
+    }
+
+    fn key_config(key: &SigningKey) -> AddonSigningKeyConfig {
+        AddonSigningKeyConfig {
+            key_id: "cortana-addon-2026".into(),
+            public_key: BASE64.encode(key.verifying_key().to_bytes()),
+        }
+    }
+
+    #[test]
+    fn manifest_digest_is_sha256_of_the_field_ordered_json() {
+        // Adea's host verifier pins the same vector.
+        assert_eq!(
+            manifest().digest(),
+            "6d358d00cb51d046e1918783a7af249071db1be8051b62c0622ee1c0be8f71c5"
+        );
+        assert_eq!(
+            artifact_digest(b"cortana"),
+            "0e3ef6d103af163dcdffe26b76485f38af7f1d697ce05034c107de73eff16afb"
+        );
+    }
+
+    #[test]
+    fn release_signing_round_trips_through_the_host_verifier() {
+        let (pem, key) = throwaway_release_key();
+        let parsed = signing_key_from_pkcs8_pem(&pem).unwrap();
+        assert_eq!(parsed.to_bytes(), key.to_bytes());
+        let config = key_config(&key);
+        let artifact = b"cortana add-on artifact".as_slice();
+        let signed = sign_artifact_manifest(artifact, "1.2.3", &config, &parsed).unwrap();
+        assert_eq!(signed.key_id, "cortana-addon-2026");
+        assert_eq!(signed.manifest.artifact_digest, artifact_digest(artifact));
+
+        let published: SignedAddonManifest =
+            serde_json::from_slice(&serde_json::to_vec_pretty(&signed).unwrap()).unwrap();
+        let verified =
+            verify_signed_manifest(&published, &[config.trusted_key().unwrap()]).unwrap();
+        assert_eq!(verified.verify_artifact(artifact), Ok(()));
+
+        let mut tampered = artifact.to_vec();
+        tampered[0] ^= 1;
+        assert_eq!(
+            verified.verify_artifact(&tampered),
+            Err(AddonError::IntegrityFailure)
+        );
+    }
+
+    #[test]
+    fn release_signing_refuses_a_wrong_key_and_an_unset_public_key() {
+        let (_, key) = throwaway_release_key();
+        let (_, other) = throwaway_release_key();
+        assert_eq!(
+            sign_artifact_manifest(b"artifact", "1.2.3", &key_config(&key), &other),
+            Err(AddonError::SignatureInvalid)
+        );
+
+        let foreign =
+            sign_artifact_manifest(b"artifact", "1.2.3", &key_config(&other), &other).unwrap();
+        assert_eq!(
+            verify_signed_manifest(&foreign, &[key_config(&key).trusted_key().unwrap()]),
+            Err(AddonError::SignatureInvalid)
+        );
+
+        for public_key in ["", "AAAA", "not base64!"] {
+            let config = AddonSigningKeyConfig {
+                key_id: "cortana-addon-2026".into(),
+                public_key: public_key.into(),
+            };
+            assert_eq!(config.trusted_key(), Err(AddonError::UntrustedKey));
+            assert_eq!(
+                sign_artifact_manifest(b"artifact", "1.2.3", &config, &key),
+                Err(AddonError::UntrustedKey)
+            );
+        }
+
+        assert!(signing_key_from_pkcs8_pem("").is_err());
+        let (pem, _) = throwaway_release_key();
+        let truncated = pem.replacen("MC4CAQAwBQYDK2VwBCIEI", "MC4CAQAwBQYDK2VwBCIE", 1);
+        assert!(signing_key_from_pkcs8_pem(&truncated).is_err());
     }
 
     #[test]
