@@ -6,7 +6,6 @@
     "kind": "source-manifest",
     "path": "apps/web/package.json"
   },
-  "releaseOrigin": "release-please",
   "releaseWorkflows": {
     "control": ".github/workflows/desktop-release-control.yml",
     "assets": ".github/workflows/desktop-release-assets.yml"

@@ -9,8 +9,8 @@ configuration; its `releaseWorkflows` names the two callers whose runs carry rel
 Each caller pins the framework workflow it calls to a full commit SHA.
 
 - `.github/workflows/desktop-release-control.yml` (`releaseWorkflows.control`) runs the
-  schedule every framework app shares: a dev release on every push to main and, at 12:23 UTC,
-  the daily release followed by promotion of the newest qualified daily once `soakHours` (96)
+  schedule every framework app shares: a dev release on every push to main and, on each run of
+  its cron (12:23 UTC today, any interval works), the daily release followed by promotion of the newest qualified daily once `soakHours` (96)
   have passed since the last stable, so stable moves about every four days.
   `CI_BILLING_PAUSED=true` skips the push and schedule cuts; `STABLE_PROMOTION_HELD=true` holds
   promotion. A manual dispatch runs one operation: `dev`, `daily` or `stable`.
@@ -25,8 +25,9 @@ Each caller pins the framework workflow it calls to a full commit SHA.
   succeeds; dev tags never finalize. To retry, dispatch
   it from main with the tag and the successful assets run ID and attempt.
 
-Dev tags are `v<source version>-dev.<first-parent commit count>`. Daily tags are the Release
-Please tags (`v<source version>`); an unchanged source version reuses the same daily tag. The
+Dev tags are `v<source version>-dev.N`, with N counting from 1 for each source version. Daily
+tags are the Release Please tags (`v<source version>`); an unchanged source version reuses the
+same daily tag, so the schedule's cron can run at any interval. The
 installed app accepts a descriptor only when it is signed by a key in `releaseSigningKeys`,
 names this app, repository and platform, and is newer than the running version.
 
