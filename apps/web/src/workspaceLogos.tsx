@@ -17,7 +17,7 @@ export function WorkspaceLogo(props: {
     version()
     return readWorkspaceLogo(props.workspace.id)
   })
-  const size = () => (({ small: 'xs', medium: 'md', large: 'xl' }) as const)[props.size ?? 'medium']
+  const size = () => ({ small: 'xs', medium: 'md', large: 'xl' } as const)[props.size ?? 'medium']
 
   onMount(() => {
     // Captures the component's setVersion; hoisting past onMount would lose it.
