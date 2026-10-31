@@ -5286,17 +5286,22 @@ mod tests {
 
     #[test]
     fn github_token_environment_requires_a_bearer_shaped_value() {
+        // Process variables take precedence over config.environment, so the
+        // test names a variable no runner sets (an ambient GITHUB_TOKEN would
+        // otherwise decide the outcome).
+        const TOKEN_ENV: &str = "CORTANA_TEST_UNSET_GITHUB_TOKEN_7F3A";
+        assert!(std::env::var_os(TOKEN_ENV).is_none());
         let mut source = github_source(None);
-        source.token_env = Some("GITHUB_TOKEN".into());
+        source.token_env = Some(TOKEN_ENV.into());
         let mut config = Config::default();
         config
             .environment
-            .insert("GITHUB_TOKEN".into(), "gho_test\n".into());
+            .insert(TOKEN_ENV.into(), "gho_test\n".into());
         assert!(!source_authorization_summary(&config, &source).authorized);
 
         config
             .environment
-            .insert("GITHUB_TOKEN".into(), "gho_test".into());
+            .insert(TOKEN_ENV.into(), "gho_test".into());
         let summary = source_authorization_summary(&config, &source);
         assert!(summary.authorized);
         assert!(!summary.setup_required);
