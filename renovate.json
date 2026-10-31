@@ -55,7 +55,9 @@
       "separateMajorMinor": true,
       "schedule": ["at any time"],
       "labels": ["dependencies", "design-system"],
-      "matchPackageNames": ["/^@adea-ai//", "!@adea-ai/app-framework"]
+      "matchPackageNames": ["/^@adea-ai//", "!@adea-ai/app-framework"],
+      "rangeStrategy": "bump",
+      "minimumReleaseAge": null
     },
     {
       "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: GitHub refuses to attach it to a draft PR, and every PR must open as a draft because the code-foundry gates only run on the ready-for-review transition.",
