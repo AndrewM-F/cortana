@@ -11,6 +11,7 @@ import {
   waitForTransitionStylesToSettle,
 } from './knowledge-accessibility-browser.mjs'
 import { visualOrder } from './header-visual-order.mjs'
+import { parseShard, themesForShard } from './m7-visual-shards.mjs'
 
 const args = new Map()
 for (let index = 2; index < process.argv.length; index += 2) {
@@ -45,19 +46,11 @@ const themes = requestedThemes.map((requestedTheme) => {
   return resolvedTheme
 })
 const primaryTheme = themes[0]
-// --shard k/n splits the audit across n runs: shard 1 audits the primary theme and
-// runs the theme-independent checks, and shards 2..n split the other themes.
-const [shardIndex, shardCount] = (args.get('--shard') ?? '1/1').split('/').map(Number)
-if (!(shardCount >= 1 && shardIndex >= 1 && shardIndex <= shardCount)) {
-  throw new Error(`Invalid --shard ${args.get('--shard')}`)
-}
+// --shard k/n splits the audit across n runs (see m7-visual-shards.mjs): shard 1
+// audits the primary theme and runs the theme-independent checks.
+const { index: shardIndex, count: shardCount } = parseShard(args.get('--shard'))
 const leadShard = shardIndex === 1
-const shardThemes =
-  shardCount === 1
-    ? themes
-    : leadShard
-      ? [primaryTheme]
-      : themes.slice(1).filter((_, index) => index % (shardCount - 1) === shardIndex - 2)
+const shardThemes = themesForShard(themes, shardIndex, shardCount)
 const consoleErrors = []
 let screenshotCount = 0
 

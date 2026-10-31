@@ -8,6 +8,7 @@ on:
       - '.github/workflows/m7-visual-evidence.yml'
       - 'apps/web/**'
       - 'scripts/capture-m7-visuals.mjs'
+      - 'scripts/m7-visual-shards.mjs'
       - 'bun.lock'
       - 'package.json'
   push:
@@ -16,6 +17,7 @@ on:
       - '.github/workflows/m7-visual-evidence.yml'
       - 'apps/web/**'
       - 'scripts/capture-m7-visuals.mjs'
+      - 'scripts/m7-visual-shards.mjs'
       - 'bun.lock'
       - 'package.json'
   workflow_dispatch:
@@ -29,7 +31,7 @@ concurrency:
 
 jobs:
   capture:
-    name: Capture and audit (${{ matrix.browser }}, ${{ matrix.shard }}/4)
+    name: Capture and audit (${{ matrix.browser }}, ${{ matrix.shard }}/2)
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     strategy:
@@ -39,9 +41,12 @@ jobs:
         # both engines, so WebKit parity evidence keeps flowing at merge
         # frequency without a webkit pass on every PR synchronize (#2475).
         browser: ${{ github.event_name == 'pull_request' && fromJSON('["chromium"]') || fromJSON('["chromium", "webkit"]') }}
-        # Shard 1 audits the primary theme and runs the theme-independent
-        # checks; shards 2-4 split the other themes.
-        shard: [1, 2, 3, 4]
+        # Shard 1 audits the primary theme, runs the theme-independent checks
+        # and takes a smaller share of the other themes; shard 2 takes the
+        # rest. Two shards keep the lane near five minutes including setup
+        # while halving the runners each PR waits for (four shards spent
+        # about 50 s of setup per runner for 1.5-2.5 min of capture).
+        shard: [1, 2]
     timeout-minutes: 20
     steps:
       - name: Checkout exact revision
@@ -96,7 +101,7 @@ jobs:
           --base-url http://127.0.0.1:4173
           --output artifacts/m7-shadcn/final
           --browser ${{ matrix.browser }}
-          --shard ${{ matrix.shard }}/4
+          --shard ${{ matrix.shard }}/2
       - name: Stop deterministic renderer
         if: always()
         run: kill "$VITE_PID" 2>/dev/null || true
