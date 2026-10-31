@@ -29,7 +29,9 @@ The operations are context, targeted evidence search, status, optional memory re
 memory write, and authoritative memory-write status. `GET /v1/provider/capabilities` and the MCP
 `provider_capabilities` tool return the supported operations, transports, and hard limits.
 
-- `direct_local` is the co-located loopback, stdio, or owner-approved local-service path.
+- `direct_local` is the co-located loopback, stdio, or owner-approved local-service path. As an
+  App Library add-on Cortana serves only this transport, through the
+  [local lane](app-library-add-on.md#local-lane).
 - `scoped_http` is the bearer-authenticated HTTP path used by a different process or the supported
   single-node self-hosted profile.
 - `remote_broker` is an allowlisted envelope for those same operations. Its cloud-shaped state may

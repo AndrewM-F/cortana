@@ -65,6 +65,10 @@ const DOCUMENT_PAGE_LINK_LIMIT: usize = 200;
 const READY_EMBEDDING_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_STORE_STATS_TIMEOUT: Duration = Duration::from_secs(2);
 
+mod local_lane_routes;
+
+pub use local_lane_routes::AddonRuntime;
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -80,6 +84,9 @@ pub struct AppState {
     audit_max_events: usize,
     auth_config_path: Option<std::path::PathBuf>,
     status_stats_cache: Arc<Mutex<HashMap<String, CachedStatusStats>>>,
+    /// Present only when this server runs from an installed App Library
+    /// add-on root; enables the loopback lane and proposal routes.
+    addon: Option<Arc<AddonRuntime>>,
 }
 
 #[derive(Clone)]
@@ -132,6 +139,7 @@ impl AppState {
             audit_max_events: crate::config::AuthConfig::default().audit_max_events,
             auth_config_path: None,
             status_stats_cache: Arc::new(Mutex::new(HashMap::new())),
+            addon: None,
         }
     }
 
@@ -167,6 +175,20 @@ impl AppState {
             importance,
         };
         self
+    }
+
+    /// Serve the add-on lane from `data_root` (the machine's app data root;
+    /// the add-on owns `<data_root>/addons/cortana`).
+    pub fn with_addon_root(mut self, data_root: impl Into<std::path::PathBuf>) -> Self {
+        self.addon = Some(Arc::new(AddonRuntime::new(data_root)));
+        self
+    }
+
+    pub fn with_addon_root_option(self, data_root: Option<std::path::PathBuf>) -> Self {
+        match data_root {
+            Some(root) => self.with_addon_root(root),
+            None => self,
+        }
     }
 
     pub fn with_auth_config_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
@@ -861,6 +883,7 @@ pub fn router(state: AppState) -> Router {
             post(resolve_sync_conflict),
         )
         .route("/v1/auth/reload", post(reload_auth))
+        .merge(local_lane_routes::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -935,6 +958,7 @@ async fn authorize(
         | "/v1/memory/consolidation/resume"
         | "/v1/memory/consolidation/status" => MEMORY_SCOPE,
         path if path.starts_with("/v1/memory/candidates/") => MEMORY_SCOPE,
+        path if path.starts_with(local_lane_routes::PROPOSALS_PATH) => MEMORY_SCOPE,
         "/v1/status" | "/v1/provider/capabilities" | "/readyz" => STATUS_SCOPE,
         _ => QUERY_SCOPE,
     };

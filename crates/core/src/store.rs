@@ -3901,6 +3901,28 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Authoritative lookup of the memory a `(project, dedupe_key)` write
+    /// produced, used to reconcile an ambiguous proposal write.
+    pub fn memory_by_dedupe_key(
+        &self,
+        project: &str,
+        dedupe_key: &str,
+    ) -> Result<Option<MemoryRecord>> {
+        let connection = self.read_connection.lock().expect("store lock poisoned");
+        connection
+            .query_row(
+                "SELECT id,kind,content_type,retention_tier,scope,project,title,content,
+                        source,source_id,dedupe_key,confidence,importance,status,acl_json,
+                        provenance_json,observed_at,valid_from,valid_until,supersedes_id,
+                        created_at,updated_at
+                 FROM memories WHERE project=?1 AND dedupe_key=?2",
+                params![project, dedupe_key],
+                memory_record_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Redact memory content while retaining a tombstone for auditability.
     pub fn forget_memory(&self, id: &str) -> Result<bool> {
         self.forget_memory_scoped(id, &["*".into()], true)

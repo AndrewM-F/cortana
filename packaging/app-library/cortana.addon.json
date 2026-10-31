@@ -1,0 +1,26 @@
+{
+  "manifest": {
+    "contract_version": "cortana.addon.v1",
+    "entry_id": "adea.addon.cortana",
+    "product": "Cortana",
+    "version": "0.0.0",
+    "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provider_contract_version": "cortana.provider.v1",
+    "context_contract_version": "cortana.context.v1",
+    "memory_proposal_contract_version": "cortana.memory-proposal.v1",
+    "requested_permissions": [
+      "context-read",
+      "memory-propose",
+      "memory-write-approved",
+      "loopback-service",
+      "supervised-process",
+      "connector-egress"
+    ],
+    "transports": ["direct_local"],
+    "install_kind": "managed-data-dir",
+    "data_location": "addons/cortana",
+    "required": false
+  },
+  "key_id": "unsigned-template",
+  "signature": ""
+}

@@ -33,6 +33,10 @@ configured bearer agent, a Desktop renderer, a connector subprocess, and a futur
 | Symlink/path escape            | Reject symlinked connector paths and bound spool reads/writes                            | connector validation tests |
 | Malicious provider response    | Bound response bytes, timeouts, redirects, citations, and fallback                       | embedding/query tests      |
 | Supply-chain/update compromise | Pinned actions/runtime, checksums, updater signatures, package verification              | release workflows          |
+| Add-on tampering or swap       | Signed manifest from a host-trusted key; digest re-checked on activation                 | add-on certification       |
+| Agent self-approving memory    | Decision needs a bearer-authenticated `integration_admin` that is not the proposer       | add-on certification       |
+| Ambiguous memory write         | `reconciliation_required` stops automatic apply until the store answers authoritatively  | proposal ledger tests      |
+| Add-on residue after removal   | All add-on state under one owner-only directory; uninstall reports residue               | add-on certification       |
 | Destructive restore/forget     | Explicit operator action, verified backup, metadata audit, revision invalidation         | operations/memory tests    |
 
 ## Authorization matrix

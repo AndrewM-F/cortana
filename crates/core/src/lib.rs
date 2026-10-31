@@ -1,3 +1,4 @@
+pub mod addon;
 pub mod auth;
 pub mod buzz_communities;
 pub mod chunking;
@@ -16,7 +17,9 @@ pub mod github_oauth;
 pub mod google_oauth;
 pub mod integration;
 pub mod knowledge_graph;
+pub mod local_lane;
 pub mod memory;
+pub mod memory_proposal;
 pub mod migration;
 pub mod model;
 pub mod oauth_common;

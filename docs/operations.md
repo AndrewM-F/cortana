@@ -160,6 +160,22 @@ Scopes are conceptually separate:
 
 Do not expose the owner-local CLI as a multi-tenant authorization surface. Shared agents use MCP with a scoped token or bearer-authenticated HTTP.
 
+## App Library add-on
+
+When Adea installs Cortana from the App Library, the host owns the lifecycle
+([add-on contract](contracts/app-library-add-on.md)):
+
+- the add-on lives in `<data-root>/addons/cortana`; its config points `data_dir` inside that
+  directory, and `cortana serve --addon-root <data-root>` refuses any other `data_dir` and any
+  `--allow-remote` bind;
+- the host supervises the process as an optional component and stops it before `uninstall`;
+- the lane registry (`state/lane.json`) records owner-approved workspace mappings, agent principals,
+  and the Agent HQ approver principal; edits take effect on the next request;
+- before uninstall the host offers `memory export` and a backup, because removal deletes the
+  add-on directory and everything in it;
+- a proposal in `reconciliation_required` is resolved with the reconcile route, never by applying
+  again; if status stays unknown, check the store's readiness and retry reconcile.
+
 ## Backups
 
 Use the supported online SQLite snapshot operation. `cortana backup` creates a consistent snapshot

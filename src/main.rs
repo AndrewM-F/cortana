@@ -394,6 +394,11 @@ enum Command {
             help = "Permit a bearer-authenticated non-loopback bind; terminate TLS upstream"
         )]
         allow_remote: bool,
+        #[arg(
+            long,
+            help = "Run as the App Library add-on installed under this data root (loopback lane)"
+        )]
+        addon_root: Option<PathBuf>,
     },
     /// Serve retrieval tools over MCP stdio.
     Mcp {
@@ -1827,7 +1832,20 @@ async fn main() -> Result<()> {
             web_dir,
             no_web,
             allow_remote,
+            addon_root,
         }) => {
+            if let Some(root) = addon_root.as_deref() {
+                let host = cortana::addon::AddonHost::new(root);
+                anyhow::ensure!(
+                    !allow_remote,
+                    "the App Library add-on serves loopback only; drop --allow-remote"
+                );
+                anyhow::ensure!(
+                    config.data_dir.starts_with(host.addon_root()),
+                    "add-on data_dir must live under {} so removal leaves no residue",
+                    host.addon_root().display()
+                );
+            }
             let auth = cortana::auth::AuthPolicy::from_config_file_preferred(&config)?;
             anyhow::ensure!(
                 !allow_remote || auth.requires_token(),
@@ -1860,7 +1878,8 @@ async fn main() -> Result<()> {
                     )
                     .with_answer_engine(answer)
                     .with_auth_policy(auth)
-                    .with_auth_config_path(config_path.clone()),
+                    .with_auth_config_path(config_path.clone())
+                    .with_addon_root_option(addon_root),
                 &address,
                 web_dir.as_deref(),
                 allow_remote,
