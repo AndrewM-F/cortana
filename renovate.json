@@ -20,8 +20,21 @@
   },
   "packageRules": [
     {
-      "description": "Cargo crates are pinned deliberately and the committed Cargo.lock is the source of truth: a manifest-only bump desyncs the lock and fails resolution in every cargo-touching lane at once (reqwest 0.12 → 0.13 failed Format, Lint, Type-Check, Build, Unit, Desktop and both container builds together). Cargo upgrades are their own reviewed change.",
+      "description": "Cargo crates are pinned deliberately and the committed Cargo.lock is the source of truth: a manifest-only bump desyncs the lock and fails resolution in every cargo-touching lane at once (reqwest 0.12 → 0.13 failed Format, Lint, Type-Check, Build, Unit, Desktop and both container builds together). Cargo upgrades are their own reviewed change. The one exception is a vulnerability fix, which still opens as a security-labelled draft PR through vulnerabilityAlerts (Cargo.lock-first: rangeStrategy update-lockfile when the crate is locked). The rule matches every update type except an isVulnerabilityAlert update rather than disabling the manager outright, because Renovate drops a dep disabled before lookup before it can learn the dep has an alert.",
       "matchManagers": ["cargo"],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch",
+        "pin",
+        "pinDigest",
+        "digest",
+        "lockFileMaintenance",
+        "rollback",
+        "bump",
+        "replacement"
+      ],
+      "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
       "enabled": false
     },
     {
