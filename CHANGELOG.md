@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.72.0](https://github.com/adea-ai/cortana/compare/v0.71.4...v0.72.0) (2026-10-31)
+
+
+### Features
+
+* **desktop:** count dev releases from 1 for each version ([#2700](https://github.com/adea-ai/cortana/issues/2700)) ([44b7892](https://github.com/adea-ai/cortana/commit/44b7892064e2f6f6b951e760c34ce40d6ffe074f))
+
+
+### Bug Fixes
+
+* **ci:** derive task cache identity from toolchain declarations ([#2696](https://github.com/adea-ai/cortana/issues/2696)) ([f0e0944](https://github.com/adea-ai/cortana/commit/f0e0944572e2a8895de3ad21b1d948380b4525ac))
+* **renovate:** isolate workflow updates from package batches ([#2691](https://github.com/adea-ai/cortana/issues/2691)) ([51fe73f](https://github.com/adea-ai/cortana/commit/51fe73f798466c8f765b8e92b0e4a84985cdeeeb))
+
+
+### Documentation
+
+* prune superseded keyboard acceptance snapshot ([#2699](https://github.com/adea-ai/cortana/issues/2699)) ([c20c94b](https://github.com/adea-ai/cortana/commit/c20c94b871ef5880ce400cff5d6728b659a6d1c2))
+
+
+### CI
+
+* update Code Foundry to 1.53.4 and fix a racy desktop test ([#2693](https://github.com/adea-ai/cortana/issues/2693)) ([3c0b95e](https://github.com/adea-ai/cortana/commit/3c0b95eec7d537d739745589b15e0e2b85b75e46))
+* update Code Foundry to 1.53.5 ([#2698](https://github.com/adea-ai/cortana/issues/2698)) ([6037446](https://github.com/adea-ai/cortana/commit/603744649cfe3ebb555a10954caf071a722f6ee5))
+
+
+### Maintenance
+
+* **deps:** update app-framework to 0.21.9 ([#2692](https://github.com/adea-ai/cortana/issues/2692)) ([94830f2](https://github.com/adea-ai/cortana/commit/94830f2c5ddb9e90cb4a68e818a93413564d6eb4))
+* remove dead code that knip found ([#2697](https://github.com/adea-ai/cortana/issues/2697)) ([03dd6f3](https://github.com/adea-ai/cortana/commit/03dd6f32a2c66ab7366dd7800071df7318671eb1))
+* **types:** remove obsolete TS6 deprecation suppression ([#2690](https://github.com/adea-ai/cortana/issues/2690)) ([1d23d0b](https://github.com/adea-ai/cortana/commit/1d23d0bd6e0873758a7d3015e0d2c42b3a907e55))
+
 ## [0.71.4](https://github.com/adea-ai/cortana/compare/v0.71.3...v0.71.4) (2026-10-30)
 
 
