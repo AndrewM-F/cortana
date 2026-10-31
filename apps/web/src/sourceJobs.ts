@@ -9,7 +9,7 @@ import type { DesktopSourceJob } from './types'
 export const MAX_SOURCE_JOB_SNAPSHOTS = 8
 
 /** Polling cadence for active source jobs. */
-export const SOURCE_JOB_POLL_MS = 1000
+const SOURCE_JOB_POLL_MS = 1000
 
 export function isActiveJob(job: DesktopSourceJob): boolean {
   return job.status === 'running' || job.status === 'cancelling'

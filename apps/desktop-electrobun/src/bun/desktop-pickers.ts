@@ -65,7 +65,7 @@ export function selectedPath(path: string): string {
  * Show the dialog for `kind`; resolves null when the user cancels. For a save
  * kind it resolves a new file path in the folder the user picked.
  */
-export async function pickPath<Principal>(
+async function pickPath<Principal>(
   services: Services<Principal>,
   bridge: Pick<Sidecar, 'call'>,
   principal: Principal,

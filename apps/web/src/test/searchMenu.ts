@@ -3,7 +3,7 @@ import { fireEvent, screen } from 'solid-testing-library'
 const triggerName = 'Search and reflect'
 
 /** The top bar button that opens the menu holding the search box and Reflect. */
-export const searchMenuTrigger = () => screen.getByRole('button', { name: triggerName })
+const searchMenuTrigger = () => screen.getByRole('button', { name: triggerName })
 
 /**
  * The search box lives in the top bar's search menu, so it only exists while

@@ -73,8 +73,6 @@ import { isDesktopApp } from '@/api'
 import { ApplicationShell } from '@adea-ai/app-framework/app-shell'
 import { shortcutLabel } from '@/shortcuts'
 import { systemStatusAnchorRect } from '@/components/m7/systemStatusAnchor'
-import type { M7ActivityInbox } from '@/components/m7/M7ActivityInbox'
-import type { M7CommandPalette } from '@/components/m7/M7CommandPalette'
 import { WorkspaceLogo } from '@/workspaceLogos'
 
 type WorkspaceOption = { id: string; name: string; color: string | null }
@@ -763,15 +761,4 @@ export function M7ApplicationShell(props: {
       content={props.children}
     />
   )
-}
-
-export type M7ShellProviderProps = { children: JSX.Element }
-
-export type M7ShellComponents = {
-  ActivityInbox: typeof M7ActivityInbox
-  ApplicationShell: typeof M7ApplicationShell
-  CommandPalette: typeof M7CommandPalette
-  PanelBoundary: typeof M7PanelBoundary
-  ShellProvider: typeof M7ShellProvider
-  StatusBar: typeof M7StatusBar
 }

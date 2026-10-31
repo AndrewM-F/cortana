@@ -7,7 +7,7 @@ import {
   snapshotProcessGroup,
 } from './js-test-process-diagnostics.mjs'
 
-export function signalGroupTree(child, signal) {
+function signalGroupTree(child, signal) {
   try {
     if (child.pid) process.kill(-child.pid, signal)
   } catch {

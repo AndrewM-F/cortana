@@ -82,7 +82,7 @@ export const BRIDGE_CALL_TIMEOUT_MS: Readonly<Partial<Record<string, number>>> =
 }
 
 /** The bridge's own request line limit (`MAX_REQUEST_BYTES` in bridge.rs). */
-export const BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024
+const BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024
 
 /**
  * Register each bridge command as a framework service of the same name, so

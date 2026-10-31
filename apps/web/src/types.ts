@@ -57,7 +57,7 @@ export type CandidatePage = {
   truncated: boolean
 }
 
-export type BrainGraphNodeKind =
+type BrainGraphNodeKind =
   | 'workspace'
   | 'source'
   | 'document'
@@ -91,7 +91,7 @@ export type BrainGraphNode = {
   citation_authority?: boolean
 }
 
-export type BrainGraphEdge = {
+type BrainGraphEdge = {
   source: string
   target: string
   kind:
@@ -153,7 +153,7 @@ export type BrainGraphPage = {
   }
 }
 
-export type SourceSummary = {
+type SourceSummary = {
   source: string
   project: string
   documents: number
@@ -179,7 +179,7 @@ export type SourceSyncSummary = {
   budget_seconds: number
 }
 
-export type SourceAuthorizationSummary = {
+type SourceAuthorizationSummary = {
   method: 'none' | 'token' | 'google_oauth' | 'github_oauth' | 'discord_rpc' | 'slack_oauth'
   setup_required: boolean
   authorized: boolean
@@ -198,7 +198,7 @@ export type GithubRepositoryList = {
   truncated: boolean
 }
 
-export type DiscordChannelSummary = {
+type DiscordChannelSummary = {
   id: string
   name: string
   kind: string
@@ -289,6 +289,7 @@ export type ConfiguredSourceSummary = {
   } | null
 }
 
+// Exported for scripts/wire-schema-contract.test.mjs, which reads the hand-mirrors by name.
 export type IngestionStatus = {
   mode: 'manual' | 'scheduled'
   scheduled: boolean
@@ -392,7 +393,7 @@ export type BrainStatus = {
   memory: MemoryStats
 }
 
-export type MemoryStats = {
+type MemoryStats = {
   active: number
   expired: number
   superseded: number
@@ -400,14 +401,14 @@ export type MemoryStats = {
   total: number
 }
 
-export type ProviderSettings = {
+type ProviderSettings = {
   provider: 'local' | 'cloud'
   base_url: string
   model: string
   api_key_env: string | null
 }
 
-export type EmbeddingSettings = ProviderSettings & {
+type EmbeddingSettings = ProviderSettings & {
   dimension: number
   cache_max_entries: number
   request_timeout_seconds: number
@@ -416,7 +417,7 @@ export type EmbeddingSettings = ProviderSettings & {
   memory_limit_mb: number
 }
 
-export type QuerySettings = ProviderSettings & {
+type QuerySettings = ProviderSettings & {
   synthesis_enabled: boolean
   max_planned_queries: number
   retrieval_limit: number
@@ -430,7 +431,7 @@ export type QuerySettings = ProviderSettings & {
   cache_ttl_seconds: number
 }
 
-export type MemorySettings = {
+type MemorySettings = {
   max_active: number
   default_confidence: number
   default_importance: number
@@ -534,7 +535,7 @@ export type DesktopSettingsImport = {
   settings: DesktopPortableSettings
 }
 
-export type DesktopVaultExportReport = {
+type DesktopVaultExportReport = {
   output: string
   workspaces: string[]
   documents: number
@@ -764,7 +765,7 @@ export type AnswerResponse = {
   } | null
 }
 
-export type ReflectDerivedRepresentation = {
+type ReflectDerivedRepresentation = {
   id: string
   contract_version: string
   kind: string
@@ -785,7 +786,7 @@ export type ReflectDerivedRepresentation = {
   }
 }
 
-export type ReflectMemoryRelation = {
+type ReflectMemoryRelation = {
   id: string
   contract_version: string
   kind: string

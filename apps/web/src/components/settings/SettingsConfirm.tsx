@@ -12,7 +12,7 @@ import {
 } from '@adea-ai/ui/components/ui/alert-dialog'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 
-export type ConfirmOptions = {
+type ConfirmOptions = {
   /** The action removes, clears or discards something: the Continue button is styled destructive. */
   destructive?: boolean
 }

@@ -40,7 +40,7 @@ const TARGETS = Object.freeze({
   'x86_64-pc-windows-msvc': Object.freeze({ platform: 'Windows', architecture: 'x64' }),
 })
 
-export const KNOWLEDGE_RENDERER_INSTALLATION_TYPES = Object.freeze([
+const KNOWLEDGE_RENDERER_INSTALLATION_TYPES = Object.freeze([
   'published-package-renderer',
   'prospective-source-renderer',
 ])
