@@ -128,8 +128,6 @@ afterEach(() => {
   state.embeddingMigrationCalls = []
   state.openUrlCalls = []
   state.openUrlError = null
-  state.openProjectCalls = 0
-  state.openProjectError = null
   state.pickedPath = null
   state.pickedPaths = []
   state.pathPickerCalls = []
@@ -308,8 +306,6 @@ const state = {
   scheduleSaveCalls: 0,
   serviceRestartCalls: 0,
   openSecretFileCalls: 0,
-  openProjectCalls: 0,
-  openProjectError: null as Error | null,
   pickedPath: null as string | null,
   pickedPaths: [] as string[],
   pathPickerCalls: [] as string[],
@@ -386,7 +382,6 @@ const syncInstalledServiceReport: DesktopServiceReport = {
 }
 mock.module('./api', () => ({
   isDesktopApp: true,
-  desktopShell: 'electrobun',
   isDemoMode: false,
   getStatus: () => {
     state.statusCalls += 1
@@ -464,10 +459,6 @@ mock.module('./api', () => ({
   openDesktopSecretFile: () => {
     state.openSecretFileCalls += 1
     return Promise.resolve()
-  },
-  openDesktopProject: () => {
-    state.openProjectCalls += 1
-    return state.openProjectError ? Promise.reject(state.openProjectError) : Promise.resolve()
   },
   getDesktopSourceJobs: () => Promise.resolve([]),
   installDesktopServices: () => {

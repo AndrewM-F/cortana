@@ -103,8 +103,6 @@ export function createBridge(options: {
   })
 }
 
-export type Bridge = ReturnType<typeof createBridge>
-
 /** Bridge commands the host calls itself at startup; the renderer cannot. */
 export const STARTUP_BRIDGE_COMMANDS = ['desktop_connector_reconcile'] as const
 

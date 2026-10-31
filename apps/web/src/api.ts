@@ -71,7 +71,7 @@ const demoMode = new URLSearchParams(window.location.search).get('demo')
 export const isDemoMode = demoMode !== null
 const isLargeDemoMode = demoMode === 'large'
 /** The desktop shell hosting this renderer: Electrobun, or none (browser). */
-export const desktopShell = detectDesktopShell()
+const desktopShell = detectDesktopShell()
 export const isDesktopApp = desktopShell !== null
 const invokeDesktopCommand = createDesktopInvoker({ shell: desktopShell })
 
@@ -290,11 +290,6 @@ export async function getRuntimeAudit(limit = 100): Promise<AuditEvent[]> {
 export async function getDesktopAudit(limit = 100): Promise<AuditEvent[]> {
   if (!isDesktopApp) throw new Error('Audit is available in Cortana Desktop')
   return parseAuditEvents(await invokeDesktop<AuditEvent[]>('desktop_audit', { limit }))
-}
-
-export async function openDesktopProject(): Promise<void> {
-  if (!isDesktopApp) throw new Error('Project links are available in Cortana Desktop')
-  return invokeDesktop<void>('desktop_project_open')
 }
 
 export async function openDesktopSecretFile(): Promise<void> {

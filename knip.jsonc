@@ -1,0 +1,31 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  // Scripts, tests, tooling and the design harness are run by path, so each
+  // one is an entry. App source is project-only: an export nothing imports is
+  // reported.
+  "workspaces": {
+    ".": {
+      "entry": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
+      "project": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
+    },
+    "apps/web": {
+      "entry": ["tooling/**/*.ts"],
+      "project": ["src/**/*.{ts,tsx,css}", "tooling/**/*.ts"],
+      // scripts/check-web-ui-contract.mjs requires the published themes
+      // package as a direct dependency of the web app.
+      "ignoreDependencies": ["@adea-ai/themes"],
+    },
+    "apps/desktop-electrobun": {
+      "entry": ["src/bun/index.ts", "electrobun.config.ts", "scripts/*.ts", "tests/**/*.ts"],
+      "project": ["src/**/*.ts", "scripts/*.ts"],
+    },
+  },
+  "ignoreIssues": {
+    // scripts/wire-schema-contract.test.mjs finds each hand-mirrored wire type
+    // (IngestionStatus among them) by its `export type X = {` text, so the
+    // types in this file stay exported even when no module imports them.
+    "apps/web/src/types.ts": ["types"],
+  },
+  // The Python toolchain runner, invoked by package scripts.
+  "ignoreBinaries": ["uv"],
+}
