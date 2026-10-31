@@ -11,6 +11,13 @@ on:
 permissions:
   contents: read
 
+# A superseded pull-request head must not hold a runner from the org's shared
+# pool; the newest head owns the group and reports the required check.
+# Dispatches queue instead of cancelling each other.
+concurrency:
+  group: release-version-guard-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   release-version-guard:
     name: Release Version Guard

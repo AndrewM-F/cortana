@@ -160,3 +160,13 @@ test('source version automation defers publication to desktop release finalizati
   assert.doesNotMatch(config, /^release_batching_soak_hours:/m)
   assert.doesNotMatch(config, /^release_batching_qualification_workflow:/m)
 })
+
+test('version guard cancels a superseded pull-request head but never a dispatch', () => {
+  const concurrency = versionGuardWorkflow.slice(
+    versionGuardWorkflow.indexOf('\nconcurrency:'),
+    versionGuardWorkflow.indexOf('\njobs:')
+  )
+  assert.match(concurrency, /group: release-version-guard-\$\{\{ github\.event_name \}\}-/)
+  assert.match(concurrency, /github\.event\.pull_request\.number \|\| github\.ref/)
+  assert.match(concurrency, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/)
+})
