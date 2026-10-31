@@ -878,10 +878,14 @@ function SettingsViewContent(incoming: {
                   Changes are written locally and audited. Secret values never return to this
                   window.
                 </PageHeaderDescription>
-                <p class="settings-paths">
-                  Config{' '}
-                  <InlineCode title={settings()!.config_path}>{settings()!.config_path}</InlineCode>
-                </p>
+                <Text as="p" variant="micro" tone="muted">
+                  <span class="block truncate">
+                    Config{' '}
+                    <InlineCode title={settings()!.config_path}>
+                      {settings()!.config_path}
+                    </InlineCode>
+                  </span>
+                </Text>
               </PageHeaderContent>
               <PageHeaderActions>
                 {dirty() && (

@@ -83,7 +83,13 @@ import { PropertyList, PropertyTerm, PropertyValue } from '@adea-ai/ui/component
 import { FormField, FieldGroup, NumberField } from '@adea-ai/ui/components/ui/field'
 import { SettingsSection } from '@adea-ai/ui/components/composites/settings'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
-import { Card, CardContent } from '@adea-ai/ui/components/ui/card'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@adea-ai/ui/components/ui/card'
 import { CodeBlock } from '@adea-ai/ui/components/ui/code-block'
 import { ScrollArea } from '@adea-ai/ui/components/ui/scroll-area'
 import { Checkbox } from '@adea-ai/ui/components/ui/checkbox'
@@ -141,6 +147,18 @@ const SOURCE_KINDS: Array<{
   },
 ]
 const UNASSIGNED_WORKSPACE = '__unassigned__'
+/**
+ * Access-state text colour per tone; the text itself carries the meaning.
+ * Authorization is per account (one Google token serves Drive, Gmail and
+ * Calendar), so a dead grant reads on the card instead of surfacing later as a
+ * connector error.
+ */
+const ACCESS_TONE_CLASS = {
+  ok: 'text-foreground',
+  warning: 'text-warning',
+  error: 'text-destructive',
+  muted: 'text-muted-foreground',
+} as const
 const FIELD_NAVIGATION_KEYS = new Set(['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
 // The accordion root claims these keys to move between its triggers, even when they come from a
 // field inside a panel, and cancels them. That stops the number fields stepping and the text
@@ -1185,39 +1203,42 @@ export function SourcesSection(
                       }
                     >
                       <Card size="sm">
-                        <CardContent>
-                          <header class="source-settings-card-header">
-                            <div class="source-enable">
+                        <CardHeader>
+                          <div class="flex flex-wrap items-center justify-between gap-3.5">
+                            <div class="flex min-w-0 items-center gap-2.5">
                               <EntityIcon
                                 name={`${sourceLabel()} connector`}
                                 icon={<SourceIcon kind={source().kind} />}
                                 tone="neutral"
                                 monochrome
                               />
-                              <span>
-                                <strong>
-                                  {sourceDisplayName(source().kind, source().name || 'New source')}
-                                </strong>
-                                <Text
-                                  as="small"
-                                  variant="micro"
-                                  tone="muted"
-                                  class="source-settings-subtitle"
-                                  title={sourceSubtitle(source())}
-                                >
-                                  {sourceSubtitle(source())}
-                                </Text>
+                              <div class="flex min-w-0 flex-col gap-1">
+                                <CardTitle>
+                                  <span class="block truncate">
+                                    {sourceDisplayName(
+                                      source().kind,
+                                      source().name || 'New source'
+                                    )}
+                                  </span>
+                                </CardTitle>
+                                <CardDescription>
+                                  <span class="block truncate" title={sourceSubtitle(source())}>
+                                    {sourceSubtitle(source())}
+                                  </span>
+                                </CardDescription>
                                 <Show when={accessState(source())}>
                                   {(state) => (
-                                    <small class={`source-access source-access--${state().tone}`}>
-                                      {state().text}
-                                    </small>
+                                    <Text variant="micro">
+                                      <span class={ACCESS_TONE_CLASS[state().tone]}>
+                                        {state().text}
+                                      </span>
+                                    </Text>
                                   )}
                                 </Show>
-                              </span>
+                              </div>
                             </div>
                             {!workspaceAssigned() && (
-                              <div class="source-workspace-picker max-w-full flex-wrap">
+                              <div class="inline-flex max-w-full min-w-37.5 flex-wrap items-center gap-1.5">
                                 <Label for={`source-workspace-${index}`}>Assign workspace</Label>
                                 <NativeSelect
                                   id={`source-workspace-${index}`}
@@ -1253,7 +1274,7 @@ export function SourcesSection(
                                 />
                               </div>
                             )}
-                            <div class="source-card-actions">
+                            <div class="flex min-w-0 flex-wrap items-center justify-end gap-2">
                               <div class="inline-flex items-center gap-2">
                                 <Text variant="micro" tone="muted">
                                   {source().enabled ? 'Enabled' : 'Disabled'}
@@ -1362,27 +1383,32 @@ export function SourcesSection(
                                 <Trash2 size={14} aria-hidden="true" />
                               </ActionButton>
                             </div>
-                          </header>
+                          </div>
+                        </CardHeader>
+                        <CardContent>
+                          <Show when={!source().editable || !workspaceAssigned()}>
+                            <div class="flex flex-col gap-3">
+                              {!source().editable && (
+                                <Alert role="note">
+                                  <AlertDescription>
+                                    This external command is managed in the TOML file. Desktop can
+                                    retain, disable, or remove it, but cannot edit or create shell
+                                    commands.
+                                  </AlertDescription>
+                                </Alert>
+                              )}
 
-                          {!source().editable && (
-                            <Alert class="mt-3" role="note">
-                              <AlertDescription>
-                                This external command is managed in the TOML file. Desktop can
-                                retain, disable, or remove it, but cannot edit or create shell
-                                commands.
-                              </AlertDescription>
-                            </Alert>
-                          )}
-
-                          {!workspaceAssigned() && (
-                            <Alert class="mt-3" variant="warning" role="alert">
-                              <AlertDescription>
-                                This source uses the legacy{' '}
-                                <code>{source().project || 'unassigned'}</code> scope. Assign it to
-                                a workspace below before enabling, validating, or syncing it.
-                              </AlertDescription>
-                            </Alert>
-                          )}
+                              {!workspaceAssigned() && (
+                                <Alert variant="warning" role="alert">
+                                  <AlertDescription>
+                                    This source uses the legacy{' '}
+                                    <code>{source().project || 'unassigned'}</code> scope. Assign it
+                                    to a workspace above before enabling, validating, or syncing it.
+                                  </AlertDescription>
+                                </Alert>
+                              )}
+                            </div>
+                          </Show>
 
                           <Accordion collapsible>
                             <AccordionItem value={`source-${index}`}>

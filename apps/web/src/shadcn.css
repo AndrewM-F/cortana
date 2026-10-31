@@ -345,17 +345,6 @@ body,
   background: var(--background);
 }
 
-/* The config path is a single truncated line under the page description. */
-.settings-paths {
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  color: var(--muted-foreground);
-  font-size: var(--text-2xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Leave room under the last section for the floating save banner. */
 .settings-form {
   min-width: 0;
@@ -462,41 +451,9 @@ body,
   margin-top: 17px;
 }
 
-.source-settings-card-header,
-.source-enable,
-.source-card-actions,
 .source-validation-job > div {
   display: flex;
   align-items: center;
-}
-
-.source-settings-card-header {
-  justify-content: space-between;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-
-.source-enable {
-  min-width: 0;
-  gap: 10px;
-}
-
-/* The source subtitle is one line; the full value is in its title attribute. */
-.source-settings-subtitle {
-  display: block;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.source-enable > span:not([role='img']) {
-  display: flex;
-  min-width: 0;
-  gap: 3px;
-  flex-direction: column;
 }
 
 /* The trigger owns its row layout; this groups the title and its hint as one label. */
@@ -506,28 +463,6 @@ body,
   align-items: baseline;
   flex-wrap: wrap;
   gap: 4px 12px;
-}
-
-.source-workspace-picker {
-  display: inline-flex;
-  min-width: 150px;
-  align-items: center;
-  padding: 3px 6px;
-  gap: 6px;
-}
-
-.source-enable strong {
-  overflow: hidden;
-  color: var(--foreground);
-  font-size: var(--text-sm);
-  text-overflow: ellipsis;
-}
-
-.source-card-actions {
-  min-width: 0;
-  gap: 7px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
 }
 
 .source-validation-job > div {
@@ -740,13 +675,6 @@ body,
   background: var(--background);
 }
 
-.m7-shell-provider {
-  width: 100%;
-  height: 100svh;
-  background: var(--background);
-  color: var(--foreground);
-}
-
 /* Document and graph renderers consume these semantic aliases while their
    surrounding navigation and state UI uses generated primitives. */
 .m7-production-shell .m7-knowledge-workspace {
@@ -763,31 +691,6 @@ body,
 
 .m7-knowledge-workspace .graph-links line {
   stroke: color-mix(in srgb, var(--primary) 45%, transparent);
-}
-
-/* Per-source access state: authorization is per account (one Google token
-   serves Drive, Gmail, and Calendar), so a dead grant reads here instead of
-   surfacing later as a connector error. */
-.source-access {
-  display: block;
-  margin-top: 2px;
-  font-size: var(--text-2xs);
-}
-
-.source-access--ok {
-  color: var(--foreground);
-}
-
-.source-access--warning {
-  color: var(--warning);
-}
-
-.source-access--error {
-  color: var(--destructive);
-}
-
-.source-access--muted {
-  color: var(--muted-foreground);
 }
 
 /* Product pane arrangement inside the shared shell. */
