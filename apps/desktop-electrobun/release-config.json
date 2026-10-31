@@ -10,6 +10,10 @@
     "control": ".github/workflows/desktop-release-control.yml",
     "assets": ".github/workflows/desktop-release-assets.yml"
   },
+  "releaseFeed": {
+    "base": "https://adea.dev/releases/",
+    "app": "cortana"
+  },
   "offlinePolicy": {
     "kind": "standalone",
     "marker": "Cortana"
@@ -44,7 +48,7 @@
   ],
   "devDiscoveryAssets": ["dev-macos-arm64.json", "dev-windows-x64.json", "dev-linux-x64.json"],
   "releaseSigningKeys": {
-    "cortana-desktop-2026": "924B+1KM6G/moCGNFNKz3TvM8EKYU3Yzs4j2rFjmDII="
+    "cortana-desktop-2026b": "9d4GZPgqXMRFu7OrJ53Xo8gV3Ix/X6Za3Q5Moj42nHI="
   },
   "descriptors": {
     "dev-macos-arm64.json": {

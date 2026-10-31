@@ -79,7 +79,7 @@
       "matchPackageNames": ["!/^@adea-ai//"]
     },
     {
-      "description": "The app-framework tarball URL, its bun.lock entry and the reusable-workflow commit pins must name one release, so a bot must not move any of them alone. Update all three with `bunx adea-update-app-framework [version]`, which takes only a published release with a verified tarball and needs a frozen install to pass.",
+      "description": "The exact app-framework npm version, its bun.lock entry and the reusable-workflow commit pins must name one release, so a bot must not move any of them alone. Update all three with `bunx adea-update-app-framework [version]`, which takes only a version npm serves with a verified tarball and needs a frozen install to pass.",
       "matchPackageNames": ["@adea-ai/app-framework", "adea-ai/app-framework"],
       "enabled": false
     },

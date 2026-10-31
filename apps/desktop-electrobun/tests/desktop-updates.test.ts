@@ -29,15 +29,18 @@ test('each channel discovers the descriptor release-config.json signs for the pl
   }
 })
 
-test('trust binds Cortana releases to the configured keys', () => {
-  const trust = updateTrust('windows-x64', {
+test('trust binds Cortana releases to the configured keys and release feed', () => {
+  const identity = {
     appId: releaseConfig.appId,
     repository: RELEASE_REPOSITORY,
+    feed: `${releaseConfig.releaseFeed.base}${releaseConfig.releaseFeed.app}/`,
     keys: releaseConfig.releaseSigningKeys,
-  })
+  }
+  const trust = updateTrust('windows-x64', identity)
   expect(trust).toMatchObject({
     appId: 'ai.cortana.desktop.electrobun',
     repository: 'adea-ai/cortana',
+    feed: 'https://adea.dev/releases/cortana/',
     platform: 'win32',
     arch: 'x64',
   })

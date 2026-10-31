@@ -90,7 +90,7 @@ provenance. A push to main cuts a dev release, the daily schedule cuts a daily a
 a qualified daily to stable, and finalize publishes the Release Please draft after a successful
 daily assets run; [docs/release-policy.md](../../docs/release-policy.md) has the details. The
 assets caller passes the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as the
-framework's `ADEA_RELEASE_SIGNING_KEY` with key id `cortana-desktop-2026`, whose public key is in
+framework's `ADEA_RELEASE_SIGNING_KEY` with key id `cortana-desktop-2026b`, whose public key is in
 `releaseSigningKeys`.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;

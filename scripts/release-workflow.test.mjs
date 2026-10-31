@@ -49,10 +49,10 @@ test('release-config names the desktop release callers', () => {
 })
 
 test('callers pin the framework reusable workflows to the release the packages install', () => {
-  // adea-update-app-framework moves the tarball and these pins together; a half-done
+  // adea-update-app-framework moves the npm version and these pins together; a half-done
   // update leaves a commit labelled with another version, or two commits.
-  const version = /app-framework-(\d+\.\d+\.\d+)\.tgz/.exec(read('apps/web/package.json'))?.[1]
-  assert.ok(version, 'apps/web installs an app-framework release tarball')
+  const version = JSON.parse(read('apps/web/package.json')).dependencies['@adea-ai/app-framework']
+  assert.match(version, /^\d+\.\d+\.\d+$/, 'apps/web installs an exact app-framework npm version')
   const pins = new Set()
   for (const [id, source] of Object.entries(caller)) {
     const uses = [...source.matchAll(/^\s+uses: (.+)$/gm)].map((match) => match[1])
