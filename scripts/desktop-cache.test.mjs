@@ -565,3 +565,17 @@ test('main keeps the validation unit caches warm for pull requests', () => {
   assert.ok(warm.includes(`code-foundry/.github/workflows/test.yml@${ref}\n`))
   assert.ok(warm.includes(`runtime-ref: ${ref}\n`))
 })
+
+test('production task cache follows manifest toolchain and policy changes', () => {
+  const source = readFileSync(
+    new URL('../.github/workflows/task-cache-qualification.yml', import.meta.url),
+    'utf8'
+  )
+  assert.match(source, /bun-version-file: package.json/)
+  assert.match(source, /node-version-file: package.json/)
+  assert.doesNotMatch(source, /\s(?:bun|node)-version:/)
+  const identity =
+    "production-tasks-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'vite.config.ts', 'package.json', '.mise.toml', '.github/workflows/task-cache-qualification.yml') }}"
+  assert.equal(source.split(identity).length, 3)
+  assert.equal(source.match(/- '.mise.toml'/g)?.length, 2)
+})
