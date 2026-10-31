@@ -1029,6 +1029,40 @@ async fn memory_write_only_agent_hq_approved_idempotent_writes_land() {
 }
 
 #[tokio::test]
+async fn memory_write_review_queue_is_the_approvers_own_mapping_only() {
+    let machine = machine().await;
+    let app = lane_app(&machine, false);
+    let proposal = submit(&app, "fact-queue").await;
+
+    let (status, queue) = call(
+        &app,
+        Method::GET,
+        "/v1/provider/local/memory-proposals",
+        None,
+        HQ_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let queue = queue.as_array().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["record"], proposal["record"]);
+    assert_eq!(queue[0]["effect"]["status"], "pending");
+
+    // Agents never read the review queue, their own or another workspace's.
+    for token in [AGENT_TOKEN, OTHER_TOKEN] {
+        let (status, _) = call(
+            &app,
+            Method::GET,
+            "/v1/provider/local/memory-proposals",
+            None,
+            token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
 async fn memory_write_reconciliation_resolves_from_the_authoritative_store() {
     let machine = machine().await;
     let app = lane_app(&machine, false);

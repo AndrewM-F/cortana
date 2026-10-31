@@ -24,6 +24,7 @@ use crate::{
     addon::AddonHost,
     auth::Principal,
     context::{self as context_bundle, ContextBundle},
+    integration::PrincipalRole,
     local_lane::{
         LOCAL_CONTEXT_PATH, LaneScope, LocalContextRequest, LocalLaneRegistry,
         authorize_local_request, project_bundle,
@@ -69,7 +70,7 @@ impl AddonRuntime {
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(LOCAL_CONTEXT_PATH, post(local_context))
-        .route(PROPOSALS_PATH, post(submit_proposal))
+        .route(PROPOSALS_PATH, post(submit_proposal).get(list_proposals))
         .route(&format!("{PROPOSALS_PATH}/{{id}}"), get(proposal_status))
         .route(
             &format!("{PROPOSALS_PATH}/{{id}}/decision"),
@@ -382,4 +383,62 @@ async fn proposal_status(
     with_ledger(&state, |ledger, _| {
         ledger.get(&id).cloned().ok_or(ProposalError::NotFound)
     })
+}
+
+/// Agent HQ's review queue: every proposal on the mappings the caller
+/// approves for. With a token policy only an `integration_admin` principal
+/// may read it, and it sees its own mappings' proposals; an owner-trusted
+/// loopback server without tokens lists them all.
+async fn list_proposals(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+) -> Response {
+    let runtime = match lane_runtime(&state) {
+        Ok(runtime) => runtime,
+        Err(response) => return *response,
+    };
+    if !runtime.host.availability().serves_requests() {
+        return failure(
+            ProviderOutcomeCode::Unavailable,
+            "Cortana add-on is not active",
+        );
+    }
+    let token_policy = state.auth_snapshot().policy.requires_token();
+    let _guard = runtime
+        .ledger_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (Ok(registry), Ok(ledger)) = (
+        runtime.registry(),
+        ProposalLedger::load(&runtime.ledger_path()),
+    ) else {
+        return failure(
+            ProviderOutcomeCode::Unavailable,
+            "Cortana add-on state is unreadable",
+        );
+    };
+    let mapping = if token_policy {
+        match registry.principal(&caller.name) {
+            Some(principal) if principal.role == PrincipalRole::IntegrationAdmin => {
+                Some(principal.mapping_ref.clone())
+            }
+            _ => return proposal_error(ProposalError::ApproverInvalid),
+        }
+    } else {
+        None
+    };
+    let views: Vec<ProposalView> = ledger
+        .records
+        .values()
+        .filter(|record| {
+            mapping
+                .as_deref()
+                .is_none_or(|mapping| record.proposal.mapping_ref == mapping)
+        })
+        .map(|record| ProposalView {
+            record: record.clone(),
+            effect: ledger.effect(&record.proposal.proposal_id),
+        })
+        .collect();
+    (StatusCode::OK, Json(views)).into_response()
 }

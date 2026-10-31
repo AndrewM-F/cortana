@@ -99,6 +99,7 @@ Retrieval never mutates evidence, memory, the proposal ledger, or consumer state
 | `POST /v1/provider/local/memory-proposals/{id}/apply`     | apply an approved proposal             |
 | `POST /v1/provider/local/memory-proposals/{id}/reconcile` | resolve `reconciliation_required`      |
 | `GET /v1/provider/local/memory-proposals/{id}`            | record plus `MemoryWriteEffect`        |
+| `GET /v1/provider/local/memory-proposals`                 | Agent HQ review queue (approver only)  |
 
 Bounds: title 256 B, content 8 KiB, provenance 4 KiB, expiry within 7 days, ACL a non-wildcard
 subset of the principal's and mapping's ACL, 1,000 pending per project. The same idempotency key
