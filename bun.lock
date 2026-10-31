@@ -16,7 +16,7 @@
         "@testing-library/dom": "^10.4.2",
         "@types/bun": "^1.4.4",
         "babel-preset-solid": "^1.9.15",
-        "code-foundry": "1.53.9",
+        "code-foundry": "1.53.10",
         "oxfmt": "^0.72.0",
         "oxlint": "^1.86.0",
         "playwright": "^1.63.0",
@@ -600,7 +600,7 @@
 
     "cn": ["cn@0.5.1", "", { "bin": { "cn": "bin/cn.mjs" } }, "sha512-SA06SpzSWXRNrt/EQWnRpck9jEVDfVJonw8ZewiNR6pOC4U0SQ81tWaQ9/PKNPh/lWvjuY4CMlxpc8tJViiX6Q=="],
 
-    "code-foundry": ["code-foundry@1.53.9", "", { "bin": { "code-foundry": "src/cli.mjs" } }, "sha512-/QEIzW9JC/4uR8V6gFmMEDqyHvypdMd0uI+P5xOHXpUid56ub4PwsVfNn/2O3l6fnT88Q1PDCEjRB0D+NMh97A=="],
+    "code-foundry": ["code-foundry@1.53.10", "", { "bin": { "code-foundry": "src/cli.mjs" } }, "sha512-0+FPllpSjq1/ac6YmzerZFBiW/eUsfW8o914/t4Bah6Zi4Ycwq5UJsd3xv1ipvxpLMHhfaNOWw6P2RYByoOlhg=="],
 
     "color-convert": ["color-convert@2.0.1", "", { "dependencies": { "color-name": "~1.1.4" } }, "sha512-RRECPsj7iu/xb5oKYcsFHSppFNnsj/52OVTRKb4zP5onXwVF3zVmmToNcOfGC+CRDpfK/U584fMg38ZHCaElKQ=="],
 
