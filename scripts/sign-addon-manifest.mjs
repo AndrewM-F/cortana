@@ -12,8 +12,11 @@
 // (`.exe` on Windows), its signed cortana.addon.v1 manifest is written beside it
 // as <asset>.addon.json by the sign-addon-manifest binary (crates/core), and both
 // join upload-plan.json as immutable objects ahead of release.json, so they are
-// uploaded before anything advertises the release. The private key reaches only
-// the signing process, through CORTANA_ADDON_SIGNING_KEY.
+// uploaded before anything advertises the release. Both are also listed in the
+// staged <tag>/release.json and in every staged channel pointer for the tag,
+// which is where Adea's installer looks them up; the plan's entries for those
+// documents are updated to the new bytes. The private key reaches only the
+// signing process, through CORTANA_ADDON_SIGNING_KEY.
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -65,6 +68,24 @@ function signWithCargo(root, artifact, version, manifest) {
   if (result.status !== 0) throw new Error('signing the add-on manifest failed')
 }
 
+/**
+ * List `assets` in a staged release document (release.json or a channel pointer for `tag`) and
+ * return its new bytes. An entry the feed already lists must match exactly: an asset is immutable.
+ */
+function listAssets(path, tag, assets) {
+  const release = JSON.parse(readFileSync(path, 'utf8'))
+  if (release.tag !== tag || !Array.isArray(release.assets))
+    throw new Error(`${path} does not describe ${tag}`)
+  for (const asset of assets) {
+    const listed = release.assets.find((item) => item.name === asset.name)
+    if (!listed) release.assets.push(asset)
+    else if (listed.size !== asset.size || listed.sha256 !== asset.sha256)
+      throw new Error(`immutable asset conflict: ${asset.name}`)
+  }
+  // One field per line, name before sha256, like the framework writes it.
+  return Buffer.from(`${JSON.stringify(release, null, 2)}\n`)
+}
+
 function describe(out, key, contentType) {
   const bytes = readFileSync(join(out, key))
   return {
@@ -77,8 +98,9 @@ function describe(out, key, contentType) {
 }
 
 /**
- * Copy the built add-on artifact into the staged tree, sign its manifest beside it, and add
- * both to the upload plan after the other immutable assets and before release.json.
+ * Copy the built add-on artifact into the staged tree, sign its manifest beside it, add both to
+ * the upload plan after the other immutable assets and before release.json, and list both in the
+ * staged release.json and channel pointers for the tag.
  */
 export function stageAddon({ root = repositoryRoot, tag, platform, out, sign = signWithCargo }) {
   const names = addonAssetNames(tag, platform)
@@ -101,6 +123,25 @@ export function stageAddon({ root = repositoryRoot, tag, platform, out, sign = s
     describe(out, artifactKey, 'application/octet-stream'),
     describe(out, manifestKey, 'application/json'),
   ]
+  const listed = objects.map(({ key, size, sha256 }) => ({
+    name: key.slice(key.lastIndexOf('/') + 1),
+    size,
+    sha256,
+  }))
+  const documents = plan.objects.filter(
+    (item) =>
+      item.key === `${app}/${tag}/release.json` ||
+      (item.key.startsWith(`${app}/channels/`) &&
+        JSON.parse(readFileSync(join(out, item.key), 'utf8')).tag === tag)
+  )
+  if (!documents.some((item) => item.key === `${app}/${tag}/release.json`))
+    throw new Error(`the upload plan has no ${app}/${tag}/release.json`)
+  const rewritten = documents.map((item) => [item, listAssets(join(out, item.key), tag, listed)])
+  for (const [item, bytes] of rewritten) {
+    writeFileSync(join(out, item.key), bytes)
+    item.size = bytes.length
+    item.sha256 = createHash('sha256').update(bytes).digest('hex')
+  }
   const at = plan.objects.findIndex((item) => item.cacheControl !== IMMUTABLE)
   plan.objects.splice(at === -1 ? plan.objects.length : at, 0, ...objects)
   writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`)

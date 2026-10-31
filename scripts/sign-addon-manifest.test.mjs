@@ -14,6 +14,11 @@ import {
 const immutable = 'public, max-age=31536000, immutable'
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const document = (key) => ({ key, size: 2, sha256: 'x', contentType: 'application/json' })
+const archive = { name: 'Cortana-v1.2.0-linux-x64.tar.zst', size: 2, sha256: 'x' }
+const signed = (_root, _artifact, _version, manifest) =>
+  writeFileSync(manifest, '{"signed":true}\n')
+const releaseDocument = (tag, channel) =>
+  `${JSON.stringify({ tag, channel, publishedAt: '2026-11-01T00:00:00.000Z', assets: [archive] }, null, 2)}\n`
 const refuse = () => {
   throw new Error('signing the add-on manifest failed')
 }
@@ -35,6 +40,10 @@ function fixture(t, publicKey = 'AAAA') {
   writeFileSync(join(app, 'build/sidecars/cortana'), 'cortana runtime')
   const out = join(root, 'out')
   mkdirSync(join(out, 'cortana/v1.2.0'), { recursive: true })
+  mkdirSync(join(out, 'cortana/channels'), { recursive: true })
+  writeFileSync(join(out, 'cortana/v1.2.0/release.json'), releaseDocument('v1.2.0', 'daily'))
+  writeFileSync(join(out, 'cortana/channels/daily.json'), releaseDocument('v1.2.0', 'daily'))
+  writeFileSync(join(out, 'cortana/channels/dev.json'), releaseDocument('v1.3.0-dev.1', 'dev'))
   writeFileSync(
     join(out, 'upload-plan.json'),
     JSON.stringify({
@@ -44,6 +53,8 @@ function fixture(t, publicKey = 'AAAA') {
         { ...document('cortana/v1.2.0/Cortana-v1.2.0-linux-x64.tar.zst'), cacheControl: immutable },
         { ...document('cortana/v1.2.0/release.json'), cacheControl: 'no-cache' },
         { ...document('cortana/index.json'), cacheControl: 'no-cache' },
+        { ...document('cortana/channels/daily.json'), cacheControl: 'no-cache' },
+        { ...document('cortana/channels/dev.json'), cacheControl: 'no-cache' },
       ],
     })
   )
@@ -116,7 +127,47 @@ test('the artifact and its signed manifest upload after the assets and before re
       'cortana/v1.2.0/cortana-addon-v1.2.0-linux-x64.addon.json',
       'cortana/v1.2.0/release.json',
       'cortana/index.json',
+      'cortana/channels/daily.json',
+      'cortana/channels/dev.json',
     ]
+  )
+})
+
+test('release.json and the channel pointers for the tag list the add-on assets', (t) => {
+  const { root, out } = fixture(t)
+  const devBefore = readFileSync(join(out, 'cortana/channels/dev.json'), 'utf8')
+  stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed })
+  const plan = JSON.parse(readFileSync(join(out, 'upload-plan.json'), 'utf8'))
+  const expected = [
+    archive,
+    { name: 'cortana-addon-v1.2.0-linux-x64', size: 15, sha256: sha256('cortana runtime') },
+    {
+      name: 'cortana-addon-v1.2.0-linux-x64.addon.json',
+      size: 16,
+      sha256: sha256('{"signed":true}\n'),
+    },
+  ]
+  for (const key of ['cortana/v1.2.0/release.json', 'cortana/channels/daily.json']) {
+    const bytes = readFileSync(join(out, key))
+    assert.deepEqual(JSON.parse(bytes).assets, expected)
+    assert.match(bytes.toString(), /\n {6}"name": "cortana-addon-v1\.2\.0-linux-x64",\n/)
+    const object = plan.objects.find((item) => item.key === key)
+    assert.equal(object.size, bytes.length)
+    assert.equal(object.sha256, sha256(bytes))
+  }
+  assert.equal(readFileSync(join(out, 'cortana/channels/dev.json'), 'utf8'), devBefore)
+  assert.equal(plan.objects.find((item) => item.key === 'cortana/channels/dev.json').sha256, 'x')
+})
+
+test('an add-on asset the feed already lists with other bytes is refused', (t) => {
+  const { root, out } = fixture(t)
+  const path = join(out, 'cortana/v1.2.0/release.json')
+  const release = JSON.parse(readFileSync(path, 'utf8'))
+  release.assets.push({ name: 'cortana-addon-v1.2.0-linux-x64', size: 15, sha256: 'other' })
+  writeFileSync(path, JSON.stringify(release))
+  assert.throws(
+    () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
+    /immutable asset conflict: cortana-addon-v1\.2\.0-linux-x64/
   )
 })
 

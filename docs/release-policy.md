@@ -42,6 +42,6 @@ Each local desktop release also publishes the App Library add-on for the platfor
 R2 tree, the shared `release-local-desktop.sh` runs `scripts/sign-addon-manifest.mjs`. It copies
 the release build's `cortana` runtime to `cortana/<tag>/cortana-addon-<tag>-<platform>` (`.exe` on
 Windows), signs `<asset>.addon.json` beside it with `CORTANA_ADDON_SIGNING_KEY` (key id
-`cortana-addon-2026`, separate from the desktop update key), and uploads both as immutable objects
-before `release.json`. A `--yes` run refuses before building while the key or its public half in
+`cortana-addon-2026`, separate from the desktop update key), lists both in the staged `release.json`
+and the tag's channel pointers, and uploads both as immutable objects before `release.json`. A `--yes` run refuses before building while the key or its public half in
 `packaging/app-library/signing-key.json` is missing.

@@ -43,7 +43,9 @@ writes the manifest only after it verifies against the configured public key and
 
 Each release publishes, per platform, `cortana/<tag>/cortana-addon-<tag>-<platform>` (the
 `cortana` runtime; `.exe` on Windows) and its signed manifest
-`cortana/<tag>/cortana-addon-<tag>-<platform>.addon.json` under `https://adea.dev/releases/`. The
+`cortana/<tag>/cortana-addon-<tag>-<platform>.addon.json` under `https://adea.dev/releases/`.
+Both are listed, with size and sha256, in `cortana/<tag>/release.json` and in each channel pointer
+that names the tag; Adea's installer refuses any add-on file those documents do not list. The
 template above is the unsigned shape; the release lane writes the signed copies.
 
 Permissions: `context-read`, `memory-propose`, `memory-write-approved`, `loopback-service`,
