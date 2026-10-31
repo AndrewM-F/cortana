@@ -36,7 +36,6 @@ Cortana documentation is divided by authority. Each document should define one d
 | Knowledge graph identity and relationship semantics     | [Knowledge graph contract](contracts/knowledge-graph.md)                                                                          |
 | App Library add-on packaging, lane, and proposals       | [App Library add-on contract](contracts/app-library-add-on.md) and [ADR 0010](architecture/0010-app-library-add-on.md)            |
 | ContextProvider compatibility and fixtures              | [ContextProvider contract](contracts/context-provider.md)                                                                         |
-| Supported single-node container and VPS operations      | [Self-hosted deployment](self-hosted.md)                                                                                          |
 | SLOs, durability, chaos catalog, and error budgets      | [Reliability and recovery contracts](reliability.md)                                                                              |
 | Managed tier envelopes and migration contracts          | [Managed tiers and migration](managed-tiers.md)                                                                                   |
 | Local-only sync relay decision                          | [ADR 0008](architecture/0008-local-relay.md)                                                                                      |

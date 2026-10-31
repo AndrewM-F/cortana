@@ -8,7 +8,7 @@ ADR 0003 gated relay transport on a provider/build-buy selection, and the manage
 remained a documented-but-unlaunched mode. The owner has now decided the product direction:
 **Cortana is a local-only service.** The managed personal cloud will not be operated, and the
 fleet runtime has no deployment target. What remains valuable and buildable is the relay as a
-**self-hosted component of the existing product**: an owner who runs Self-hosted Cortana on a VPS
+**component of the existing Local product**: an owner who runs Cortana on a VPS
 or home server can run the relay on the same node so their own devices synchronize across
 networks, with the owner as the only operator and the only party who could ever hold a key.
 
@@ -42,7 +42,7 @@ Boundaries, fixed:
 
 ## Consequences
 
-- Self-hosted owners gain real cross-network device synchronization with zero new accounts,
+- Owners with a VPS gain real cross-network device synchronization with zero new accounts,
   vendors, or operating obligations; Local-only single-device users are untouched (the relay is
   opt-in and off by default).
 - The earlier managed/fleet documentation (ADRs 0003/0005/0006 modes 2–4) remains as accepted

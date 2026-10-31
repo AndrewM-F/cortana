@@ -1,7 +1,7 @@
 # Reliability and recovery contracts
 
-Reliability, recovery, and observability targets for Cortana's Local and Self-hosted single-node
-deployment profiles. The repository implements sync-bundle, device-identity, relay, and fleet-grant
+Reliability, recovery, and observability targets for Cortana's Local deployment (a desktop or a
+user's VPS running the same composition). The repository implements sync-bundle, device-identity, relay, and fleet-grant
 logic. ADR 0008 defines the opt-in, owner-operated relay path for cross-device sync; the fleet-grant
 code does not establish a supported remote-executor deployment. ADRs 0003–0005 define the wider
 profile boundaries. This document defines targets, budgets, and the chaos catalog; [Operations](operations.md)
@@ -15,17 +15,17 @@ retained evidence has no production claim. ADR 0008 keeps the product local-only
 so hosted-runtime and remote-fleet scenarios below are conditional design targets, not current
 rollout gates. They would require a new owner decision and profile-specific evidence plan.
 
-| Surface                                   | Objective                                                          | Error budget (28 d)        | Evidence today                                                                                                     |
-| ----------------------------------------- | ------------------------------------------------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Query (lexical + fused retrieval)         | p95 ≤ 5 s; hard cap 30 s per request                               | 1 % failed/budget-exceeded | Deterministic eval gates (`cortana eval --knowledge --offline`); live-index manifest bounds (max_latency_ms 30000) |
-| Context build (bounded inclusion)         | p95 ≤ 5 s; 100 % citation validity against returned evidence       | 1 %                        | Context eval thresholds (min_context_pass_rate 0.8, min_citation_validity 1.0)                                     |
-| Memory remember/recall/forget             | p95 ≤ 1 s local; zero ACL leaks                                    | 0.1 %                      | Memory eval bounds (5 s p95, 2 GiB RSS, zero-exposure gates)                                                       |
-| Sync bundle apply                         | 100 % atomic; zero partial-application commits                     | 0 % (correctness)          | Atomicity + idempotence + conflict tests (#2309/#2310)                                                             |
-| Fleet-grant verification contract         | Reject expired, revoked, or tampered grants                        | 0 % (correctness)          | Fleet tests (#2311); no remote-executor deployment in current scope                                                |
-| Backup creation                           | 100 % of scheduled backups verify; age ≤ 48 h                      | 0 missed windows           | `cortana readiness --max-backup-age-hours 48`; verify/restore drills (Operations)                                  |
-| Restore                                   | RTO ≤ 30 min for self-hosted single node; 100 % restore-drill pass | 0 failed drills            | Restore procedures (Operations)                                                                                    |
-| Update                                    | 100 % signature/checksum verification; rollback available          | 0 unverified installs      | Release asset verification workflows                                                                               |
-| Control (auth reload, admin, sync status) | p95 ≤ 1 s                                                          | 1 %                        | API tests                                                                                                          |
+| Surface                                   | Objective                                                    | Error budget (28 d)        | Evidence today                                                                                                     |
+| ----------------------------------------- | ------------------------------------------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Query (lexical + fused retrieval)         | p95 ≤ 5 s; hard cap 30 s per request                         | 1 % failed/budget-exceeded | Deterministic eval gates (`cortana eval --knowledge --offline`); live-index manifest bounds (max_latency_ms 30000) |
+| Context build (bounded inclusion)         | p95 ≤ 5 s; 100 % citation validity against returned evidence | 1 %                        | Context eval thresholds (min_context_pass_rate 0.8, min_citation_validity 1.0)                                     |
+| Memory remember/recall/forget             | p95 ≤ 1 s local; zero ACL leaks                              | 0.1 %                      | Memory eval bounds (5 s p95, 2 GiB RSS, zero-exposure gates)                                                       |
+| Sync bundle apply                         | 100 % atomic; zero partial-application commits               | 0 % (correctness)          | Atomicity + idempotence + conflict tests (#2309/#2310)                                                             |
+| Fleet-grant verification contract         | Reject expired, revoked, or tampered grants                  | 0 % (correctness)          | Fleet tests (#2311); no remote-executor deployment in current scope                                                |
+| Backup creation                           | 100 % of scheduled backups verify; age ≤ 48 h                | 0 missed windows           | `cortana readiness --max-backup-age-hours 48`; verify/restore drills (Operations)                                  |
+| Restore                                   | RTO ≤ 30 min for a Local node; 100 % restore-drill pass      | 0 failed drills            | Restore procedures (Operations)                                                                                    |
+| Update                                    | 100 % signature/checksum verification; rollback available    | 0 unverified installs      | Release asset verification workflows                                                                               |
+| Control (auth reload, admin, sync status) | p95 ≤ 1 s                                                    | 1 %                        | API tests                                                                                                          |
 
 Correctness surfaces (sync apply, fleet verification, backup verification) carry zero-tolerance
 budgets: any failure is a stop-ship defect, not budgeted downtime.
@@ -36,7 +36,7 @@ budgets: any failure is a stop-ship defect, not budgeted downtime.
   Owner-set backup cadence with a 48-hour maximum staleness alert; the sync journal adds
   device-level RPO only when bundles are exchanged. The opt-in relay provides transport for those
   exchanges; it does not provide a managed synchronization service.
-- **RTO**: self-hosted single node restores from verified backup within 30 minutes on the
+- **RTO**: a Local node restores from verified backup within 30 minutes on the
   documented hardware baseline; the restore drill is the evidence.
 - **Backup integrity**: backups are verified (`cortana verify`) before trust and must pass a
   restore drill before being relied on; an unverified backup is not a backup.
@@ -86,7 +86,7 @@ under a new owner decision.
 Resource bounds are explicit and enforced rather than aspirational: ingestion preflight bounds
 (25 documents / 5 MiB / 60 s defaults), eval resource ceilings (60 CPU s, 2 GiB peak RSS, 5 s p95
 latency, 16 provider requests, $1 estimated cost), live-index request/total budgets
-(30 s/300 s, 1 GiB memory, 100 cases), and the self-hosted baseline (2 CPUs, 2 GiB, durable
+(30 s/300 s, 1 GiB memory, 100 cases), and the VPS baseline (2 CPUs, 2 GiB, durable
 volume sized at 20 GiB plus three times the canonical database). Degradation is explicit:
 provider loss falls back to lexical retrieval, unavailable embedding providers fail bounded,
 sync peers stall instead of overwriting (split-brain stops with a report), and fleet executors

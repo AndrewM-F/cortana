@@ -32,8 +32,8 @@ memory write, and authoritative memory-write status. `GET /v1/provider/capabilit
 - `direct_local` is the co-located loopback, stdio, or owner-approved local-service path. As an
   App Library add-on Cortana serves only this transport, through the
   [local lane](app-library-add-on.md#local-lane).
-- `scoped_http` is the bearer-authenticated HTTP path used by a different process or the supported
-  single-node self-hosted profile.
+- `scoped_http` is the bearer-authenticated HTTP path used by a different process on the same
+  machine.
 - `remote_broker` is an allowlisted envelope for those same operations. Its cloud-shaped state may
   carry opaque request, mapping, principal, and connection references, but it cannot select an
   endpoint, executable, path, database, project, or credential.
@@ -79,7 +79,7 @@ an authoritative outcome.
 
 The portable artifact is
 [`tests/fixtures/provider-conformance-v1.json`](../../tests/fixtures/provider-conformance-v1.json).
-It covers Local and self-hosted single-node deployments, every transport, evidence-only and
+It covers the Local deployment (a desktop or a VPS running the same composition), every transport, evidence-only and
 memory-enabled bundles, degradation, staleness, budgets, empty and contradictory results,
 cross-scope rejection, principal failures, restarts, disconnect/reconnect, replay, and arbitrary
 endpoint/path attempts. The artifact's compatibility window is explicit so independent consumers

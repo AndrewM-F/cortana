@@ -54,13 +54,13 @@ fn local_app(path: &std::path::Path) -> Router {
     ))
 }
 
-fn self_hosted_app(path: &std::path::Path, token: &str) -> Router {
+fn scoped_http_app(path: &std::path::Path, token: &str) -> Router {
     let mut config = Config::default();
     config
         .environment
         .insert("PROVIDER_TOKEN".into(), token.into());
     config.auth.tokens = vec![AuthTokenConfig {
-        principal: "self-hosted-owner".into(),
+        principal: "scoped-http-owner".into(),
         token_env: "PROVIDER_TOKEN".into(),
         scopes: vec![
             "query".into(),
@@ -81,13 +81,13 @@ fn self_hosted_app(path: &std::path::Path, token: &str) -> Router {
 }
 
 #[tokio::test]
-async fn local_and_self_hosted_profiles_return_equivalent_context_semantics() {
+async fn loopback_owner_and_scoped_http_return_equivalent_context_semantics() {
     let local_directory = tempdir().unwrap();
-    let hosted_directory = tempdir().unwrap();
+    let scoped_directory = tempdir().unwrap();
     let local = local_app(&local_directory.path().join("local.sqlite3"));
-    let hosted = self_hosted_app(
-        &hosted_directory.path().join("hosted.sqlite3"),
-        "hosted-secret",
+    let scoped = scoped_http_app(
+        &scoped_directory.path().join("scoped.sqlite3"),
+        "scoped-secret",
     );
     let payload = json!({
         "query": "empty provider fixture",
@@ -98,10 +98,10 @@ async fn local_and_self_hosted_profiles_return_equivalent_context_semantics() {
 
     let (local_status, local_bundle) =
         request(&local, "/v1/context", Some(payload.clone()), None).await;
-    let (hosted_status, hosted_bundle) =
-        request(&hosted, "/v1/context", Some(payload), Some("hosted-secret")).await;
+    let (scoped_status, scoped_bundle) =
+        request(&scoped, "/v1/context", Some(payload), Some("scoped-secret")).await;
     assert_eq!(local_status, StatusCode::OK);
-    assert_eq!(hosted_status, StatusCode::OK);
+    assert_eq!(scoped_status, StatusCode::OK);
     for field in [
         "contract_version",
         "context_bundle_id",
@@ -117,19 +117,19 @@ async fn local_and_self_hosted_profiles_return_equivalent_context_semantics() {
         "retrieval_contract_version",
         "privacy_scope_digest",
     ] {
-        assert_eq!(local_bundle[field], hosted_bundle[field], "field {field}");
+        assert_eq!(local_bundle[field], scoped_bundle[field], "field {field}");
     }
 
-    let (missing_status, _) = request(&hosted, "/v1/context", None, None).await;
-    let (invalid_status, _) = request(&hosted, "/v1/context", None, Some("wrong")).await;
+    let (missing_status, _) = request(&scoped, "/v1/context", None, None).await;
+    let (invalid_status, _) = request(&scoped, "/v1/context", None, Some("wrong")).await;
     assert_eq!(missing_status, StatusCode::UNAUTHORIZED);
     assert_eq!(invalid_status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn self_hosted_memory_state_survives_service_recreation() {
+async fn scoped_http_memory_state_survives_service_recreation() {
     let directory = tempdir().unwrap();
-    let database = directory.path().join("hosted.sqlite3");
+    let database = directory.path().join("scoped.sqlite3");
     let payload = json!({
         "kind": "episodic",
         "project": "work",
@@ -139,27 +139,24 @@ async fn self_hosted_memory_state_survives_service_recreation() {
         "source_id": "restart-1",
         "dedupe_key": "provider-restart-1",
         "acl": ["work"],
-        "provenance": {"fixture": "self_hosted_single_node"}
+        "provenance": {"fixture": "local_restart"}
     });
-    let first = self_hosted_app(&database, "hosted-secret");
+    let first = scoped_http_app(&database, "scoped-secret");
     let (status, written) =
-        request(&first, "/v1/memory", Some(payload), Some("hosted-secret")).await;
+        request(&first, "/v1/memory", Some(payload), Some("scoped-secret")).await;
     assert_eq!(status, StatusCode::OK);
     let memory_id = written["id"].clone();
     drop(first);
 
-    let restarted = self_hosted_app(&database, "hosted-secret");
+    let restarted = scoped_http_app(&database, "scoped-secret");
     let (status, recalled) = request(
         &restarted,
         "/v1/memory/recall",
         Some(json!({"query": "provider state recreation", "project": "work", "limit": 5})),
-        Some("hosted-secret"),
+        Some("scoped-secret"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(recalled[0]["id"], memory_id);
-    assert_eq!(
-        recalled[0]["provenance"]["fixture"],
-        "self_hosted_single_node"
-    );
+    assert_eq!(recalled[0]["provenance"]["fixture"], "local_restart");
 }

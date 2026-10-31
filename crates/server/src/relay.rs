@@ -1,6 +1,6 @@
 //! Local-only synchronization relay (`cortana.relay.v1`).
 //!
-//! Implements ADR 0008: a loopback-by-default HTTP service a Self-hosted owner
+//! Implements ADR 0008: a loopback-by-default HTTP service an owner
 //! runs on their own node so their devices can exchange encrypted sync
 //! bundles across networks. The relay stores exclusively opaque ciphertext
 //! and minimal routing metadata in its own bounded store; it cannot read,

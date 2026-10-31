@@ -71,10 +71,7 @@ def test_provider_conformance_artifact_covers_profiles_failures_and_safety() -> 
     artifact = json.loads(read("tests/fixtures/provider-conformance-v1.json"))
     assert artifact["fixture_version"] == "cortana.provider-fixtures.v1"
     assert artifact["provider_contract_version"] == "cortana.provider.v1"
-    assert artifact["compatibility"]["deployment_profiles"] == [
-        "local",
-        "self_hosted_single_node",
-    ]
+    assert artifact["compatibility"]["deployment_profiles"] == ["local"]
     assert {case["name"] for case in artifact["semantic_cases"]} == {
         "evidence_only",
         "memory_enabled",
@@ -92,7 +89,6 @@ def test_provider_conformance_artifact_covers_profiles_failures_and_safety() -> 
         "wrong_project",
         "wrong_acl_scope",
         "local_restart",
-        "self_hosted_restart",
         "broker_disconnect",
         "broker_reconnect",
         "duplicate_read",

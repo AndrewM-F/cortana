@@ -44,12 +44,6 @@
       "enabled": false
     },
     {
-      "description": "The rust builder and python runtime images compile and run the product under pinned toolchains; image jumps (rust 1.88 → 1.98, python 3.11 → 3.14) are their own reviewed change, not a grouped bump. Renovate split the retired `docker` manager into `dockerfile` and `docker-compose`.",
-      "matchManagers": ["dockerfile", "docker-compose"],
-      "matchPackageNames": ["/^rust/", "/^python/"],
-      "enabled": false
-    },
-    {
       "description": "Every @adea-ai/* package rides one branch: the shared design system moves as a unit and the version pins are updated in place. The full validation suite — including the M7 capture-and-audit lane — runs when a human marks the draft ready; a held PR is a finding for the theme migration, not a chore.",
       "groupName": "adea-ai design system",
       "separateMajorMinor": true,

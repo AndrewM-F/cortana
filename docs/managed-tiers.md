@@ -1,14 +1,14 @@
 # Managed tiers and migration contracts
 
 The product and technical definition for future managed Cortana tiers and the explicit migrations
-into them, per ADRs 0003 and 0006. Local single-device and user-controlled Self-hosted/VPS remain
-independently installable full products; nothing here moves ordinary self-hosting into the managed
+into them, per ADRs 0003 and 0006. Local (a desktop or a user-controlled VPS running the same composition) remains an
+independently installable full product; nothing here moves a Local install into the managed
 roadmap, and Agent HQ subscriptions, billing, and first-party commercial packaging stay outside
 this repository — cross-product packaging consumes public release artifacts and contracts only.
 
 ## Tier envelopes
 
-Envelope numbers are initial values derived from measured baselines — the self-hosted reference
+Envelope numbers are initial values derived from measured baselines — the VPS reference
 (2 CPUs, 2 GiB RAM, 20 GiB plus three times the canonical database), the deterministic eval
 ceilings (60 CPU s, 2 GiB peak RSS, 5 s p95 latency, 16 provider requests, $1 estimated cost per
 evidence run), the live-index bounds (100 cases, 1 GiB, 30 s request / 300 s total), and the
@@ -47,9 +47,8 @@ documented constraints, and covered by export/deletion proof**.
   (ADR 0004 identity keys, ADR 0003 envelope rules) addressed to the provisioned data plane.
   Migration is a restore of that export onto the tenant — the same verified import path as
   backup restore, never raw database copying.
-- **Self-hosted → managed.** Identical contract with the VPS operator exporting from the
-  documented backup/verify/restore tooling. Single-node Self-hosted (#2196) is not redefined or
-  blocked; the modes coexist.
+- **VPS → managed.** A VPS is a Local install; it migrates exactly as Local does, exporting with
+  the documented backup/verify/restore tooling.
 - **Dry run.** Every migration first produces a manifest: counts per object class, total bytes,
   destination residency, the exclusion list applied, and the identities of every source included.
   The manifest is the consent artifact — the owner approves that exact manifest.
@@ -79,6 +78,6 @@ documented constraints, and covered by export/deletion proof**.
   every tier; recovery is from verified backups, owner-restorable.
 - **Key/identity integration**: every tier inherits ADR 0004 identity, ADR 0005 fleet grants, and
   ADR 0007 membership — recovery remains an owner procedure by design (no-escrow default).
-- **Independence**: Local and Self-hosted profiles neither require nor degrade into managed
+- **Independence**: Local installs neither require nor degrade into managed
   clients; the managed mode is additive, and its envelopes, quotas, and support expectations have
   no effect on un-managed installations.

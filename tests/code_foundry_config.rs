@@ -699,7 +699,7 @@ fn release_preflight_metadata_contract_stays_in_runtime() {
 /// `# x-release-please-version` marker so release-please's generic updater
 /// bumps member versions alongside the manifests. Without the marker every
 /// release regenerates a lock whose members lag the manifests, and every
-/// `--locked` build (the container image, for one) fails until a human
+/// `--locked` build fails until a human
 /// resyncs it. The committed lock is what release-please edits, so the
 /// contract reads HEAD via git: a local `cargo test` rewrite strips inline
 /// comments from the working copy and must not mask a stripped commit.

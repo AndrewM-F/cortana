@@ -19,7 +19,7 @@ residency, and purge evidence — metadata only, never canonical content. Each t
 one dedicated Cortana store (today SQLite; the store contract of ADR 0001 is the provider-neutral
 seam) plus its service processes, running under a per-tenant system identity. Retrieval,
 connectors, memory, vectors, backups, and audit remain responsibilities of the tenant data plane
-exactly as in Self-hosted; the control plane never brokers content. This keeps the single-writer
+exactly as in a Local install; the control plane never brokers content. This keeps the single-writer
 rule everywhere and makes "tenant isolation" a deployment fact — separate stores, separate
 credentials, separate volumes — instead of a query-time filter that one bug can bypass.
 

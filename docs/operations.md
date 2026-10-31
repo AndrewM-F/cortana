@@ -2,9 +2,8 @@
 
 Operational trust boundaries and incident controls are defined in the [security and trust model](security-model.md).
 
-The supported container/VPS profile, TLS boundary, durable volumes, capacity baseline, and
-recovery drills are defined in [Self-hosted deployment](self-hosted.md). Local and self-hosted
-profiles use the same single-node store and public provider contracts.
+A user's VPS runs the same Local composition as a desktop: Cortana is installed there as the
+[App Library add-on](contracts/app-library-add-on.md) and serves its own machine over loopback.
 
 This guide defines the supported operational model for a local Cortana installation. It does not track current milestone status or open work.
 

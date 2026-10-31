@@ -4,7 +4,7 @@
   "context_contract_version": "cortana.context.v1",
   "compatibility": {
     "cortana": ">=0.53.10,<0.54.0",
-    "deployment_profiles": ["local", "self_hosted_single_node"],
+    "deployment_profiles": ["local"],
     "transports": ["direct_local", "scoped_http", "remote_broker"]
   },
   "semantic_cases": [
@@ -41,7 +41,6 @@
     "stale_bundle",
     "incompatible_contract",
     "local_restart",
-    "self_hosted_restart",
     "direct_unavailable",
     "broker_disconnect",
     "broker_reconnect",

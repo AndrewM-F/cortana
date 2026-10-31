@@ -4,8 +4,8 @@ Status: accepted (2026-09-12)
 
 ## Context
 
-The supported profiles remain the local single-device Desktop/agent installation and the
-user-controlled single-node Self-hosted/VPS deployment. Both run one canonical SQLite store under
+The supported profile is the Local installation, on a desktop or on a user-controlled VPS running
+the same composition. It runs one canonical SQLite store under
 the single-writer rule, hold credentials in owner-controlled storage, verify backups before trust,
 and operate inside the `cortana.security.v1` trust model. Demand exists for synchronized
 multi-device use, a managed personal cloud, shared team brains, and remote connector execution.
@@ -40,7 +40,7 @@ replacement; a device that cannot verify the relay's consistency stops syncing a
 ### Managed personal cloud
 
 The operator runs a hosted single-node Cortana per owner on infrastructure the operator controls,
-using the same store and API contracts as Self-hosted. The canonical writer is that hosted node;
+using the same store and API contracts as a Local install. The canonical writer is that hosted node;
 the data authority and deletion authority remain the owner. Credentials split by class: provider
 keys stay owner-supplied where semantics allow, and operator-held infrastructure credentials are
 scoped, rotated, and never shared across owners. The key boundary is per-tenant: each owner's
@@ -70,7 +70,7 @@ metadata-only events, and cross-workspace leakage is the model's highest-ranked 
 ### Remote connector fleet
 
 Connector execution moves to remote, least-privilege executor nodes, but the canonical store stays
-where it is today: on the owner's local or Self-hosted node, which remains the only writer.
+where it is today: on the owner's Local node (desktop or VPS), which remains the only writer.
 Fleet nodes are stateless executors that receive bounded task payloads and stream observations back
 as versioned JSON Lines through the existing connector boundary. The credential owner is the owner
 node, which issues per-task, scoped, short-lived credentials; fleet nodes never hold source
@@ -90,14 +90,14 @@ own key boundary and consent flow. Any cloud participation in any mode requires 
 revocable, per-mode consent; absence of consent is the default and the default product remains
 local-only. Rejected explicitly: shared-filesystem and multi-writer SQLite across nodes or
 containers; copying credential files between devices; treating hosted Postgres as automatic
-multi-writer safety; silent corpus upload; and relabeling single-node Self-hosted as a managed
-feature. Self-hosted single-node remains independently supported and certified on its own.
+multi-writer safety; silent corpus upload; and relabeling a Local install on a VPS as a managed
+feature.
 
 ### Migrations and providers
 
 Migration into each mode runs through documented export/import and verified-backup paths, never
 raw database copying between trust boundaries. Local gains multi-device by pairing a second device
-against a verified backup seed. Local and Self-hosted reach the managed cloud by restoring an
+against a verified backup seed. Local installs reach the managed cloud by restoring an
 owner export onto a provisioned tenant. Provider and build/buy choices — self-operated relay,
 managed Postgres, hosted tenancy platform, sync-engine vendor — are evaluated per mode against
 ciphertext-only storage, residency control, AGPL compatibility, exit portability, measured cost,
