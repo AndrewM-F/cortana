@@ -11,11 +11,11 @@
   },
   "dependencies": {
     "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.22.0/adea-ai-app-framework-0.22.0.tgz",
-    "@adea-ai/themes": "0.11.2",
-    "@adea-ai/ui": "0.149.0",
-    "lucide-solid": "^1.51.0",
+    "@adea-ai/themes": "0.11.4",
+    "@adea-ai/ui": "0.149.4",
+    "lucide-solid": "^1.65.0",
     "simple-icons": "^16.33.0",
-    "solid-js": "^1.9.15"
+    "solid-js": "^1.9.18"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

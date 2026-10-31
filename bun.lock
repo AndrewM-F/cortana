@@ -6,7 +6,7 @@
       "name": "cortana-workspace",
       "devDependencies": {
         "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.22.0/adea-ai-app-framework-0.22.0.tgz",
-        "@adea-ai/ui": "0.149.0",
+        "@adea-ai/ui": "0.149.4",
         "@axe-core/playwright": "^4.13.0",
         "@babel/core": "^8.0.6",
         "@babel/parser": "^8.0.10",
@@ -42,11 +42,11 @@
       "version": "0.72.0", // x-release-please-version
       "dependencies": {
         "@adea-ai/app-framework": "https://github.com/adea-ai/app-framework/releases/download/v0.22.0/adea-ai-app-framework-0.22.0.tgz",
-        "@adea-ai/themes": "0.11.2",
-        "@adea-ai/ui": "0.149.0",
-        "lucide-solid": "^1.51.0",
+        "@adea-ai/themes": "0.11.4",
+        "@adea-ai/ui": "0.149.4",
+        "lucide-solid": "^1.65.0",
         "simple-icons": "^16.33.0",
-        "solid-js": "^1.9.15",
+        "solid-js": "^1.9.18",
       },
       "devDependencies": {
         "@tailwindcss/vite": "^4.3.3",
@@ -62,9 +62,9 @@
   "packages": {
     "@adea-ai/app-framework": ["@adea-ai/app-framework@https://github.com/adea-ai/app-framework/releases/download/v0.22.0/adea-ai-app-framework-0.22.0.tgz", { "dependencies": { "tar": "^7.5.22" }, "peerDependencies": { "@adea-ai/ui": "^0.146.10 || ^0.147.0 || ^0.148.0 || ^0.149.0", "lucide-solid": "^1.51.0", "solid-js": "^1.9.15" }, "bin": { "adea-cut-release": "./dist/cli/release-cut-cli.js", "adea-finalize-release": "./dist/cli/release-finalize-cli.js", "adea-patch-electrobun-shortcuts": "./dist/cli/electrobun-shortcut-patch-cli.js", "adea-patch-windows-runtime": "./dist/cli/windows-runtime-patch-cli.js", "adea-plan-release-assets": "./dist/cli/release-assets-plan-cli.js", "adea-promote-release": "./dist/cli/release-promote-cli.js", "adea-publish-release": "./dist/cli/release-publish-cli.js", "adea-release-step": "./dist/cli/release-step-cli.js", "adea-sign-release": "./dist/cli/release-sign-cli.js", "adea-sign-release-descriptors": "./dist/cli/release-descriptor-staging-cli.js", "adea-toolchain-identity": "./dist/cli/toolchain-identity-cli.js", "adea-update-app-framework": "./dist/cli/framework-update-cli.js", "create-adea-app": "./dist/cli/create-application-cli.js" } }, "sha512-GEQ6MKvCbIYwyOUNLjLrF9WlDZc7MMd2bREyePZoKkcJccTBCJYFQK02afcLcnb/Fok9+lJ+DWx2hKKzRTq/JA=="],
 
-    "@adea-ai/themes": ["@adea-ai/themes@0.11.2", "", {}, "sha512-nQJx38jI+kCLlg3JU1MH83hG+QOpmdNqtCvbLjlkdQgeXx3WsMURKY1gbLAvKCwoi6JsZ/5a6+l7P2V85MpZfg=="],
+    "@adea-ai/themes": ["@adea-ai/themes@0.11.4", "", {}, "sha512-Kfjs4QNVq7B+6OWb+xOg8lYNcgcwXYLn82HrgzgV6TBo0ypP8HhcPT7KmTpbsAHzJ1U+T0FmAyqWuXnu0Jzaxw=="],
 
-    "@adea-ai/ui": ["@adea-ai/ui@0.149.0", "", { "dependencies": { "@adea-ai/themes": "^0.11.2", "@corvu/calendar": "^0.1.2", "@corvu/drawer": "^0.2.4", "@corvu/otp-field": "^0.1.4", "@corvu/resizable": "^0.2.5", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@kobalte/core": "^0.13.14", "class-variance-authority": "^0.7.1", "cmdk-solid": "^1.2.0", "cn": "^0.4.0", "lucide-solid": "^1.51.0", "solid-motionone": "^1.0.4", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.0.6", "@babel/parser": "^8.0.7", "@babel/preset-typescript": "^8.0.1", "babel-preset-solid": "^1.9.15", "chart.js": "^4.5.1", "embla-carousel": "^8.6.0", "embla-carousel-solid": "^8.6.0", "solid-chartjs": "^1.3.11", "solid-js": "^1.9.0", "vite": "^8.3.2" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "babel-preset-solid", "chart.js", "embla-carousel", "embla-carousel-solid", "solid-chartjs", "vite"] }, "sha512-dgE8Qcl9tPn4RyGO7G7zezZoyFBH+tYhOxRqQt/iI6w3wrZrKYNoL8H8t6N54Sooin2CWT2306wLN2XnkSt8/g=="],
+    "@adea-ai/ui": ["@adea-ai/ui@0.149.4", "", { "dependencies": { "@adea-ai/themes": "^0.11.4", "@corvu/calendar": "^0.1.2", "@corvu/drawer": "^0.2.4", "@corvu/otp-field": "^0.1.4", "@corvu/resizable": "^0.2.5", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@kobalte/core": "^0.13.14", "class-variance-authority": "^0.7.1", "cmdk-solid": "^1.2.0", "cn": "^0.5.1", "lucide-solid": "^1.65.0", "solid-motionone": "^1.0.4", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.0.10", "@babel/parser": "^8.0.10", "@babel/preset-typescript": "^8.0.7", "babel-preset-solid": "^1.9.16", "chart.js": "^4.6.1", "embla-carousel": "^8.6.0", "embla-carousel-solid": "^8.6.0", "solid-chartjs": "^1.3.11", "solid-js": "^1.9.18", "vite": "^8.3.5" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "babel-preset-solid", "chart.js", "embla-carousel", "embla-carousel-solid", "solid-chartjs", "vite"] }, "sha512-A2ng8MsqoIhxgLo7w+l/YYKCkG21KqJ0YGsSt+mIY/lsYSQxQwrMUZRLti5tx/eBjMjOPF7jwExrk54KBtr2PQ=="],
 
     "@axe-core/playwright": ["@axe-core/playwright@4.13.0", "", { "dependencies": { "axe-core": "~4.13.0" }, "peerDependencies": { "playwright-core": ">= 1.0.0" } }, "sha512-6YLx+kxXu5GJceG4ozFg+33a2EMTdjYwWGloJ3sb9Kta5pp+ZNS53uxGVog5JetIY8s++P5UrtX+cri+u0VAVg=="],
 
@@ -598,7 +598,7 @@
 
     "cmdk-solid": ["cmdk-solid@1.2.0", "", { "peerDependencies": { "@kobalte/core": ">=0.12.4 <1", "solid-js": "^1.8.0" } }, "sha512-eOao2VrS+AF0oCgzsCgHJ25ZSoY7Sa6lU9U4Tb6dcPJ1NpZG7twbdTG04+g21KzKQWhF1F8M1Fr3qPJv9hLBqw=="],
 
-    "cn": ["cn@0.4.0", "", { "bin": { "cn": "bin/cn.mjs" } }, "sha512-qOAeUhPwPzBxx6jaeQdo646XIKliKHc2j1ZF7Ngb1o0pJZKH5gq8FkA0aVdUdPFUDXNXyUCXpCtoJISo6dhizg=="],
+    "cn": ["cn@0.5.1", "", { "bin": { "cn": "bin/cn.mjs" } }, "sha512-SA06SpzSWXRNrt/EQWnRpck9jEVDfVJonw8ZewiNR6pOC4U0SQ81tWaQ9/PKNPh/lWvjuY4CMlxpc8tJViiX6Q=="],
 
     "code-foundry": ["code-foundry@1.53.6", "", { "bin": { "code-foundry": "src/cli.mjs" } }, "sha512-pKKsjdAdLrkpywKcHySrIzsv0E5My/asv7pzC1rruG//M0PoYsJ34wkq8XkK9vqbsIGJZKwpJfz0m0CzLgjNMw=="],
 
@@ -768,7 +768,7 @@
 
     "lru-cache": ["lru-cache@5.1.1", "", { "dependencies": { "yallist": "^3.0.2" } }, "sha512-KpNARQA3Iwv+jTA0utUVVbrh+Jlrr1Fv0e56GGzAFOXN7dk/FviaDW8LHmK52DlcH4WP2n6gI8vN1aesBFgo9w=="],
 
-    "lucide-solid": ["lucide-solid@1.51.0", "", { "peerDependencies": { "solid-js": "^1.4.7" } }, "sha512-b0z/9xRox77JhPkDPAmh+/SQGWeSQ4k/eG08WyUKMhmRrykH8pPIwFapPotgVGi7GR5gh0jFsZ8YKlhU6COp0A=="],
+    "lucide-solid": ["lucide-solid@1.65.0", "", { "peerDependencies": { "solid-js": "^1.4.7" } }, "sha512-KZQqi/WlbQ/5f1TFaQ1EnNOOFi5YD70aLZkAUWb7E9SxS/KcO+UfkqEYNJeHT/CZTsnRQQ6vNA4tOS1lihu4lg=="],
 
     "lz-string": ["lz-string@1.5.0", "", { "bin": { "lz-string": "bin/bin.js" } }, "sha512-h5bgJWpxJNswbU7qCrV0tIKQCaS3blPDrqKWx+QxzuzL1zGUzij9XCWLrSLsJPu5t+eWA/ycetzYAO5IOMcWAQ=="],
 
@@ -840,7 +840,7 @@
 
     "seroval": ["seroval@1.6.8", "", {}, "sha512-HlSgSAkTk4EqHcje1ptJjfZi1YDv5KbhVJ/d3P7T/nAXua2VmDu+AKDX5VTdFfZf48nDkWB2TKYt0DrCSa+3wg=="],
 
-    "seroval-plugins": ["seroval-plugins@1.5.6", "", { "peerDependencies": { "seroval": "^1.0" } }, "sha512-HXuLAX2pu/UByPpaeo/TaMfvMIi+1QqIoPJYCcAtU8QkVNwgR6MPlGuCQTErV1JwraaMbYaWVIBX7mppzGLATQ=="],
+    "seroval-plugins": ["seroval-plugins@1.6.12", "", { "peerDependencies": { "seroval": "^1.0" } }, "sha512-+reiwp/lYxiyctSrdvX7OQ1YLrcbWYgBiZrhSFL+V43b0/DGRLNVSDyZINbQe+tWplPOI2fw2dPrdv6hcc09kQ=="],
 
     "set-function-length": ["set-function-length@1.2.2", "", { "dependencies": { "define-data-property": "^1.1.4", "es-errors": "^1.3.0", "function-bind": "^1.1.2", "get-intrinsic": "^1.2.4", "gopd": "^1.0.1", "has-property-descriptors": "^1.0.2" } }, "sha512-pgRc4hJ4/sNjWCSS9AmnS40x3bNMDTknHgL5UaMBTMyJnU90EgWh1Rz+MC9eFu4BuN/UwZjKQuY/1v3rM7HMfg=="],
 
@@ -862,7 +862,7 @@
 
     "solid-focus-trap": ["solid-focus-trap@0.1.9", "", { "dependencies": { "@corvu/utils": "~0.4.2" }, "peerDependencies": { "solid-js": "^1.8" } }, "sha512-LTyNki6GUJPRLXV5uMWPkYClB07SUMubbr2EkAddiR0CJCF/I283txilMU9RURSr/P8EewMfXWu2o3aWrK7A5A=="],
 
-    "solid-js": ["solid-js@1.9.15", "", { "dependencies": { "csstype": "^3.1.0", "seroval": "~1.5.4", "seroval-plugins": "~1.5.4" } }, "sha512-EeiY2xfpZJqPLjXspVEKjAII4yv8NyG//NxZ3IpOFHdUNnnTyL0uJOeS9LWGvA7cFCz5y94cjFwYlmw5Luncsg=="],
+    "solid-js": ["solid-js@1.9.18", "", { "dependencies": { "csstype": "^3.1.0", "seroval": "~1.6.11", "seroval-plugins": "~1.6.8" } }, "sha512-CHGO5YFk6Y9m/1YSxVtKnXfrW7JD3Tmof8HmR4z6TmCPsS8efo8LnzIR8CQh3cUvffqYm6DWyBFfk8dQw1CNQQ=="],
 
     "solid-motionone": ["solid-motionone@1.0.4", "", { "dependencies": { "@motionone/dom": "^10.17.0", "@motionone/utils": "^10.17.0", "@solid-primitives/props": "^3.1.11", "@solid-primitives/refs": "^1.0.8", "@solid-primitives/transition-group": "^1.0.5", "csstype": "^3.1.3" }, "peerDependencies": { "solid-js": "^1.8.0" } }, "sha512-aqEjgecoO9raDFznu/dEci7ORSmA26Kjj9J4Cn1Gyr0GZuOVdvsNxdxClTL9J40Aq/uYFx4GLwC8n70fMLHiuA=="],
 

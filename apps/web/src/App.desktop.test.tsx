@@ -1012,7 +1012,7 @@ test('a source without a workspace requires an explicit assignment instead of se
   const workspace = (await screen.findByRole('combobox', {
     name: 'Workspace for unscoped-source',
   })) as HTMLSelectElement
-  expect(workspace.value).toBe('')
+  await waitFor(() => expect(workspace.value).toBe(''))
   expect(workspace.selectedOptions[0]?.textContent).toBe('Choose a workspace')
   expect(workspace.selectedOptions[0]?.disabled).toBe(true)
 })
@@ -5239,7 +5239,7 @@ test('closing the shared updater restores focus to the utilities trigger', async
   })
   try {
     const dialog = await openUpdaterFromMenu()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-slot="dialog-corner-close"]')!)
     await waitFor(() => expect(trigger === document.activeElement).toBe(true))
   } finally {
     if (originalRects) Object.defineProperty(trigger, 'getClientRects', originalRects)
@@ -5334,7 +5334,7 @@ test('mobile About and Updates restore focus to the live navigation trigger', as
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Cortana navigation' }) === null).toBe(true)
     )
-    fireEvent.click(within(updates).getByRole('button', { name: 'Close' }))
+    fireEvent.click(updates.querySelector<HTMLButtonElement>('[data-slot="dialog-corner-close"]')!)
     await waitFor(() => expect(navigationTrigger === document.activeElement).toBe(true))
 
     fireEvent.click(navigationTrigger)
