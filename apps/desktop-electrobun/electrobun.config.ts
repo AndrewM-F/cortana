@@ -1,6 +1,7 @@
 import { createRendererProfile } from '@adea-ai/app-framework/renderer-profile'
 import { UPDATE_HELPER, appConfig } from './src/app-config'
 import { applicationVersion } from './scripts/app-version'
+import { signsMacosBuild } from './scripts/macos-signing'
 
 const profile = createRendererProfile(appConfig.renderer)
 export default {
@@ -27,6 +28,8 @@ export default {
       'build/cortana-connectors': 'cortana-connectors',
     },
     ...profile.build,
-    mac: { ...profile.build.mac, createDmg: false },
+    // Electrobun signs the finalized stable payload only when an identity is configured; the
+    // release build supplies an ad-hoc one when no Developer ID is (scripts/macos-signing.ts).
+    mac: { ...profile.build.mac, codesign: signsMacosBuild(process.env), createDmg: false },
   },
 }

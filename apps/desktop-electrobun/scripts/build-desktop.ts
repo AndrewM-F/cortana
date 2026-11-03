@@ -1,11 +1,12 @@
 import { join } from 'node:path'
 import { createMacosDmg } from '@adea-ai/app-framework/macos-dmg'
 import { appConfig } from '../src/app-config'
+import { macosSigningEnv } from './macos-signing'
 
 const [environment, ...extra] = process.argv.slice(2)
 if (!environment || !['dev', 'stable'].includes(environment) || extra.length)
   throw new Error('Expected dev or stable build environment')
-const env = { ...process.env }
+const env = { ...macosSigningEnv(process.env, process.platform, environment) }
 if (process.platform === 'win32') {
   const tar = Bun.spawnSync({ cmd: ['tar', '--version'], stdout: 'pipe', stderr: 'pipe', env })
   if (tar.exitCode !== 0) throw new Error('A working tar executable is required')
