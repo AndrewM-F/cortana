@@ -9,7 +9,7 @@ retain.
 
 ## Current release boundary
 
-The current protected source and published package are `v0.72.0`. <!-- x-release-please-version --> Native memory remains the only
+The current source version is `v0.72.1`. <!-- x-release-please-version --> Native memory remains the only
 supported memory engine: it is local, explicit-write, ACL-filtered, auditable, exportable, and
 separate from source knowledge. External memory providers are not product dependencies.
 

@@ -11,33 +11,31 @@ condition, not something to bypass.
 
 ## Choose your installation path
 
-- **Desktop release (recommended):** download the matching installer from the [latest GitHub
-  release](https://github.com/adea-ai/cortana/releases/latest). This is the simplest path for
+- **Desktop release (recommended):** download the matching installer from the [daily release
+  feed](https://adea.dev/releases/cortana/channels/daily.json). This is the simplest path for
   workspace, source, service, and update settings.
-- **Core archive:** use the matching platform archive when you want the CLI, MCP, or HTTP service
-  without the Desktop shell.
+- **Core archive:** where a qualified platform archive is available, use it for the CLI, MCP, or
+  HTTP service without the Desktop shell. This daily build does not establish archive availability.
 - **Checkout:** use the [contributor setup](../.github/CONTRIBUTING.md) for unreleased source-tree
   work. A checkout may contain hardening that is not present in the latest published package.
 
 The installer preserves an existing configuration, index, backups, and secrets. It does not
 authorize an account, download a connector corpus, start a sync, or enable a scheduler by itself.
 
-Before you begin, use a supported release package for your operating system and CPU and keep at
-least one backup location available. The current v0.72.0 release publishes Linux x86_64, Windows <!-- x-release-please-version -->
-x86_64, and macOS arm64 Desktop packages plus macOS/Linux core archives. The macOS Desktop package
-is ad-hoc because Developer ID signing and notarization credentials are not configured, so it is
-downloadable but not trusted Gatekeeper distribution; macOS users should use the core archive or
-wait for a trusted package. The updater endpoint remains valid and reports when no signed package
-is available for the current platform. Core archives have their own target matrix and do not expand
-Desktop support. No account credentials are required for the first launch. On macOS, an unsigned or
-non-notarized build may be rejected by Gatekeeper; follow the host-acceptance notes in the
-[Desktop audit](desktop-ux-audit.md).
+Before you begin, use a qualified release package for your operating system and CPU and keep
+at least one backup location available. The v0.72.1 source release prepares a macOS arm64 daily <!-- x-release-please-version -->
+Desktop build; it does not establish Windows or Linux qualification, core archive availability,
+or stable promotion. Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json)
+for the version actually published. The macOS build uses ad-hoc signing when no Developer ID is
+configured; this is not notarization or trusted Gatekeeper distribution. No account credentials
+are required for first launch. A non-notarized build may be rejected by Gatekeeper; follow the
+host-acceptance notes in the [Desktop audit](desktop-ux-audit.md).
 
 ## The shortest path to a first result
 
-1. **Download Cortana Desktop.** Open the [latest GitHub release](https://github.com/adea-ai/cortana/releases/latest)
-   and choose the installer for your operating system and CPU. The current protected release is
-   **v0.72.0**; <!-- x-release-please-version --> [Release history](releases.md) records its verifier state and remaining trust gate.
+1. **Download Cortana Desktop.** Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json)
+   for an available macOS arm64 package. The source version is
+   **v0.72.1**; <!-- x-release-please-version --> [Release history](releases.md) records its verifier state and remaining trust gate.
 2. **Install and launch.** Approve the optional tooling that Cortana offers to install. Choose a
    local Qwen-compatible embedding runtime if you want local embeddings; choose a cloud provider
    if you do not want local model tooling.

@@ -9,11 +9,14 @@ single-package flow. The following patch release reconciles the Release Please
 manifest, Rust crate, Python package, web application, and lockfile versions
 under the automated manifest flow.
 
-## Current release: v0.72.0 <!-- x-release-please-version -->
+## Current release: v0.72.1 <!-- x-release-please-version -->
 
-Download the Desktop app or a matching core archive from the
-[latest GitHub release](https://github.com/adea-ai/cortana/releases/latest).
-The current release is `v0.72.0`. <!-- x-release-please-version -->
+The current source version is `v0.72.1`. <!-- x-release-please-version --> It adds ad-hoc signing
+for stable-mode macOS builds when no Developer ID is configured. The planned publication is a
+macOS arm64 daily Desktop build, not a stable promotion or Windows/Linux qualification.
+Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json) for the
+version actually published. This source update alone does not establish package acceptance,
+core archive availability, notarization, or trusted Gatekeeper distribution.
 
 This release completes the M11 cross-device and managed-mode architecture and the M13
 build-path and performance work: the device identity and key hierarchy (`cortana identity`),

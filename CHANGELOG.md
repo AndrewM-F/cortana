@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.72.1](https://github.com/adea-ai/cortana/compare/v0.72.0...v0.72.1) (2026-11-03)
+
+### Bug Fixes
+
+* **desktop:** ad-hoc sign the stable macOS build when no Developer ID is configured ([978a7a1](https://github.com/adea-ai/cortana/commit/978a7a1fed53d9436d4f4dc767dd20580725ee97))
+
 ## [0.72.0](https://github.com/adea-ai/cortana/compare/v0.71.4...v0.72.0) (2026-10-31)
 
 
