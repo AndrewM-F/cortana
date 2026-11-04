@@ -271,15 +271,7 @@ def test_buzz_reads_personas_and_logs_read_only(tmp_path: Path) -> None:
         )
         connection.execute(
             "INSERT INTO persona_events VALUES(?,?,?,?,?,?,?)",
-            (30078, "pub", "bad-time", "Skip this event", "not-a-time", "{}", 0),
-        )
-        connection.execute(
-            "INSERT INTO persona_events VALUES(?,?,?,?,?,?,?)",
             (30078, "pub", "bad-json", "Keep this event", 1_700_000_001, "not-json", 0),
-        )
-        connection.execute(
-            "INSERT INTO persona_events VALUES(?,?,?,?,?,?,?)",
-            (30078, "", "bad-identity", "Skip this event", 1_700_000_002, "{}", 0),
         )
         connection.execute(
             "INSERT INTO persona_events VALUES(?,?,?,?,?,?,?)",
@@ -337,7 +329,7 @@ def test_buzz_rejects_symlinked_retention_files_and_logs(tmp_path: Path) -> None
     external_log.write_text("private", encoding="utf-8")
     (logs / "linked.log").symlink_to(external_log)
     with pytest.raises(RuntimeError, match="log must not be a symlink"):
-        list(buzz.fetch(tmp_path))
+        list(buzz.fetch(tmp_path, max_documents=1))
 
 
 def test_buzz_rejects_symlinked_source_directories(tmp_path: Path) -> None:
@@ -372,7 +364,7 @@ def test_buzz_rejects_oversized_logs(tmp_path: Path) -> None:
         stream.truncate(buzz.MAX_LOG_BYTES + 1)
 
     with pytest.raises(RuntimeError, match="log exceeds"):
-        list(buzz.fetch(tmp_path))
+        list(buzz.fetch(tmp_path, max_documents=1))
 
 
 class FakeSlackClient:
@@ -3979,6 +3971,10 @@ def test_google_session_rejects_invalid_json_and_non_google_refresh_uri(tmp_path
 def test_connector_cli_emits_buzz_jsonl(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     logs = tmp_path / "agents" / "logs"
     logs.mkdir(parents=True)
+    with sqlite3.connect(logs.parent / "retention.db") as connection:
+        connection.execute(
+            "CREATE TABLE persona_events (kind, pubkey, d_tag, content, created_at, raw_event)"
+        )
     (logs / "agent.log").write_text("event", encoding="utf-8")
 
     assert main(["--project", "agents", "buzz", "--root", str(tmp_path)]) == 0

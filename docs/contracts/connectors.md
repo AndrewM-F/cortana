@@ -45,6 +45,13 @@ Cancellation, timeout, provider error, malformed JSONL, budget exhaustion, sampl
 configuration produces a non-reconciling run. A complete snapshot with zero documents is valid and
 may reconcile deletions; a failed empty output never does.
 
+## Buzz completeness
+
+A full, reconciling Buzz snapshot requires both the retention database and logs directory, which
+may be empty. A bounded non-reconciling read can inspect either component alone. Missing components
+or a nonempty persona with an invalid identity or timestamp fail a full run rather than reconciling
+an incomplete snapshot.
+
 ## Status and certification
 
 Every run reports source/project, phase, status, cursor presence, progress documents/bytes, budgets,

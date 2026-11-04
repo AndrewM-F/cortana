@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import sqlite3
 import stat
-import sys
 from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import quote
@@ -24,28 +23,39 @@ def fetch(
     if agents.is_symlink():
         raise RuntimeError(f"Buzz agents directory must not be a symlink: {agents}")
     if not agents.is_dir():
-        return
+        raise RuntimeError(f"Buzz agents directory is missing or not a directory: {agents}")
 
     database = agents / "retention.db"
-    if _is_regular_non_symlink(database):
-        uri = f"file:{database}?mode=ro"
+    database_available = _is_regular_non_symlink(database)
+    logs = agents / "logs"
+    if logs.is_symlink():
+        raise RuntimeError(f"Buzz logs directory must not be a symlink: {logs}")
+    if not database_available and database.exists():
+        raise RuntimeError(
+            f"Buzz retention database must be a regular non-symlink file: {database}"
+        )
+    if max_documents is None and not database_available:
+        raise RuntimeError(
+            "Buzz retention database is unavailable; a complete snapshot requires it"
+        )
+    if max_documents is None and not logs.is_dir():
+        raise RuntimeError("Buzz logs directory is unavailable; a complete snapshot requires it")
+    if database_available:
+        uri = f"{database.absolute().as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as connection:
             for kind, pubkey, tag, content, created_at, raw_event in connection.execute(
                 "SELECT kind,pubkey,d_tag,content,created_at,raw_event FROM persona_events"
             ):
                 source_id = ":".join(str(value or "").strip() for value in (kind, pubkey, tag))
                 text = str(content or "").strip()
-                if not text or not all(str(value or "").strip() for value in (kind, pubkey, tag)):
-                    print(
-                        "connector warning: skipping malformed Buzz persona "
-                        f"{source_id or 'unknown'}",
-                        file=sys.stderr,
-                    )
+                if not text:
                     continue
+                if not all(str(value or "").strip() for value in (kind, pubkey, tag)):
+                    raise RuntimeError("Buzz persona has a missing identity")
                 try:
                     updated_at = dt.datetime.fromtimestamp(float(created_at), dt.UTC)
-                except (OverflowError, TypeError, ValueError, OSError):
-                    continue
+                except (OverflowError, TypeError, ValueError, OSError) as error:
+                    raise RuntimeError("Buzz persona has an invalid timestamp") from error
                 try:
                     event = json.loads(raw_event) if raw_event else None
                 except (TypeError, json.JSONDecodeError):
@@ -63,19 +73,16 @@ def fetch(
                 emitted += 1
                 if max_documents is not None and emitted >= max_documents:
                     return
-    elif database.exists():
-        raise RuntimeError(
-            f"Buzz retention database must be a regular non-symlink file: {database}"
-        )
-    logs = agents / "logs"
-    if logs.is_symlink():
-        raise RuntimeError(f"Buzz logs directory must not be a symlink: {logs}")
     if not logs.is_dir():
+        if max_documents is None:
+            raise RuntimeError("Buzz logs directory became unavailable during the snapshot")
         return
-    for path in sorted(logs.glob("*.log")):
+    for path in sorted(path for path in logs.iterdir() if path.match("*.log")):
         if path.is_symlink():
             raise RuntimeError(f"Buzz log must not be a symlink: {path}")
         if not path.is_file():
+            if max_documents is None and not path.exists():
+                raise RuntimeError("Buzz log became unavailable during the snapshot")
             continue
         file_stat = path.stat()
         if file_stat.st_size > MAX_LOG_BYTES:
