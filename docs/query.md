@@ -249,8 +249,9 @@ Planner failure uses the original query. Individual retrieval failures are repor
 while successful evidence continues. If the embedding provider is unavailable, returns no or
 invalid vectors, has a dimension mismatch, or exceeds the
 five-second interactive budget, retrieval falls back to lexical search and marks the response
-`retrieval_degraded` (answers) or `retrieval_mode = lexical-fallback` (contexts); the fallback is
-not cached for configured model-backed answers. Model unavailability, timeout, invalid JSON, missing
+`retrieval_degraded` (answers) or `retrieval_mode = lexical-fallback` (contexts). Answers with
+lexical fallback, incomplete retrieval, or failed memory recall are not cached, including
+extractive answers without a configured model. Model unavailability, timeout, invalid JSON, missing
 citations, or unknown citations produces an extractive answer. An empty index returns an explicit
 insufficient-evidence response. The response reports `mode`, `cached`, `latency_ms`, the executed
 plan, evidence, authorized native `memories`, and warnings so the workspace can make degradation
