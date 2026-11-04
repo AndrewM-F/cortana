@@ -19,6 +19,10 @@ import httpx
 from .http import json_payload
 from .model import Document
 
+MAX_SLACK_THREAD_MESSAGES = 10_000
+MAX_SLACK_THREAD_PAGES = 1_000
+MAX_SLACK_HISTORY_PAGES = 10_000
+
 
 def fetch_slack(
     channel_ids: list[str],
@@ -68,7 +72,8 @@ def _fetch_slack_uncached(
     emitted = 0
     for channel_id in channel_ids:
         cursor = ""
-        while True:
+        seen_cursors: set[str] = set()
+        for _ in range(MAX_SLACK_HISTORY_PAGES):
             response = _get_with_backoff(
                 client,
                 "/conversations.history",
@@ -79,8 +84,10 @@ def _fetch_slack_uncached(
                 },
             )
             payload = _slack_payload(response)
-            for parent in _slack_messages(payload):
-                thread = _slack_thread_messages(client, channel_id, parent)
+            for parent in _slack_messages(payload, strict=max_documents is None):
+                thread = _slack_thread_messages(
+                    client, channel_id, parent, strict=max_documents is None
+                )
                 document = _slack_document_from_thread(channel_id, project, parent, thread)
                 if document is None:
                     continue
@@ -88,31 +95,55 @@ def _fetch_slack_uncached(
                 emitted += 1
                 if max_documents is not None and emitted >= max_documents:
                     return
-            response_metadata = payload.get("response_metadata")
-            cursor = str(
-                response_metadata.get("next_cursor") if isinstance(response_metadata, dict) else ""
-            )
+            cursor = _slack_next_cursor(payload, seen_cursors)
             if not cursor:
                 break
+        else:
+            raise RuntimeError("Slack history exceeds the page limit")
 
 
 def _slack_thread_messages(
-    client: httpx.Client, channel_id: str, parent: dict[str, Any]
+    client: httpx.Client, channel_id: str, parent: dict[str, Any], *, strict: bool = False
 ) -> list[dict[str, Any]]:
     if _slack_timestamp(parent.get("ts")) is None:
+        if strict:
+            raise RuntimeError("Slack message has an invalid timestamp")
         return []
     thread = [parent]
     try:
-        has_replies = int(parent.get("reply_count", 0)) > 0
+        reply_count = int(parent.get("reply_count", 0))
+        has_replies = reply_count > 0
     except (TypeError, ValueError):
+        if strict:
+            raise RuntimeError("Slack message has an invalid reply count") from None
         has_replies = False
     if has_replies:
-        replies = _get_with_backoff(
-            client,
-            "/conversations.replies",
-            params={"channel": channel_id, "ts": parent["ts"], "limit": 200},
-        )
-        thread = _slack_messages(_slack_payload(replies))
+        thread = []
+        cursor = ""
+        seen_cursors: set[str] = set()
+        for _ in range(MAX_SLACK_THREAD_PAGES):
+            params: dict[str, Any] = {"channel": channel_id, "ts": parent["ts"], "limit": 200}
+            if cursor:
+                params["cursor"] = cursor
+            replies = _get_with_backoff(client, "/conversations.replies", params=params)
+            payload = _slack_payload(replies)
+            thread.extend(_slack_messages(payload, strict=strict))
+            if len(thread) > MAX_SLACK_THREAD_MESSAGES:
+                raise RuntimeError("Slack thread exceeds the message limit")
+            cursor = _slack_next_cursor(payload, seen_cursors)
+            if not cursor:
+                break
+        else:
+            raise RuntimeError("Slack thread exceeds the page limit")
+        valid_timestamps = {
+            str(message.get("ts"))
+            for message in thread
+            if _slack_timestamp(message.get("ts")) is not None
+        }
+        if str(parent["ts"]) not in valid_timestamps or len(valid_timestamps) < reply_count + 1:
+            raise RuntimeError("Slack thread response is incomplete")
+    if strict and any(_slack_timestamp(message.get("ts")) is None for message in thread):
+        raise RuntimeError("Slack thread has an invalid message timestamp")
     return [
         message
         for message in thread
@@ -186,7 +217,8 @@ def _fetch_slack_cached(
             newest_ts = latest_ts
             newest_cursor = cached_cursor
             cursor = ""
-            while True:
+            seen_cursors: set[str] = set()
+            for _ in range(MAX_SLACK_HISTORY_PAGES):
                 params: dict[str, Any] = {"channel": channel_id, "limit": 200}
                 if cursor:
                     params["cursor"] = cursor
@@ -194,13 +226,11 @@ def _fetch_slack_cached(
                     params["oldest"] = latest_ts
                 response = _get_with_backoff(client, "/conversations.history", params=params)
                 payload = _slack_payload(response)
-                messages = _slack_messages(payload)
-                if not messages:
-                    break
+                messages = _slack_messages(payload, strict=True)
                 for parent in messages:
                     parent_timestamp = _slack_timestamp(parent.get("ts"))
                     if parent_timestamp is None:
-                        continue
+                        raise RuntimeError("Slack message has an invalid timestamp")
                     # Keep the incremental threshold fixed at the cached cursor
                     # so later pages can deliver messages older than the newest
                     # one seen on an earlier page.
@@ -211,7 +241,7 @@ def _fetch_slack_cached(
                             "INSERT OR IGNORE INTO slack_seen(channel_id,parent_ts) VALUES(?,?)",
                             (channel_id, str(parent["ts"])),
                         )
-                    thread = _slack_thread_messages(client, channel_id, parent)
+                    thread = _slack_thread_messages(client, channel_id, parent, strict=True)
                     document = _slack_document_from_thread(channel_id, project, parent, thread)
                     parent_key = str(parent["ts"])
                     if document is None:
@@ -235,14 +265,11 @@ def _fetch_slack_cached(
                         newest_ts = str(parent["ts"])
                         newest_cursor = parent_timestamp
                 cache.commit()
-                response_metadata = payload.get("response_metadata")
-                cursor = str(
-                    response_metadata.get("next_cursor")
-                    if isinstance(response_metadata, dict)
-                    else ""
-                )
+                cursor = _slack_next_cursor(payload, seen_cursors)
                 if not cursor:
                     break
+            else:
+                raise RuntimeError("Slack history exceeds the page limit")
             if full:
                 cache.execute(
                     "DELETE FROM slack_threads WHERE channel_id=? "
@@ -264,28 +291,38 @@ def _fetch_slack_cached(
             "ORDER BY CAST(parent_ts AS REAL)"
         )
         emitted = 0
-        for rowid, channel_id, _parent_ts, body in rows:
+        for _rowid, channel_id, parent_ts, body in rows:
             if str(channel_id) not in channel_ids:
                 continue
             try:
                 payload = json.loads(str(body))
                 parent = payload["parent"]
                 thread = payload["thread"]
-                if not isinstance(parent, dict) or not isinstance(thread, list):
+                if (
+                    not isinstance(parent, dict)
+                    or str(parent.get("ts")) != str(parent_ts)
+                    or _slack_timestamp(parent.get("ts")) is None
+                    or not isinstance(thread, list)
+                    or any(
+                        not isinstance(message, dict) or _slack_timestamp(message.get("ts")) is None
+                        for message in thread
+                    )
+                ):
                     raise ValueError("invalid cached Slack thread")
+                document = _slack_document_from_thread(str(channel_id), project, parent, thread)
+                if document is None:
+                    raise ValueError("empty cached Slack thread")
             except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-                print(
-                    f"connector warning: removing malformed Slack cache row {rowid}",
-                    file=sys.stderr,
+                cache.execute(
+                    "UPDATE slack_channels SET last_full=? WHERE channel_id=?",
+                    ("1970-01-01T00:00:00+00:00", channel_id),
                 )
-                cache.execute("DELETE FROM slack_threads WHERE rowid=?", (rowid,))
-                continue
-            document = _slack_document_from_thread(str(channel_id), project, parent, thread)
-            if document is not None:
-                yield document
-                emitted += 1
-                if max_documents is not None and emitted >= max_documents:
-                    break
+                cache.commit()
+                raise RuntimeError("Slack cache is invalid; a full refresh is required") from None
+            yield document
+            emitted += 1
+            if max_documents is not None and emitted >= max_documents:
+                break
         cache.commit()
     finally:
         cache.close()
@@ -906,13 +943,28 @@ def _slack_payload(response: httpx.Response) -> dict[str, Any]:
     return payload
 
 
-def _slack_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _slack_next_cursor(payload: dict[str, Any], seen: set[str]) -> str:
+    metadata = payload.get("response_metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise RuntimeError("Slack API returned invalid cursor metadata")
+    cursor = metadata.get("next_cursor") if isinstance(metadata, dict) else None
+    if cursor is None or cursor == "":
+        if payload.get("has_more") is True:
+            raise RuntimeError("Slack API indicated more results without a cursor")
+        return ""
+    if not isinstance(cursor, str) or cursor in seen:
+        raise RuntimeError("Slack API returned an invalid or repeated cursor")
+    seen.add(cursor)
+    return cursor
+
+
+def _slack_messages(payload: dict[str, Any], *, strict: bool = False) -> list[dict[str, Any]]:
     value = payload.get("messages")
-    if value is None:
-        return []
     if not isinstance(value, list):
         raise RuntimeError("Slack API returned an invalid message page")
     messages = [message for message in value if isinstance(message, dict)]
+    if strict and len(messages) != len(value):
+        raise RuntimeError("Slack API message page contains malformed records")
     if value and not messages:
         raise RuntimeError("Slack API message page contained no usable records")
     if len(messages) != len(value):

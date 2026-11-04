@@ -180,7 +180,12 @@ reconciliation.
 Slack uses the same complete-snapshot contract. Its owner-only cache stores normalized thread
 payloads and the newest parent timestamp per channel; ordinary runs request only messages newer
 than that cursor, then emit the complete cached channel snapshot so reconciliation remains safe.
-At most once per day Slack performs a full history refresh to capture edits and deletions. Bounded
+Thread replies are paginated; history pagination continues through empty pages with a cursor.
+A failed page, missing thread parent or reported replies, `has_more` without a cursor, repeated
+cursor, page-limit exhaustion, or thread exceeding 10,000 messages fails
+the run rather than accepting a partial snapshot. Malformed records also fail full runs; a corrupt
+cached thread fails the run and forces a full refresh on the next attempt. At most once per day Slack performs a full
+history refresh to capture edits and deletions. Bounded
 validation disables the cache, and a bounded trial or initial sync never prunes cached threads it
 did not enumerate.
 
