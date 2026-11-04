@@ -187,8 +187,11 @@ did not enumerate.
 GitHub code sources use an explicit repository allowlist and the GitHub REST API. Each selected
 `owner/repository` is resolved to its default branch, enumerated through the Git tree API, and
 limited to UTF-8 text/code files; generated trees, vendored dependencies, binary blobs, and files
-larger than 512 KiB are skipped. A truncated tree fails closed rather than pretending that a
-partial repository is a complete snapshot. The connector does not search the account, follow
+larger than 512 KiB are skipped. A truncated or malformed tree fails closed rather than pretending that a
+partial repository is a complete snapshot. A previously indexed file that becomes binary is absent
+from a completed text-only snapshot and is removed by normal reconciliation. Invalid base64 or a
+blob whose decoded size differs from the tree fails the run without reconciliation. The connector
+does not search the account, follow
 repository links, or clone arbitrary URLs. Bounded validation and trial syncs stop before the
 configured document cap and never reconcile deletions.
 

@@ -145,30 +145,41 @@ def fetch(
                 )
             if len(entries) > MAX_TREE_ENTRIES:
                 raise RuntimeError(f"GitHub repository tree is too large: {repository}")
-            if tree.get("truncated"):
+            if tree.get("truncated") is True:
                 raise RuntimeError(f"GitHub repository tree is truncated: {repository}")
+            if tree.get("truncated") is not False:
+                raise RuntimeError(
+                    f"GitHub repository tree has an invalid truncation flag: {repository}"
+                )
             for entry in entries:
                 if max_documents is not None and emitted >= max_documents:
                     return
-                if not isinstance(entry, dict) or entry.get("type") != "blob":
-                    continue
-                path = str(entry.get("path") or "")
-                blob_sha = str(entry.get("sha") or "")
-                size = _positive_int(entry.get("size"))
-                if (
-                    not _is_indexable_path(path)
-                    or not blob_sha
-                    or size is None
-                    or size > MAX_BLOB_BYTES
+                if not isinstance(entry, dict) or entry.get("type") not in (
+                    "blob",
+                    "tree",
+                    "commit",
                 ):
+                    raise RuntimeError(f"GitHub repository tree has an invalid entry: {repository}")
+                path = entry.get("path")
+                if not isinstance(path, str) or not path:
+                    raise RuntimeError(f"GitHub repository tree has an invalid path: {repository}")
+                if entry["type"] != "blob" or not _is_indexable_path(path):
+                    continue
+                blob_sha = entry.get("sha")
+                size = _positive_int(entry.get("size"))
+                if not isinstance(blob_sha, str) or not blob_sha or size is None:
+                    raise RuntimeError(
+                        f"GitHub repository tree has invalid blob metadata: {repository}:{path}"
+                    )
+                if size > MAX_BLOB_BYTES:
                     continue
                 payload = _get_json(
                     session,
                     f"/repos/{repository}/git/blobs/{quote(blob_sha, safe='')}",
                     token,
                 )
-                content = _decode_blob(payload, repository, path)
-                if not content.strip():
+                content = _decode_blob(payload, repository, path, size)
+                if content is None or not content.strip():
                     continue
                 owner, repo = repository.split("/", 1)
                 yield Document(
@@ -311,19 +322,25 @@ def _retry_after(response: httpx.Response, attempt: int) -> float:
     return min(30.0, 0.5 * float(2**attempt))
 
 
-def _decode_blob(payload: Any, repository: str, path: str) -> str:
+def _decode_blob(payload: Any, repository: str, path: str, expected_size: int) -> str | None:
     if not isinstance(payload, dict) or payload.get("encoding") != "base64":
         raise RuntimeError(f"GitHub blob has an unsupported encoding: {repository}:{path}")
     encoded = payload.get("content")
     if not isinstance(encoded, str):
         raise RuntimeError(f"GitHub blob content is missing: {repository}:{path}")
     try:
-        raw = base64.b64decode(encoded, validate=False)
+        # GitHub wraps base64 content in lines; reject other extraneous characters.
+        raw = base64.b64decode(encoded.replace("\n", "").replace("\r", ""), validate=True)
+    except ValueError as error:
+        raise RuntimeError(f"GitHub blob has invalid base64: {repository}:{path}") from error
+    if len(raw) != expected_size:
+        raise RuntimeError(f"GitHub blob size does not match tree: {repository}:{path}")
+    if b"\x00" in raw:
+        return None
+    try:
         content = raw.decode("utf-8")
-    except (ValueError, UnicodeDecodeError) as error:
-        raise RuntimeError(f"GitHub blob is not UTF-8 text: {repository}:{path}") from error
-    if "\x00" in content:
-        raise RuntimeError(f"GitHub blob contains binary content: {repository}:{path}")
+    except UnicodeDecodeError:
+        return None
     return content
 
 
@@ -342,11 +359,7 @@ def _safe_ref(value: str) -> bool:
 
 
 def _positive_int(value: Any) -> int | None:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed >= 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _parse_timestamp(value: Any) -> dt.datetime:

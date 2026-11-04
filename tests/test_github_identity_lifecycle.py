@@ -93,10 +93,16 @@ def configure(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def sync(
-    binary: Path, config: Path, snapshot: Path, document: Document, *, partial: bool = False
+    binary: Path,
+    config: Path,
+    snapshot: Path,
+    document: Document | list[Document],
+    *,
+    partial: bool = False,
 ) -> str:
     output = io.StringIO()
-    assert emit([document], output) == 1
+    documents = document if isinstance(document, list) else [document]
+    assert emit(documents, output) == len(documents)
     snapshot.write_text(output.getvalue(), encoding="utf-8")
     command = [str(binary), "--offline", "--config", str(config), "sync", "--source", "github-demo"]
     if partial:
@@ -111,6 +117,43 @@ def rows(data: Path) -> list[tuple[str, str, str, str]]:
         return connection.execute(
             "SELECT source_id, id, content, metadata_json FROM documents WHERE source='github-demo' ORDER BY source_id"
         ).fetchall()
+
+
+def test_binary_replacement_is_removed_from_a_complete_text_snapshot(
+    binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "test-token")
+    data, config, snapshot = configure(tmp_path)
+    original = github_document("one.py", "a" * 40, "original")
+    sync(binary, config, snapshot, original)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/project":
+            payload = {"default_branch": "main"}
+        elif request.url.path.endswith("/git/trees/main"):
+            payload = {
+                "truncated": False,
+                "tree": [
+                    {"type": "blob", "path": "one.py", "sha": "new", "size": 2},
+                    {"type": "blob", "path": "two.py", "sha": "text", "size": 4},
+                ],
+            }
+        else:
+            raw = b"\xff\x00" if request.url.path.endswith("/new") else b"text"
+            payload = {"encoding": "base64", "content": base64.b64encode(raw).decode()}
+        return httpx.Response(200, json=payload, request=request)
+
+    with httpx.Client(
+        base_url="https://api.github.com", transport=httpx.MockTransport(handler)
+    ) as client:
+        documents = list(
+            github.fetch(
+                ["acme/project"], "demo", token_env="GITHUB_IDENTITY_TEST_TOKEN", client=client
+            )
+        )
+    assert len(documents) == 1
+    assert "deleted=1" in sync(binary, config, snapshot, documents)
+    assert [row[0] for row in rows(data)] == ["acme/project:two.py:text"]
 
 
 @pytest.mark.parametrize(

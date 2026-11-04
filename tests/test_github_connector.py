@@ -39,7 +39,12 @@ def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch
                 {
                     "truncated": False,
                     "tree": [
-                        {"type": "blob", "path": "src/main.py", "sha": "abc", "size": len(blob)},
+                        {
+                            "type": "blob",
+                            "path": "src/main.py",
+                            "sha": "abc",
+                            "size": len(b"print('hello')\n"),
+                        },
                         {"type": "blob", "path": "target/generated.rs", "sha": "skip", "size": 10},
                         {"type": "tree", "path": "src", "sha": "tree"},
                     ],
@@ -64,6 +69,104 @@ def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch
     assert documents[0].project == "work"
     assert documents[0].metadata["repository"] == "acme/project"
     assert documents[0].uri == "https://github.com/acme/project/blob/main/src/main.py"
+
+
+def test_github_accepts_line_wrapped_base64() -> None:
+    assert (
+        github._decode_blob(
+            {"encoding": "base64", "content": "dGV4\r\ndA==\n"}, "acme/project", "file.py", 4
+        )
+        == "text"
+    )
+
+
+@pytest.mark.parametrize("binary", [b"\xff\xfe", b"text\x00binary"])
+def test_github_skips_binary_files_and_continues_snapshot(
+    monkeypatch: pytest.MonkeyPatch, binary: bytes
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+    blobs = {"binary": binary, "text": b"usable text\n"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/project":
+            return _response(request, {"default_branch": "main"})
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": f"{sha}.py", "sha": sha, "size": len(content)}
+                        for sha, content in blobs.items()
+                    ],
+                },
+            )
+        sha = request.url.path.rsplit("/", 1)[-1]
+        return _response(
+            request, {"encoding": "base64", "content": base64.b64encode(blobs[sha]).decode()}
+        )
+
+    documents = list(
+        github.fetch(
+            ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+        )
+    )
+    assert [document.source_id for document in documents] == ["acme/project:text.py:text"]
+
+
+@pytest.mark.parametrize("encoded", ["dGV4dA==!", "dGV4", "!!!!"])
+def test_github_rejects_malformed_or_incomplete_blob_payloads(
+    monkeypatch: pytest.MonkeyPatch, encoded: str
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/project":
+            return _response(request, {"default_branch": "main"})
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "file.py", "sha": "one", "size": 4}],
+                },
+            )
+        return _response(request, {"encoding": "base64", "content": encoded})
+
+    with pytest.raises(RuntimeError, match="GitHub blob"):
+        list(
+            github.fetch(
+                ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        {},
+        {"type": "blob", "sha": "abc", "size": 1},
+        {"type": "blob", "path": "one.py", "size": 1},
+        {"type": "blob", "path": "one.py", "sha": "abc"},
+    ],
+)
+def test_github_rejects_incomplete_tree_entries(
+    monkeypatch: pytest.MonkeyPatch, entry: object
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/project":
+            return _response(request, {"default_branch": "main"})
+        return _response(request, {"truncated": False, "tree": [entry]})
+
+    with pytest.raises(RuntimeError, match="GitHub repository tree"):
+        list(
+            github.fetch(
+                ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+            )
+        )
 
 
 def test_github_reads_owner_only_access_token_file(tmp_path: Path) -> None:
@@ -121,6 +224,28 @@ def test_github_rejects_truncated_trees(monkeypatch: pytest.MonkeyPatch) -> None
                 "work",
                 token_env="GITHUB_TEST_TOKEN",
                 client=_client(handler),
+            )
+        )
+
+
+@pytest.mark.parametrize("marker", [None, "missing", "false", 0, 1])
+def test_github_requires_explicit_complete_tree_flag(
+    monkeypatch: pytest.MonkeyPatch, marker: object
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/project":
+            return _response(request, {"default_branch": "main"})
+        payload: dict[str, object] = {"tree": []}
+        if marker != "missing":
+            payload["truncated"] = marker
+        return _response(request, payload)
+
+    with pytest.raises(RuntimeError, match="tree"):
+        list(
+            github.fetch(
+                ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
             )
         )
 
