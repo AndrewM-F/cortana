@@ -282,7 +282,8 @@ configured document cap and never reconcile deletions.
   (or the invoking terminal) to control Notes before validating. Each Apple Notes source may set
   exact `folders` to include or `exclude_folders` to omit. Use separate sources when folders belong
   to different workspaces; an empty include list means all folders unless exclusions are present.
-  Folder metadata is retained on every indexed note.
+  Folder metadata is retained on every indexed note. Malformed note records fail the export so an
+  incomplete snapshot cannot reconcile away previously indexed notes; empty notes are omitted.
 - Buzz opens the retention database read-only. Community identity comes from the
   read-only `agents/teams.json` file; see `cortana buzz-communities SOURCE` above.
 

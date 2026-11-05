@@ -3,7 +3,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import subprocess
-import sys
 from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote
@@ -125,18 +124,18 @@ def fetch(
     emitted = 0
     for row in rows:
         if not isinstance(row, dict):
-            continue
-        content = str(row.get("body") or "").strip()
+            raise RuntimeError("Apple Notes returned an invalid note record")
+        body = row.get("body")
+        if not isinstance(body, str):
+            raise RuntimeError("Apple Notes returned a note with missing or invalid content")
+        content = body.strip()
         if not content:
             continue
-        source_id = str(row.get("id") or "").strip()
+        note_id = row.get("id")
+        source_id = note_id.strip() if isinstance(note_id, str) else ""
         modified = _parse_modified(row.get("modified"))
         if not source_id or modified is None:
-            print(
-                "connector warning: skipping Apple Note with missing identity or timestamp",
-                file=sys.stderr,
-            )
-            continue
+            raise RuntimeError("Apple Notes returned a note with missing identity or timestamp")
         yield Document(
             source="apple-notes",
             source_id=source_id,

@@ -111,12 +111,6 @@ def test_apple_notes_normalizes_jxa_rows(monkeypatch: pytest.MonkeyPatch) -> Non
                     "body": " ",
                     "modified": "2026-07-29T10:00:00.000Z",
                 },
-                {
-                    "id": "x-coredata://note/bad",
-                    "name": "Malformed",
-                    "body": "Keep the rest of the export usable",
-                    "modified": "not-a-timestamp",
-                },
             ]
         ),
         stderr="",
