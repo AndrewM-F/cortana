@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import httpx
 
+from . import _cache_dir
 from .http import json_payload
 from .model import Document
 
@@ -329,7 +330,7 @@ def _fetch_slack_cached(
 
 
 def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
-    _prepare_private_cache_directory(cache_dir)
+    _cache_dir.prepare_private_cache_directory(cache_dir, "Slack")
     path = cache_dir / "slack.sqlite3"
     if path.is_symlink():
         raise RuntimeError(f"Slack cache path must not be a symlink: {path}")
@@ -484,7 +485,7 @@ def _fetch_discord_cached(
 
 
 def _discord_cache(cache_dir: Path) -> sqlite3.Connection:
-    _prepare_private_cache_directory(cache_dir)
+    _cache_dir.prepare_private_cache_directory(cache_dir, "Discord")
     path = cache_dir / "discord.sqlite3"
     if path.is_symlink():
         raise RuntimeError(f"Discord cache path must not be a symlink: {path}")
@@ -702,7 +703,7 @@ def _discord_token_expired(data: dict[str, Any]) -> bool:
 def _write_private_json(path: Path, data: dict[str, Any], label: str) -> None:
     if not path.is_absolute():
         raise RuntimeError(f"{label} path must be absolute")
-    _reject_symlink_components(path)
+    _cache_dir.reject_symlink_components(path, "Discord cache directory")
     parent = path.parent
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent.chmod(0o700)
@@ -755,42 +756,6 @@ def _read_private_json(path: Path, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise RuntimeError(f"{label} JSON must be an object")
     return value
-
-
-def _prepare_private_cache_directory(path: Path) -> None:
-    _reject_symlink_components(path)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError as error:
-            raise RuntimeError(f"Discord cache directory does not exist: {current}") from error
-        if stat.S_ISLNK(metadata.st_mode):
-            raise RuntimeError(f"Discord cache directory must not contain a symlink: {current}")
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise RuntimeError(f"Discord cache path is not a directory: {current}")
-        if current == current.parent:
-            break
-        current = current.parent
-    path.chmod(0o700)
-
-
-def _reject_symlink_components(path: Path) -> None:
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            if current == current.parent:
-                return
-            current = current.parent
-            continue
-        if stat.S_ISLNK(metadata.st_mode):
-            raise RuntimeError(f"Discord cache directory must not contain a symlink: {current}")
-        if current == current.parent:
-            return
-        current = current.parent
 
 
 def _full_refresh_due(last_full: str) -> bool:

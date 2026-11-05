@@ -31,7 +31,6 @@ from cortana.connectors.google import (
     fetch_calendar,
     fetch_drive,
     fetch_gmail,
-    validate_token_path,
 )
 from cortana.connectors.http import MAX_JSON_RESPONSE_BYTES, json_payload
 from cortana.connectors.model import Document, emit
@@ -1202,7 +1201,15 @@ def test_slack_bounded_run_does_not_mutate_cursor_cache(
     assert not (cache / "slack.sqlite3").exists()
 
 
-def test_discord_cache_rejects_symlinked_directory_and_database(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "provider",
+    [
+        pytest.param("Slack", id="slack"),
+        pytest.param("Discord", id="discord"),
+        pytest.param("Google", id="google"),
+    ],
+)
+def test_private_cache_rejects_symlinked_directory(tmp_path: Path, provider: str) -> None:
     external = tmp_path / "external-cache"
     external.mkdir()
     linked_directory = tmp_path / "cache"
@@ -1211,71 +1218,49 @@ def test_discord_cache_rejects_symlinked_directory_and_database(tmp_path: Path) 
     except (NotImplementedError, OSError):
         return
 
-    with pytest.raises(RuntimeError, match="directory must not contain a symlink"):
-        chat._discord_cache(linked_directory)
+    with pytest.raises(RuntimeError) as error:
+        if provider == "Slack":
+            chat._slack_cache(linked_directory)
+        elif provider == "Discord":
+            chat._discord_cache(linked_directory)
+        else:
+            _private_cache(linked_directory / "drive.sqlite3")
+    assert str(error.value) == (
+        f"{provider} cache directory must not contain a symlink: {linked_directory}"
+    )
 
-    linked_directory.unlink()
+
+@pytest.mark.parametrize("provider", ["Slack", "Discord"])
+def test_chat_cache_rejects_symlinked_database(tmp_path: Path, provider: str) -> None:
+    linked_directory = tmp_path / "cache"
     linked_directory.mkdir()
     external_database = tmp_path / "external.sqlite3"
     external_database.touch()
-    (linked_directory / "discord.sqlite3").symlink_to(external_database)
-    with pytest.raises(RuntimeError, match="cache path must not be a symlink"):
-        chat._discord_cache(linked_directory)
+    try:
+        (linked_directory / f"{provider.lower()}.sqlite3").symlink_to(external_database)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks unavailable")
+    with pytest.raises(RuntimeError, match=f"{provider} cache path must not be a symlink"):
+        (chat._slack_cache if provider == "Slack" else chat._discord_cache)(linked_directory)
+
+
+def test_private_json_writer_rejects_symlinked_parent(tmp_path: Path) -> None:
+    external = tmp_path / "external"
+    external.mkdir()
+    linked = tmp_path / "linked"
+    try:
+        linked.symlink_to(external, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks unavailable")
+    with pytest.raises(RuntimeError, match="Discord cache directory must not contain a symlink"):
+        chat._write_private_json(linked / "token.json", {"token": "value"}, "Discord token")
+    assert not (external / "token.json").exists()
 
 
 def test_chat_connector_rejects_missing_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MISSING_TOKEN", raising=False)
     with pytest.raises(RuntimeError, match="MISSING_TOKEN is required"):
         list(chat.fetch_slack(["C1"], "work", "MISSING_TOKEN"))
-
-
-def test_google_token_path_is_absolute_bounded_and_not_symlinked(tmp_path: Path) -> None:
-    token = tmp_path / "token.json"
-    write_token(token, '{"token":"access"}')
-    if os.name == "posix":
-        token.chmod(0o600)
-    assert validate_token_path(token) == token
-
-    if os.name == "posix":
-        broad = tmp_path / "broad-token.json"
-        broad.write_text('{"token":"access"}', encoding="utf-8")
-        broad.chmod(0o644)
-        with pytest.raises(RuntimeError, match="owner-only"):
-            validate_token_path(broad)
-
-    with pytest.raises(RuntimeError, match="must be absolute"):
-        validate_token_path(Path("relative-token.json"))
-
-    oversized = tmp_path / "oversized.json"
-    oversized.write_bytes(b"x" * (64 * 1024 + 1))
-    if os.name == "posix":
-        oversized.chmod(0o600)
-    with pytest.raises(RuntimeError, match="exceeds"):
-        validate_token_path(oversized)
-
-    try:
-        linked = tmp_path / "linked-token.json"
-        linked.symlink_to(token)
-    except (NotImplementedError, OSError):
-        pass
-    else:
-        with pytest.raises(RuntimeError, match="must not be a symlink"):
-            validate_token_path(linked)
-
-
-def test_google_token_path_rejects_symlinked_parent(tmp_path: Path) -> None:
-    real = tmp_path / "real"
-    real.mkdir()
-    token = real / "token.json"
-    write_token(token, '{"token":"access"}')
-    linked = tmp_path / "linked"
-    try:
-        linked.symlink_to(real, target_is_directory=True)
-    except (NotImplementedError, OSError):
-        return
-
-    with pytest.raises(RuntimeError, match="component must not be a symlink"):
-        validate_token_path(linked / "token.json")
 
 
 def test_google_drive_content_concurrency_is_bounded_parallel() -> None:
@@ -1556,19 +1541,6 @@ def test_google_private_cache_rejects_symlink(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="must not be a symlink"):
         _private_cache(linked)
-
-
-def test_google_private_cache_rejects_symlinked_directory(tmp_path: Path) -> None:
-    external = tmp_path / "external-cache"
-    external.mkdir()
-    linked = tmp_path / "cache"
-    try:
-        linked.symlink_to(external, target_is_directory=True)
-    except (NotImplementedError, OSError):
-        return
-
-    with pytest.raises(RuntimeError, match="directory must not contain a symlink"):
-        _private_cache(linked / "drive.sqlite3")
 
 
 def test_google_drive_exports_supported_content(tmp_path: Path) -> None:

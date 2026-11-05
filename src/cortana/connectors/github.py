@@ -5,8 +5,6 @@ import datetime as dt
 import json
 import os
 import re
-import stat
-import sys
 import time
 import unicodedata
 from collections.abc import Iterable
@@ -16,6 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import _token_path
 from .http import json_payload
 from .model import Document
 
@@ -77,7 +76,7 @@ _EXCLUDED_PARTS = {
 MAX_BLOB_BYTES = 512 * 1024
 MAX_TREE_ENTRIES = 100_000
 MAX_REPOSITORIES = 32
-MAX_TOKEN_FILE_BYTES = 64 * 1024
+MAX_TOKEN_FILE_BYTES = _token_path.MAX_TOKEN_FILE_BYTES
 
 
 def fetch(
@@ -246,48 +245,7 @@ def _invalid_token_character(character: str) -> bool:
 
 
 def validate_token_path(path: Path) -> Path:
-    path = path.expanduser()
-    if not path.is_absolute():
-        raise RuntimeError("GitHub token path must be absolute")
-    _reject_token_symlink_components(path)
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError as error:
-        raise RuntimeError(f"GitHub token file does not exist: {path}") from error
-    if stat.S_ISLNK(metadata.st_mode):
-        raise RuntimeError(f"GitHub token path must not be a symlink: {path}")
-    if not stat.S_ISREG(metadata.st_mode):
-        raise RuntimeError(f"GitHub token path is not a regular file: {path}")
-    if os.name == "posix" and stat.S_IMODE(metadata.st_mode) & 0o077:
-        raise RuntimeError(f"GitHub token file must be owner-only (mode 600): {path}")
-    if metadata.st_size > MAX_TOKEN_FILE_BYTES:
-        raise RuntimeError(f"GitHub token file exceeds {MAX_TOKEN_FILE_BYTES} bytes: {path}")
-    return path
-
-
-def _reject_token_symlink_components(path: Path) -> None:
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            metadata = None
-        except OSError as error:
-            raise RuntimeError(f"GitHub token path could not be inspected: {current}") from error
-        if (
-            metadata is not None
-            and stat.S_ISLNK(metadata.st_mode)
-            and not _is_token_system_alias(current)
-        ):
-            raise RuntimeError(f"GitHub token path component must not be a symlink: {current}")
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-
-
-def _is_token_system_alias(path: Path) -> bool:
-    return sys.platform == "darwin" and path in {Path("/tmp"), Path("/var"), Path("/etc")}
+    return _token_path.validate_token_file_path(path, "GitHub", MAX_TOKEN_FILE_BYTES)
 
 
 def _get_json(client: httpx.Client, path: str, token: str) -> Any:

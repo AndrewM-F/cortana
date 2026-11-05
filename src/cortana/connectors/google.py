@@ -12,7 +12,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import sys
 import tempfile
 import time
@@ -28,6 +27,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import _cache_dir, _token_path
 from .http import json_payload
 from .model import Document
 
@@ -94,7 +94,7 @@ MAX_DRIVE_ZIP_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 # the retained prefix is explicitly marked as incomplete and is never treated
 # as a complete source snapshot by the validation gate.
 PDF_EARLY_STOP_MARKER = "\n\n[Cortana stopped PDF extraction at the bounded text limit]\n\n"
-MAX_TOKEN_FILE_BYTES = 64 * 1024
+MAX_TOKEN_FILE_BYTES = _token_path.MAX_TOKEN_FILE_BYTES
 GOOGLE_REQUEST_RETRIES = 2
 GOOGLE_RETRY_BACKOFF_SECONDS = (0.25, 0.75)
 GOOGLE_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
@@ -237,48 +237,7 @@ class _BoundedTextAccumulator:
 
 def validate_token_path(path: Path) -> Path:
     """Validate a Google token path before reading or replacing credentials."""
-    path = path.expanduser()
-    if not path.is_absolute():
-        raise RuntimeError("Google token path must be absolute")
-    _reject_token_symlink_components(path)
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError as error:
-        raise RuntimeError(f"Google token file does not exist: {path}") from error
-    if stat.S_ISLNK(metadata.st_mode):
-        raise RuntimeError(f"Google token path must not be a symlink: {path}")
-    if not stat.S_ISREG(metadata.st_mode):
-        raise RuntimeError(f"Google token path is not a regular file: {path}")
-    if os.name == "posix" and stat.S_IMODE(metadata.st_mode) & 0o077:
-        raise RuntimeError(f"Google token file must be owner-only (mode 600): {path}")
-    if metadata.st_size > MAX_TOKEN_FILE_BYTES:
-        raise RuntimeError(f"Google token file exceeds {MAX_TOKEN_FILE_BYTES} bytes: {path}")
-    return path
-
-
-def _reject_token_symlink_components(path: Path) -> None:
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            metadata = None
-        except OSError as error:
-            raise RuntimeError(f"Google token path could not be inspected: {current}") from error
-        if (
-            metadata is not None
-            and stat.S_ISLNK(metadata.st_mode)
-            and not _is_token_system_alias(current)
-        ):
-            raise RuntimeError(f"Google token path component must not be a symlink: {current}")
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-
-
-def _is_token_system_alias(path: Path) -> bool:
-    return sys.platform == "darwin" and path in {Path("/tmp"), Path("/var"), Path("/etc")}
+    return _token_path.validate_token_file_path(path, "Google", MAX_TOKEN_FILE_BYTES)
 
 
 def _google_403_should_retry(response: httpx.Response) -> bool:
@@ -1857,7 +1816,7 @@ def _fetch_drive_changes_delta(
 
 
 def _private_cache(path: Path) -> sqlite3.Connection:
-    _prepare_private_directory(path.parent)
+    _cache_dir.prepare_private_cache_directory(path.parent, "Google")
     if path.is_symlink():
         raise RuntimeError(f"Google cache path must not be a symlink: {path}")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
@@ -1871,42 +1830,6 @@ def _private_cache(path: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA journal_mode=MEMORY")
     connection.execute("PRAGMA synchronous=NORMAL")
     return connection
-
-
-def _prepare_private_directory(path: Path) -> None:
-    _reject_symlink_components(path)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError as error:
-            raise RuntimeError(f"Google cache directory does not exist: {current}") from error
-        if stat.S_ISLNK(metadata.st_mode):
-            raise RuntimeError(f"Google cache directory must not contain a symlink: {current}")
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise RuntimeError(f"Google cache path is not a directory: {current}")
-        if current == current.parent:
-            break
-        current = current.parent
-    path.chmod(0o700)
-
-
-def _reject_symlink_components(path: Path) -> None:
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            if current == current.parent:
-                return
-            current = current.parent
-            continue
-        if stat.S_ISLNK(metadata.st_mode):
-            raise RuntimeError(f"Google cache directory must not contain a symlink: {current}")
-        if current == current.parent:
-            return
-        current = current.parent
 
 
 def _cached_drive_content(
