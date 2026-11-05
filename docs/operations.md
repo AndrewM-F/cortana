@@ -197,6 +197,14 @@ check for the earliest Cortana core tables and columns. These checks do not prov
 origin or completeness, or that a particular Cortana release can open it. Backup creation and
 compatibility with a restore target are separate checks.
 
+Backup publication uses a same-directory hard link to avoid replacing a file created concurrently
+at the destination. A filesystem that does not support hard links cannot publish this backup. For
+an explicitly named backup, choose a compatible destination. Pre-restore and embedding recovery
+snapshots are created under the configured data directory, so those operations require compatible
+storage there; moving the data directory may be necessary. If temporary-file cleanup fails after
+publication, the verified snapshot may already exist at the requested path even though the command
+reports an error. Cleanup is best effort, so a temporary file may also remain if removal keeps failing.
+
 ## Restore
 
 Restore is destructive and confirmation-gated.

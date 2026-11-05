@@ -5723,6 +5723,14 @@ impl Store {
     }
 
     pub fn backup(&self, destination: &Path) -> Result<()> {
+        self.backup_with_publisher(destination, publish_verified_backup)
+    }
+
+    fn backup_with_publisher(
+        &self,
+        destination: &Path,
+        publish: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         reject_database_symlinks(destination)?;
         anyhow::ensure!(
             !destination.exists(),
@@ -5739,7 +5747,7 @@ impl Store {
             drop(connection);
             secure_file(&temporary)?;
             verify_database(&temporary)?;
-            std::fs::rename(&temporary, destination)?;
+            publish(&temporary, destination)?;
             Ok(())
         })();
         if result.is_err() && temporary.exists() {
@@ -5809,6 +5817,32 @@ impl Store {
         secure_database_files(database)?;
         verify_database(database)
     }
+}
+
+fn publish_verified_backup(temporary: &Path, destination: &Path) -> Result<()> {
+    publish_verified_backup_with_unlink(temporary, destination, |path| std::fs::remove_file(path))
+}
+
+fn publish_verified_backup_with_unlink(
+    temporary: &Path,
+    destination: &Path,
+    unlink: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    // Both paths are in the same directory. Creating a hard link is atomic
+    // and fails if another writer created the destination after our check.
+    std::fs::hard_link(temporary, destination).with_context(|| {
+        format!(
+            "failed to publish backup without replacing {}",
+            destination.display()
+        )
+    })?;
+    unlink(temporary).with_context(|| {
+        format!(
+            "backup was published but temporary file could not be removed: {}",
+            temporary.display()
+        )
+    })?;
+    Ok(())
 }
 
 fn backfill_document_links(connection: &mut Connection) -> Result<()> {
@@ -9819,6 +9853,135 @@ mod tests {
             .err()
             .expect("symlinked sidecar must fail");
         assert!(error.to_string().contains("symlinked database path"));
+    }
+
+    #[test]
+    fn backup_cleans_partial_when_destination_appears_during_publication() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let destination = directory.path().join("backup.sqlite3");
+        let result = store.backup_with_publisher(&destination, |temporary, destination| {
+            std::fs::write(destination, b"another writer")?;
+            publish_verified_backup(temporary, destination)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"another writer");
+        assert!(std::fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+    }
+
+    #[test]
+    fn backup_unlink_failure_keeps_verified_destination_and_cleans_partial() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store
+            .upsert(
+                &document("one", "recoverable"),
+                &[("recoverable".into(), vec![1.0])],
+            )
+            .unwrap();
+        let destination = directory.path().join("backup.sqlite3");
+        let result = store.backup_with_publisher(&destination, |temporary, destination| {
+            publish_verified_backup_with_unlink(temporary, destination, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected unlink failure",
+                ))
+            })
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("backup was published but temporary file could not be removed")
+        );
+        Store::verify(&destination).unwrap();
+        let snapshot = Store::open(&destination).unwrap();
+        assert_eq!(
+            snapshot.all_chunks(None, None).unwrap()[0].content,
+            "recoverable"
+        );
+        assert!(std::fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+    }
+
+    #[test]
+    fn backup_publication_does_not_clobber_a_late_destination() {
+        let directory = tempdir().unwrap();
+        let temporary = directory.path().join("backup.partial");
+        let destination = directory.path().join("backup.sqlite3");
+        std::fs::write(&temporary, b"verified snapshot").unwrap();
+        // Another writer creates the destination after backup's initial check.
+        std::fs::write(&destination, b"other writer's data").unwrap();
+        assert!(super::publish_verified_backup(&temporary, &destination).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"other writer's data");
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"verified snapshot");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_publication_does_not_replace_a_late_symlink() {
+        use std::os::unix::fs::symlink;
+        let directory = tempdir().unwrap();
+        let temporary = directory.path().join("backup.partial");
+        let destination = directory.path().join("backup.sqlite3");
+        let outside = directory.path().join("outside");
+        std::fs::write(&temporary, b"verified snapshot").unwrap();
+        std::fs::write(&outside, b"other data").unwrap();
+        symlink(&outside, &destination).unwrap();
+        assert!(super::publish_verified_backup(&temporary, &destination).is_err());
+        assert!(
+            std::fs::symlink_metadata(destination)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(outside).unwrap(), b"other data");
+    }
+
+    #[test]
+    fn concurrent_backup_publications_never_replace_the_winner() {
+        let directory = tempdir().unwrap();
+        let destination = directory.path().join("backup.sqlite3");
+        let first = directory.path().join("first.partial");
+        let second = directory.path().join("second.partial");
+        std::fs::write(&first, b"first snapshot").unwrap();
+        std::fs::write(&second, b"second snapshot").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers = [first.clone(), second.clone()].map(|temporary| {
+            let barrier = barrier.clone();
+            let destination = destination.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::publish_verified_backup(&temporary, &destination).is_ok()
+            })
+        });
+        let outcomes = workers.map(|worker| worker.join().unwrap());
+        assert_ne!(
+            outcomes[0], outcomes[1],
+            "exactly one publisher must succeed"
+        );
+        let expected = if outcomes[0] {
+            b"first snapshot".as_slice()
+        } else {
+            b"second snapshot".as_slice()
+        };
+        assert_eq!(std::fs::read(&destination).unwrap(), expected);
+        let loser = if outcomes[0] { second } else { first };
+        assert!(
+            loser.exists(),
+            "failed publisher retains its own temporary file"
+        );
     }
 
     #[test]
