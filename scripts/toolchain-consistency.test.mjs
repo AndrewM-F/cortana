@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+import test from 'node:test'
+
+const root = new URL('../', import.meta.url)
+const read = (path) => readFileSync(new URL(path, root), 'utf8')
+const packageManifest = JSON.parse(read('package.json'))
+const mise = read('.mise.toml')
+const rustToolchain = read('rust-toolchain.toml')
+
+function tomlString(source, key) {
+  const match = new RegExp(`^${key}\\s*=\\s*"([^"]+)"$`, 'm').exec(source)
+  assert.ok(match, `expected ${key} to be a quoted TOML value`)
+  return match[1]
+}
+
+function workflowValues(key) {
+  const workflows = new URL('../.github/workflows/', import.meta.url)
+  const values = []
+  for (const filename of readdirSync(workflows).filter((name) => /\.ya?ml$/.test(name))) {
+    const source = readFileSync(new URL(filename, workflows), 'utf8')
+    const pattern = new RegExp(
+      `^\\s*${key}:\\s*(?:"([^"]+)"|'([^']+)'|([^\\s#]+))\\s*(?:#.*)?$`,
+      'gm'
+    )
+    for (const match of source.matchAll(pattern)) {
+      values.push({ filename, value: match[1] ?? match[2] ?? match[3] })
+    }
+  }
+  return values
+}
+
+function assertAllMatch(values, expected, description) {
+  assert.ok(values.length > 0, `expected at least one ${description}`)
+  for (const { filename, value } of values) {
+    assert.equal(value, expected, `${description} in ${filename}`)
+  }
+}
+
+test('mise runtime pins match the package and Rust toolchain declarations', () => {
+  const bun = /^bun@(.+)$/.exec(packageManifest.packageManager ?? '')
+  assert.ok(bun, 'package.json must pin Bun through packageManager')
+
+  assert.equal(tomlString(mise, 'node'), packageManifest.engines.node)
+  assert.equal(tomlString(mise, 'bun'), bun[1])
+  assert.equal(tomlString(mise, 'rust'), tomlString(rustToolchain, 'channel'))
+})
+
+test('hard-coded CI runtime pins match package.json and version-file setup uses it', () => {
+  assertAllMatch(workflowValues('node-version'), packageManifest.engines.node, 'Node pins')
+  assertAllMatch(
+    workflowValues('bun-version'),
+    /^bun@(.+)$/.exec(packageManifest.packageManager ?? '')?.[1],
+    'Bun pins'
+  )
+  assertAllMatch(
+    workflowValues('node-version-file'),
+    'package.json',
+    'Node version-file references'
+  )
+  assertAllMatch(workflowValues('bun-version-file'), 'package.json', 'Bun version-file references')
+})
