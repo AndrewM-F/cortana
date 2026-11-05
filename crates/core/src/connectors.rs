@@ -169,7 +169,9 @@ fn filesystem_document(
     if metadata.len() > 2_000_000 {
         return Ok(None);
     }
-    let content = match std::fs::read_to_string(path) {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read filesystem document {}", path.display()))?;
+    let content = match String::from_utf8(bytes) {
         Ok(content) if !content.trim().is_empty() => content,
         _ => return Ok(None),
     };
@@ -405,6 +407,18 @@ mod tests {
         assert_eq!(plan.documents, 1);
         assert!(plan.bytes <= 3, "byte scope must stay within the budget");
         assert!(!plan.complete);
+    }
+
+    #[test]
+    fn filesystem_source_skips_non_utf8_and_blank_content() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(directory.path().join("binary.txt"), [0xff, 0xfe]).unwrap();
+        std::fs::write(directory.path().join("blank.txt"), "  \n").unwrap();
+        std::fs::write(directory.path().join("text.txt"), "valid text").unwrap();
+
+        let documents = filesystem_documents(directory.path(), "local", "demo").unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].content, "valid text");
     }
 
     #[test]

@@ -2619,3 +2619,56 @@ fn memory_reflect_cli_reads_active_memory_without_mutating_it() {
         serde_json::from_slice(&exported).expect("valid memory export JSON");
     assert_eq!(memories.as_array().expect("memory array").len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn filesystem_sync_preserves_snapshot_when_a_file_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempdir().expect("temporary directory");
+    let data = directory.path().join("data");
+    let root = directory.path().join("source");
+    let config = directory.path().join("config.toml");
+    fs::create_dir(&root).unwrap();
+    let inaccessible = root.join("one.txt");
+    fs::write(&inaccessible, "first document").unwrap();
+    fs::write(root.join("two.txt"), "second document").unwrap();
+    fs::write(&config, format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n[[sources]]\nname = \"local\"\nkind = \"filesystem\"\nproject = \"demo\"\nroot = {root:?}\n")).unwrap();
+    let sync = || {
+        Command::cargo_bin("cortana")
+            .unwrap()
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args(["sync", "--source", "local"])
+            .output()
+            .unwrap()
+    };
+    let first = sync();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0)).unwrap();
+    if fs::read(&inaccessible).is_ok() {
+        fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o600)).unwrap();
+        eprintln!("skipped: process can read mode-000 files");
+        return;
+    }
+    let second = sync();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o600)).unwrap();
+    let connection = Connection::open(data.join("cortana.sqlite3")).unwrap();
+    let count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM documents WHERE source='local'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 2,
+        "failed scan must not reconcile away the unreadable document"
+    );
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("failed to read filesystem document"));
+}
