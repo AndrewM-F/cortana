@@ -172,10 +172,16 @@ skipped with stderr diagnostics rather than aborting the trial. Gmail bounded ru
 when more than 10% of an uncached page (with a minimum allowance of ten messages) is denied, so
 Cortana cannot reconcile against a broad permission failure even on a bounded run.
 
-Discord also keeps an owner-only derived cache. After the first complete channel snapshot,
-scheduled runs request only messages after the newest cached snowflake. A complete refresh runs
-daily to capture edits and deletions, while every emitted snapshot remains complete for safe
-reconciliation.
+Discord keeps an owner-only cache of messages observed through Desktop RPC. RPC exposes a
+limited recent channel view, so full runs retain older cached messages instead of treating their
+absence as deletion. Cached runs require a timestamp, string content, and an attachment list
+whose entries have nonempty string URLs; a missing message list, malformed record, or duplicate
+message ID in a page fails the run rather than silently accepting an incomplete or ambiguous view.
+A message ID already bound to another channel also fails the run and rolls back updates from
+earlier channels in that fetch. A later valid RPC response for the same message
+can repair its cached row. Otherwise preserve the cache for investigation or recovery from a
+backup: rebuilding it from RPC alone cannot recover history outside the recent view. Bounded
+trials do not use the cache.
 
 Slack uses the same complete-snapshot contract. Its owner-only cache stores normalized thread
 payloads and the newest parent timestamp per channel; ordinary runs request only messages newer

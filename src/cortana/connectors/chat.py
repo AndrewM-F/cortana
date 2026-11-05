@@ -421,14 +421,24 @@ def _fetch_discord_cached(
     cache = _discord_cache(cache_dir)
     try:
         for channel_id in channel_ids:
-            messages = _discord_page(client.get_channel(channel_id).get("messages", []))
+            messages = _discord_page(client.get_channel(channel_id).get("messages"), strict=True)
+            if any(
+                _parse_discord_timestamp(message.get("timestamp")) is None for message in messages
+            ):
+                raise RuntimeError("Discord message page contains an invalid timestamp")
+            if any(not _discord_cacheable_content(message) for message in messages):
+                raise RuntimeError("Discord message page contains invalid content or attachments")
             latest_id = None
             for message in messages:
                 message_id = str(message["id"])
-                cache.execute(
-                    "INSERT OR REPLACE INTO discord_messages(id,channel_id,body) VALUES(?,?,?)",
+                changed = cache.execute(
+                    "INSERT INTO discord_messages(id,channel_id,body) VALUES(?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET body=excluded.body "
+                    "WHERE discord_messages.channel_id=excluded.channel_id",
                     (message_id, channel_id, json.dumps(message, separators=(",", ":"))),
                 )
+                if changed.rowcount != 1:
+                    raise RuntimeError("Discord message id is already bound to another channel")
                 if not latest_id or int(message_id) > int(latest_id):
                     latest_id = message_id
             cache.execute(
@@ -439,34 +449,29 @@ def _fetch_discord_cached(
                     dt.datetime.now(dt.UTC).isoformat(),
                 ),
             )
-            cache.commit()
+        # A later channel may reveal an ID collision or malformed page; no
+        # earlier channel update should survive a failed full snapshot.
+        cache.commit()
 
         rows = cache.execute(
-            "SELECT rowid,channel_id,body FROM discord_messages ORDER BY CAST(id AS INTEGER)"
+            "SELECT rowid,id,channel_id,body FROM discord_messages ORDER BY CAST(id AS INTEGER)"
         )
         emitted = 0
-        for rowid, channel_id, body in rows:
+        for rowid, message_id, channel_id, body in rows:
             if str(channel_id) not in channel_ids:
                 continue
             try:
                 cached_message = json.loads(str(body))
-            except json.JSONDecodeError:
-                print(
-                    f"connector warning: removing malformed Discord cache row {rowid}",
-                    file=sys.stderr,
-                )
-                cache.execute("DELETE FROM discord_messages WHERE rowid=?", (rowid,))
-                continue
+            except json.JSONDecodeError as error:
+                raise RuntimeError(f"Discord cache row {rowid} contains invalid JSON") from error
             if (
                 not isinstance(cached_message, dict)
                 or not str(cached_message.get("id") or "").isdigit()
+                or str(cached_message.get("id")) != str(message_id)
+                or _parse_discord_timestamp(cached_message.get("timestamp")) is None
+                or not _discord_cacheable_content(cached_message)
             ):
-                print(
-                    f"connector warning: removing malformed Discord cache row {rowid}",
-                    file=sys.stderr,
-                )
-                cache.execute("DELETE FROM discord_messages WHERE rowid=?", (rowid,))
-                continue
+                raise RuntimeError(f"Discord cache row {rowid} is malformed")
             document = _discord_document(cached_message, str(channel_id), project)
             if document is not None:
                 yield document
@@ -796,6 +801,20 @@ def _full_refresh_due(last_full: str) -> bool:
     return dt.datetime.now(dt.UTC) - previous.astimezone(dt.UTC) >= dt.timedelta(days=1)
 
 
+def _discord_cacheable_content(message: dict[str, Any]) -> bool:
+    attachments = message.get("attachments")
+    return (
+        isinstance(message.get("content"), str)
+        and isinstance(attachments, list)
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("url"), str)
+            and bool(item["url"].strip())
+            for item in attachments
+        )
+    )
+
+
 def _discord_document(message: dict[str, Any], channel_id: str, project: str) -> Document | None:
     message_id = str(message.get("id") or "").strip()
     if not message_id:
@@ -830,12 +849,15 @@ def _discord_document(message: dict[str, Any], channel_id: str, project: str) ->
     )
 
 
-def _discord_page(value: object) -> list[dict[str, Any]]:
+def _discord_page(value: object, *, strict: bool = False) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise RuntimeError("Discord message page must be a list")
     messages: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for index, message in enumerate(value):
         if not isinstance(message, dict):
+            if strict:
+                raise RuntimeError(f"Discord message {index} must be an object")
             print(
                 f"connector warning: skipping malformed Discord message {index}",
                 file=sys.stderr,
@@ -843,11 +865,16 @@ def _discord_page(value: object) -> list[dict[str, Any]]:
             continue
         message_id = str(message.get("id") or "").strip()
         if not message_id.isdigit():
+            if strict:
+                raise RuntimeError(f"Discord message {index} has an invalid id")
             print(
                 f"connector warning: skipping Discord message {index} with invalid id",
                 file=sys.stderr,
             )
             continue
+        if strict and message_id in seen_ids:
+            raise RuntimeError(f"Discord message page contains duplicate id at position {index}")
+        seen_ids.add(message_id)
         message["id"] = message_id
         messages.append(message)
     if value and not messages:

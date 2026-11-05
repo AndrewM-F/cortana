@@ -654,8 +654,96 @@ def test_discord_skips_malformed_messages_without_aborting_the_batch() -> None:
     assert document.source_id == "100"
     assert document.metadata["author_id"] is None
     assert chat._discord_page([None, {"id": "bad"}, {"id": "100"}]) == [{"id": "100"}]
+    assert len(chat._discord_page([{"id": "100"}, {"id": "100"}])) == 2
+    with pytest.raises(RuntimeError, match="duplicate"):
+        chat._discord_page([{"id": "100"}, {"id": "100"}], strict=True)
     with pytest.raises(RuntimeError, match="no usable records"):
         chat._discord_page([None, {"id": "bad"}])
+
+
+@pytest.mark.parametrize("malformed", [None, {"id": "bad"}, "invalid"])
+def test_discord_cached_sync_rejects_partially_malformed_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed: Any
+) -> None:
+    good = {
+        "id": "99",
+        "content": "original",
+        "attachments": [],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good, malformed])
+    with pytest.raises(RuntimeError, match="Discord message"):
+        list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))
+    with sqlite3.connect(tmp_path / "discord.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM discord_messages").fetchone() == (0,)
+
+
+def test_discord_cached_sync_rejects_missing_message_list(tmp_path: Path) -> None:
+    class MissingMessages(FakeDiscordRpc):
+        def get_channel(self, _channel_id: str) -> dict[str, Any]:
+            return {"id": "D1"}
+
+    with pytest.raises(RuntimeError, match="Discord message page"):
+        list(chat._fetch_discord_cached(MissingMessages(), ["D1"], "work", tmp_path))
+
+
+def test_discord_cached_sync_accepts_an_explicit_empty_message_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    assert list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path)) == []
+
+
+def test_discord_duplicate_message_ids_preserve_cached_attachment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = {
+        "id": "99",
+        "content": "",
+        "attachments": [{"url": "https://files.test/original"}],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good])
+    assert len(list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))) == 1
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good, {**good, "attachments": []}])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    assert (
+        "https://files.test/original"
+        in list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))[0].content
+    )
+
+
+def test_discord_cross_channel_id_collision_preserves_cached_messages(tmp_path: Path) -> None:
+    original = {
+        "id": "99",
+        "content": "original",
+        "attachments": [],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+
+    class Channels(FakeDiscordRpc):
+        pages: dict[str, list[dict[str, Any]]] = {}
+
+        def get_channel(self, channel_id: str) -> dict[str, Any]:
+            return {"messages": self.pages[channel_id]}
+
+    rpc = Channels()
+    rpc.pages = {"A": [original]}
+    assert len(list(chat._fetch_discord_cached(rpc, ["A"], "work", tmp_path))) == 1
+    rpc.pages = {
+        "A": [{**original, "content": "changed during failed run"}],
+        "B": [{**original, "content": "different channel"}],
+    }
+    with pytest.raises(RuntimeError, match="channel"):
+        list(chat._fetch_discord_cached(rpc, ["A", "B"], "work", tmp_path))
+    with sqlite3.connect(tmp_path / "discord.sqlite3") as db:
+        channel, body = db.execute(
+            "SELECT channel_id,body FROM discord_messages WHERE id='99'"
+        ).fetchone()
+    assert channel == "A"
+    assert json.loads(body)["content"] == "original"
 
 
 def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
@@ -693,6 +781,156 @@ def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
     assert [document.source_id for document in second] == ["99", "100"]
     assert (cache / "discord.sqlite3").stat().st_mode & 0o777 == 0o600
     assert cache.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("timestamp", [None, "not-a-timestamp"])
+def test_discord_invalid_refresh_preserves_cached_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timestamp: str | None
+) -> None:
+    good = {
+        "id": "99",
+        "content": "original",
+        "attachments": [],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good])
+    rpc = FakeDiscordRpc()
+    cache = tmp_path / "cache"
+    assert [d.content for d in chat._fetch_discord_cached(rpc, ["D1"], "work", cache)] == [
+        "unknown: original"
+    ]
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [{**good, "timestamp": timestamp}])
+    with pytest.raises(RuntimeError, match="timestamp"):
+        list(chat._fetch_discord_cached(rpc, ["D1"], "work", cache))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    assert [d.content for d in chat._fetch_discord_cached(rpc, ["D1"], "work", cache)] == [
+        "unknown: original"
+    ]
+
+
+@pytest.mark.parametrize("change", [{"content": None}, {"attachments": None}, {"attachments": {}}])
+def test_discord_invalid_content_cannot_replace_cached_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
+) -> None:
+    good = {
+        "id": "99",
+        "content": "original",
+        "attachments": [],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good])
+    cache = tmp_path / "cache"
+    list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [{**good, **change}])
+    with pytest.raises(RuntimeError, match="content"):
+        list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    assert [
+        d.content for d in chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache)
+    ] == ["unknown: original"]
+
+
+@pytest.mark.parametrize(
+    "attachments", [[None], [{}], [{"url": None}], [{"url": 42}], [{"url": ""}]]
+)
+def test_discord_malformed_attachment_preserves_prior_attachment_only_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attachments: list[Any]
+) -> None:
+    good = {
+        "id": "99",
+        "content": "",
+        "attachments": [{"url": "https://files.test/old"}],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good])
+    assert (
+        "https://files.test/old"
+        in list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache))[0].content
+    )
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [{**good, "attachments": attachments}])
+    with pytest.raises(RuntimeError, match="content or attachments"):
+        list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    assert (
+        "https://files.test/old"
+        in list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache))[0].content
+    )
+
+
+def test_discord_missing_attachments_preserves_prior_attachment_only_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = {
+        "id": "99",
+        "content": "",
+        "attachments": [{"url": "https://files.test/old"}],
+        "timestamp": "2026-07-29T12:00:00Z",
+    }
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [good])
+    list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))
+    incomplete = dict(good)
+    del incomplete["attachments"]
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [incomplete])
+    with pytest.raises(RuntimeError, match="content or attachments"):
+        list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    assert (
+        "https://files.test/old"
+        in list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path))[0].content
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not-json",
+        '{"id":"99","timestamp":"bad"}',
+        '{"id":"99","content":"","attachments":[null],"timestamp":"2026-07-29T12:00:00Z"}',
+        '{"id":"99","timestamp":"2026-07-29T12:00:00Z"}',
+        '{"id":"99","timestamp":"2026-07-29T12:00:00Z","content":"x","attachments":null}',
+        '{"id":"100","timestamp":"2026-07-29T12:00:00Z"}',
+    ],
+)
+def test_discord_invalid_cached_message_aborts_without_deleting_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    cache = tmp_path / "cache"
+    with chat._discord_cache(cache) as db:
+        db.execute(
+            "INSERT INTO discord_messages(id,channel_id,body) VALUES(?,?,?)", ("99", "D1", body)
+        )
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [])
+    with pytest.raises(RuntimeError, match="Discord cache"):
+        list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache))
+    with sqlite3.connect(cache / "discord.sqlite3") as db:
+        assert db.execute("SELECT body FROM discord_messages WHERE id='99'").fetchone() == (body,)
+    monkeypatch.setattr(
+        FakeDiscordRpc,
+        "messages",
+        [
+            {
+                "id": "99",
+                "content": "recovered",
+                "attachments": [],
+                "timestamp": "2026-07-29T12:00:00Z",
+            }
+        ],
+    )
+    assert [
+        d.content for d in chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", cache)
+    ] == ["unknown: recovered"]
+
+
+def test_discord_empty_content_is_not_treated_as_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        FakeDiscordRpc,
+        "messages",
+        [{"id": "99", "content": "", "attachments": [], "timestamp": "2026-07-29T12:00:00Z"}],
+    )
+    assert list(chat._fetch_discord_cached(FakeDiscordRpc(), ["D1"], "work", tmp_path)) == []
 
 
 def test_slack_cache_uses_incremental_oldest_and_emits_complete_snapshots(

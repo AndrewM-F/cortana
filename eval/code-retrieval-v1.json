@@ -77,7 +77,7 @@
       "id": "retry",
       "path": "src/cortana/connectors/chat.py",
       "symbol": "_get_with_backoff",
-      "expected_line": 887,
+      "expected_line": 914,
       "expected_fragment": "def _get_with_backoff"
     },
     {
