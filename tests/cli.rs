@@ -984,6 +984,252 @@ fn audit_export_preserves_retained_metadata_without_query_content() {
     }
 }
 
+fn assert_duplicate_embedded_identity_is_rejected(second_project: &str, no_reconcile: bool) {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n"),
+    )
+    .unwrap();
+    let record = |id: &str, project: &str, content: &str| {
+        serde_json::json!({
+            "type": "document", "embedding_fingerprint": "deterministic:256",
+            "document": { "source": "legacy", "source_id": id, "title": id,
+                          "content": content, "project": project },
+            "chunks": [{ "content": content, "embedding": vec![0.0_f32; 256] }]
+        })
+        .to_string()
+    };
+    let first = record("one", "repo", "first body");
+    let second = record("two", "repo", "second body");
+    let complete = "{\"type\":\"complete\",\"records\":2}";
+    let initial = format!("{first}\n{second}\n{complete}\n");
+    Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["import-embeddings", "-"])
+        .write_stdin(initial)
+        .assert()
+        .success();
+    let repeated = record("one", second_project, "first body");
+    let invalid = format!("{first}\n{repeated}\n{complete}\n");
+    let mut command = Command::cargo_bin("cortana").unwrap();
+    command
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["import-embeddings", "-"]);
+    if no_reconcile {
+        command.arg("--no-reconcile");
+    }
+    let output = command.write_stdin(invalid).output().unwrap();
+    let connection = Connection::open(data.join("cortana.sqlite3")).unwrap();
+    let mut statement = connection
+        .prepare("SELECT source_id,project,content FROM documents ORDER BY source_id")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("one".into(), "repo".into(), "first body".into()),
+            ("two".into(), "repo".into(), "second body".into())
+        ],
+        "duplicate identities must not move records or reconcile away existing documents"
+    );
+    assert!(!output.status.success(), "duplicate input must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("duplicate embedded document identity")
+    );
+}
+
+#[test]
+fn preembedded_import_rejects_duplicate_identity_without_reconciling() {
+    assert_duplicate_embedded_identity_is_rejected("repo", false);
+}
+
+#[test]
+fn preembedded_import_rejects_identity_reused_across_projects() {
+    assert_duplicate_embedded_identity_is_rejected("other-project", false);
+}
+
+#[test]
+fn preembedded_partial_import_rejects_duplicate_identity() {
+    assert_duplicate_embedded_identity_is_rejected("other-project", true);
+}
+
+#[test]
+fn preembedded_import_rejects_empty_or_nul_identity_without_deleting_records() {
+    for (source, source_id) in [
+        ("", "one"),
+        ("legacy", ""),
+        ("legacy", "  "),
+        ("legacy\0bad", "one"),
+        ("legacy", "one\0bad"),
+    ] {
+        let directory = tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let data = directory.path().join("data");
+        fs::write(
+            &config,
+            format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n"),
+        )
+        .unwrap();
+        let record = |source: &str, source_id: &str| {
+            serde_json::json!({
+                "type": "document", "embedding_fingerprint": "deterministic:256",
+                "document": { "source": source, "source_id": source_id, "title": "note",
+                              "content": "existing body", "project": "repo" },
+                "chunks": [{ "content": "existing body", "embedding": vec![0.0_f32; 256] }]
+            })
+        };
+        let complete = "{\"type\":\"complete\",\"records\":1}";
+        Command::cargo_bin("cortana")
+            .unwrap()
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args(["import-embeddings", "-"])
+            .write_stdin(format!("{}\n{complete}\n", record("legacy", "existing")))
+            .assert()
+            .success();
+        Command::cargo_bin("cortana")
+            .unwrap()
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args(["import-embeddings", "-"])
+            .write_stdin(format!("{}\n{complete}\n", record(source, source_id)))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "embedded document identity is empty or contains NUL",
+            ));
+        let connection = Connection::open(data.join("cortana.sqlite3")).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE source='legacy' AND source_id='existing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn preembedded_import_allows_same_source_id_from_distinct_sources() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n"),
+    )
+    .unwrap();
+    let record = |source: &str| {
+        serde_json::json!({
+            "type": "document", "embedding_fingerprint": "deterministic:256",
+            "document": { "source": source, "source_id": "one", "title": "note",
+                          "content": "body", "project": "repo" },
+            "chunks": [{ "content": "body", "embedding": vec![0.0_f32; 256] }]
+        })
+    };
+    let stream = format!(
+        "{}\n{}\n{{\"type\":\"complete\",\"records\":2}}\n",
+        record("source-a"),
+        record("source-b")
+    );
+    Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["import-embeddings", "-"])
+        .write_stdin(stream)
+        .assert()
+        .success();
+    let connection = Connection::open(data.join("cortana.sqlite3")).unwrap();
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+fn assert_embedded_project_conflict_preserves_existing_document(duplicate: bool) {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n"),
+    )
+    .unwrap();
+    let record = |project: &str, content: &str| {
+        serde_json::json!({
+            "type": "document", "embedding_fingerprint": "deterministic:256",
+            "document": { "source": "legacy", "source_id": "one", "title": "note",
+                          "content": content, "project": project },
+            "chunks": [{ "content": content, "embedding": vec![0.0_f32; 256] }]
+        })
+    };
+    let initial = format!(
+        "{}\n{{\"type\":\"complete\",\"records\":1}}\n",
+        record("project-a", "original")
+    );
+    Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["import-embeddings", "-"])
+        .write_stdin(initial)
+        .assert()
+        .success();
+    let moved = record("project-b", "replacement");
+    let stream = if duplicate {
+        format!("{moved}\n{moved}\n{{\"type\":\"complete\",\"records\":2}}\n")
+    } else {
+        format!("{moved}\n{{\"type\":\"complete\",\"records\":1}}\n")
+    };
+    let output = Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["import-embeddings", "-"])
+        .write_stdin(stream)
+        .output()
+        .unwrap();
+    let connection = Connection::open(data.join("cortana.sqlite3")).unwrap();
+    let stored: (String, String) = connection
+        .query_row(
+            "SELECT project,content FROM documents WHERE source='legacy' AND source_id='one'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("project-a".into(), "original".into()));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different project"));
+}
+
+#[test]
+fn preembedded_import_rejects_single_cross_project_overwrite() {
+    assert_embedded_project_conflict_preserves_existing_document(false);
+}
+
+#[test]
+fn preembedded_duplicate_cannot_move_existing_identity_before_rejection() {
+    assert_embedded_project_conflict_preserves_existing_document(true);
+}
+
 #[test]
 fn preembedded_import_validates_and_searches_without_provider_calls() {
     let directory = tempdir().expect("temporary directory");

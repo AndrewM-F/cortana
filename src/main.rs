@@ -4607,6 +4607,7 @@ fn import_embeddings(
     let mut imported = 0_usize;
     let mut unchanged = 0_usize;
     let mut completed = false;
+    let mut identities = std::collections::HashSet::<(String, String)>::new();
     let mut seen = std::collections::HashMap::<(String, String), Vec<String>>::new();
     for (line_number, line) in reader.lines().enumerate() {
         let line = line?;
@@ -4652,6 +4653,22 @@ fn import_embeddings(
             "embedded record has no chunks at line {}",
             line_number + 1
         );
+        anyhow::ensure!(
+            !document.source.trim().is_empty()
+                && !document.source_id.trim().is_empty()
+                && !document.source.contains('\0')
+                && !document.source_id.contains('\0'),
+            "embedded document identity is empty or contains NUL at line {}",
+            line_number + 1
+        );
+        // Stored identity is (source, source_id), independent of project.
+        // A repeated identity can otherwise move a row or disguise a missing
+        // record while the completion count still passes.
+        anyhow::ensure!(
+            identities.insert((document.source.clone(), document.source_id.clone())),
+            "duplicate embedded document identity at line {}",
+            line_number + 1
+        );
         let chunks = embedded_chunks
             .into_iter()
             .map(|chunk| {
@@ -4666,7 +4683,6 @@ fn import_embeddings(
                     line_number + 1,
                     dimension
                 );
-                store.cache_embedding(&expected_fingerprint, &chunk.content, &chunk.embedding)?;
                 Ok((chunk.content, chunk.embedding))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -4674,7 +4690,11 @@ fn import_embeddings(
         seen.entry(key)
             .or_default()
             .push(document.source_id.clone());
-        if store.upsert(&document, &chunks)? {
+        let changed = store.upsert_preserving_project(&document, &chunks)?;
+        for (content, embedding) in &chunks {
+            store.cache_embedding(&expected_fingerprint, content, embedding)?;
+        }
+        if changed {
             imported += 1;
         } else {
             unchanged += 1;

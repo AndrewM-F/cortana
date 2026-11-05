@@ -1066,21 +1066,47 @@ impl Store {
     }
 
     pub fn upsert(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
+        self.upsert_with_project_guard(document, chunks, false)
+    }
+
+    /// Insert or update an imported document without moving an existing identity
+    /// to a different project. The check and write share a SQLite write transaction.
+    pub fn upsert_preserving_project(
+        &self,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<bool> {
+        self.upsert_with_project_guard(document, chunks, true)
+    }
+
+    fn upsert_with_project_guard(
+        &self,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+        preserve_project: bool,
+    ) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
         let mut connection = self.connection.lock().expect("store lock poisoned");
-        let previous: Option<(String, bool, Option<String>)> = connection
+        let previous: Option<(String, bool, Option<String>, String)> = connection
             .query_row(
                 "SELECT content_hash,length(content)>0,
-                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
+                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id), project
                  FROM documents WHERE id=?1",
                 [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
+        anyhow::ensure!(
+            !preserve_project
+                || previous
+                    .as_ref()
+                    .is_none_or(|(_, _, _, project)| project == &document.project),
+            "embedded document identity already belongs to a different project"
+        );
         if previous
             .as_ref()
-            .is_some_and(|(previous_hash, has_content, code_index)| {
+            .is_some_and(|(previous_hash, has_content, code_index, _)| {
                 previous_hash == &hash
                     && *has_content
                     && code_index_current(document, code_index.as_deref())
@@ -1088,7 +1114,26 @@ impl Store {
         {
             return Ok(false);
         }
-        let transaction = connection.transaction()?;
+        let transaction = if preserve_project {
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+        } else {
+            connection.transaction()?
+        };
+        if preserve_project {
+            // Recheck under the write lock in case another connection changed
+            // ownership after the preliminary unchanged-record lookup.
+            let existing_project: Option<String> = transaction
+                .query_row("SELECT project FROM documents WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            anyhow::ensure!(
+                existing_project
+                    .as_ref()
+                    .is_none_or(|project| project == &document.project),
+                "embedded document identity already belongs to a different project"
+            );
+        }
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         transaction.execute(
             "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",

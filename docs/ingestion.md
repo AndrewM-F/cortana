@@ -567,7 +567,11 @@ embedding cache, allowing later native source syncs to reuse identical chunks.
 
 The exporter terminates the stream with a completion record containing the exact document count.
 Cortana requires that trailer before it reconciles each `(source, project)` represented by the
-stream, so a broken or truncated pipe cannot delete an earlier snapshot. Pass
+stream, so a broken or truncated pipe cannot delete an earlier snapshot. Document `(source,
+source_id)` identities must be nonempty, NUL-free, and unique across the entire stream, even across
+projects. An existing identity in a different project is rejected rather than silently moved.
+Invalid, duplicate, or cross-project identities stop the import without reconciliation; valid records
+processed earlier may already have been written. Pass
 `--no-reconcile` only when intentionally importing a partial snapshot. Do not import vectors whose
 model, dimensions, or preprocessing are uncertain; rebuild those records through normal ingestion.
 
