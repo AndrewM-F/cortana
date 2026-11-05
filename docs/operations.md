@@ -192,9 +192,10 @@ A backup procedure must:
 - verify any off-host copy independently before relying on it;
 - retain enough history for rollback under the configured policy.
 
-The command reports success only after its snapshot passes SQLite integrity verification. That check
-confirms SQLite can read the database pages; it does not confirm that a particular Cortana release
-can open the schema. Backup creation and compatibility with a restore target are separate checks.
+The command reports success only after its snapshot passes SQLite integrity verification and a
+check for the earliest Cortana core tables and columns. These checks do not prove the snapshot's
+origin or completeness, or that a particular Cortana release can open it. Backup creation and
+compatibility with a restore target are separate checks.
 
 ## Restore
 
@@ -209,8 +210,13 @@ Before restore:
 - create a recovery copy of the active data;
 - record the intended target and rollback path.
 
-Backup files are plain SQLite databases. The current verifier checks SQLite integrity, and restore
-copies the database into place; neither step negotiates application or schema versions. On the next
+Backup files are plain SQLite databases. The verifier checks SQLite integrity and core schema shape;
+restore holds a SQLite read transaction while copying the verified source snapshot into a private
+staging directory beside the destination. It verifies the staged copy before replacing the active
+database. Staging requires space for an additional database copy; depending on journal mode, the
+source read can delay writers or checkpoints until staging finishes. Abrupt termination or cleanup
+failure can leave the staging directory behind; inspect it only after the restore process has stopped.
+Neither step authenticates the snapshot or negotiates application or schema versions. On the next
 open, `Store::open` applies the schema additions and backfills implemented by that Cortana release.
 There is no reverse-migration path or general forward/backward compatibility guarantee. Prefer the
 release that created the snapshot. If you need to use another release, restore a copy into a separate

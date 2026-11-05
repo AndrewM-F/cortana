@@ -1995,6 +1995,53 @@ fn backup_verify_and_restore_round_trip() {
 }
 
 #[test]
+fn restore_rejects_unrelated_sqlite_database_without_touching_index() {
+    let directory = tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    let unrelated = directory.path().join("unrelated.sqlite3");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n"),
+    )
+    .unwrap();
+    Command::cargo_bin("cortana").unwrap().args(["--offline", "--config"]).arg(&config)
+        .args(["ingest", "-"])
+        .write_stdin(r#"{"source":"test","source_id":"one","title":"Keep","content":"original data","project":"demo"}"#)
+        .assert().success();
+    let foreign = Connection::open(&unrelated).unwrap();
+    foreign.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO unrelated(value) VALUES('not a snapshot');").unwrap();
+    drop(foreign);
+    let result = Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--config"])
+        .arg(&config)
+        .arg("restore")
+        .arg(&unrelated)
+        .arg("--force")
+        .output()
+        .unwrap();
+    let connection = Connection::open(data.join("cortana.sqlite3")).unwrap();
+    let content: String = connection
+        .query_row(
+            "SELECT content FROM documents WHERE source='test' AND source_id='one'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(content, "original data");
+    assert!(
+        !result.status.success(),
+        "unrelated SQLite must not be restored"
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("not a Cortana snapshot"));
+    assert!(
+        !data.join("backups").exists(),
+        "invalid source must fail before backup or restore"
+    );
+}
+
+#[test]
 fn restore_rejects_corrupt_snapshot_and_preserves_current_index() {
     let directory = tempdir().expect("temporary directory");
     let config = directory.path().join("config.toml");

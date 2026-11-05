@@ -5708,24 +5708,56 @@ impl Store {
     }
 
     pub fn restore(database: &Path, source: &Path, recovery_backup: Option<&Path>) -> Result<()> {
+        Self::restore_after_verification(database, source, recovery_backup, || Ok(()))
+    }
+
+    fn restore_after_verification(
+        database: &Path,
+        source: &Path,
+        recovery_backup: Option<&Path>,
+        after_verification: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         reject_database_symlinks(database)?;
         reject_database_symlinks(source)?;
         if let Some(recovery) = recovery_backup {
             reject_database_symlinks(recovery)?;
         }
-        verify_database(source)?;
+        // Pin verification and copying to one read snapshot. Stage the copy
+        // before touching the destination, so source/destination aliases do not
+        // hold a read lock while the destination or recovery backup is written.
+        let source_connection = open_verified_database(source)?;
+        after_verification()?;
+        let parent = database
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        // SQLite may create WAL or shared-memory sidecars beside the staged
+        // database. A private temporary directory owns all of them, including
+        // on early failure, rather than cleaning up only the main file.
+        let staging_dir = tempfile::Builder::new()
+            .prefix(".cortana-restore-")
+            .tempdir_in(parent)
+            .context("create restore staging directory")?;
+        let staged = tempfile::Builder::new()
+            .suffix(".sqlite3")
+            .tempfile_in(staging_dir.path())
+            .context("create restore staging file")?;
+        {
+            let mut staging_connection = Connection::open(staged.path())?;
+            let backup =
+                rusqlite::backup::Backup::new(&source_connection, &mut staging_connection)?;
+            backup.run_to_completion(128, Duration::from_millis(10), None)?;
+        }
+        drop(source_connection);
+        let staged_connection = open_verified_database(staged.path())?;
         if database.exists()
             && let Some(recovery) = recovery_backup
         {
             Self::open(database)?.backup(recovery)?;
         }
-        if let Some(parent) = database.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let source =
-            Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut destination = Connection::open(database)?;
-        let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
+        let backup = rusqlite::backup::Backup::new(&staged_connection, &mut destination)?;
         backup.run_to_completion(128, Duration::from_millis(10), None)?;
         drop(backup);
         drop(destination);
@@ -6004,6 +6036,10 @@ fn record_audit_in_transaction(
 }
 
 fn verify_database(path: &Path) -> Result<()> {
+    open_verified_database(path).map(drop)
+}
+
+fn open_verified_database(path: &Path) -> Result<Connection> {
     reject_database_symlinks(path)?;
     anyhow::ensure!(
         path.is_file(),
@@ -6013,9 +6049,36 @@ fn verify_database(path: &Path) -> Result<()> {
     let metadata = std::fs::metadata(path)?;
     anyhow::ensure!(metadata.len() > 0, "database is empty: {}", path.display());
     let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Pin the same SQLite read snapshot for verification and the later copy.
+    connection.execute_batch("BEGIN")?;
     let result: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     anyhow::ensure!(result == "ok", "database integrity check failed: {result}");
-    Ok(())
+    // These core tables and columns existed in the earliest Cortana stores.
+    // Integrity alone only proves that a file is SQLite, not that restoring it
+    // would preserve a usable Cortana index. Later columns remain optional so
+    // older snapshots can still be migrated when opened.
+    for (table, query) in [
+        ("meta", "SELECT key,value FROM meta LIMIT 0"),
+        (
+            "documents",
+            "SELECT id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json FROM documents LIMIT 0",
+        ),
+        (
+            "chunks",
+            "SELECT id,document_id,ordinal,content,embedding_json FROM chunks LIMIT 0",
+        ),
+    ] {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(present, "not a Cortana snapshot: missing {table} table");
+        connection
+            .prepare(query)
+            .with_context(|| format!("not a Cortana snapshot: incompatible {table} schema"))?;
+    }
+    Ok(connection)
 }
 
 #[cfg(unix)]
@@ -7391,6 +7454,343 @@ mod tests {
     #[test]
     fn document_display_bound_preserves_unicode_boundaries() {
         assert_eq!(bounded_utf8_bytes("🧠memory".as_bytes().to_vec(), 5), "🧠m");
+    }
+
+    #[test]
+    fn snapshot_verification_accepts_earliest_core_schema_and_restores_it() {
+        let directory = tempdir().expect("temporary directory");
+        let legacy = directory.path().join("legacy.sqlite3");
+        let restored = directory.path().join("restored.sqlite3");
+        let connection = Connection::open(&legacy).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE documents(
+               id TEXT PRIMARY KEY,source TEXT NOT NULL,source_id TEXT NOT NULL,
+               title TEXT NOT NULL,uri TEXT,content_hash TEXT NOT NULL,
+               updated_at TEXT NOT NULL,project TEXT NOT NULL,acl_json TEXT NOT NULL,
+               metadata_json TEXT NOT NULL,UNIQUE(source,source_id));
+             CREATE TABLE chunks(
+               id TEXT PRIMARY KEY,document_id TEXT NOT NULL,ordinal INTEGER NOT NULL,
+               content TEXT NOT NULL,embedding_json TEXT NOT NULL);
+             INSERT INTO documents VALUES('legacy-id','legacy','one','Legacy',NULL,'hash',
+               '2026-01-01T00:00:00Z','demo','[]','{}');
+             INSERT INTO chunks VALUES('legacy-id:0','legacy-id',0,'original chunk','[]');",
+            )
+            .unwrap();
+        drop(connection);
+        Store::verify(&legacy).expect("legacy snapshot structure");
+        Store::restore(&restored, &legacy, None).expect("restore legacy snapshot");
+        drop(Store::open(&restored).expect("migrate restored snapshot"));
+        let connection = Connection::open(restored).unwrap();
+        let chunk: String = connection
+            .query_row(
+                "SELECT content FROM chunks WHERE id='legacy-id:0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunk, "original chunk");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_snapshot_connection_does_not_follow_a_replaced_source_path() {
+        let directory = tempdir().expect("temporary directory");
+        let source = directory.path().join("snapshot.sqlite3");
+        let moved = directory.path().join("original.sqlite3");
+        let replacement = directory.path().join("replacement.sqlite3");
+        let output = directory.path().join("copied.sqlite3");
+        let original = Store::open(&source).unwrap();
+        original.upsert(&document("one", "original"), &[]).unwrap();
+        drop(original);
+        let other = Store::open(&replacement).unwrap();
+        other
+            .upsert(&document("other", "replacement"), &[])
+            .unwrap();
+        drop(other);
+        let verified = open_verified_database(&source).unwrap();
+        std::fs::rename(&source, &moved).unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        let mut destination = Connection::open(&output).unwrap();
+        let backup = rusqlite::backup::Backup::new(&verified, &mut destination).unwrap();
+        backup
+            .run_to_completion(128, std::time::Duration::from_millis(10), None)
+            .unwrap();
+        drop(backup);
+        let content: String = destination
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "original");
+    }
+
+    #[test]
+    fn verified_snapshot_connection_pins_contents_against_in_place_change() {
+        let directory = tempdir().expect("temporary directory");
+        let source = directory.path().join("snapshot.sqlite3");
+        let output = directory.path().join("copied.sqlite3");
+        let original = Store::open(&source).unwrap();
+        original
+            .upsert(&document("one", "verified original"), &[])
+            .unwrap();
+        drop(original);
+        let verified = open_verified_database(&source).unwrap();
+        let writer = Connection::open(&source).unwrap();
+        writer
+            .execute(
+                "UPDATE documents SET content='changed after verification' WHERE source_id='one'",
+                [],
+            )
+            .unwrap();
+        drop(writer);
+        let mut destination = Connection::open(&output).unwrap();
+        let backup = rusqlite::backup::Backup::new(&verified, &mut destination).unwrap();
+        backup
+            .run_to_completion(128, std::time::Duration::from_millis(10), None)
+            .unwrap();
+        drop(backup);
+        let content: String = destination
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "verified original");
+    }
+
+    #[test]
+    fn rollback_journal_snapshot_blocks_writer_until_verification_releases() {
+        let directory = tempdir().expect("temporary directory");
+        let source = directory.path().join("snapshot.sqlite3");
+        let original = Store::open(&source).unwrap();
+        original
+            .upsert(&document("one", "verified original"), &[])
+            .unwrap();
+        drop(original);
+        let writer = Connection::open(&source).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let verified = open_verified_database(&source).unwrap();
+        let error = writer
+            .execute(
+                "UPDATE documents SET content='later' WHERE source_id='one'",
+                [],
+            )
+            .expect_err("pinned reader must block rollback-journal writer");
+        assert!(matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ));
+        drop(verified);
+        assert_eq!(
+            writer
+                .execute(
+                    "UPDATE documents SET content='later' WHERE source_id='one'",
+                    []
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn restore_copies_verified_snapshot_when_source_changes_in_place() {
+        let directory = tempdir().expect("temporary directory");
+        let source = directory.path().join("snapshot.sqlite3");
+        let destination = directory.path().join("active.sqlite3");
+        let recovery = directory.path().join("recovery.sqlite3");
+        let source_store = Store::open(&source).unwrap();
+        source_store
+            .upsert(&document("one", "verified original"), &[])
+            .unwrap();
+        drop(source_store);
+        let active = Store::open(&destination).unwrap();
+        active
+            .upsert(&document("active", "keep recovery"), &[])
+            .unwrap();
+        drop(active);
+        Store::restore_after_verification(&destination, &source, Some(&recovery), || {
+            let writer = Connection::open(&source)?;
+            writer.execute(
+                "UPDATE documents SET content='changed after verification' WHERE source_id='one'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("restore verified version");
+        let restored = Connection::open(&destination).unwrap();
+        let content: String = restored
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "verified original");
+        let backup = Connection::open(&recovery).unwrap();
+        let prior: String = backup
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='active'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prior, "keep recovery");
+        let changed = Connection::open(&source).unwrap();
+        let live: String = changed
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, "changed after verification");
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".cortana-restore-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn snapshot_verification_rejects_incompatible_core_table() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("wrong.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); CREATE TABLE documents(id TEXT); CREATE TABLE chunks(id TEXT);").unwrap();
+        drop(connection);
+        let error = Store::verify(&path).expect_err("incompatible schema is not a snapshot");
+        assert!(
+            error
+                .to_string()
+                .contains("not a Cortana snapshot: incompatible documents schema")
+        );
+    }
+
+    #[test]
+    fn restore_cleans_staging_if_recovery_backup_fails() {
+        let directory = tempdir().expect("temporary directory");
+        let source = directory.path().join("source.sqlite3");
+        let destination = directory.path().join("active.sqlite3");
+        let recovery = directory.path().join("existing.sqlite3");
+        let source_store = Store::open(&source).unwrap();
+        source_store
+            .upsert(&document("source", "source content"), &[])
+            .unwrap();
+        drop(source_store);
+        let active = Store::open(&destination).unwrap();
+        active
+            .upsert(&document("active", "keep active"), &[])
+            .unwrap();
+        drop(active);
+        std::fs::write(&recovery, b"existing recovery").unwrap();
+        assert!(Store::restore(&destination, &source, Some(&recovery)).is_err());
+        assert_eq!(std::fs::read(&recovery).unwrap(), b"existing recovery");
+        let connection = Connection::open(&destination).unwrap();
+        let content: String = connection
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='active'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "keep active");
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".cortana-restore-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_from_hard_link_alias_in_rollback_mode_preserves_documents() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let alias = directory.path().join("alias.sqlite3");
+        let recovery = directory.path().join("recovery.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert(&document("one", "keep this document"), &[])
+            .unwrap();
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=DELETE")
+            .unwrap();
+        drop(connection);
+        std::fs::hard_link(&path, &alias).unwrap();
+        Store::restore(&path, &alias, Some(&recovery)).expect("restore through hard link");
+        Store::verify(&recovery).expect("recovery backup");
+        let connection = Connection::open(path).unwrap();
+        let content: String = connection
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "keep this document");
+    }
+
+    #[test]
+    fn restore_from_same_rollback_mode_database_preserves_documents() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let recovery = directory.path().join("recovery.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert(&document("one", "keep this document"), &[])
+            .unwrap();
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=DELETE")
+            .unwrap();
+        drop(connection);
+        Store::restore(&path, &path, Some(&recovery)).expect("self restore in rollback mode");
+        Store::verify(&recovery).expect("recovery backup");
+        let connection = Connection::open(path).unwrap();
+        let content: String = connection
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "keep this document");
+    }
+
+    #[test]
+    fn restore_from_same_database_preserves_documents() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert(&document("one", "keep this document"), &[])
+            .unwrap();
+        drop(store);
+        let recovery = directory.path().join("recovery.sqlite3");
+        Store::restore(&path, &path, Some(&recovery)).expect("self restore");
+        Store::verify(&recovery).expect("recovery backup");
+        let connection = Connection::open(path).unwrap();
+        let content: String = connection
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "keep this document");
     }
 
     #[test]
