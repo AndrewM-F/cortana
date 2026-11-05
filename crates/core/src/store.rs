@@ -5937,7 +5937,7 @@ fn document_backlinks(
     Ok(references)
 }
 
-fn metadata_reference_strings(value: &Value) -> Vec<String> {
+pub(crate) fn metadata_reference_strings(value: &Value) -> Vec<String> {
     let mut values = HashSet::new();
     collect_metadata_reference_strings(value, &mut values);
     let mut values = values.into_iter().collect::<Vec<_>>();

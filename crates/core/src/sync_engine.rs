@@ -170,6 +170,14 @@ fn column_value(value: &Value) -> rusqlite::types::Value {
     }
 }
 
+fn document_metadata(payload: &Value) -> Result<Value> {
+    let metadata_json = payload
+        .get("metadata_json")
+        .and_then(Value::as_str)
+        .context("synced document metadata must be JSON text")?;
+    serde_json::from_str(metadata_json).context("synced document metadata is invalid JSON")
+}
+
 fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> Result<()> {
     let (columns, table) = columns_for_kind(kind)?;
     let values: Vec<rusqlite::types::Value> = columns
@@ -193,6 +201,20 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
         .and_then(Value::as_str)
         .unwrap_or_default();
     if kind == "document" {
+        // The canonical payload may have changed even though its previously
+        // derived symbols and relationship links still exist locally.
+        transaction.execute("DELETE FROM code_indexes WHERE document_id=?1", [object_id])?;
+        let metadata = document_metadata(payload)?;
+        transaction.execute(
+            "DELETE FROM document_links WHERE document_id=?1",
+            [object_id],
+        )?;
+        for target in crate::store::metadata_reference_strings(&metadata) {
+            transaction.execute(
+                "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
+                params![object_id, target],
+            )?;
+        }
         // Derived chunk state is never synchronized; invalidate it so the
         // document re-chunks and re-embeds under local policy on next ingest.
         transaction.execute(
@@ -370,6 +392,17 @@ impl Store {
         entries: Vec<SyncEntry>,
         up_to: i64,
     ) -> Result<ApplyReport> {
+        // Invalid metadata in a present payload cannot be acknowledged or
+        // saved as a conflict, even if the payload would not be applied.
+        // Missing payloads retain the legacy superseded-entry behavior.
+        for entry in &entries {
+            if entry.object_kind == "document"
+                && !entry.tombstone
+                && let Some(payload) = entry.payload.as_ref()
+            {
+                document_metadata(payload)?;
+            }
+        }
         let mut report = ApplyReport {
             applied: 0,
             acknowledged: 0,
@@ -1185,6 +1218,247 @@ mod tests {
             device_identity::open_sync_bundle(&store_b, &target_registry, &recovery, &tampered)
                 .is_err(),
             "tampered bundle must not open"
+        );
+    }
+
+    #[test]
+    fn remote_document_update_refreshes_derived_projections() {
+        let peers = paired_stores();
+        let mut old = document("repo:src/demo.rs", "pub fn old_symbol() {}\n");
+        old.source = "code".into();
+        old.metadata = serde_json::json!({"code":{"repository_id":"repo","revision":"old"},"links":["old-target"]});
+        peers
+            .store_b
+            .upsert(&old, &[(old.content.clone(), vec![1.0])])
+            .unwrap();
+        let filters = crate::code_intelligence::CodeSymbolFilters::default();
+        assert_eq!(
+            peers
+                .store_b
+                .search_code_symbols("old_symbol", Some("demo"), Some("code"), &filters, &[], 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut updated = old.clone();
+        updated.content = "pub fn new_symbol() {}\n".into();
+        updated.metadata = serde_json::json!({"code":{"repository_id":"repo","revision":"new"},"links":["new-target"]});
+        peers
+            .store_a
+            .upsert(&updated, &[(updated.content.clone(), vec![1.0])])
+            .unwrap();
+        peers
+            .store_a
+            .sync_write_connection()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sync_journal SET changed_at='9999-01-01T00:00:00+00:00'",
+                [],
+            )
+            .unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        assert!(
+            peers
+                .store_b
+                .search_code_symbols("old_symbol", Some("demo"), Some("code"), &filters, &[], 10)
+                .unwrap()
+                .is_empty()
+        );
+        let connection = peers.store_b.sync_write_connection().lock().unwrap();
+        let targets = connection
+            .prepare("SELECT target FROM document_links ORDER BY target")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(connection);
+        assert_eq!(targets, vec!["new-target"]);
+        assert!(
+            peers
+                .store_b
+                .upsert(&updated, &[(updated.content.clone(), vec![1.0])])
+                .unwrap()
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .search_code_symbols("new_symbol", Some("demo"), Some("code"), &filters, &[], 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    fn check_invalid_metadata_rejected(matching_fingerprint: bool) {
+        for invalid in [
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!("{")),
+        ] {
+            let peers = paired_stores();
+            peers
+                .store_a
+                .upsert(&document("prefix", "prefix"), &[])
+                .unwrap();
+            peers
+                .store_a
+                .upsert(&document("same", "remote"), &[])
+                .unwrap();
+            peers
+                .store_b
+                .upsert(&document("same", "local"), &[])
+                .unwrap();
+            let (mut entries, watermark) = peers
+                .store_a
+                .sync_export_entries(&peers.device_b, 500)
+                .unwrap();
+            let entry = &mut entries[1];
+            if matching_fingerprint {
+                let conn = peers.store_b.sync_write_connection().lock().unwrap();
+                entry.fingerprint = conn.query_row(
+                        "SELECT fingerprint FROM sync_journal WHERE object_id=?1 ORDER BY revision DESC LIMIT 1",
+                        [&entry.object_id], |row| row.get(0)
+                    ).unwrap();
+            } else {
+                entry.changed_at = "0001-01-01T00:00:00+00:00".into();
+            }
+            let payload = entry.payload.as_mut().unwrap().as_object_mut().unwrap();
+            match invalid {
+                Some(value) => {
+                    payload.insert("metadata_json".into(), value);
+                }
+                None => {
+                    payload.remove("metadata_json");
+                }
+            }
+            assert!(
+                peers
+                    .store_b
+                    .sync_import_entries(&peers.device_a, entries, watermark)
+                    .is_err(),
+                "invalid metadata must reject both matching-fingerprint and local-wins paths"
+            );
+            assert_eq!(
+                peers
+                    .store_b
+                    .sync_imported_watermark(&peers.device_a)
+                    .unwrap(),
+                0
+            );
+            assert!(peers.store_b.sync_list_conflicts(10).unwrap().is_empty());
+            assert!(document_content(&peers.store_b, "prefix").is_none());
+            assert_eq!(
+                document_content(&peers.store_b, "same").as_deref(),
+                Some("local")
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_metadata_rejected_before_matching_fingerprint_ack() {
+        check_invalid_metadata_rejected(true);
+    }
+
+    #[test]
+    fn invalid_metadata_rejected_before_local_wins_conflict() {
+        check_invalid_metadata_rejected(false);
+    }
+
+    #[test]
+    fn malformed_saved_document_conflict_cannot_be_accepted() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("same", "remote"), &[])
+            .unwrap();
+        peers
+            .store_b
+            .upsert(&document("same", "local"), &[])
+            .unwrap();
+        let (mut entries, _) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        let entry = entries.remove(0);
+        let mut payload = entry.payload.unwrap();
+        payload["metadata_json"] = serde_json::json!("{");
+        let connection = peers.store_b.sync_write_connection().lock().unwrap();
+        connection.execute(
+            "INSERT INTO sync_conflicts(object_kind,object_id,local_revision,remote_revision,local_origin,remote_origin,resolution,payload_json,created_at) VALUES('document',?1,1,1,'local','remote','pending',?2,'2026-01-01T00:00:00Z')",
+            params![entry.object_id, payload.to_string()],
+        ).unwrap();
+        drop(connection);
+        let conflict = peers.store_b.sync_list_conflicts(10).unwrap().remove(0);
+        assert!(
+            peers
+                .store_b
+                .sync_resolve_conflict(conflict.conflict_id, true)
+                .is_err()
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "same").as_deref(),
+            Some("local")
+        );
+        assert!(
+            peers.store_b.sync_list_conflicts(10).unwrap()[0]
+                .resolved_at
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_remote_metadata_preserves_document_and_projections() {
+        let peers = paired_stores();
+        let mut old = document("repo:src/demo.rs", "pub fn old_symbol() {}\n");
+        old.source = "code".into();
+        old.metadata = serde_json::json!({"code":{"repository_id":"repo","revision":"old"},"links":["old-target"]});
+        peers
+            .store_b
+            .upsert(&old, &[(old.content.clone(), vec![1.0])])
+            .unwrap();
+        let mut updated = old.clone();
+        updated.content = "pub fn new_symbol() {}\n".into();
+        peers
+            .store_a
+            .upsert(&updated, &[(updated.content.clone(), vec![1.0])])
+            .unwrap();
+        let (mut entries, watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        entries[0].changed_at = "9999-01-01T00:00:00+00:00".into();
+        entries[0].payload.as_mut().unwrap()["metadata_json"] = serde_json::json!("{");
+        assert!(
+            peers
+                .store_b
+                .sync_import_entries(&peers.device_a, entries, watermark)
+                .is_err()
+        );
+        let connection = peers.store_b.sync_write_connection().lock().unwrap();
+        let content: String = connection
+            .query_row("SELECT content FROM documents", [], |row| row.get(0))
+            .unwrap();
+        let link: String = connection
+            .query_row("SELECT target FROM document_links", [], |row| row.get(0))
+            .unwrap();
+        drop(connection);
+        assert_eq!(content, old.content);
+        assert_eq!(link, "old-target");
+        let filters = crate::code_intelligence::CodeSymbolFilters::default();
+        assert_eq!(
+            peers
+                .store_b
+                .search_code_symbols("old_symbol", Some("demo"), Some("code"), &filters, &[], 10)
+                .unwrap()
+                .len(),
+            1
         );
     }
 
