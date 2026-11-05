@@ -2649,7 +2649,7 @@ fn filesystem_sync_preserves_snapshot_when_a_file_cannot_be_read() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o0)).unwrap();
     if fs::read(&inaccessible).is_ok() {
         fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o600)).unwrap();
         eprintln!("skipped: process can read mode-000 files");
