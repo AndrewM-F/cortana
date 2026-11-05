@@ -46,9 +46,13 @@ wipes it locally, which is recorded as explicit historical-access semantics rath
 kill claim. Wipe destroys the device's sealed private material and retires its public keys.
 Recovery re-seals the registry under a new recovery key without touching device or purpose keys.
 Root rotation advances a root generation counter bound into the hierarchy's derivation info,
-generates a new root secret and root keypair, and active devices derive fresh purpose keys from the
-new root; revoked and wiped devices never receive new material. Every mutating operation writes a
-metadata-only audit event through the existing audit boundary.
+generates a new root secret and root keypair. The root secret remains only on the root-bearing
+primary: adopted device registries have `sealed_root_secret: None`, so they cannot derive new
+purpose keys from it. Any future synchronized mode must explicitly provision required purpose-key
+material to each active device through an owner-authorized, device-bound envelope; revoked and wiped
+devices never receive new material. This provisioning path is a requirement, not current runtime
+behavior. Every mutating operation writes a metadata-only audit event through the existing audit
+boundary.
 
 Transport boundary. The model's observable property is that a relay or transport observer sees
 ciphertext, key versions, and routing metadata only; purpose keys and root secrets never transit a
