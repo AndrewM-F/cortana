@@ -70,7 +70,7 @@ struct ExistingConsolidationJob {
     updated_at: String,
 }
 
-fn bump_corpus_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+pub(crate) fn bump_corpus_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
     transaction.execute(
         "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
          WHERE key='corpus_revision'",
@@ -79,7 +79,7 @@ fn bump_corpus_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn bump_memory_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+pub(crate) fn bump_memory_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
     transaction.execute(
         "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
          WHERE key='memory_revision'",

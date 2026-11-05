@@ -2072,6 +2072,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imported_memory_invalidates_cached_answer() {
+        let directory = tempdir().expect("temporary directory");
+        let source = Store::open(&directory.path().join("source.sqlite3")).unwrap();
+        crate::device_identity::initialize(&source, "source", 100).unwrap();
+        let target = Store::open(&directory.path().join("target.sqlite3")).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
+        seed(&target, &embedder, "release", "Release evidence.").await;
+        let engine = AnswerEngine::new(target.clone(), embedder, None, QueryConfig::default());
+        let request = AnswerRequest {
+            query: "release preference".into(),
+            project: Some("demo".into()),
+            source: None,
+        };
+        let acl = ["work".to_string()];
+        engine
+            .answer_scoped_with_memory(request.clone(), &acl, Some(&acl))
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .answer_scoped_with_memory(request.clone(), &acl, Some(&acl))
+                .await
+                .unwrap()
+                .cached
+        );
+
+        let memory = source
+            .remember(&crate::memory::MemoryInput {
+                kind: "preference".into(),
+                project: "demo".into(),
+                title: "Release preference".into(),
+                content: "Prefer concise release notes.".into(),
+                source: "agent".into(),
+                source_id: String::new(),
+                dedupe_key: None,
+                confidence: 0.9,
+                importance: 0.8,
+                acl: acl.to_vec(),
+                provenance: serde_json::json!({}),
+                supersedes_id: None,
+                valid_until: None,
+            })
+            .unwrap();
+        let (entries, watermark) = source.sync_export_entries("target", 500).unwrap();
+        assert!(!entries.is_empty());
+        target
+            .sync_import_entries("source", entries, watermark)
+            .unwrap();
+        let refreshed = engine
+            .answer_scoped_with_memory(request, &acl, Some(&acl))
+            .await
+            .unwrap();
+        assert!(!refreshed.cached);
+        assert!(
+            refreshed
+                .memories
+                .iter()
+                .any(|row| row.memory.id == memory.id)
+        );
+    }
+
+    #[tokio::test]
     async fn synthesized_answers_receive_native_memory_as_separate_context() {
         let directory = tempdir().expect("temporary directory");
         let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");

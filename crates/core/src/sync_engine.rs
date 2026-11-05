@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::store::Store;
+use crate::store::{Store, bump_corpus_revision, bump_memory_revision};
 
 pub const SYNC_SELF_DEVICE_META: &str = "sync.self_device";
 const DOCUMENT_COLUMNS: &[&str] = &[
@@ -225,6 +225,7 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
             "DELETE FROM chunks WHERE document_id=?1",
             params![object_id],
         )?;
+        bump_corpus_revision(transaction)?;
     } else if kind == "memory" {
         let title = payload
             .get("title")
@@ -242,6 +243,7 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
             "INSERT INTO memories_fts(memory_id,title,content) VALUES(?1,?2,?3)",
             params![object_id, title, content],
         )?;
+        bump_memory_revision(transaction)?;
     }
     Ok(())
 }
@@ -691,18 +693,24 @@ fn apply_incoming(
                     "DELETE FROM chunks WHERE document_id=?1",
                     params![entry.object_id],
                 )?;
-                transaction.execute(
+                let deleted = transaction.execute(
                     "DELETE FROM documents WHERE id=?1",
                     params![entry.object_id],
                 )?;
+                if deleted > 0 {
+                    bump_corpus_revision(transaction)?;
+                }
             }
             "memory" => {
                 transaction.execute(
                     "DELETE FROM memories_fts WHERE memory_id=?1",
                     params![entry.object_id],
                 )?;
-                transaction
+                let deleted = transaction
                     .execute("DELETE FROM memories WHERE id=?1", params![entry.object_id])?;
+                if deleted > 0 {
+                    bump_memory_revision(transaction)?;
+                }
             }
             other => bail!("unsupported sync object kind {other}"),
         }
@@ -1075,6 +1083,328 @@ mod tests {
         let (entries, up_to) = store.sync_export_entries("any-peer", 10).expect("export");
         assert!(entries.is_empty());
         assert_eq!(up_to, 0);
+    }
+
+    #[test]
+    fn imported_document_advances_corpus_revision() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("remote", "remote content"), &[])
+            .unwrap();
+        let before = peers.store_b.corpus_revision().unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "remote").as_deref(),
+            Some("remote content")
+        );
+        assert!(
+            peers.store_b.corpus_revision().unwrap() > before,
+            "document import must invalidate cached corpus views"
+        );
+    }
+
+    #[test]
+    fn imported_memory_advances_memory_revision() {
+        let peers = paired_stores();
+        let memory = peers
+            .store_a
+            .remember(&memory_input("remote", "remote memory"))
+            .unwrap();
+        let before = peers.store_b.memory_revision().unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        assert_eq!(
+            peers.store_b.memory(&memory.id).unwrap().unwrap().content,
+            "remote memory"
+        );
+        assert!(
+            peers.store_b.memory_revision().unwrap() > before,
+            "memory import must invalidate cached memory views"
+        );
+    }
+
+    #[test]
+    fn imported_tombstones_advance_only_the_changed_revisions() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("remote", "remote document"), &[])
+            .unwrap();
+        let memory = peers
+            .store_a
+            .remember(&memory_input("remote memory", "remembered"))
+            .unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        let doc_id = crate::store::stable_id("test", "remote");
+        let corpus_before = peers.store_b.corpus_revision().unwrap();
+        let memory_before = peers.store_b.memory_revision().unwrap();
+        let tombstone = |kind: &str, id: String, journal_id: i64| SyncEntry {
+            journal_id,
+            object_kind: kind.into(),
+            object_id: id,
+            revision: 2,
+            origin_device: peers.device_a.clone(),
+            fingerprint: "deleted".into(),
+            tombstone: true,
+            changed_at: "2026-01-01T00:00:00Z".into(),
+            payload: None,
+        };
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, vec![tombstone("document", doc_id, 1)], 1)
+            .unwrap();
+        assert!(document_content(&peers.store_b, "remote").is_none());
+        assert!(peers.store_b.corpus_revision().unwrap() > corpus_before);
+        assert_eq!(peers.store_b.memory_revision().unwrap(), memory_before);
+        let corpus_after = peers.store_b.corpus_revision().unwrap();
+        peers
+            .store_b
+            .sync_import_entries(
+                &peers.device_a,
+                vec![tombstone("memory", memory.id.clone(), 2)],
+                2,
+            )
+            .unwrap();
+        assert!(peers.store_b.memory(&memory.id).unwrap().is_none());
+        assert!(peers.store_b.memory_revision().unwrap() > memory_before);
+        assert_eq!(peers.store_b.corpus_revision().unwrap(), corpus_after);
+    }
+
+    #[test]
+    fn repeated_sync_acknowledgement_does_not_change_revisions() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("remote", "remote document"), &[])
+            .unwrap();
+        peers
+            .store_a
+            .remember(&memory_input("remote memory", "remembered"))
+            .unwrap();
+        let (entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, entries.clone(), up_to)
+            .unwrap();
+        let revisions = (
+            peers.store_b.corpus_revision().unwrap(),
+            peers.store_b.memory_revision().unwrap(),
+        );
+        let report = peers
+            .store_b
+            .sync_import_entries(&peers.device_a, entries, up_to)
+            .unwrap();
+        assert_eq!(report.acknowledged, 2);
+        assert_eq!(
+            (
+                peers.store_b.corpus_revision().unwrap(),
+                peers.store_b.memory_revision().unwrap()
+            ),
+            revisions
+        );
+    }
+
+    #[test]
+    fn failed_bundle_rolls_back_revision_increments() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("first", "valid"), &[])
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("second", "invalid"), &[])
+            .unwrap();
+        let (mut entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        entries[1]
+            .payload
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("content".into(), serde_json::Value::Null);
+        let before = peers.store_b.corpus_revision().unwrap();
+        assert!(
+            peers
+                .store_b
+                .sync_import_entries(&peers.device_a, entries, up_to)
+                .is_err()
+        );
+        assert_eq!(peers.store_b.corpus_revision().unwrap(), before);
+        assert!(document_content(&peers.store_b, "first").is_none());
+    }
+
+    #[test]
+    fn accepting_saved_memory_conflict_advances_memory_revision() {
+        let peers = paired_stores();
+        let memory = peers
+            .store_a
+            .remember(&memory_input("remote", "remote memory"))
+            .unwrap();
+        let (mut entries, _) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        let entry = entries.remove(0);
+        {
+            let connection = peers.store_b.sync_write_connection().lock().unwrap();
+            connection.execute("INSERT INTO sync_conflicts(object_kind,object_id,local_revision,remote_revision,local_origin,remote_origin,resolution,payload_json,created_at) VALUES('memory',?1,1,1,'local','remote','pending',?2,'2026-01-01T00:00:00Z')", params![entry.object_id, entry.payload.unwrap().to_string()]).unwrap();
+        }
+        let conflict = peers.store_b.sync_list_conflicts(10).unwrap().remove(0);
+        let before = peers.store_b.memory_revision().unwrap();
+        peers
+            .store_b
+            .sync_resolve_conflict(conflict.conflict_id, true)
+            .unwrap();
+        assert_eq!(
+            peers.store_b.memory(&memory.id).unwrap().unwrap().content,
+            "remote memory"
+        );
+        assert!(peers.store_b.memory_revision().unwrap() > before);
+    }
+
+    #[test]
+    fn accepting_saved_document_conflict_advances_corpus_revision() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("remote", "remote document"), &[])
+            .unwrap();
+        let (mut entries, _) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        let entry = entries.remove(0);
+        {
+            let connection = peers.store_b.sync_write_connection().lock().unwrap();
+            connection.execute("INSERT INTO sync_conflicts(object_kind,object_id,local_revision,remote_revision,local_origin,remote_origin,resolution,payload_json,created_at) VALUES('document',?1,1,1,'local','remote','pending',?2,'2026-01-01T00:00:00Z')", params![entry.object_id, entry.payload.unwrap().to_string()]).unwrap();
+        }
+        let conflict = peers.store_b.sync_list_conflicts(10).unwrap().remove(0);
+        let before = (
+            peers.store_b.corpus_revision().unwrap(),
+            peers.store_b.memory_revision().unwrap(),
+        );
+        peers
+            .store_b
+            .sync_resolve_conflict(conflict.conflict_id, true)
+            .unwrap();
+        assert_eq!(
+            document_content(&peers.store_b, "remote").as_deref(),
+            Some("remote document")
+        );
+        assert!(peers.store_b.corpus_revision().unwrap() > before.0);
+        assert_eq!(peers.store_b.memory_revision().unwrap(), before.1);
+    }
+
+    #[test]
+    fn absent_tombstone_does_not_advance_content_revisions() {
+        let peers = paired_stores();
+        let before = (
+            peers.store_b.corpus_revision().unwrap(),
+            peers.store_b.memory_revision().unwrap(),
+        );
+        let entry = SyncEntry {
+            journal_id: 1,
+            object_kind: "document".into(),
+            object_id: "absent".into(),
+            revision: 1,
+            origin_device: peers.device_a.clone(),
+            fingerprint: "deleted".into(),
+            tombstone: true,
+            changed_at: "2026-01-01T00:00:00Z".into(),
+            payload: None,
+        };
+        {
+            let mut connection = peers.store_b.sync_write_connection().lock().unwrap();
+            let transaction = connection.transaction().unwrap();
+            apply_incoming(&transaction, &entry, 0).unwrap();
+            transaction.commit().unwrap();
+        }
+        assert_eq!(
+            (
+                peers.store_b.corpus_revision().unwrap(),
+                peers.store_b.memory_revision().unwrap(),
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn colliding_kind_tombstone_invalidates_only_deleted_kind() {
+        for kind in ["document", "memory"] {
+            let peers = paired_stores();
+            peers
+                .store_b
+                .upsert(&document("shared", "doc"), &[])
+                .unwrap();
+            let memory = peers
+                .store_b
+                .remember(&memory_input("memory", "body"))
+                .unwrap();
+            let id = crate::store::stable_id("test", "shared");
+            {
+                let connection = peers.store_b.sync_write_connection().lock().unwrap();
+                connection
+                    .execute(
+                        "UPDATE memories SET id=?1 WHERE id=?2",
+                        params![id, memory.id],
+                    )
+                    .unwrap();
+            }
+            let before = (
+                peers.store_b.corpus_revision().unwrap(),
+                peers.store_b.memory_revision().unwrap(),
+            );
+            let entry = SyncEntry {
+                journal_id: 1,
+                object_kind: kind.into(),
+                object_id: id.clone(),
+                revision: 1,
+                origin_device: peers.device_a.clone(),
+                fingerprint: "deleted".into(),
+                tombstone: true,
+                changed_at: "2026-01-01T00:00:00Z".into(),
+                payload: None,
+            };
+            {
+                let mut connection = peers.store_b.sync_write_connection().lock().unwrap();
+                let transaction = connection.transaction().unwrap();
+                apply_incoming(&transaction, &entry, 100).unwrap();
+                transaction.commit().unwrap();
+            }
+            if kind == "document" {
+                assert!(document_content(&peers.store_b, "shared").is_none());
+                assert!(peers.store_b.memory(&id).unwrap().is_some());
+                assert!(peers.store_b.corpus_revision().unwrap() > before.0);
+                assert_eq!(peers.store_b.memory_revision().unwrap(), before.1);
+            } else {
+                assert!(document_content(&peers.store_b, "shared").is_some());
+                assert!(peers.store_b.memory(&id).unwrap().is_none());
+                assert_eq!(peers.store_b.corpus_revision().unwrap(), before.0);
+                assert!(peers.store_b.memory_revision().unwrap() > before.1);
+            }
+        }
     }
 
     #[test]
@@ -1476,12 +1806,24 @@ mod tests {
                     payload.remove("metadata_json");
                 }
             }
+            let revisions = (
+                peers.store_b.corpus_revision().unwrap(),
+                peers.store_b.memory_revision().unwrap(),
+            );
             assert!(
                 peers
                     .store_b
                     .sync_import_entries(&peers.device_a, entries, watermark)
                     .is_err(),
                 "invalid metadata must reject both matching-fingerprint and local-wins paths"
+            );
+            assert_eq!(
+                (
+                    peers.store_b.corpus_revision().unwrap(),
+                    peers.store_b.memory_revision().unwrap()
+                ),
+                revisions,
+                "invalid metadata must prevent the earlier document and its revision from applying"
             );
             assert_eq!(
                 peers
