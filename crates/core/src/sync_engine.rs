@@ -1086,6 +1086,64 @@ mod tests {
     }
 
     #[test]
+    fn preembedded_import_rebuilds_chunks_after_peer_sync() {
+        let peers = paired_stores();
+        let document = document("shared", "shared evidence");
+        let chunks = vec![(document.content.clone(), vec![1.0, 0.0])];
+        peers.store_a.upsert(&document, &chunks).unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        assert_eq!(peers.store_b.stats().unwrap().chunks, 0);
+        assert!(
+            peers
+                .store_b
+                .lexical_ids("evidence", Some("demo"), Some("test"), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!peers.store_b.upsert(&document, &[]).unwrap());
+        let mut other_project = document.clone();
+        other_project.project = "other".into();
+        assert!(
+            peers
+                .store_b
+                .upsert_preserving_project(&other_project, &chunks)
+                .is_err()
+        );
+        assert_eq!(peers.store_b.stats().unwrap().chunks, 0);
+        assert!(
+            peers
+                .store_b
+                .upsert_preserving_project(&document, &chunks)
+                .unwrap()
+        );
+        let found = peers
+            .store_b
+            .all_chunks(Some("demo"), Some("test"))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content, "shared evidence");
+        assert_eq!(
+            peers
+                .store_b
+                .lexical_ids("evidence", Some("demo"), Some("test"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            !peers
+                .store_b
+                .upsert_preserving_project(&document, &chunks)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn tampered_bundle_is_rejected() {
         let peers = paired_stores();
         let PeerStores {

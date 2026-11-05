@@ -1088,30 +1088,31 @@ impl Store {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
         let mut connection = self.connection.lock().expect("store lock poisoned");
-        let previous: Option<(String, bool, Option<String>, String)> = connection
+        let previous: Option<(String, bool, bool, Option<String>, String)> = connection
             .query_row(
                 "SELECT content_hash,length(content)>0,
+                        EXISTS(SELECT 1 FROM chunks WHERE document_id=documents.id),
                         (SELECT output_json FROM code_indexes WHERE document_id=documents.id), project
                  FROM documents WHERE id=?1",
                 [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?;
         anyhow::ensure!(
             !preserve_project
                 || previous
                     .as_ref()
-                    .is_none_or(|(_, _, _, project)| project == &document.project),
+                    .is_none_or(|(_, _, _, _, project)| project == &document.project),
             "embedded document identity already belongs to a different project"
         );
-        if previous
-            .as_ref()
-            .is_some_and(|(previous_hash, has_content, code_index, _)| {
+        if previous.as_ref().is_some_and(
+            |(previous_hash, has_content, has_chunks, code_index, _)| {
                 previous_hash == &hash
                     && *has_content
+                    && (chunks.is_empty() || *has_chunks)
                     && code_index_current(document, code_index.as_deref())
-            })
-        {
+            },
+        ) {
             return Ok(false);
         }
         let transaction = if preserve_project {
