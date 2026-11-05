@@ -4690,10 +4690,11 @@ fn import_embeddings(
         seen.entry(key)
             .or_default()
             .push(document.source_id.clone());
-        let changed = store.upsert_preserving_project(&document, &chunks)?;
-        for (content, embedding) in &chunks {
-            store.cache_embedding(&expected_fingerprint, content, embedding)?;
-        }
+        let changed = store.upsert_preserving_project_with_fingerprint(
+            &document,
+            &chunks,
+            &expected_fingerprint,
+        )?;
         if changed {
             imported += 1;
         } else {

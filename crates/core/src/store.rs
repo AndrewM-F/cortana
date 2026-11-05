@@ -57,6 +57,11 @@ struct ExistingMemory {
     supersedes_id: Option<String>,
 }
 
+struct ExistingImportChunk {
+    id: String,
+    embedding: Vec<f32>,
+}
+
 struct ExistingConsolidationJob {
     id: String,
     status: String,
@@ -1066,99 +1071,70 @@ impl Store {
     }
 
     pub fn upsert(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
-        self.upsert_with_project_guard(document, chunks, false)
+        self.upsert_generic(document, chunks)
     }
 
-    /// Insert or update an imported document without moving an existing identity
-    /// to a different project. The check and write share a SQLite write transaction.
+    /// Insert or update a pre-embedded document without moving an existing
+    /// identity to a different project. Chunk state is compared by ordered
+    /// text and vector; the check and write share a SQLite write transaction.
     pub fn upsert_preserving_project(
         &self,
         document: &Document,
         chunks: &[(String, Vec<f32>)],
     ) -> Result<bool> {
-        self.upsert_with_project_guard(document, chunks, true)
+        self.upsert_preembedded_preserving_project(document, chunks, None)
     }
 
-    fn upsert_with_project_guard(
+    /// Import pre-embedded chunks without moving an existing identity to a
+    /// different project. The stored generation is checked and the chunk,
+    /// FTS, and embedding-cache changes share one SQLite write transaction.
+    pub fn upsert_preserving_project_with_fingerprint(
         &self,
         document: &Document,
         chunks: &[(String, Vec<f32>)],
-        preserve_project: bool,
+        embedding_fingerprint: &str,
     ) -> Result<bool> {
+        anyhow::ensure!(
+            !embedding_fingerprint.trim().is_empty(),
+            "embedding fingerprint is empty"
+        );
+        self.upsert_preembedded_preserving_project(document, chunks, Some(embedding_fingerprint))
+    }
+
+    fn upsert_generic(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
         let mut connection = self.connection.lock().expect("store lock poisoned");
-        let previous: Option<(String, bool, bool, Option<String>, String)> = connection
+        let previous: Option<(String, bool, bool, Option<String>)> = connection
             .query_row(
                 "SELECT content_hash,length(content)>0,
                         EXISTS(SELECT 1 FROM chunks WHERE document_id=documents.id),
-                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id), project
+                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
                  FROM documents WHERE id=?1",
                 [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        anyhow::ensure!(
-            !preserve_project
-                || previous
-                    .as_ref()
-                    .is_none_or(|(_, _, _, _, project)| project == &document.project),
-            "embedded document identity already belongs to a different project"
-        );
-        if previous.as_ref().is_some_and(
-            |(previous_hash, has_content, has_chunks, code_index, _)| {
+        if previous
+            .as_ref()
+            .is_some_and(|(previous_hash, has_content, has_chunks, code_index)| {
                 previous_hash == &hash
                     && *has_content
                     && (chunks.is_empty() || *has_chunks)
                     && code_index_current(document, code_index.as_deref())
-            },
-        ) {
+            })
+        {
             return Ok(false);
         }
-        let transaction = if preserve_project {
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?
-        } else {
-            connection.transaction()?
-        };
-        if preserve_project {
-            // Recheck under the write lock in case another connection changed
-            // ownership after the preliminary unchanged-record lookup.
-            let existing_project: Option<String> = transaction
-                .query_row("SELECT project FROM documents WHERE id=?1", [&id], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            anyhow::ensure!(
-                existing_project
-                    .as_ref()
-                    .is_none_or(|project| project == &document.project),
-                "embedded document identity already belongs to a different project"
-            );
-        }
+        let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         transaction.execute(
-            "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
+            "DELETE FROM chunks_fts WHERE chunk_id IN
+             (SELECT id FROM chunks WHERE document_id=?1)",
             [&id],
         )?;
         transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
-        transaction.execute(
-            "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title,uri=excluded.uri,
-             content_hash=excluded.content_hash,updated_at=excluded.updated_at,project=excluded.project,
-             acl_json=excluded.acl_json,metadata_json=excluded.metadata_json,content=excluded.content",
-            params![id, document.source, document.source_id, document.title, document.uri, hash,
-                document.updated_at.to_rfc3339(), document.project,
-                serde_json::to_string(&document.acl)?, document.metadata.to_string(),
-                document.content],
-        )?;
-        transaction.execute("DELETE FROM document_links WHERE document_id=?1", [&id])?;
-        for target in metadata_reference_strings(&document.metadata) {
-            transaction.execute(
-                "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
-                params![id, target],
-            )?;
-        }
+        write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
             let chunk_id = format!("{id}:{ordinal}");
             transaction.execute(
@@ -1183,6 +1159,175 @@ impl Store {
         bump_corpus_revision(&transaction)?;
         transaction.commit()?;
         Ok(true)
+    }
+
+    fn upsert_preembedded_preserving_project(
+        &self,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+        embedding_fingerprint: Option<&str>,
+    ) -> Result<bool> {
+        let id = stable_id(&document.source, &document.source_id);
+        let hash = document_hash(document)?;
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_project: Option<String> = transaction
+            .query_row("SELECT project FROM documents WHERE id=?1", [&id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        anyhow::ensure!(
+            existing_project
+                .as_ref()
+                .is_none_or(|project| project == &document.project),
+            "embedded document identity already belongs to a different project"
+        );
+        if let Some(expected_fingerprint) = embedding_fingerprint {
+            let current_fingerprint: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM meta WHERE key='embedding_fingerprint'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            anyhow::ensure!(
+                current_fingerprint.as_deref() == Some(expected_fingerprint),
+                "embedding model differs from this index (configured fingerprint: {expected_fingerprint})"
+            );
+        }
+        if Self::preembedded_upsert_is_unchanged(&transaction, &id, &hash, document, chunks)? {
+            if let Some(fingerprint) = embedding_fingerprint {
+                for (content, embedding) in chunks {
+                    cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
+                }
+            }
+            transaction.commit()?;
+            return Ok(false);
+        }
+
+        let existing_chunks = if chunks.is_empty() {
+            None
+        } else {
+            stored_chunks_with_matching_content(&transaction, &id, chunks)?
+        };
+        if let Some(existing_chunks) = existing_chunks {
+            // The pre-embedded format carries ordered text and vectors, but no
+            // stable chunk key or lineage. When each ordinal still contains
+            // the same text, preserve its existing identity and metadata while
+            // refreshing vectors and canonical document metadata in place.
+            let previous_title: String =
+                transaction.query_row("SELECT title FROM documents WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })?;
+            Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
+            write_document_and_links(&transaction, &id, &hash, document)?;
+            if previous_title != document.title {
+                transaction.execute(
+                    "UPDATE chunks_fts SET title=?2 WHERE chunk_id IN
+                     (SELECT id FROM chunks WHERE document_id=?1)",
+                    params![id, document.title],
+                )?;
+            }
+            for (existing, (content, embedding)) in existing_chunks.iter().zip(chunks) {
+                if !same_embedding_bits(&existing.embedding, embedding) {
+                    transaction.execute(
+                        "UPDATE chunks SET embedding_json='[]',embedding_blob=?2 WHERE id=?1",
+                        params![existing.id, encode_embedding(embedding)],
+                    )?;
+                }
+                if let Some(fingerprint) = embedding_fingerprint {
+                    cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
+                }
+            }
+            replace_code_index(&transaction, &id, document)?;
+            crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
+            bump_corpus_revision(&transaction)?;
+            transaction.commit()?;
+            return Ok(true);
+        }
+
+        // A content, order, or count mismatch has no safe stable-ID mapping in
+        // this import contract, so replace the complete derived chunk set.
+        Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
+        transaction.execute(
+            "DELETE FROM chunks_fts WHERE chunk_id IN
+             (SELECT id FROM chunks WHERE document_id=?1)",
+            [&id],
+        )?;
+        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+        write_document_and_links(&transaction, &id, &hash, document)?;
+        for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
+            let chunk_id = format!("{id}:{ordinal}");
+            transaction.execute(
+                "INSERT INTO chunks(
+                   id,document_id,ordinal,content,embedding_json,embedding_blob
+                 ) VALUES(?1,?2,?3,?4,'[]',?5)",
+                params![
+                    chunk_id,
+                    id,
+                    ordinal as i64,
+                    content,
+                    encode_embedding(embedding)
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
+                params![chunk_id, document.title, content],
+            )?;
+            if let Some(fingerprint) = embedding_fingerprint {
+                cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
+            }
+        }
+        replace_code_index(&transaction, &id, document)?;
+        crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
+        bump_corpus_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    fn preembedded_upsert_is_unchanged(
+        connection: &Connection,
+        id: &str,
+        hash: &str,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<bool> {
+        let previous: Option<(String, bool, Option<String>)> = connection
+            .query_row(
+                "SELECT content_hash,length(content)>0,
+                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
+                 FROM documents WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((previous_hash, has_content, code_index)) = previous else {
+            return Ok(false);
+        };
+        if previous_hash != hash
+            || !has_content
+            || !code_index_current(document, code_index.as_deref())
+        {
+            return Ok(false);
+        }
+        if chunks.is_empty() {
+            // No derived chunk state was supplied. An unchanged canonical
+            // record must therefore preserve any locally derived chunks.
+            return Ok(true);
+        }
+        // `chunks_fts.chunk_id` is UNINDEXED, so verifying it here would scan
+        // the complete FTS corpus once per unchanged document. Supported
+        // mutations update chunks and FTS in one transaction; identical
+        // imports rely on that invariant, and externally damaged FTS is not
+        // repaired by this no-op path.
+        let Some(existing_chunks) = stored_chunks_with_matching_content(connection, id, chunks)?
+        else {
+            return Ok(false);
+        };
+        Ok(existing_chunks
+            .iter()
+            .zip(chunks)
+            .all(|(stored, (_, embedding))| same_embedding_bits(&stored.embedding, embedding)))
     }
 
     /// Insert a clean, provider-free evaluation corpus in one transaction.
@@ -5650,23 +5795,8 @@ impl Store {
         content: &str,
         embedding: &[f32],
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let connection = self.connection.lock().expect("store lock poisoned");
-        connection.execute(
-            "INSERT INTO embedding_cache(
-               fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
-             VALUES(?1,?2,'[]',?3,0,?4,?4)
-             ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
-               embedding_json='[]',embedding_blob=excluded.embedding_blob,
-               last_used_at=excluded.last_used_at",
-            params![
-                fingerprint,
-                hex_digest(content.as_bytes()),
-                encode_embedding(embedding),
-                now
-            ],
-        )?;
-        Ok(())
+        cache_embedding_with_connection(&connection, fingerprint, content, embedding)
     }
 
     pub fn cache_embedding_if_available(
@@ -6817,6 +6947,119 @@ fn document_hash(document: &Document) -> Result<String> {
     Ok(hex_digest(&value))
 }
 
+fn cache_embedding_with_connection(
+    connection: &Connection,
+    fingerprint: &str,
+    content: &str,
+    embedding: &[f32],
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    connection.execute(
+        "INSERT INTO embedding_cache(
+           fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
+         VALUES(?1,?2,'[]',?3,0,?4,?4)
+         ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
+           embedding_json='[]',embedding_blob=excluded.embedding_blob,
+           last_used_at=excluded.last_used_at",
+        params![
+            fingerprint,
+            hex_digest(content.as_bytes()),
+            encode_embedding(embedding),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_document_and_links(
+    transaction: &Transaction<'_>,
+    id: &str,
+    hash: &str,
+    document: &Document,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title,uri=excluded.uri,
+         content_hash=excluded.content_hash,updated_at=excluded.updated_at,project=excluded.project,
+         acl_json=excluded.acl_json,metadata_json=excluded.metadata_json,content=excluded.content",
+        params![id, document.source, document.source_id, document.title, document.uri, hash,
+            document.updated_at.to_rfc3339(), document.project,
+            serde_json::to_string(&document.acl)?, document.metadata.to_string(),
+            document.content],
+    )?;
+    transaction.execute("DELETE FROM document_links WHERE document_id=?1", [id])?;
+    for target in metadata_reference_strings(&document.metadata) {
+        transaction.execute(
+            "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
+            params![id, target],
+        )?;
+    }
+    Ok(())
+}
+
+/// Return stored chunk IDs and vectors only when the imported text still maps
+/// one-to-one to the same stored ordinals. The import format has no explicit
+/// chunk IDs, so matching text/order lets updates preserve richer stored
+/// identity and lineage metadata.
+fn stored_chunks_with_matching_content(
+    connection: &Connection,
+    document_id: &str,
+    chunks: &[(String, Vec<f32>)],
+) -> Result<Option<Vec<ExistingImportChunk>>> {
+    let mut statement = connection.prepare(
+        "SELECT id,ordinal,content,embedding_blob,embedding_json
+         FROM chunks WHERE document_id=?1 ORDER BY ordinal,id",
+    )?;
+    let rows = statement.query_map([document_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<Vec<u8>>>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut existing_chunks = Vec::with_capacity(chunks.len());
+    for row in rows {
+        let (id, ordinal, content, embedding_blob, embedding_json) = row?;
+        let Some((expected_content, _)) = chunks.get(existing_chunks.len()) else {
+            return Ok(None);
+        };
+        if ordinal != i64::try_from(existing_chunks.len()).unwrap_or(i64::MAX)
+            || content != *expected_content
+        {
+            return Ok(None);
+        }
+        let stored_embedding = match embedding_blob {
+            Some(blob) => match decode_embedding(&blob) {
+                Ok(embedding) => embedding,
+                Err(_) => return Ok(None),
+            },
+            None => match serde_json::from_str::<Vec<f32>>(&embedding_json) {
+                Ok(embedding) => embedding,
+                Err(_) => return Ok(None),
+            },
+        };
+        existing_chunks.push(ExistingImportChunk {
+            id,
+            embedding: stored_embedding,
+        });
+    }
+    if existing_chunks.len() != chunks.len() {
+        return Ok(None);
+    }
+    Ok(Some(existing_chunks))
+}
+
+fn same_embedding_bits(left: &[f32], right: &[f32]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
 fn lexical_query_terms(query: &str) -> Vec<String> {
     const STOPWORDS: [&str; 30] = [
         "a", "an", "and", "are", "be", "can", "did", "do", "does", "for", "from", "how", "i", "in",
@@ -6861,6 +7104,19 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    static PREEMBEDDED_REFRESH_BUSY_CONNECTIONS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn mark_first_preembedded_refresh_busy(_: i32) -> bool {
+        PREEMBEDDED_REFRESH_BUSY_CONNECTIONS.fetch_or(0b01, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    fn mark_second_preembedded_refresh_busy(_: i32) -> bool {
+        PREEMBEDDED_REFRESH_BUSY_CONNECTIONS.fetch_or(0b10, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
 
     fn document(source_id: &str, content: &str) -> Document {
         Document {
@@ -6944,6 +7200,370 @@ mod tests {
             !store
                 .upsert_structured(&value, &embedded)
                 .expect("idempotent insert")
+        );
+    }
+
+    #[test]
+    fn preembedded_refresh_preserves_matching_structured_chunk_identity() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let mut value = document("structured-import", "# One\nalpha\n\n# Two\nbeta");
+        value.metadata = serde_json::json!({"mime_type": "text/markdown"});
+        let specs = crate::chunking::chunk_document(&value);
+        let original_embedding = vec![1.0_f32, 0.0];
+        let structured = specs
+            .iter()
+            .map(|spec| (spec.clone(), original_embedding.clone()))
+            .collect::<Vec<_>>();
+        let imported = specs
+            .iter()
+            .map(|spec| (spec.content.clone(), original_embedding.clone()))
+            .collect::<Vec<_>>();
+        let document_id = stable_id(&value.source, &value.source_id);
+        store
+            .ensure_fingerprint("test-model:2")
+            .expect("configure embedding generation");
+        assert!(
+            store
+                .upsert_structured(&value, &structured)
+                .expect("insert structured")
+        );
+
+        let lineage = || {
+            let connection = store.connection.lock().expect("store connection");
+            let mut statement = connection
+                .prepare(
+                    "SELECT id,ordinal,chunk_key,strategy,parent_key,previous_key,next_key,
+                            start_byte,end_byte,policy_version
+                     FROM chunks WHERE document_id=?1 ORDER BY ordinal",
+                )
+                .expect("prepare chunk lineage");
+            statement
+                .query_map([&document_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                    ))
+                })
+                .expect("query chunk lineage")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect chunk lineage")
+        };
+        let original_lineage = lineage();
+        assert!(original_lineage.iter().any(|row| row.2.is_some()));
+
+        assert!(
+            !store
+                .upsert_preserving_project_with_fingerprint(&value, &imported, "test-model:2")
+                .expect("matching pre-embedded import"),
+            "text, order, vector, and model equality must no-op without dropping lineage"
+        );
+        assert_eq!(lineage(), original_lineage);
+
+        let refreshed = specs
+            .iter()
+            .map(|spec| (spec.content.clone(), vec![0.0_f32, 1.0]))
+            .collect::<Vec<_>>();
+        assert!(
+            store
+                .upsert_preserving_project_with_fingerprint(&value, &refreshed, "test-model:2")
+                .expect("vector-only refresh")
+        );
+        assert_eq!(lineage(), original_lineage);
+
+        let previous_title = value.title.clone();
+        value.title = "structured-import revised".into();
+        value.metadata["import_revision"] = serde_json::json!(2);
+        assert!(
+            store
+                .upsert_preserving_project_with_fingerprint(&value, &refreshed, "test-model:2")
+                .expect("metadata refresh")
+        );
+        assert_eq!(lineage(), original_lineage);
+        let connection = store.connection.lock().expect("store connection");
+        let current_fts_title_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM chunks_fts WHERE title=?1",
+                [&value.title],
+                |row| row.get(0),
+            )
+            .expect("count updated FTS title");
+        let stale_fts_title_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM chunks_fts WHERE title=?1",
+                [&previous_title],
+                |row| row.get(0),
+            )
+            .expect("count previous FTS title");
+        drop(connection);
+        assert_eq!(current_fts_title_rows, specs.len() as i64);
+        assert_eq!(stale_fts_title_rows, 0);
+
+        let changed_content = specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| {
+                (
+                    if index == 0 {
+                        "replacement content".to_string()
+                    } else {
+                        spec.content.clone()
+                    },
+                    vec![0.5_f32, 0.5],
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            store
+                .upsert_preserving_project_with_fingerprint(
+                    &value,
+                    &changed_content,
+                    "test-model:2"
+                )
+                .expect("content mismatch replacement")
+        );
+        let replaced_lineage = lineage();
+        assert_eq!(replaced_lineage.len(), specs.len());
+        assert_eq!(replaced_lineage[0].0, format!("{document_id}:0"));
+        assert!(replaced_lineage.iter().all(|row| row.2.is_none()));
+    }
+
+    #[test]
+    fn project_preserving_upsert_rebuilds_exact_chunks_without_fingerprint() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let value = document("project-preserving-import", "canonical body");
+        assert!(
+            store
+                .upsert_preserving_project(&value, &[("first chunk".into(), vec![1.0, 0.0])])
+                .expect("initial import")
+        );
+        assert!(
+            store
+                .upsert_preserving_project(
+                    &value,
+                    &[
+                        ("first chunk".into(), vec![1.0, 0.0]),
+                        ("second chunk".into(), vec![0.0, 1.0]),
+                    ],
+                )
+                .expect("add missing chunk")
+        );
+        let chunks = store.all_chunks(None, None).expect("stored chunks");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].content, "first chunk");
+        assert_eq!(chunks[1].content, "second chunk");
+
+        assert!(
+            store
+                .upsert_preserving_project(
+                    &value,
+                    &[
+                        ("first chunk".into(), vec![0.5, 0.5]),
+                        ("second chunk".into(), vec![0.0, 1.0]),
+                    ],
+                )
+                .expect("replace same-count vector")
+        );
+        let refreshed = store.all_chunks(None, None).expect("refreshed chunks");
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(refreshed[0].embedding, vec![0.5, 0.5]);
+        assert_eq!(refreshed[1].embedding, vec![0.0, 1.0]);
+
+        let mut other_project = value.clone();
+        other_project.project = "other".into();
+        let error = store
+            .upsert_preserving_project(&other_project, &[("replacement".into(), vec![1.0, 0.0])])
+            .expect_err("cross-project overwrite");
+        assert!(error.to_string().contains("different project"));
+        assert_eq!(
+            store
+                .all_chunks(None, None)
+                .expect("preserved chunks")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn concurrent_preembedded_vector_refreshes_remain_serialized() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let value = document("concurrent-preembedded-refresh", "canonical content");
+        let texts = [
+            "serialized import chunk alpha",
+            "serialized import chunk beta",
+            "serialized import chunk gamma",
+            "serialized import chunk delta",
+        ];
+        let original = texts
+            .iter()
+            .map(|text| ((*text).to_string(), vec![1.0_f32, 0.0]))
+            .collect::<Vec<_>>();
+        let first_refresh = texts
+            .iter()
+            .map(|text| ((*text).to_string(), vec![0.0_f32, 1.0]))
+            .collect::<Vec<_>>();
+        let second_refresh = texts
+            .iter()
+            .map(|text| ((*text).to_string(), vec![-1.0_f32, 0.0]))
+            .collect::<Vec<_>>();
+        let seed = Store::open(&path).expect("open seed store");
+        seed.ensure_fingerprint("test-model:2")
+            .expect("configure fingerprint");
+        assert!(
+            seed.upsert_preserving_project_with_fingerprint(&value, &original, "test-model:2")
+                .expect("insert initial chunks")
+        );
+        let original_revision = seed.corpus_revision().expect("initial revision");
+        drop(seed);
+
+        let first_store = Store::open(&path).expect("open first writer");
+        first_store
+            .connection
+            .lock()
+            .expect("first writer connection")
+            .busy_handler(Some(mark_first_preembedded_refresh_busy))
+            .expect("install first writer busy handler");
+        let second_store = Store::open(&path).expect("open second writer");
+        second_store
+            .connection
+            .lock()
+            .expect("second writer connection")
+            .busy_handler(Some(mark_second_preembedded_refresh_busy))
+            .expect("install second writer busy handler");
+
+        PREEMBEDDED_REFRESH_BUSY_CONNECTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let blocker = Connection::open(&path).expect("open transaction blocker");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold writer lock while both imports start");
+
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+        let first_sender = ready_sender.clone();
+        let first_document = value.clone();
+        let first = std::thread::spawn(move || {
+            first_sender.send(()).expect("signal first writer start");
+            first_store.upsert_preserving_project_with_fingerprint(
+                &first_document,
+                &first_refresh,
+                "test-model:2",
+            )
+        });
+        let second = std::thread::spawn(move || {
+            ready_sender.send(()).expect("signal second writer start");
+            second_store.upsert_preserving_project_with_fingerprint(
+                &value,
+                &second_refresh,
+                "test-model:2",
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut started_writers = 0;
+        while started_writers < 2 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match ready_receiver.recv_timeout(remaining) {
+                Ok(()) => started_writers += 1,
+                Err(_) => break,
+            }
+        }
+        let both_started = started_writers == 2;
+        while both_started
+            && PREEMBEDDED_REFRESH_BUSY_CONNECTIONS.load(std::sync::atomic::Ordering::SeqCst)
+                != 0b11
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let both_blocked =
+            PREEMBEDDED_REFRESH_BUSY_CONNECTIONS.load(std::sync::atomic::Ordering::SeqCst) == 0b11;
+        let release_result = blocker.execute_batch("COMMIT");
+        drop(blocker);
+
+        // Release the blocker before joining, and join both workers before any gate assertion.
+        // Thus a failed contention gate cannot leave detached writers behind.
+        let first_result = first.join();
+        let second_result = second.join();
+        assert!(
+            release_result.is_ok(),
+            "release writer lock: {release_result:?}"
+        );
+        assert!(
+            both_started && both_blocked,
+            "both connections must contend for the writer lock within two seconds"
+        );
+        assert!(
+            first_result
+                .expect("join first writer")
+                .expect("first refresh")
+        );
+        assert!(
+            second_result
+                .expect("join second writer")
+                .expect("second refresh")
+        );
+
+        let verified = Store::open(&path).expect("open verified store");
+        let chunks = verified.all_chunks(None, None).expect("final chunks");
+        assert_eq!(chunks.len(), texts.len());
+        let final_embedding = &chunks[0].embedding;
+        assert!(final_embedding == &[0.0, 1.0] || final_embedding == &[-1.0, 0.0]);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| &chunk.embedding == final_embedding),
+            "all rows must come from one serialized refresh"
+        );
+        let connection = verified.connection.lock().expect("verified connection");
+        let fts_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM chunks_fts WHERE content MATCH 'serialized'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count final FTS rows");
+        let cache_entries: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM embedding_cache WHERE fingerprint='test-model:2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count fingerprint cache entries");
+        let cached_embeddings = texts
+            .iter()
+            .map(|text| {
+                connection.query_row(
+                    "SELECT embedding_blob FROM embedding_cache
+                     WHERE fingerprint='test-model:2' AND content_hash=?1",
+                    [hex_digest(text.as_bytes())],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("read every final cached embedding");
+        drop(connection);
+        assert_eq!(fts_rows, texts.len() as i64);
+        assert_eq!(cache_entries, texts.len() as i64);
+        for cached_embedding in cached_embeddings {
+            assert_eq!(
+                decode_embedding(&cached_embedding).expect("decode cached embedding"),
+                *final_embedding
+            );
+        }
+        assert_eq!(
+            verified.corpus_revision().expect("final revision"),
+            original_revision + 2
         );
     }
 
@@ -8297,6 +8917,52 @@ mod tests {
         assert_eq!(stats.chunks, 1);
         assert_eq!(stats.sources[0].source, "test");
         assert_eq!(stats.embedding_cache_entries, 0);
+    }
+
+    #[test]
+    fn empty_chunk_upsert_preserves_unchanged_derived_state_and_clears_changed_state() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let original = document("empty-chunks", "canonical content");
+        store
+            .upsert(&original, &[("indexed chunk".into(), vec![1.0])])
+            .expect("insert document with chunk");
+        let revision = store.corpus_revision().expect("initial revision");
+
+        assert!(
+            !store
+                .upsert(&original, &[])
+                .expect("unchanged empty upsert"),
+            "empty input for an unchanged document must retain its local derived chunks"
+        );
+        assert_eq!(store.stats().expect("stats").chunks, 1);
+        assert_eq!(store.corpus_revision().expect("stable revision"), revision);
+        assert_eq!(
+            store
+                .lexical_ids("indexed", Some("demo"), Some("test"), 10)
+                .expect("existing FTS entry")
+                .len(),
+            1
+        );
+
+        let mut changed = original;
+        changed.content = "updated canonical content".into();
+        assert!(
+            store.upsert(&changed, &[]).expect("changed empty upsert"),
+            "changed canonical content without chunks must still invalidate old derived state"
+        );
+        assert_eq!(store.stats().expect("updated stats").chunks, 0);
+        assert_eq!(
+            store
+                .lexical_ids("indexed", Some("demo"), Some("test"), 10)
+                .expect("old FTS entry removed")
+                .len(),
+            0
+        );
+        assert_eq!(
+            store.corpus_revision().expect("changed revision"),
+            revision + 1
+        );
     }
 
     #[test]

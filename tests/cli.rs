@@ -1293,6 +1293,195 @@ fn preembedded_import_validates_and_searches_without_provider_calls() {
 }
 
 #[test]
+fn preembedded_import_rebuilds_incomplete_and_mismatched_chunks() {
+    let directory = tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[embedding]\ndimension = 256\n"),
+    )
+    .expect("write config");
+
+    let record = |metadata_generation: u8, chunks: &[(&str, f32)]| {
+        serde_json::json!({
+            "type": "document",
+            "embedding_fingerprint": "deterministic:256",
+            "document": {
+                "source": "legacy",
+                "source_id": "same-document",
+                "title": "Runbook",
+                "content": "The canonical document stays unchanged.",
+                "project": "repo",
+                "metadata": { "generation": metadata_generation }
+            },
+            "chunks": chunks.iter().map(|(content, value)| serde_json::json!({
+                "content": content,
+                "embedding": vec![*value; 256]
+            })).collect::<Vec<_>>()
+        })
+        .to_string()
+    };
+    let import = |record: String| {
+        Command::cargo_bin("cortana")
+            .expect("binary exists")
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args(["import-embeddings", "--no-reconcile", "-"])
+            .write_stdin(format!(
+                "{record}\n{{\"type\":\"complete\",\"records\":1}}\n"
+            ))
+            .output()
+            .expect("import embeddings")
+    };
+    let embedding_bytes = |value: f32| {
+        std::iter::repeat_n(value, 256)
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let stored_chunks = |connection: &Connection| {
+        let mut statement = connection
+            .prepare(
+                "SELECT c.ordinal,c.content,c.embedding_blob
+                 FROM chunks c JOIN documents d ON d.id=c.document_id
+                 WHERE d.source='legacy' AND d.source_id='same-document'
+                 ORDER BY c.ordinal",
+            )
+            .expect("prepare stored chunks");
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .expect("query stored chunks")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect stored chunks")
+    };
+
+    let initial = import(record(1, &[("alpha section", 0.25)]));
+    assert!(
+        initial.status.success(),
+        "initial import failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let connection = Connection::open(data.join("cortana.sqlite3")).expect("open index");
+
+    let incomplete_repair = import(record(
+        1,
+        &[("alpha section", 0.25), ("beta section", 0.75)],
+    ));
+    assert!(
+        incomplete_repair.status.success(),
+        "repair import failed: {}",
+        String::from_utf8_lossy(&incomplete_repair.stderr)
+    );
+    assert!(String::from_utf8_lossy(&incomplete_repair.stdout).contains("changed=1 unchanged=0"));
+    assert_eq!(
+        stored_chunks(&connection),
+        vec![
+            (0, "alpha section".into(), embedding_bytes(0.25)),
+            (1, "beta section".into(), embedding_bytes(0.75)),
+        ]
+    );
+
+    let vector_repair = import(record(
+        1,
+        &[("alpha section", 0.5), ("beta section", 0.875)],
+    ));
+    assert!(vector_repair.status.success());
+    assert!(String::from_utf8_lossy(&vector_repair.stdout).contains("changed=1 unchanged=0"));
+    assert_eq!(
+        stored_chunks(&connection),
+        vec![
+            (0, "alpha section".into(), embedding_bytes(0.5)),
+            (1, "beta section".into(), embedding_bytes(0.875)),
+        ]
+    );
+    let cached_vectors = connection
+        .prepare("SELECT embedding_blob FROM embedding_cache WHERE fingerprint='deterministic:256'")
+        .expect("prepare cached vectors")
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .expect("query cached vectors")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect cached vectors");
+    assert!(!cached_vectors.contains(&embedding_bytes(0.25)));
+    assert!(cached_vectors.contains(&embedding_bytes(0.5)));
+
+    let text_repair = import(record(
+        1,
+        &[("alpha corrected", 0.5), ("beta corrected", 0.875)],
+    ));
+    assert!(text_repair.status.success());
+    assert!(String::from_utf8_lossy(&text_repair.stdout).contains("changed=1 unchanged=0"));
+    assert_eq!(
+        stored_chunks(&connection),
+        vec![
+            (0, "alpha corrected".into(), embedding_bytes(0.5)),
+            (1, "beta corrected".into(), embedding_bytes(0.875)),
+        ]
+    );
+    let stale_fts_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM chunks_fts WHERE content IN ('alpha section','beta section')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count old FTS rows");
+    assert_eq!(stale_fts_rows, 0);
+    let current_fts_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM chunks_fts WHERE content IN ('alpha corrected','beta corrected')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count current FTS rows");
+    assert_eq!(current_fts_rows, 2);
+
+    let metadata_change = import(record(
+        2,
+        &[("alpha corrected", 0.5), ("beta corrected", 0.875)],
+    ));
+    assert!(metadata_change.status.success());
+    assert!(String::from_utf8_lossy(&metadata_change.stdout).contains("changed=1 unchanged=0"));
+    let metadata: String = connection
+        .query_row(
+            "SELECT metadata_json FROM documents WHERE source='legacy' AND source_id='same-document'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read canonical metadata");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&metadata).unwrap()["generation"],
+        2
+    );
+
+    let revision_before_noop: String = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key='corpus_revision'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read corpus revision");
+    let unchanged = import(record(
+        2,
+        &[("alpha corrected", 0.5), ("beta corrected", 0.875)],
+    ));
+    assert!(unchanged.status.success());
+    assert!(String::from_utf8_lossy(&unchanged.stdout).contains("changed=0 unchanged=1"));
+    let revision_after_noop: String = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key='corpus_revision'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read corpus revision after no-op");
+    assert_eq!(revision_after_noop, revision_before_noop);
+}
+
+#[test]
 fn configured_external_source_sync_is_incremental() {
     let directory = tempdir().expect("temporary directory");
     let config = directory.path().join("config.toml");
