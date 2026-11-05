@@ -81,6 +81,23 @@ fn default_retrieval_mode() -> String {
     "hybrid".into()
 }
 
+// Retrieval errors and deadlines have a distinct diagnostic prefix, separate
+// from lexical fallback. Apply this to fresh and previously cached responses.
+fn mark_incomplete_retrieval(response: &mut AnswerResponse) {
+    if let Some(warning) = response
+        .warnings
+        .iter()
+        .find(|warning| warning.starts_with("retrieval fallback:"))
+    {
+        response.retrieval_mode = "incomplete".into();
+        response.retrieval_degraded = true;
+        response.degradation = Some(DegradationState {
+            code: "answer_degraded".into(),
+            detail: Some(warning.clone()),
+        });
+    }
+}
+
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct QueryRuntimeStatus {
     pub mode: String,
@@ -342,6 +359,7 @@ impl AnswerEngine {
                     response.cached = true;
                     response.query = request.query.clone();
                     response.latency_ms = elapsed_ms(started);
+                    mark_incomplete_retrieval(&mut response);
                     return Ok(response);
                 }
                 Err(_) => {
@@ -467,7 +485,7 @@ impl AnswerEngine {
             code: "answer_degraded".into(),
             detail: warnings.first().cloned(),
         });
-        let response = AnswerResponse {
+        let mut response = AnswerResponse {
             contract_version: API_CONTRACT_VERSION.into(),
             query: request.query,
             answer,
@@ -488,6 +506,7 @@ impl AnswerEngine {
             memory_revision,
             degradation,
         };
+        mark_incomplete_retrieval(&mut response);
         // Keep deterministic extractive answers cacheable when no model is
         // configured, but never persist a degraded response from a configured
         // model or a lexical retrieval fallback. A transient provider outage
@@ -2219,6 +2238,92 @@ mod tests {
             .expect("degraded answers should remain queryable");
         assert!(!retried.cached);
         assert_eq!(model.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn retrieval_error_reports_incomplete_status() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute("DROP TABLE chunks_fts", []).unwrap();
+        drop(connection);
+        let engine = AnswerEngine::new(
+            store,
+            Arc::new(DeterministicEmbedder::new(16)),
+            None,
+            QueryConfig::default(),
+        );
+        let response = engine
+            .answer(AnswerRequest {
+                query: "release status".into(),
+                project: None,
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert!(response.retrieval_degraded);
+        assert_eq!(response.retrieval_mode, "incomplete");
+        assert!(
+            response
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("retrieval fallback:"))
+        );
+    }
+
+    #[tokio::test]
+    async fn retrieval_deadline_reports_incomplete_status() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let engine = AnswerEngine::new(
+            store,
+            Arc::new(SlowEmbedder),
+            None,
+            QueryConfig {
+                answer_timeout_seconds: 1,
+                ..QueryConfig::default()
+            },
+        );
+        let response = engine
+            .answer(AnswerRequest {
+                query: "release status".into(),
+                project: None,
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            response.retrieval_degraded,
+            "a timed-out search is degraded"
+        );
+        assert_eq!(response.retrieval_mode, "incomplete");
+        assert!(response.degradation.is_some());
+        let cached_or_retried = engine
+            .answer(AnswerRequest {
+                query: "release status".into(),
+                project: None,
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached_or_retried.retrieval_mode, "incomplete");
+        assert!(cached_or_retried.retrieval_degraded);
+
+        let mut partial = response;
+        partial.retrieval_degraded = false;
+        partial.retrieval_mode = "hybrid".into();
+        partial.warnings = vec![
+            "planner unavailable".into(),
+            "retrieval fallback: subquery failed".into(),
+        ];
+        mark_incomplete_retrieval(&mut partial);
+        assert_eq!(partial.retrieval_mode, "incomplete");
+        assert!(partial.retrieval_degraded);
+        assert_eq!(
+            partial.degradation.unwrap().detail.as_deref(),
+            Some("retrieval fallback: subquery failed")
+        );
     }
 
     #[tokio::test]

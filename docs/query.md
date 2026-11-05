@@ -152,6 +152,11 @@ cortana --config /path/to/config.toml eval --model
 
 ## Planned and synthesized answers
 
+Answer responses report `retrieval_mode = incomplete` and `retrieval_degraded = true` when a
+planned retrieval fails or the answer deadline ends retrieval. The warnings describe the failure;
+`lexical-fallback` remains reserved for retrieval that actually used lexical search. Successful
+retrievals may still provide partial evidence when another planned retrieval fails.
+
 After an OpenAI-compatible model endpoint is healthy, enable synthesis:
 
 ```toml

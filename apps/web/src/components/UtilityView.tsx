@@ -187,9 +187,11 @@ function ConversationsView(props: {
                       <div class="flex flex-wrap gap-2">
                         <Badge variant="outline">{answer().mode}</Badge>
                         <Badge variant="outline">
-                          {answer().retrieval_degraded
-                            ? 'lexical fallback'
-                            : answer().retrieval_mode || 'hybrid retrieval'}
+                          {answer().retrieval_mode === 'incomplete'
+                            ? 'incomplete retrieval'
+                            : answer().retrieval_degraded
+                              ? 'lexical fallback'
+                              : answer().retrieval_mode || 'hybrid retrieval'}
                         </Badge>
                         <Badge variant="outline">
                           {answer().cached ? 'cache hit' : `${answer().latency_ms} ms`}

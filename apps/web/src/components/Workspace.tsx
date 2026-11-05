@@ -826,9 +826,11 @@ function AnswerView(props: {
           <div class="answer-meta">
             <Badge variant="secondary">{response().mode}</Badge>
             <Badge variant="secondary">
-              {response().retrieval_degraded
-                ? 'lexical fallback'
-                : response().retrieval_mode || 'hybrid retrieval'}
+              {response().retrieval_mode === 'incomplete'
+                ? 'incomplete retrieval'
+                : response().retrieval_degraded
+                  ? 'lexical fallback'
+                  : response().retrieval_mode || 'hybrid retrieval'}
             </Badge>
             <Badge variant="secondary">
               {response().cached ? 'cache hit' : `${response().latency_ms} ms`}
@@ -875,8 +877,9 @@ function AnswerView(props: {
       <Show when={props.response?.retrieval_degraded}>
         <Alert variant="warning" role="status">
           <AlertDescription>
-            Embedding retrieval is temporarily unavailable; these citations came from exact-term
-            search.
+            {props.response?.retrieval_mode === 'incomplete'
+              ? 'Some retrieval did not complete; the evidence may be incomplete.'
+              : 'Embedding retrieval is temporarily unavailable; these citations came from exact-term search.'}
           </AlertDescription>
         </Alert>
       </Show>
