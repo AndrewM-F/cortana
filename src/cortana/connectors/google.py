@@ -1087,8 +1087,17 @@ def _fetch_gmail_history_delta(
                 sorted(changed),
             )
             for message_id, message in zip(sorted(changed), fetched, strict=True):
-                if message is not None and message.get("id") == message_id:
-                    updates[message_id] = message
+                if message is None:
+                    raise RuntimeError(
+                        f"Gmail history message detail unavailable: id={message_id}; "
+                        "refusing incomplete delta"
+                    )
+                if message.get("id") != message_id:
+                    raise RuntimeError(
+                        f"Gmail history message detail id mismatch: requested={message_id}; "
+                        "refusing incomplete delta"
+                    )
+                updates[message_id] = message
 
     cache.execute("BEGIN")
     try:

@@ -4278,3 +4278,89 @@ def test_connector_entrypoint_reports_expected_failures(
 
     assert connector_cli.entrypoint() == 1
     assert capsys.readouterr().err == "connector error: expected failure\n"
+
+
+@pytest.mark.parametrize("detail", [None, {"id": "other"}])
+def test_gmail_history_delta_refuses_missing_or_mismatched_details(
+    monkeypatch: pytest.MonkeyPatch, detail: dict[str, Any] | None
+) -> None:
+    class Session:
+        def request(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
+            return response(
+                {
+                    "historyId": "120",
+                    "history": [
+                        {"id": "110", "messagesDeleted": [{"message": {"id": "old"}}]},
+                        {"id": "120", "messagesAdded": [{"message": {"id": "m1"}}]},
+                    ],
+                }
+            )
+
+    connection = sqlite3.connect(":memory:")
+    connection.executescript("""
+        CREATE TABLE messages(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE sync_state(scope TEXT, history_id TEXT);
+        INSERT INTO sync_state VALUES('scope', '100');
+        INSERT INTO messages VALUES('old', '{"id":"old"}');
+    """)
+    monkeypatch.setattr(google, "_fetch_gmail_message", lambda *_args, **_kwargs: detail)
+    with pytest.raises(RuntimeError, match="Gmail history message detail"):
+        list(google._fetch_gmail_history_delta(Session(), connection, "work", "scope", "100"))
+    assert connection.execute("SELECT history_id FROM sync_state").fetchone() == ("100",)
+    assert connection.execute("SELECT id,body FROM messages").fetchall() == [
+        ("old", '{"id":"old"}')
+    ]
+
+
+def test_gmail_history_retries_from_unchanged_cursor_after_unavailable_detail(
+    tmp_path: Path,
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+    history_starts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/history"):
+            history_starts.append(request.url.params["startHistoryId"])
+            return response(
+                {
+                    "historyId": "120",
+                    "history": [{"id": "120", "labelsAdded": [{"message": {"id": "m1"}}]}],
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        if phase == "unavailable":
+            return response({}, status=404, request=request)
+        body = "original" if phase == "initial" else "updated"
+        return response(
+            {
+                "id": "m1",
+                "historyId": "100",
+                "payload": {
+                    "mimeType": "text/plain",
+                    "body": {"data": base64.urlsafe_b64encode(body.encode()).decode()},
+                },
+            },
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "original"
+    )
+    phase = "unavailable"
+    with pytest.raises(RuntimeError, match="Gmail history message detail unavailable"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as connection:
+        assert connection.execute("SELECT history_id FROM sync_state").fetchone() == ("100",)
+        cached = json.loads(connection.execute("SELECT body FROM messages").fetchone()[0])
+        assert base64.urlsafe_b64decode(cached["payload"]["body"]["data"]) == b"original"
+    phase = "recovered"
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "updated"
+    )
+    assert history_starts == ["100", "100"]
