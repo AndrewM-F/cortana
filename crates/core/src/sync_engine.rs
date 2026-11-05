@@ -681,23 +681,31 @@ fn apply_incoming(
     local_revision: i64,
 ) -> Result<()> {
     if entry.tombstone {
-        transaction.execute(
-            "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
-            params![entry.object_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM chunks WHERE document_id=?1",
-            params![entry.object_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM memories_fts WHERE memory_id=?1",
-            params![entry.object_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM documents WHERE id=?1",
-            params![entry.object_id],
-        )?;
-        transaction.execute("DELETE FROM memories WHERE id=?1", params![entry.object_id])?;
+        match entry.object_kind.as_str() {
+            "document" => {
+                transaction.execute(
+                    "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
+                    params![entry.object_id],
+                )?;
+                transaction.execute(
+                    "DELETE FROM chunks WHERE document_id=?1",
+                    params![entry.object_id],
+                )?;
+                transaction.execute(
+                    "DELETE FROM documents WHERE id=?1",
+                    params![entry.object_id],
+                )?;
+            }
+            "memory" => {
+                transaction.execute(
+                    "DELETE FROM memories_fts WHERE memory_id=?1",
+                    params![entry.object_id],
+                )?;
+                transaction
+                    .execute("DELETE FROM memories WHERE id=?1", params![entry.object_id])?;
+            }
+            other => bail!("unsupported sync object kind {other}"),
+        }
         transaction.execute(
             "INSERT INTO sync_journal(object_kind,object_id,revision,origin_device,fingerprint,tombstone,changed_at)
              VALUES(?1,?2,?3,?4,'deleted',1,?5)",
@@ -921,6 +929,136 @@ mod tests {
             .get("journal_entries")
             .and_then(Value::as_i64)
             .expect("journal_entries")
+    }
+
+    #[test]
+    fn tombstones_only_delete_their_own_kind_when_ids_collide() {
+        for deleted_kind in ["memory", "document"] {
+            for remote_wins in [false, true] {
+                let peers = paired_stores();
+                let mut doc = document("shared.rs", "pub fn kept_symbol() {}\n");
+                doc.source = "code".into();
+                doc.metadata =
+                    serde_json::json!({"code":{"repository_id":"repo"}, "links":["target"]});
+                let id = crate::store::stable_id(&doc.source, &doc.source_id);
+                peers
+                    .store_b
+                    .upsert(&doc, &[(doc.content.clone(), vec![1.0])])
+                    .unwrap();
+                let memory = peers
+                    .store_b
+                    .remember(&memory_input("shared memory", "keep memory"))
+                    .unwrap();
+                // The wire protocol allows IDs in separate kind namespaces. A
+                // legacy/imported memory can share a document ID even though new
+                // local IDs happen to use different formats.
+                {
+                    let conn = peers.store_b.sync_write_connection().lock().unwrap();
+                    conn.execute(
+                        "UPDATE memories SET id=?1 WHERE id=?2",
+                        params![id, memory.id],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE memories_fts SET memory_id=?1 WHERE memory_id=?2",
+                        params![id, memory.id],
+                    )
+                    .unwrap();
+                    conn.execute("UPDATE sync_journal SET object_id=?1 WHERE object_kind='memory' AND object_id=?2", params![id, memory.id]).unwrap();
+                    if !remote_wins {
+                        conn.execute("UPDATE sync_journal SET origin_device=?1 WHERE object_kind=?2 AND object_id=?3", params![peers.device_a, deleted_kind, id]).unwrap();
+                    }
+                    let count = |sql: &str| -> i64 {
+                        conn.query_row(sql, [&id], |row| row.get(0)).unwrap()
+                    };
+                    assert_eq!(
+                        count("SELECT count(*) FROM document_links WHERE document_id=?1"),
+                        1
+                    );
+                    assert_eq!(
+                        count("SELECT count(*) FROM code_indexes WHERE document_id=?1"),
+                        1
+                    );
+                }
+                let entry = SyncEntry {
+                    journal_id: 1,
+                    object_kind: deleted_kind.into(),
+                    object_id: id.clone(),
+                    revision: 2,
+                    origin_device: peers.device_a.clone(),
+                    fingerprint: "deleted".into(),
+                    tombstone: true,
+                    changed_at: "9999-01-01T00:00:00Z".into(),
+                    payload: None,
+                };
+                let result = peers
+                    .store_b
+                    .sync_import_entries(&peers.device_a, vec![entry], 1);
+                if remote_wins {
+                    // Current conflict storage requires a non-null payload,
+                    // while wire tombstones have none. The transaction must
+                    // fail without deleting either kind until that is fixed.
+                    let error = result.expect_err("tombstone conflict cannot be recorded");
+                    assert!(format!("{error:#}").contains("NOT NULL constraint failed"));
+                } else {
+                    assert_eq!(result.unwrap().conflicts_resolved_remote, 0);
+                }
+                let conn = peers.store_b.sync_write_connection().lock().unwrap();
+                let count =
+                    |sql: &str| -> i64 { conn.query_row(sql, [&id], |row| row.get(0)).unwrap() };
+                let expected_docs = i64::from(remote_wins || deleted_kind != "document");
+                let expected_memory = i64::from(remote_wins || deleted_kind != "memory");
+                assert_eq!(
+                    count("SELECT count(*) FROM documents WHERE id=?1"),
+                    expected_docs,
+                    "{deleted_kind}: document"
+                );
+                assert_eq!(
+                    count("SELECT count(*) FROM chunks WHERE document_id=?1"),
+                    expected_docs,
+                    "{deleted_kind}: chunks"
+                );
+                assert_eq!(
+                    count("SELECT count(*) FROM chunks_fts WHERE chunk_id LIKE ?1 || ':%'"),
+                    expected_docs,
+                    "{deleted_kind}: chunk FTS"
+                );
+                assert_eq!(
+                    count("SELECT count(*) FROM document_links WHERE document_id=?1"),
+                    expected_docs,
+                    "{deleted_kind}: document links"
+                );
+                assert_eq!(
+                    count("SELECT count(*) FROM code_indexes WHERE document_id=?1"),
+                    expected_docs,
+                    "{deleted_kind}: code index"
+                );
+                assert_eq!(
+                    count("SELECT count(*) FROM memories WHERE id=?1"),
+                    expected_memory,
+                    "{deleted_kind}: memory"
+                );
+                assert_eq!(
+                    count("SELECT count(*) FROM memories_fts WHERE memory_id=?1"),
+                    expected_memory,
+                    "{deleted_kind}: memory FTS"
+                );
+                if remote_wins {
+                    let conflicts: i64 = conn
+                        .query_row("SELECT count(*) FROM sync_conflicts", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(conflicts, 0);
+                    let watermark: i64 = conn
+                        .query_row(
+                            "SELECT count(*) FROM sync_watermarks WHERE peer_device=?1",
+                            [&peers.device_a],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(watermark, 0);
+                }
+            }
+        }
     }
 
     #[test]
