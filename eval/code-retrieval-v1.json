@@ -14,7 +14,7 @@
       "id": "store",
       "path": "crates/core/src/store.rs",
       "symbol": "code_relations",
-      "expected_line": 4933,
+      "expected_line": 4978,
       "expected_fragment": "pub fn code_relations"
     },
     {
@@ -77,7 +77,7 @@
       "id": "retry",
       "path": "src/cortana/connectors/chat.py",
       "symbol": "_get_with_backoff",
-      "expected_line": 879,
+      "expected_line": 924,
       "expected_fragment": "def _get_with_backoff"
     },
     {

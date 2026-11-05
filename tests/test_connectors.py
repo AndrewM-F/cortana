@@ -776,6 +776,268 @@ def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
     assert cache.stat().st_mode & 0o777 == 0o700
 
 
+@pytest.mark.parametrize("split_pages", [False, True])
+@pytest.mark.parametrize("full_refresh", [False, True])
+def test_slack_duplicate_parent_does_not_replace_cached_thread(
+    tmp_path: Path, split_pages: bool, full_refresh: bool
+) -> None:
+    cache_path = tmp_path / "cache"
+    original = {"ts": "10.0", "user": "U1", "text": "original", "reply_count": 0}
+    with chat._slack_cache(cache_path) as cache:
+        cache.execute(
+            "INSERT INTO slack_threads(channel_id,parent_ts,body) VALUES(?,?,?)",
+            ("C1", "10.0", json.dumps({"parent": original, "thread": [original]})),
+        )
+        cache.execute(
+            "INSERT INTO slack_channels(channel_id,latest_ts,last_full) VALUES(?,?,?)",
+            (
+                "C1",
+                "9.0",
+                "2000-01-01T00:00:00+00:00" if full_refresh else "9999-01-01T00:00:00+00:00",
+            ),
+        )
+    changed = {**original, "text": "changed"}
+    duplicate = {**original, "text": ""}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        if split_pages:
+            messages = [duplicate] if cursor else [changed]
+            next_cursor = "" if cursor else "next"
+        else:
+            messages = [changed, duplicate]
+            next_cursor = ""
+        return response(
+            {"ok": True, "messages": messages, "response_metadata": {"next_cursor": next_cursor}},
+            request=request,
+        )
+
+    with (
+        httpx.Client(
+            base_url="https://slack.test", transport=httpx.MockTransport(handler)
+        ) as client,
+        pytest.raises(RuntimeError, match="duplicate"),
+    ):
+        list(chat._fetch_slack_cached(client, ["C1"], "work", cache_path))
+    with sqlite3.connect(cache_path / "slack.sqlite3") as cache:
+        body = cache.execute(
+            "SELECT body FROM slack_threads WHERE channel_id='C1' AND parent_ts='10.0'"
+        ).fetchone()
+        cursor = cache.execute(
+            "SELECT latest_ts FROM slack_channels WHERE channel_id='C1'"
+        ).fetchone()
+    assert body is not None
+    assert json.loads(body[0])["parent"]["text"] == "original"
+    assert cursor == ("9.0",)
+
+
+@pytest.mark.parametrize("split_pages", [False, True])
+@pytest.mark.parametrize("variant", ["10.00", "010.0", "10"])
+def test_slack_timestamp_variants_preserve_cached_identity(
+    tmp_path: Path, split_pages: bool, variant: str
+) -> None:
+    cache_path = tmp_path / "cache"
+    original = {"ts": "10.0", "user": "U1", "text": "original", "reply_count": 0}
+    with chat._slack_cache(cache_path) as cache:
+        cache.execute(
+            "INSERT INTO slack_threads(channel_id,parent_ts,body) VALUES(?,?,?)",
+            ("C1", "10.0", json.dumps({"parent": original, "thread": [original]})),
+        )
+        cache.execute(
+            "INSERT INTO slack_channels(channel_id,latest_ts,last_full) VALUES(?,?,?)",
+            ("C1", "9.0", "2000-01-01T00:00:00+00:00"),
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        if split_pages and not cursor:
+            messages, next_cursor = [original], "next"
+        else:
+            messages, next_cursor = [{**original, "ts": variant, "text": "variant"}], ""
+        return response(
+            {"ok": True, "messages": messages, "response_metadata": {"next_cursor": next_cursor}},
+            request=request,
+        )
+
+    with (
+        httpx.Client(
+            base_url="https://slack.test", transport=httpx.MockTransport(handler)
+        ) as client,
+        pytest.raises(RuntimeError, match="ambiguous"),
+    ):
+        list(chat._fetch_slack_cached(client, ["C1"], "work", cache_path))
+    with sqlite3.connect(cache_path / "slack.sqlite3") as cache:
+        rows = cache.execute("SELECT parent_ts,body FROM slack_threads").fetchall()
+        cursor = cache.execute(
+            "SELECT latest_ts FROM slack_channels WHERE channel_id='C1'"
+        ).fetchone()
+    assert [(key, json.loads(body)["parent"]["text"]) for key, body in rows] == [
+        ("10.0", "original")
+    ]
+    assert cursor == ("9.0",)
+
+
+@pytest.mark.parametrize("timestamp", ["1e1", "inf", "10.", 10.0])
+def test_slack_rejects_nonstandard_history_timestamp(tmp_path: Path, timestamp: object) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return response(
+            {"ok": True, "messages": [{"ts": timestamp, "text": "value", "reply_count": 0}]},
+            request=request,
+        )
+
+    with (
+        httpx.Client(
+            base_url="https://slack.test", transport=httpx.MockTransport(handler)
+        ) as client,
+        pytest.raises(RuntimeError, match="timestamp"),
+    ):
+        list(chat._fetch_slack_cached(client, ["C1"], "work", tmp_path))
+    with sqlite3.connect(tmp_path / "slack.sqlite3") as cache:
+        assert cache.execute("SELECT count(*) FROM slack_threads").fetchone() == (0,)
+
+
+def test_slack_existing_timestamp_aliases_are_preserved(tmp_path: Path) -> None:
+    with chat._slack_cache(tmp_path) as cache:
+        for timestamp in ["10.0", "10.00"]:
+            message = {"ts": timestamp, "text": "kept", "reply_count": 0}
+            cache.execute(
+                "INSERT INTO slack_threads(channel_id,parent_ts,body) VALUES(?,?,?)",
+                ("C1", timestamp, json.dumps({"parent": message, "thread": [message]})),
+            )
+    with (
+        httpx.Client(
+            base_url="https://slack.test",
+            transport=httpx.MockTransport(
+                lambda request: response({"ok": True, "messages": []}, request=request)
+            ),
+        ) as client,
+        pytest.raises(RuntimeError, match="ambiguous"),
+    ):
+        list(chat._fetch_slack_cached(client, ["C1"], "work", tmp_path))
+    with sqlite3.connect(tmp_path / "slack.sqlite3") as cache:
+        assert cache.execute("SELECT count(*) FROM slack_threads").fetchone() == (2,)
+
+
+def test_slack_timestamp_ambiguity_check_does_not_round_distinct_ids(tmp_path: Path) -> None:
+    with chat._slack_cache(tmp_path) as cache:
+        chat._remember_slack_timestamp(cache, "1700000000.0000001")
+        chat._remember_slack_timestamp(cache, "1700000000.0000002")
+        assert cache.execute("SELECT count(*) FROM slack_timestamp_spellings").fetchone() == (2,)
+
+
+def test_slack_incremental_cursor_orders_distinct_high_precision_timestamps(tmp_path: Path) -> None:
+    older = "1700000000.0000002"
+    newer = "1700000000.0000003"
+    original = {"ts": older, "text": "older", "reply_count": 0}
+    with chat._slack_cache(tmp_path) as cache:
+        cache.execute(
+            "INSERT INTO slack_threads VALUES(?,?,?)",
+            ("C1", older, json.dumps({"parent": original, "thread": [original]})),
+        )
+        cache.execute(
+            "INSERT INTO slack_channels VALUES(?,?,?)",
+            ("C1", older, "9999-01-01T00:00:00+00:00"),
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["oldest"] == older
+        return response(
+            {"ok": True, "messages": [{"ts": newer, "text": "newer", "reply_count": 0}]},
+            request=request,
+        )
+
+    with httpx.Client(
+        base_url="https://slack.test", transport=httpx.MockTransport(handler)
+    ) as client:
+        documents = list(chat._fetch_slack_cached(client, ["C1"], "work", tmp_path))
+    assert {document.source_id for document in documents} == {f"C1:{older}", f"C1:{newer}"}
+    with sqlite3.connect(tmp_path / "slack.sqlite3") as cache:
+        assert cache.execute("SELECT latest_ts FROM slack_channels").fetchone() == (newer,)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process termination and permissions")
+def test_slack_cache_recovers_spilled_uncommitted_writes_after_process_death(
+    tmp_path: Path,
+) -> None:
+    with chat._slack_cache(tmp_path) as cache:
+        cache.executemany(
+            "INSERT INTO slack_threads VALUES(?,?,?)",
+            (("C1", str(i), "a" * 10000) for i in range(1000)),
+        )
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from cortana.connectors.chat import _slack_cache
+cache = _slack_cache(Path(sys.argv[1]))
+cache.execute("UPDATE slack_threads SET body=replace(body, 'a', 'b')")
+print('ready', flush=True)
+sys.stdin.readline()
+"""
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(tmp_path),
+            str(Path(chat.__file__).resolve().parents[2]),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        journal = tmp_path / "slack.sqlite3-journal"
+        assert journal.stat().st_size > 2_000_000
+        assert journal.stat().st_mode & 0o777 == 0o600
+    finally:
+        process.kill()
+        process.communicate(timeout=10)
+    with sqlite3.connect(tmp_path / "slack.sqlite3") as cache:
+        assert cache.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert cache.execute(
+            "SELECT count(*) FROM slack_threads WHERE substr(body,1,1)='a'"
+        ).fetchone() == (1000,)
+
+
+def test_slack_invalid_cursor_rolls_back_current_channel_cache(tmp_path: Path) -> None:
+    cache_path = tmp_path / "cache"
+    original = {"ts": "10.0", "user": "U1", "text": "original", "reply_count": 0}
+    with chat._slack_cache(cache_path) as cache:
+        cache.execute(
+            "INSERT INTO slack_threads(channel_id,parent_ts,body) VALUES(?,?,?)",
+            ("C1", "10.0", json.dumps({"parent": original, "thread": [original]})),
+        )
+        cache.execute(
+            "INSERT INTO slack_channels(channel_id,latest_ts,last_full) VALUES(?,?,?)",
+            ("C1", "9.0", "2000-01-01T00:00:00+00:00"),
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return response(
+            {"ok": True, "messages": [{**original, "text": "changed"}], "has_more": True},
+            request=request,
+        )
+
+    with (
+        httpx.Client(
+            base_url="https://slack.test", transport=httpx.MockTransport(handler)
+        ) as client,
+        pytest.raises(RuntimeError, match="without a cursor"),
+    ):
+        list(chat._fetch_slack_cached(client, ["C1"], "work", cache_path))
+    with sqlite3.connect(cache_path / "slack.sqlite3") as cache:
+        body = cache.execute("SELECT body FROM slack_threads WHERE parent_ts='10.0'").fetchone()
+        cursor = cache.execute(
+            "SELECT latest_ts FROM slack_channels WHERE channel_id='C1'"
+        ).fetchone()
+    assert body is not None
+    assert json.loads(body[0])["parent"]["text"] == "original"
+    assert cursor == ("9.0",)
+
+
 @pytest.mark.parametrize("timestamp", [None, "not-a-timestamp"])
 def test_discord_invalid_refresh_preserves_cached_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timestamp: str | None

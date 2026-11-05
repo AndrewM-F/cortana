@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -200,13 +201,19 @@ def _fetch_slack_cached(
     cache = _slack_cache(cache_dir)
     try:
         for channel_id in channel_ids:
+            cache.execute("DELETE FROM slack_seen WHERE channel_id=?", (channel_id,))
+            cache.execute("DELETE FROM slack_timestamp_spellings")
+            for (cached_timestamp,) in cache.execute(
+                "SELECT parent_ts FROM slack_threads WHERE channel_id=?", (channel_id,)
+            ):
+                _remember_slack_timestamp(cache, cached_timestamp)
             row = cache.execute(
                 "SELECT latest_ts,last_full FROM slack_channels WHERE channel_id=?",
                 (channel_id,),
             ).fetchone()
             full = row is None or _full_refresh_due(str(row[1]))
             latest_ts = None if row is None else str(row[0] or "")
-            cached_cursor = _slack_timestamp(latest_ts) if latest_ts else None
+            cached_cursor = _slack_order_timestamp(latest_ts) if latest_ts else None
             if not full and latest_ts and cached_cursor is None:
                 # A damaged cursor must not turn into an unbounded or skipped
                 # incremental query. Rebuild this channel snapshot instead.
@@ -229,19 +236,21 @@ def _fetch_slack_cached(
                 payload = _slack_payload(response)
                 messages = _slack_messages(payload, strict=True)
                 for parent in messages:
-                    parent_timestamp = _slack_timestamp(parent.get("ts"))
+                    _remember_slack_timestamp(cache, parent.get("ts"))
+                    parent_timestamp = _slack_order_timestamp(parent.get("ts"))
                     if parent_timestamp is None:
                         raise RuntimeError("Slack message has an invalid timestamp")
+                    seen = cache.execute(
+                        "INSERT OR IGNORE INTO slack_seen(channel_id,parent_ts) VALUES(?,?)",
+                        (channel_id, str(parent["ts"])),
+                    )
+                    if seen.rowcount != 1:
+                        raise RuntimeError("Slack history contains a duplicate parent timestamp")
                     # Keep the incremental threshold fixed at the cached cursor
                     # so later pages can deliver messages older than the newest
                     # one seen on an earlier page.
                     if not full and cached_cursor is not None and parent_timestamp <= cached_cursor:
                         continue
-                    if full:
-                        cache.execute(
-                            "INSERT OR IGNORE INTO slack_seen(channel_id,parent_ts) VALUES(?,?)",
-                            (channel_id, str(parent["ts"])),
-                        )
                     thread = _slack_thread_messages(client, channel_id, parent, strict=True)
                     document = _slack_document_from_thread(channel_id, project, parent, thread)
                     parent_key = str(parent["ts"])
@@ -265,7 +274,6 @@ def _fetch_slack_cached(
                     if newest_cursor is None or parent_timestamp > newest_cursor:
                         newest_ts = str(parent["ts"])
                         newest_cursor = parent_timestamp
-                cache.commit()
                 cursor = _slack_next_cursor(payload, seen_cursors)
                 if not cursor:
                     break
@@ -329,6 +337,39 @@ def _fetch_slack_cached(
         cache.close()
 
 
+def _remember_slack_timestamp(cache: sqlite3.Connection, value: object) -> None:
+    if not isinstance(value, str):
+        raise RuntimeError("Slack timestamp identity must be a string")
+    parts = value.split(".")
+    if (
+        len(parts) > 2
+        or not parts[0]
+        or any(not part.isascii() or not part.isdigit() for part in parts)
+    ):
+        raise RuntimeError("Slack timestamp identity is invalid")
+    integer = parts[0].lstrip("0") or "0"
+    fraction = parts[1].rstrip("0") if len(parts) == 2 else ""
+    key = f"{integer}.{fraction}"
+    row = cache.execute(
+        "SELECT spelling FROM slack_timestamp_spellings WHERE numeric_key=?", (key,)
+    ).fetchone()
+    if row is not None and row[0] != value:
+        raise RuntimeError("Slack timestamp identity has an ambiguous spelling")
+    if row is None:
+        cache.execute(
+            "INSERT INTO slack_timestamp_spellings(numeric_key,spelling) VALUES(?,?)", (key, value)
+        )
+
+
+def _slack_order_timestamp(value: object) -> Decimal | None:
+    if not isinstance(value, str):
+        return None
+    parts = value.split(".")
+    if len(parts) > 2 or any(not part.isascii() or not part.isdigit() for part in parts):
+        return None
+    return Decimal(value)
+
+
 def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
     _cache_dir.prepare_private_cache_directory(cache_dir, "Slack")
     path = cache_dir / "slack.sqlite3"
@@ -340,8 +381,8 @@ def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
     os.close(descriptor)
     path.chmod(0o600)
     connection = sqlite3.connect(path)
-    connection.execute("PRAGMA journal_mode=MEMORY")
-    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("PRAGMA journal_mode=DELETE")
+    connection.execute("PRAGMA synchronous=FULL")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS slack_threads("
         "channel_id TEXT NOT NULL,parent_ts TEXT NOT NULL,body TEXT NOT NULL,"
@@ -357,6 +398,10 @@ def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
         "PRIMARY KEY(channel_id,parent_ts))"
     )
     connection.execute("DELETE FROM slack_seen")
+    connection.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS slack_timestamp_spellings("
+        "numeric_key TEXT PRIMARY KEY,spelling TEXT NOT NULL) WITHOUT ROWID"
+    )
     return connection
 
 

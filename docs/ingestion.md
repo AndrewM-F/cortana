@@ -189,7 +189,10 @@ than that cursor, then emit the complete cached channel snapshot so reconciliati
 Thread replies are paginated; history pagination continues through empty pages with a cursor.
 A failed page, missing thread parent or reported replies, `has_more` without a cursor, repeated
 cursor, page-limit exhaustion, or thread exceeding 10,000 messages fails
-the run rather than accepting a partial snapshot. Malformed records also fail full runs; a corrupt
+the run rather than accepting a partial snapshot. Duplicate parent timestamps fail the run; a
+channel's cache updates commit only after its full history fetch succeeds. Cached runs reject
+non-decimal timestamp strings and ambiguous numeric spellings, including variants of an existing
+cached ID; stored message IDs are never rewritten. Malformed records also fail full runs; a corrupt
 cached thread fails the run and forces a full refresh on the next attempt. At most once per day Slack performs a full
 history refresh to capture edits and deletions. Bounded
 validation disables the cache, and a bounded trial or initial sync never prunes cached threads it
