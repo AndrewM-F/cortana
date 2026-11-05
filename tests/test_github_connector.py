@@ -80,6 +80,65 @@ def test_github_accepts_line_wrapped_base64() -> None:
     )
 
 
+@pytest.mark.parametrize("kind", ["blob", "tree", "commit"])
+def test_github_rejects_duplicate_paths_across_entry_types(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/project":
+            return _response(request, {"default_branch": "main"})
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "file.py", "sha": "one", "size": 4},
+                        {"type": kind, "path": "file.py", "sha": "two", "size": 4},
+                    ],
+                },
+            )
+        return _response(request, {"encoding": "base64", "content": "dGV4dA=="})
+
+    with pytest.raises(RuntimeError, match="duplicate path"):
+        list(
+            github.fetch(
+                ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+            )
+        )
+
+
+def test_github_allows_same_path_in_different_repositories(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/git/trees/" in request.url.path:
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "file.py", "sha": "one", "size": 4},
+                    ],
+                },
+            )
+        if "/git/blobs/" in request.url.path:
+            return _response(request, {"encoding": "base64", "content": "dGV4dA=="})
+        return _response(request, {"default_branch": "main"})
+
+    documents = list(
+        github.fetch(
+            ["acme/one", "acme/two"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+        )
+    )
+    assert [document.source_id for document in documents] == [
+        "acme/one:file.py:one",
+        "acme/two:file.py:one",
+    ]
+
+
 @pytest.mark.parametrize("binary", [b"\xff\xfe", b"text\x00binary"])
 def test_github_skips_binary_files_and_continues_snapshot(
     monkeypatch: pytest.MonkeyPatch, binary: bytes

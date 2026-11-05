@@ -119,6 +119,60 @@ def rows(data: Path) -> list[tuple[str, str, str, str]]:
         ).fetchall()
 
 
+def test_duplicate_tree_path_fails_sync_and_preserves_index(
+    binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "synthetic")
+    data = tmp_path / "data"
+    config = tmp_path / "config.toml"
+    tree_file = tmp_path / "tree.json"
+    script = tmp_path / "connector.py"
+    script.write_text(
+        """import json, pathlib, sys
+import httpx
+from cortana.connectors import github
+from cortana.connectors.model import emit
+tree = json.loads(pathlib.Path(sys.argv[1]).read_text())
+def handler(request):
+    if '/git/trees/' in request.url.path:
+        payload = {'truncated': False, 'tree': tree}
+    elif '/git/blobs/' in request.url.path:
+        payload = {'encoding': 'base64', 'content': 'dGV4dA=='}
+    else:
+        payload = {'default_branch': 'main'}
+    return httpx.Response(200, json=payload, request=request)
+with httpx.Client(base_url='https://api.github.com', transport=httpx.MockTransport(handler)) as client:
+    emit(github.fetch(['acme/project'], 'demo', token_env='GITHUB_IDENTITY_TEST_TOKEN', client=client), sys.stdout)
+""",
+        encoding="utf-8",
+    )
+    config.write_text(
+        f"data_dir = {json.dumps(str(data))}\n[embedding]\ndimension = 1024\n"
+        '[[sources]]\nname = "github-demo"\nkind = "external"\nproject = "demo"\n'
+        f"command = [{json.dumps(sys.executable)}, {json.dumps(str(script))}, "
+        f"{json.dumps(str(tree_file))}]\n",
+        encoding="utf-8",
+    )
+    command = [str(binary), "--offline", "--config", str(config), "sync", "--source", "github-demo"]
+    tree_file.write_text(json.dumps([{"type": "blob", "path": "one.py", "sha": "old", "size": 4}]))
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    original = rows(data)
+    assert [(row[0], row[2]) for row in original] == [("acme/project:one.py:old", "text")]
+    tree_file.write_text(
+        json.dumps(
+            [
+                {"type": "blob", "path": "one.py", "sha": "new", "size": 4},
+                {"type": "blob", "path": "one.py", "sha": "other", "size": 4},
+            ]
+        )
+    )
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "duplicate path" in result.stderr
+    assert rows(data) == original
+
+
 def test_binary_replacement_is_removed_from_a_complete_text_snapshot(
     binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

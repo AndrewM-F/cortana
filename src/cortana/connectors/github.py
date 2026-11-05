@@ -150,6 +150,7 @@ def fetch(
                 raise RuntimeError(
                     f"GitHub repository tree has an invalid truncation flag: {repository}"
                 )
+            seen_paths: set[str] = set()
             for entry in entries:
                 if max_documents is not None and emitted >= max_documents:
                     return
@@ -162,6 +163,9 @@ def fetch(
                 path = entry.get("path")
                 if not isinstance(path, str) or not path:
                     raise RuntimeError(f"GitHub repository tree has an invalid path: {repository}")
+                if path in seen_paths:
+                    raise RuntimeError(f"GitHub repository tree has a duplicate path: {repository}")
+                seen_paths.add(path)
                 if entry["type"] != "blob" or not _is_indexable_path(path):
                     continue
                 blob_sha = entry.get("sha")
