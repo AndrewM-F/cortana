@@ -87,7 +87,11 @@ def fetch(
         file_stat = path.stat()
         if file_stat.st_size > MAX_LOG_BYTES:
             raise RuntimeError(f"Buzz log exceeds the {MAX_LOG_BYTES} byte safety limit: {path}")
-        content = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_LOG_BYTES + 1)
+        if len(raw) > MAX_LOG_BYTES:
+            raise RuntimeError(f"Buzz log exceeds the {MAX_LOG_BYTES} byte safety limit: {path}")
+        content = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         yield Document(
             source="buzz",
             source_id=f"log:{path.name}",
@@ -96,7 +100,7 @@ def fetch(
             uri=path.as_uri(),
             updated_at=dt.datetime.fromtimestamp(file_stat.st_mtime, dt.UTC),
             project=project,
-            metadata={"kind": "agent-log", "bytes": file_stat.st_size},
+            metadata={"kind": "agent-log", "bytes": len(raw)},
         )
         emitted += 1
         if max_documents is not None and emitted >= max_documents:

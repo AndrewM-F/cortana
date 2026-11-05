@@ -284,6 +284,116 @@ def test_buzz_reads_personas_and_logs_read_only(tmp_path: Path) -> None:
     assert documents[1].metadata["raw_event"] is None
 
 
+def test_buzz_rejects_log_growth_after_metadata_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    path = logs / "agent.log"
+    path.write_bytes(b"small")
+    monkeypatch.setattr(buzz, "MAX_LOG_BYTES", 32)
+    original_stat = Path.stat
+    original_open = Path.open
+    calls = 0
+    read_sizes: list[int] = []
+
+    class TrackingReader:
+        def __init__(self, stream: Any) -> None:
+            self.stream = stream
+
+        def __enter__(self) -> TrackingReader:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.stream.close()
+
+        def read(self, size: int) -> bytes:
+            read_sizes.append(size)
+            return self.stream.read(size)
+
+    def tracking_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        stream = original_open(self, *args, **kwargs)
+        if self == path and args and args[0] == "rb":
+            return TrackingReader(stream)
+        return stream
+
+    def growing_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal calls
+        result = original_stat(self, *args, **kwargs)
+        if self == path:
+            calls += 1
+            if calls == 3:
+                with path.open("ab") as stream:
+                    stream.write(b"x" * 40)
+        return result
+
+    monkeypatch.setattr(Path, "stat", growing_stat)
+    monkeypatch.setattr(Path, "open", tracking_open)
+    with pytest.raises(RuntimeError, match="Buzz log exceeds"):
+        list(buzz.fetch(tmp_path, max_documents=1))
+    assert read_sizes == [33]
+
+
+@pytest.mark.parametrize("raw", [b"abc\xff", "ok🧠".encode()])
+def test_buzz_reads_exact_limit_and_reports_observed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: bytes
+) -> None:
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "agent.log").write_bytes(raw)
+    monkeypatch.setattr(buzz, "MAX_LOG_BYTES", len(raw))
+    document = list(buzz.fetch(tmp_path, max_documents=1))[0]
+    assert document.content == raw.decode("utf-8", errors="replace")
+    assert document.metadata["bytes"] == len(raw)
+
+
+def test_buzz_refuses_to_truncate_a_multibyte_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "agent.log").write_text("ok🧠", encoding="utf-8")
+    monkeypatch.setattr(buzz, "MAX_LOG_BYTES", 5)
+    with pytest.raises(RuntimeError, match="Buzz log exceeds"):
+        list(buzz.fetch(tmp_path, max_documents=1))
+
+
+def test_buzz_normalizes_newlines_and_preserves_raw_byte_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    raw = b"first\r\nsecond\rthird\ninvalid\xff"
+    (logs / "agent.log").write_bytes(raw)
+    monkeypatch.setattr(buzz, "MAX_LOG_BYTES", len(raw))
+    document = list(buzz.fetch(tmp_path, max_documents=1))[0]
+    assert document.content == "first\nsecond\nthird\ninvalid\ufffd"
+    assert document.metadata["bytes"] == len(raw)
+
+
+def test_buzz_log_stat_failure_fails_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    path = logs / "agent.log"
+    path.write_text("content", encoding="utf-8")
+    original_stat = Path.stat
+    calls = 0
+
+    def failed_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal calls
+        if self == path:
+            calls += 1
+            if calls == 3:
+                raise OSError("synthetic stat failure")
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failed_stat)
+    with pytest.raises(OSError, match="synthetic stat failure"):
+        list(buzz.fetch(tmp_path, max_documents=1))
+
+
 def test_buzz_honors_document_cap(tmp_path: Path) -> None:
     logs = tmp_path / "agents" / "logs"
     logs.mkdir(parents=True)
