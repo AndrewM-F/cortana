@@ -104,21 +104,36 @@ def _fetch_slack_uncached(
             raise RuntimeError("Slack history exceeds the page limit")
 
 
+def _slack_reply_count(parent: dict[str, Any]) -> int:
+    value = parent.get("reply_count", 0)
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError
+        if isinstance(value, str) and (not value.isascii() or not value.isdigit()):
+            raise ValueError
+        count = int(value)
+        if count < 0:
+            raise ValueError
+        return count
+    except ValueError:
+        raise RuntimeError("Slack message has an invalid reply count") from None
+
+
 def _slack_thread_messages(
-    client: httpx.Client, channel_id: str, parent: dict[str, Any], *, strict: bool = False
+    client: httpx.Client,
+    channel_id: str,
+    parent: dict[str, Any],
+    *,
+    strict: bool = False,
+    cached_replies: bool = False,
 ) -> list[dict[str, Any]]:
     if _slack_timestamp(parent.get("ts")) is None:
         if strict:
             raise RuntimeError("Slack message has an invalid timestamp")
         return []
     thread = [parent]
-    try:
-        reply_count = int(parent.get("reply_count", 0))
-        has_replies = reply_count > 0
-    except (TypeError, ValueError):
-        if strict:
-            raise RuntimeError("Slack message has an invalid reply count") from None
-        has_replies = False
+    reply_count = _slack_reply_count(parent)
+    has_replies = reply_count > 0 or cached_replies or parent.get("thread_ts") == parent.get("ts")
     if has_replies:
         thread = []
         cursor = ""
@@ -144,6 +159,25 @@ def _slack_thread_messages(
         }
         if str(parent["ts"]) not in valid_timestamps or len(valid_timestamps) < reply_count + 1:
             raise RuntimeError("Slack thread response is incomplete")
+        if strict and any(
+            "text" in message and not isinstance(message["text"], str)
+            for message in [parent, *thread]
+        ):
+            raise RuntimeError("Slack thread contains invalid message text")
+        if (
+            isinstance(parent.get("text"), str)
+            and parent["text"].strip()
+            and any(
+                str(message.get("ts")) == str(parent["ts"])
+                and (
+                    not isinstance(message.get("text"), str)
+                    or not message["text"].strip()
+                    or message["text"] != parent["text"]
+                )
+                for message in thread
+            )
+        ):
+            raise RuntimeError("Slack thread response conflicts with history parent")
     if strict and any(_slack_timestamp(message.get("ts")) is None for message in thread):
         raise RuntimeError("Slack thread has an invalid message timestamp")
     return [
@@ -251,9 +285,50 @@ def _fetch_slack_cached(
                     # one seen on an earlier page.
                     if not full and cached_cursor is not None and parent_timestamp <= cached_cursor:
                         continue
-                    thread = _slack_thread_messages(client, channel_id, parent, strict=True)
-                    document = _slack_document_from_thread(channel_id, project, parent, thread)
                     parent_key = str(parent["ts"])
+                    old_row = cache.execute(
+                        "SELECT body FROM slack_threads WHERE channel_id=? AND parent_ts=?",
+                        (channel_id, parent_key),
+                    ).fetchone()
+                    cached_replies = False
+                    if old_row is not None:
+                        try:
+                            previous = json.loads(old_row[0])
+                            prior_parent = previous["parent"]
+                            prior_thread = previous["thread"]
+                            if (
+                                not isinstance(prior_parent, dict)
+                                or str(prior_parent.get("ts")) != parent_key
+                                or not isinstance(prior_thread, list)
+                                or not prior_thread
+                                or any(
+                                    not isinstance(message, dict)
+                                    or _slack_timestamp(message.get("ts")) is None
+                                    for message in prior_thread
+                                )
+                                or not any(
+                                    str(message.get("ts")) == parent_key for message in prior_thread
+                                )
+                            ):
+                                raise ValueError
+                            cached_replies = len(prior_thread) > 1 or any(
+                                "thread_ts" in message or _slack_reply_count(message) > 0
+                                for message in [prior_parent, *prior_thread]
+                            )
+                        except (
+                            json.JSONDecodeError,
+                            KeyError,
+                            TypeError,
+                            ValueError,
+                            RuntimeError,
+                        ):
+                            # A damaged row cannot tell us whether it had replies.
+                            # A complete replies read can repair it without guessing.
+                            cached_replies = True
+                    thread = _slack_thread_messages(
+                        client, channel_id, parent, strict=True, cached_replies=cached_replies
+                    )
+                    document = _slack_document_from_thread(channel_id, project, parent, thread)
                     if document is None:
                         cache.execute(
                             "DELETE FROM slack_threads WHERE channel_id=? AND parent_ts=?",

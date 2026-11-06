@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -7,6 +8,152 @@ import httpx
 import pytest
 
 from cortana.connectors import chat
+
+
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize(
+    "reply_parent", ["", " \t\n", None, 123, "__missing__", "stale history text"]
+)
+@pytest.mark.parametrize("reply_text", ["", "reply survives"])
+def test_conflicting_thread_preserves_cached_parent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    full: bool,
+    reply_parent: object,
+    reply_text: str,
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    state = {"refresh": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/conversations.history"):
+            messages = [
+                {"ts": "10.0", "text": "original", "reply_count": 0 if state["refresh"] else 1}
+            ]
+        else:
+            reply: dict[str, object] = {"ts": "10.0"}
+            if not state["refresh"] or reply_parent != "__missing__":
+                reply["text"] = "original" if not state["refresh"] else reply_parent
+            messages = [reply, {"ts": "11.0", "text": reply_text}]
+        return httpx.Response(200, json={"ok": True, "messages": messages}, request=request)
+
+    cache = tmp_path / "cache"
+    transport = httpx.MockTransport(handler)
+    initial = list(
+        chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport)
+    )
+    assert "original" in initial[0].content
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        connection.execute(
+            "UPDATE slack_channels SET latest_ts=?, last_full=?",
+            ("1.0", "2000-01-01T00:00:00+00:00" if full else "2999-01-01T00:00:00+00:00"),
+        )
+        before = connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall()
+    state["refresh"] = True
+    emitted = []
+    with pytest.raises(RuntimeError, match="Slack thread"):
+        for document in chat.fetch_slack(
+            ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+        ):
+            emitted.append(document)
+    assert emitted == []
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        assert connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall() == before
+
+
+@pytest.mark.parametrize(
+    "history_text,reply_text,expected",
+    [
+        ("", "", None),
+        ("parent", "parent", "parent"),
+    ],
+)
+def test_agreeing_thread_views_allow_empty_and_normal_messages(
+    history_text: str, reply_text: str, expected: str | None
+) -> None:
+    parent = {"ts": "1.0", "text": history_text, "reply_count": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": [{"ts": "1.0", "text": reply_text}, {"ts": "2.0", "text": ""}],
+            },
+            request=request,
+        )
+
+    with httpx.Client(
+        base_url="https://slack.test", transport=httpx.MockTransport(handler)
+    ) as client:
+        thread = chat._slack_thread_messages(client, "C1", parent, strict=True)
+    document = chat._slack_document_from_thread("C1", "work", parent, thread)
+    assert (document is None) == (expected is None)
+    if expected is not None:
+        assert document is not None and expected in document.content
+
+
+def test_agreeing_empty_thread_removes_cached_parent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    state = {"empty": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        text = "" if state["empty"] else "original"
+        parent = {"ts": "10.0", "text": text, "reply_count": 1}
+        messages = [parent]
+        if request.url.path.endswith("/conversations.replies"):
+            messages.append({"ts": "11.0", "text": "", "reply_count": 0})
+        return httpx.Response(200, json={"ok": True, "messages": messages}, request=request)
+
+    cache = tmp_path / "cache"
+    transport = httpx.MockTransport(handler)
+    assert (
+        len(
+            list(
+                chat.fetch_slack(
+                    ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+                )
+            )
+        )
+        == 1
+    )
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        connection.execute("UPDATE slack_channels SET last_full='2000-01-01T00:00:00+00:00'")
+    state["empty"] = True
+    assert (
+        list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )
+        == []
+    )
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        assert connection.execute("SELECT parent_ts FROM slack_threads").fetchall() == []
+
+
+def test_bounded_fetch_rejects_whitespace_parent_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/conversations.history"):
+            messages = [{"ts": "10.0", "text": "original", "reply_count": 1}]
+        else:
+            messages = [{"ts": "10.0", "text": " \t"}, {"ts": "11.0", "text": "reply"}]
+        return httpx.Response(200, json={"ok": True, "messages": messages}, request=request)
+
+    with pytest.raises(RuntimeError, match="conflicts"):
+        list(
+            chat.fetch_slack(
+                ["C1"],
+                "work",
+                "SLACK_TEST_TOKEN",
+                max_documents=1,
+                transport=httpx.MockTransport(handler),
+            )
+        )
 
 
 def test_empty_terminal_thread_page_fails_without_pruning_cached_parent(
@@ -342,3 +489,252 @@ def test_corrupt_slack_cache_fails_then_rebuilds(
     with pytest.raises(RuntimeError, match="Slack cache"):
         fetch()
     assert [document.source_id for document in fetch()] == ["C1:1.0"]
+
+
+@pytest.mark.parametrize(
+    "invalid", [-1, "-1", "-0", "+1", "1_0", " 1", "١", True, False, 0.5, 1.0, None, "1.5"]
+)
+def test_invalid_reply_count_preserves_cached_thread_and_fails_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, invalid: object
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    state = {"refresh": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/conversations.history"):
+            messages = [
+                {"ts": "10.0", "text": "parent", "reply_count": invalid if state["refresh"] else 1}
+            ]
+        else:
+            messages = [{"ts": "10.0", "text": "parent"}, {"ts": "11.0", "text": "reply"}]
+        return httpx.Response(200, json={"ok": True, "messages": messages}, request=request)
+
+    cache = tmp_path / "cache"
+    transport = httpx.MockTransport(handler)
+    initial = list(
+        chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport)
+    )
+    assert "reply" in initial[0].content
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        connection.execute("UPDATE slack_channels SET last_full='2000-01-01T00:00:00+00:00'")
+        before = connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall()
+    state["refresh"] = True
+    with pytest.raises(RuntimeError, match="invalid reply count"):
+        list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        assert connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall() == before
+    for limit in (None, 1):
+        with pytest.raises(RuntimeError, match="invalid reply count"):
+            list(
+                chat.fetch_slack(
+                    ["C1"], "work", "SLACK_TEST_TOKEN", max_documents=limit, transport=transport
+                )
+            )
+
+
+@pytest.mark.parametrize("reply_count", [None, 0, "0", 1, "1"])
+def test_valid_or_missing_reply_count_remains_supported(reply_count: object) -> None:
+    parent = {"ts": "10.0", "text": "parent"}
+    if reply_count is not None:
+        parent["reply_count"] = reply_count
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": [{"ts": "10.0", "text": "parent"}, {"ts": "11.0", "text": "reply"}],
+            },
+            request=request,
+        )
+
+    with httpx.Client(
+        base_url="https://slack.test", transport=httpx.MockTransport(handler)
+    ) as client:
+        thread = chat._slack_thread_messages(client, "C1", parent, strict=True)
+    has_replies = reply_count in (1, "1")
+    assert len(thread) == (2 if has_replies else 1)
+    assert bool(calls) == has_replies
+
+
+@pytest.mark.parametrize("count", ["missing", 0])
+@pytest.mark.parametrize("outcome", ["retained", "deleted", "page_error", "missing_parent"])
+def test_zero_or_missing_count_rechecks_cached_thread(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, count: object, outcome: str
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "synthetic")
+    state = {"refresh": False}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/conversations.history"):
+            parent: dict[str, object] = {"ts": "10.0", "text": "parent"}
+            if not state["refresh"]:
+                parent["reply_count"] = 1
+            elif count != "missing":
+                parent["reply_count"] = count
+            return httpx.Response(200, json={"ok": True, "messages": [parent]}, request=request)
+        cursor = request.url.params.get("cursor", "")
+        calls.append(cursor)
+        if state["refresh"] and cursor and outcome == "page_error":
+            return httpx.Response(200, json={"ok": False, "error": "synthetic"}, request=request)
+        if cursor:
+            messages = [{"ts": "11.0", "text": "reply"}]
+            payload: dict[str, object] = {"ok": True, "messages": messages}
+        elif state["refresh"] and outcome == "deleted":
+            payload = {"ok": True, "messages": [{"ts": "10.0", "text": "parent"}]}
+        elif state["refresh"] and outcome == "missing_parent":
+            payload = {"ok": True, "messages": []}
+        else:
+            payload = {
+                "ok": True,
+                "messages": [{"ts": "10.0", "text": "parent"}],
+                "response_metadata": {"next_cursor": "page2"},
+            }
+        return httpx.Response(200, json=payload, request=request)
+
+    cache = tmp_path / "cache"
+    transport = httpx.MockTransport(handler)
+    initial = list(
+        chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport)
+    )
+    assert "reply" in initial[0].content
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        connection.execute("UPDATE slack_channels SET last_full='2000-01-01T00:00:00+00:00'")
+        before = connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall()
+    calls.clear()
+    state["refresh"] = True
+    if outcome in ("page_error", "missing_parent"):
+        with pytest.raises(RuntimeError):
+            list(
+                chat.fetch_slack(
+                    ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+                )
+            )
+        with sqlite3.connect(cache / "slack.sqlite3") as connection:
+            assert (
+                connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall() == before
+            )
+    else:
+        result = list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )
+        assert ("reply" in result[0].content) == (outcome == "retained")
+    assert calls == ([""] if outcome in ("deleted", "missing_parent") else ["", "page2"])
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_thread_marker_requests_replies_without_count(
+    monkeypatch: pytest.MonkeyPatch, limit: int | None
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "synthetic")
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/conversations.history"):
+            messages = [{"ts": "10.0", "thread_ts": "10.0", "text": "parent"}]
+        else:
+            messages = [{"ts": "10.0", "text": "parent"}, {"ts": "11.0", "text": "reply"}]
+        return httpx.Response(200, json={"ok": True, "messages": messages}, request=request)
+
+    documents = list(
+        chat.fetch_slack(
+            ["C1"],
+            "work",
+            "SLACK_TEST_TOKEN",
+            max_documents=limit,
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert "reply" in documents[0].content
+    assert calls == ["/api/conversations.history", "/api/conversations.replies"]
+
+
+@pytest.mark.parametrize(
+    "prior_evidence", ["positive", "malformed", "marker", "bad_shape", "thread_parent_positive"]
+)
+@pytest.mark.parametrize("current_count", ["missing", 0])
+@pytest.mark.parametrize("outcome", ["retained", "deleted", "error"])
+def test_incomplete_prior_thread_rechecks_before_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    prior_evidence: str,
+    current_count: object,
+    outcome: str,
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "synthetic")
+    state = {"refresh": False}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/conversations.history"):
+            parent: dict[str, object] = {"ts": "10.0", "text": "parent"}
+            if not state["refresh"]:
+                parent["reply_count"] = 1
+            elif current_count != "missing":
+                parent["reply_count"] = current_count
+            return httpx.Response(200, json={"ok": True, "messages": [parent]}, request=request)
+        calls.append(request.url.path)
+        if state["refresh"] and outcome == "error":
+            return httpx.Response(200, json={"ok": False, "error": "synthetic"}, request=request)
+        messages = [{"ts": "10.0", "text": "parent"}]
+        if not state["refresh"] or outcome == "retained":
+            messages.append({"ts": "11.0", "text": "reply"})
+        return httpx.Response(200, json={"ok": True, "messages": messages}, request=request)
+
+    cache = tmp_path / "cache"
+    transport = httpx.MockTransport(handler)
+    assert (
+        "reply"
+        in list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )[0].content
+    )
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        body = json.loads(connection.execute("SELECT body FROM slack_threads").fetchone()[0])
+        body["thread"] = body["thread"][:1]
+        if prior_evidence == "malformed":
+            body["parent"]["reply_count"] = -1
+        elif prior_evidence == "marker":
+            body["parent"].pop("reply_count")
+            body["parent"]["thread_ts"] = "10.0"
+        elif prior_evidence == "bad_shape":
+            body["thread"] = None
+        elif prior_evidence == "thread_parent_positive":
+            body["parent"].pop("reply_count")
+            body["thread"][0]["reply_count"] = 1
+        connection.execute("UPDATE slack_threads SET body=?", (json.dumps(body),))
+        connection.execute("UPDATE slack_channels SET last_full='2000-01-01T00:00:00+00:00'")
+        before = connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall()
+    calls.clear()
+    state["refresh"] = True
+    if outcome == "error":
+        with pytest.raises(RuntimeError):
+            list(
+                chat.fetch_slack(
+                    ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+                )
+            )
+        with sqlite3.connect(cache / "slack.sqlite3") as connection:
+            assert (
+                connection.execute("SELECT parent_ts,body FROM slack_threads").fetchall() == before
+            )
+    else:
+        docs = list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )
+        assert ("reply" in docs[0].content) == (outcome == "retained")
+    assert calls == ["/api/conversations.replies"]
