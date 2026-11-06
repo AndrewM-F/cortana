@@ -446,6 +446,14 @@ impl Store {
             )
             .optional()?;
         for entry in entries {
+            columns_for_kind(&entry.object_kind)?;
+            if !entry.tombstone {
+                validate_payload_identity(
+                    &entry.object_kind,
+                    &entry.object_id,
+                    require_payload(&entry)?,
+                )?;
+            }
             let local_latest: Option<(i64, String, String, i64, String)> = transaction
                 .query_row(
                     "SELECT revision, fingerprint, origin_device, tombstone, changed_at
@@ -689,6 +697,7 @@ impl Store {
                 bail!("conflict {conflict_id} has no preserved remote payload");
             };
             let payload: Value = serde_json::from_str(&payload_json)?;
+            validate_payload_identity(&kind, &object_id, &payload)?;
             apply_payload(&transaction, &kind, &payload)?;
             journal_in_transaction(&transaction, &kind, &object_id)?;
         }
@@ -767,6 +776,14 @@ fn apply_incoming(
             entry.changed_at
         ],
     )?;
+    Ok(())
+}
+
+fn validate_payload_identity(kind: &str, object_id: &str, payload: &Value) -> Result<()> {
+    anyhow::ensure!(
+        payload.get("id").and_then(Value::as_str) == Some(object_id),
+        "sync {kind} payload identity does not match its journal object"
+    );
     Ok(())
 }
 
@@ -2511,5 +2528,255 @@ mod tests {
         assert!(store.sync_export_entries("peer", 10).is_err());
         assert!(store.sync_imported_watermark("peer").is_err());
         assert!(store.sync_import_entries("peer", Vec::new(), 0).is_err());
+    }
+
+    #[test]
+    fn mismatched_payload_identity_must_not_overwrite_other_document() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("first", "first remote"), &[])
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("incoming", "remote content"), &[])
+            .unwrap();
+        peers
+            .store_b
+            .upsert(&document("victim", "keep local"), &[])
+            .unwrap();
+        let (mut entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        let target = crate::store::stable_id("test", "victim");
+        entries[1]
+            .payload
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), serde_json::json!(target));
+        let result = peers
+            .store_b
+            .sync_import_entries(&peers.device_a, entries, up_to);
+        assert_eq!(
+            document_content(&peers.store_b, "victim").as_deref(),
+            Some("keep local")
+        );
+        assert!(result.is_err(), "mismatched identity must fail the bundle");
+        assert!(document_content(&peers.store_b, "first").is_none());
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn invalid_identity_is_rejected_before_matching_fingerprint_acknowledgement() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("same", "remote"), &[])
+            .unwrap();
+        peers
+            .store_b
+            .upsert(&document("same", "local"), &[])
+            .unwrap();
+        let (mut entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        let local_fingerprint: String = peers.store_b.sync_write_connection().lock().unwrap()
+            .query_row("SELECT fingerprint FROM sync_journal WHERE object_kind='document' AND object_id=?1 ORDER BY revision DESC LIMIT 1", [&entries[0].object_id], |row| row.get(0)).unwrap();
+        entries[0].fingerprint = local_fingerprint;
+        entries[0]
+            .payload
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), serde_json::json!("wrong"));
+        assert!(
+            peers
+                .store_b
+                .sync_import_entries(&peers.device_a, entries, up_to)
+                .is_err()
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "same").as_deref(),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn mismatched_memory_payload_cannot_overwrite_another_memory() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .remember(&memory_input("incoming", "remote memory"))
+            .unwrap();
+        let victim = peers
+            .store_b
+            .remember(&memory_input("victim", "keep memory"))
+            .unwrap();
+        let (mut entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        entries[0]
+            .payload
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), serde_json::json!(victim.id));
+        assert!(
+            peers
+                .store_b
+                .sync_import_entries(&peers.device_a, entries, up_to)
+                .is_err()
+        );
+        assert_eq!(
+            peers.store_b.memory(&victim.id).unwrap().unwrap().content,
+            "keep memory"
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn invalid_saved_conflict_cannot_overwrite_another_document() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("incoming", "remote"), &[])
+            .unwrap();
+        peers
+            .store_b
+            .upsert(&document("victim", "keep local"), &[])
+            .unwrap();
+        let (mut entries, _) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        let mut entry = entries.remove(0);
+        let target = crate::store::stable_id("test", "victim");
+        entry
+            .payload
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), serde_json::json!(target));
+        {
+            let conn = peers.store_b.sync_write_connection().lock().unwrap();
+            conn.execute("INSERT INTO sync_conflicts(object_kind,object_id,local_revision,remote_revision,local_origin,remote_origin,resolution,payload_json,created_at) VALUES('document',?1,1,1,'local','remote','pending',?2,'2026-01-01T00:00:00Z')", params![entry.object_id, entry.payload.unwrap().to_string()]).unwrap();
+        }
+        let conflict = peers.store_b.sync_list_conflicts(10).unwrap().remove(0);
+        assert!(
+            peers
+                .store_b
+                .sync_resolve_conflict(conflict.conflict_id, true)
+                .is_err()
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "victim").as_deref(),
+            Some("keep local")
+        );
+        assert!(
+            peers.store_b.sync_list_conflicts(10).unwrap()[0]
+                .resolved_at
+                .is_none()
+        );
+        peers
+            .store_b
+            .sync_resolve_conflict(conflict.conflict_id, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_rejects_missing_null_or_nonstring_payload_ids() {
+        for replacement in [None, Some(Value::Null), Some(serde_json::json!(42))] {
+            let peers = paired_stores();
+            peers
+                .store_a
+                .upsert(&document("incoming", "remote"), &[])
+                .unwrap();
+            let (mut entries, up_to) = peers
+                .store_a
+                .sync_export_entries(&peers.device_b, 500)
+                .unwrap();
+            let object = entries[0]
+                .payload
+                .as_mut()
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            if let Some(value) = replacement {
+                object.insert("id".into(), value);
+            } else {
+                object.remove("id");
+            }
+            assert!(
+                peers
+                    .store_b
+                    .sync_import_entries(&peers.device_a, entries, up_to)
+                    .is_err()
+            );
+            assert!(document_content(&peers.store_b, "incoming").is_none());
+            assert_eq!(
+                peers
+                    .store_b
+                    .sync_imported_watermark(&peers.device_a)
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn sync_does_not_acknowledge_unknown_tombstone_kinds() {
+        let peers = paired_stores();
+        let entry = SyncEntry {
+            journal_id: 1,
+            object_kind: "unknown".into(),
+            object_id: "object".into(),
+            revision: 1,
+            origin_device: peers.device_a.clone(),
+            fingerprint: "deleted".into(),
+            tombstone: true,
+            changed_at: "2026-01-01T00:00:00Z".into(),
+            payload: None,
+        };
+        assert!(
+            peers
+                .store_b
+                .sync_import_entries(&peers.device_a, vec![entry], 1)
+                .is_err()
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            0
+        );
     }
 }
