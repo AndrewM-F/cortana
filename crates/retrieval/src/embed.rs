@@ -614,6 +614,78 @@ mod tests {
         assert_eq!(stats.embedding_cache_hits, 3);
     }
 
+    async fn corrupt_cached_vector_is_recomputed(blob: Option<Vec<u8>>, json: &str) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store.cache_embedding("counting:1", "same", &[4.0]).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute(
+            "UPDATE embedding_cache SET embedding_blob=?1,embedding_json=?2 WHERE fingerprint='counting:1'",
+            rusqlite::params![blob, json],
+        ).unwrap();
+        let inner = Arc::new(CountingEmbedder {
+            calls: AtomicUsize::new(0),
+            texts: AtomicUsize::new(0),
+        });
+        let cached = CachedEmbedder::new(store, inner.clone());
+        assert_eq!(
+            cached.embed(&["same".into()]).await.unwrap(),
+            vec![vec![4.0]]
+        );
+        assert_eq!(
+            cached.embed(&["same".into()]).await.unwrap(),
+            vec![vec![4.0]]
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_blob_is_recomputed() {
+        corrupt_cached_vector_is_recomputed(Some(vec![1]), "[]").await;
+    }
+
+    #[tokio::test]
+    async fn nonfinite_cached_vector_is_recomputed() {
+        corrupt_cached_vector_is_recomputed(Some(f32::NAN.to_le_bytes().to_vec()), "[]").await;
+    }
+
+    #[tokio::test]
+    async fn empty_cached_vector_is_recomputed() {
+        corrupt_cached_vector_is_recomputed(Some(Vec::new()), "[]").await;
+    }
+
+    #[tokio::test]
+    async fn malformed_legacy_vector_is_recomputed() {
+        corrupt_cached_vector_is_recomputed(None, "{").await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_batch_entry_is_recomputed_without_reembedding_valid_entries() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store.cache_embedding("counting:1", "same", &[4.0]).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE embedding_cache SET embedding_blob=?1", [vec![1_u8]])
+            .unwrap();
+        store
+            .cache_embedding("counting:1", "other", &[5.0])
+            .unwrap();
+        let inner = Arc::new(CountingEmbedder {
+            calls: AtomicUsize::new(0),
+            texts: AtomicUsize::new(0),
+        });
+        let cached = CachedEmbedder::new(store, inner.clone());
+        let input = vec!["same".into(), "other".into(), "same".into()];
+        let expected = vec![vec![4.0], vec![5.0], vec![4.0]];
+        assert_eq!(cached.embed(&input).await.unwrap(), expected);
+        assert_eq!(cached.embed(&input).await.unwrap(), expected);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.texts.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn zero_cache_limit_skips_embedding_cache_writes() {
         let directory = tempdir().expect("temporary directory");

@@ -5770,23 +5770,38 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if value.is_some() {
-            optional_write(&connection, || {
-                connection.execute(
-                    "UPDATE embedding_cache SET hits=hits+1,last_used_at=?3
-                     WHERE fingerprint=?1 AND content_hash=?2",
-                    params![fingerprint, hash, Utc::now().to_rfc3339()],
-                )
-            })?;
-        }
-        value
-            .map(|(blob, json)| {
-                blob.map_or_else(
-                    || serde_json::from_str(&json).map_err(Into::into),
-                    |blob| decode_embedding(&blob),
-                )
-            })
-            .transpose()
+        let Some((blob, json)) = value else {
+            return Ok(None);
+        };
+        let decoded: Result<Vec<f32>> = match blob.as_deref() {
+            Some(bytes) => decode_embedding(bytes),
+            None => serde_json::from_str(&json).map_err(Into::into),
+        };
+        let vector = match decoded {
+            Ok(vector) if !vector.is_empty() && vector.iter().all(|value| value.is_finite()) => {
+                vector
+            }
+            _ => {
+                // Evict only the bytes we actually read: another process may
+                // have repaired this entry between the read and the delete.
+                evict_embedding_if_unchanged(
+                    &connection,
+                    fingerprint,
+                    &hash,
+                    blob.as_deref(),
+                    &json,
+                )?;
+                return Ok(None);
+            }
+        };
+        optional_write(&connection, || {
+            connection.execute(
+                "UPDATE embedding_cache SET hits=hits+1,last_used_at=?3
+                 WHERE fingerprint=?1 AND content_hash=?2",
+                params![fingerprint, hash, Utc::now().to_rfc3339()],
+            )
+        })?;
+        Ok(Some(vector))
     }
 
     pub fn cache_embedding(
@@ -6188,6 +6203,22 @@ fn surrounding_documents(
     Ok(references)
 }
 
+fn evict_embedding_if_unchanged(
+    connection: &Connection,
+    fingerprint: &str,
+    content_hash: &str,
+    blob: Option<&[u8]>,
+    json: &str,
+) -> Result<Option<usize>> {
+    optional_write(connection, || {
+        connection.execute(
+            "DELETE FROM embedding_cache WHERE fingerprint=?1 AND content_hash=?2
+             AND embedding_blob IS ?3 AND embedding_json=?4",
+            params![fingerprint, content_hash, blob, json],
+        )
+    })
+}
+
 fn optional_write<T>(
     connection: &Connection,
     operation: impl FnOnce() -> rusqlite::Result<T>,
@@ -6490,14 +6521,43 @@ fn migrate_embedding_blobs(connection: &mut Connection) -> Result<()> {
         if rows.is_empty() {
             continue;
         }
+        let is_cache = table == "embedding_cache";
         let transaction = connection.transaction()?;
         for (rowid, json) in rows {
-            let embedding: Vec<f32> = serde_json::from_str(&json)
-                .with_context(|| format!("invalid legacy embedding in {table} row {rowid}"))?;
-            transaction.execute(
-                &format!("UPDATE {table} SET embedding_blob=?2,embedding_json='[]' WHERE rowid=?1"),
-                params![rowid, encode_embedding(&embedding)],
-            )?;
+            let embedding: Vec<f32> = match serde_json::from_str(&json) {
+                Ok(embedding) => embedding,
+                Err(error) if is_cache => {
+                    // Embeddings in this table are a rebuildable cache. Drop
+                    // only the malformed snapshot we read: another connection
+                    // may have repaired the row since the SELECT above.
+                    if delete_legacy_cache_embedding_if_unchanged(&transaction, rowid, &json)? > 0 {
+                        tracing::warn!(
+                            rowid,
+                            %error,
+                            "removed malformed legacy embedding cache entry"
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("invalid legacy embedding in {table} row {rowid}")
+                    });
+                }
+            };
+            if is_cache {
+                migrate_legacy_cache_embedding_if_unchanged(
+                    &transaction,
+                    rowid,
+                    &json,
+                    &embedding,
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE chunks SET embedding_blob=?2,embedding_json='[]' WHERE rowid=?1",
+                    params![rowid, encode_embedding(&embedding)],
+                )?;
+            }
         }
         transaction.commit()?;
     }
@@ -6507,6 +6567,31 @@ fn migrate_embedding_blobs(connection: &mut Connection) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+fn delete_legacy_cache_embedding_if_unchanged(
+    transaction: &Transaction<'_>,
+    rowid: i64,
+    json: &str,
+) -> Result<usize> {
+    Ok(transaction.execute(
+        "DELETE FROM embedding_cache
+         WHERE rowid=?1 AND embedding_blob IS NULL AND embedding_json=?2",
+        params![rowid, json],
+    )?)
+}
+
+fn migrate_legacy_cache_embedding_if_unchanged(
+    transaction: &Transaction<'_>,
+    rowid: i64,
+    json: &str,
+    embedding: &[f32],
+) -> Result<usize> {
+    Ok(transaction.execute(
+        "UPDATE embedding_cache SET embedding_blob=?2,embedding_json='[]'
+         WHERE rowid=?1 AND embedding_blob IS NULL AND embedding_json=?3",
+        params![rowid, encode_embedding(embedding), json],
+    )?)
 }
 
 fn ensure_document_content_column(connection: &Connection) -> Result<()> {
@@ -10197,6 +10282,63 @@ mod tests {
     }
 
     #[test]
+    fn stale_corrupt_snapshot_does_not_delete_a_repaired_embedding() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store.cache_embedding("model", "text", &[1.0]).unwrap();
+        let corrupt = vec![1_u8];
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute("UPDATE embedding_cache SET embedding_blob=?1", [&corrupt])
+            .unwrap();
+        let old_json = "[]";
+        other
+            .execute(
+                "UPDATE embedding_cache SET embedding_blob=?1",
+                [encode_embedding(&[2.0])],
+            )
+            .unwrap();
+        let connection = store.connection.lock().unwrap();
+        assert_eq!(
+            evict_embedding_if_unchanged(
+                &connection,
+                "model",
+                &hex_digest(b"text"),
+                Some(&corrupt),
+                old_json
+            )
+            .unwrap(),
+            Some(0)
+        );
+        drop(connection);
+        assert_eq!(
+            store.cached_embedding("model", "text").unwrap(),
+            Some(vec![2.0])
+        );
+    }
+
+    #[test]
+    fn busy_cache_eviction_degrades_to_a_miss() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store.cache_embedding("model", "text", &[1.0]).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute("UPDATE embedding_cache SET embedding_blob=?1", [vec![1_u8]])
+            .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(store.cached_embedding("model", "text").unwrap(), None);
+        other.execute_batch("ROLLBACK").unwrap();
+        store.cache_embedding("model", "text", &[2.0]).unwrap();
+        assert_eq!(
+            store.cached_embedding("model", "text").unwrap(),
+            Some(vec![2.0])
+        );
+    }
+
+    #[test]
     fn fingerprint_mismatch_explains_the_required_generation_change() {
         let directory = tempdir().expect("temporary directory");
         let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
@@ -10430,6 +10572,16 @@ mod tests {
             )
             .expect("legacy cache");
         connection
+            .execute(
+                "INSERT INTO embedding_cache(
+                   fingerprint,content_hash,embedding_json,embedding_blob,hits,
+                   created_at,last_used_at
+                 ) VALUES('broken-model','broken-hash','{',NULL,0,
+                          '2026-10-03T00:00:00Z','2026-10-03T00:00:00Z')",
+                [],
+            )
+            .expect("malformed legacy cache");
+        connection
             .execute("DELETE FROM meta WHERE key='embedding_blobs_schema'", [])
             .expect("legacy embedding schema");
         drop(connection);
@@ -10445,6 +10597,21 @@ mod tests {
                 .expect("cache"),
             Some(vec![0.25, 0.75])
         );
+        assert_eq!(
+            migrated
+                .cached_embedding("broken-model", "broken content")
+                .expect("malformed cache is a miss"),
+            None
+        );
+        migrated
+            .cache_embedding("broken-model", "broken content", &[0.5, 0.5])
+            .expect("recompute and cache the missing embedding");
+        assert_eq!(
+            migrated
+                .cached_embedding("broken-model", "broken content")
+                .expect("recomputed cache"),
+            Some(vec![0.5, 0.5])
+        );
         let connection = Connection::open(&path).expect("inspect database");
         for table in ["chunks", "embedding_cache"] {
             let blob_rows: i64 = connection
@@ -10457,7 +10624,7 @@ mod tests {
                     |row| row.get(0),
                 )
                 .expect("blob count");
-            assert_eq!(blob_rows, 1);
+            assert_eq!(blob_rows, if table == "chunks" { 1 } else { 2 });
         }
         assert_eq!(
             connection
@@ -10469,6 +10636,224 @@ mod tests {
                 .expect("embedding schema marker"),
             "1"
         );
+    }
+
+    #[test]
+    fn migration_keeps_a_concurrent_repair_of_a_legacy_cache_row() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).expect("open store");
+        store
+            .cache_embedding("model", "text", &[1.0])
+            .expect("cache embedding");
+        drop(store);
+
+        let mut migrating = Connection::open(&path).expect("migration connection");
+        migrating
+            .execute(
+                "UPDATE embedding_cache SET embedding_blob=NULL,embedding_json='[1.0]'
+                 WHERE fingerprint='model'",
+                [],
+            )
+            .expect("make cache legacy");
+        migrating
+            .execute("DELETE FROM meta WHERE key='embedding_blobs_schema'", [])
+            .expect("mark legacy schema");
+        let (rowid, stale_json): (i64, String) = migrating
+            .query_row(
+                "SELECT rowid,embedding_json FROM embedding_cache
+                 WHERE fingerprint='model'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read legacy cache snapshot");
+        let repairing = Connection::open(&path).expect("repair connection");
+        repairing
+            .execute(
+                "UPDATE embedding_cache SET embedding_json='[2.0]'
+                 WHERE rowid=?1 AND embedding_blob IS NULL",
+                [rowid],
+            )
+            .expect("repair before migration write");
+
+        let transaction = migrating.transaction().expect("migration transaction");
+        assert_eq!(
+            migrate_legacy_cache_embedding_if_unchanged(&transaction, rowid, &stale_json, &[1.0])
+                .expect("guarded migration update"),
+            0
+        );
+        transaction.commit().expect("commit guarded migration");
+        drop(repairing);
+        drop(migrating);
+
+        let reopened = Store::open(&path).expect("migrate repaired cache");
+        assert_eq!(
+            reopened.cached_embedding("model", "text").expect("cache"),
+            Some(vec![2.0])
+        );
+    }
+
+    #[test]
+    fn migration_does_not_delete_a_concurrently_repaired_malformed_cache_row() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).expect("open store");
+        store
+            .cache_embedding("model", "text", &[1.0])
+            .expect("cache embedding");
+        drop(store);
+
+        let mut migrating = Connection::open(&path).expect("migration connection");
+        migrating
+            .execute(
+                "UPDATE embedding_cache SET embedding_blob=NULL,embedding_json='{'
+                 WHERE fingerprint='model'",
+                [],
+            )
+            .expect("make legacy cache malformed");
+        let (rowid, stale_json): (i64, String) = migrating
+            .query_row(
+                "SELECT rowid,embedding_json FROM embedding_cache
+                 WHERE fingerprint='model'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read malformed cache snapshot");
+        let repairing = Connection::open(&path).expect("repair connection");
+        repairing
+            .execute(
+                "UPDATE embedding_cache SET embedding_json='[2.0]'
+                 WHERE rowid=?1 AND embedding_blob IS NULL",
+                [rowid],
+            )
+            .expect("repair before migration delete");
+
+        let transaction = migrating.transaction().expect("migration transaction");
+        assert_eq!(
+            delete_legacy_cache_embedding_if_unchanged(&transaction, rowid, &stale_json)
+                .expect("guarded migration delete"),
+            0
+        );
+        transaction.commit().expect("commit guarded deletion");
+        repairing
+            .execute("DELETE FROM meta WHERE key='embedding_blobs_schema'", [])
+            .expect("mark legacy schema");
+        drop(repairing);
+        drop(migrating);
+
+        let reopened = Store::open(&path).expect("migrate repaired cache");
+        assert_eq!(
+            reopened.cached_embedding("model", "text").expect("cache"),
+            Some(vec![2.0])
+        );
+    }
+
+    #[test]
+    fn malformed_legacy_chunk_embedding_still_fails_migration() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).expect("open store");
+        store
+            .upsert(
+                &document("legacy", "legacy content"),
+                &[("legacy content".into(), vec![0.25, 0.75])],
+            )
+            .expect("insert chunk");
+        drop(store);
+
+        let connection = Connection::open(&path).expect("raw connection");
+        connection
+            .execute(
+                "UPDATE chunks SET embedding_json='{',embedding_blob=NULL",
+                [],
+            )
+            .expect("make legacy chunk malformed");
+        connection
+            .execute("DELETE FROM meta WHERE key='embedding_blobs_schema'", [])
+            .expect("mark legacy schema");
+        drop(connection);
+
+        let error = Store::open(&path)
+            .err()
+            .expect("chunk vectors remain authoritative");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid legacy embedding in chunks row")
+        );
+        let connection = Connection::open(&path).expect("inspect failed migration");
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM meta WHERE key='embedding_blobs_schema'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("migration marker count"),
+            0
+        );
+    }
+
+    #[test]
+    fn malformed_legacy_cache_recovers_when_blob_column_is_missing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let connection = Connection::open(&path).expect("legacy connection");
+        connection
+            .execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE embedding_cache(
+                   fingerprint TEXT NOT NULL,
+                   content_hash TEXT NOT NULL,
+                   embedding_json TEXT NOT NULL,
+                   hits INTEGER NOT NULL DEFAULT 0,
+                   created_at TEXT NOT NULL,
+                   last_used_at TEXT NOT NULL,
+                   PRIMARY KEY(fingerprint,content_hash)
+                 );",
+            )
+            .expect("create pre-blob schema");
+        connection
+            .execute(
+                "INSERT INTO embedding_cache(
+                   fingerprint,content_hash,embedding_json,hits,created_at,last_used_at
+                 ) VALUES(?1,?2,'[0.25,0.75]',0,'2026-10-03T00:00:00Z',
+                          '2026-10-03T00:00:00Z')",
+                params!["valid-model", hex_digest(b"valid content")],
+            )
+            .expect("insert valid legacy cache");
+        connection
+            .execute(
+                "INSERT INTO embedding_cache(
+                   fingerprint,content_hash,embedding_json,hits,created_at,last_used_at
+                 ) VALUES(?1,?2,'{',0,'2026-10-03T00:00:00Z','2026-10-03T00:00:00Z')",
+                params!["broken-model", hex_digest(b"broken content")],
+            )
+            .expect("insert malformed legacy cache");
+        drop(connection);
+
+        let migrated = Store::open(&path).expect("migrate pre-blob store");
+        assert_eq!(
+            migrated
+                .cached_embedding("valid-model", "valid content")
+                .expect("valid cache"),
+            Some(vec![0.25, 0.75])
+        );
+        assert_eq!(
+            migrated
+                .cached_embedding("broken-model", "broken content")
+                .expect("malformed cache is a miss"),
+            None
+        );
+        let connection = Connection::open(&path).expect("inspect migrated database");
+        let blob_column_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('embedding_cache') WHERE name='embedding_blob'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("blob column count");
+        assert_eq!(blob_column_count, 1);
     }
 
     #[test]
