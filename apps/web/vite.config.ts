@@ -21,6 +21,14 @@ const fontPackagePaths = [
 ].map((name) => realpathSync(dirname(sharedRequire.resolve(`${name}/package.json`))))
 
 const THEME_BOOT_FILE = 'theme-boot.js'
+const webRoot = fileURLToPath(new URL('.', import.meta.url))
+
+export interface CortanaViteConfigOptions {
+  /** Override only the source plugin's filesystem root for isolated tooling tests. */
+  tailwindSourcesWebRoot?: string
+  /** Keep source discovery scoped to the real monorepo when testing from a fixture root. */
+  tailwindSourcesRepositoryRoot?: string
+}
 
 function themeBoot(): Plugin {
   return {
@@ -40,37 +48,44 @@ function themeBoot(): Plugin {
   }
 }
 
-export default defineConfig({
-  plugins: [
-    themeBoot(),
-    tailwindSources({
-      name: 'cortana',
-      webRoot: fileURLToPath(new URL('.', import.meta.url)),
-      entrypoints: ['src/main.tsx'],
-      styleEntry: 'src/shadcn.css',
-    }),
-    solid(),
-    tailwindcss(),
-  ],
-  resolve: {
-    alias: {
-      '@': fileURLToPath(new URL('./src', import.meta.url)),
+export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) {
+  return defineConfig({
+    plugins: [
+      themeBoot(),
+      tailwindSources({
+        name: 'cortana',
+        webRoot: options.tailwindSourcesWebRoot ?? webRoot,
+        entrypoints: ['src/main.tsx'],
+        styleEntry: 'src/shadcn.css',
+        ...(options.tailwindSourcesRepositoryRoot
+          ? { repositoryRoot: options.tailwindSourcesRepositoryRoot }
+          : {}),
+      }),
+      solid(),
+      tailwindcss(),
+    ],
+    resolve: {
+      alias: {
+        '@': fileURLToPath(new URL('./src', import.meta.url)),
+      },
     },
-  },
-  server: {
-    host: '127.0.0.1',
-    port: 4173,
-    fs: {
-      allow: [searchForWorkspaceRoot(process.cwd()), ...fontPackagePaths],
+    server: {
+      host: '127.0.0.1',
+      port: 4173,
+      fs: {
+        allow: [searchForWorkspaceRoot(process.cwd()), ...fontPackagePaths],
+      },
+      proxy: {
+        '/v1': 'http://127.0.0.1:7331',
+        '/healthz': 'http://127.0.0.1:7331',
+      },
     },
-    proxy: {
-      '/v1': 'http://127.0.0.1:7331',
-      '/healthz': 'http://127.0.0.1:7331',
+    build: {
+      outDir: 'dist',
+      sourcemap: true,
+      manifest: true,
     },
-  },
-  build: {
-    outDir: 'dist',
-    sourcemap: true,
-    manifest: true,
-  },
-})
+  })
+}
+
+export default createCortanaViteConfig()

@@ -1,6 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync, realpathSync, rmSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import solid from 'vite-plugin-solid'
 import { resolveConfig } from 'vite'
@@ -19,21 +29,61 @@ describe('standalone generation', () => {
   // CI lints before it builds, and the shared UI lint compiles shadcn.css, so
   // the generated import must exist without a Vite build having run.
   test('writes the sources the stylesheet imports from a cold cache', () => {
-    const cache = join(webRoot, 'node_modules/.cache')
-    rmSync(join(cache, 'cortana-ui-tailwind-sources.css'), { force: true })
-    rmSync(join(cache, 'cortana-ui-tailwind-sources.json'), { force: true })
+    const repositoryRoot = resolve(webRoot, '../..')
+    const fixtureRoot = mkdtempSync(join(tmpdir(), 'cortana-tailwind-sources-'))
+    const cache = join(fixtureRoot, 'node_modules/.cache')
+    const stablePackagePath = join(fixtureRoot, 'node_modules/@adea-ai/ui')
+    const generatedStylesheet = join(cache, 'cortana-ui-tailwind-sources.css')
+    const generatedManifest = join(cache, 'cortana-ui-tailwind-sources.json')
+    const configFile = join(fixtureRoot, 'vite.config.ts')
 
-    const run = Bun.spawnSync([
-      process.execPath,
-      join(import.meta.dir, 'generate-ui-tailwind-sources.ts'),
-    ])
+    try {
+      symlinkSync(join(webRoot, 'src'), join(fixtureRoot, 'src'), 'dir')
+      mkdirSync(dirname(stablePackagePath), { recursive: true })
+      symlinkSync(realpathSync(join(webRoot, 'node_modules/@adea-ai/ui')), stablePackagePath, 'dir')
+      mkdirSync(cache, { recursive: true })
+      writeFileSync(
+        configFile,
+        [
+          `import { createCortanaViteConfig } from ${JSON.stringify(pathToFileURL(join(webRoot, 'vite.config.ts')).href)}`,
+          `export default createCortanaViteConfig({ tailwindSourcesWebRoot: ${JSON.stringify(fixtureRoot)}, tailwindSourcesRepositoryRoot: ${JSON.stringify(repositoryRoot)} })`,
+          '',
+        ].join('\n')
+      )
 
-    expect(run.exitCode).toBe(0)
-    const directives = readFileSync(join(cache, 'cortana-ui-tailwind-sources.css'), 'utf8')
-    expect(directives).toContain("@source '../@adea-ai/ui/src/lib/utils.ts';")
-    expect(
-      JSON.parse(readFileSync(join(cache, 'cortana-ui-tailwind-sources.json'), 'utf8'))
-    ).toContain('src/lib/utils.ts')
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, 'generate-ui-tailwind-sources.ts'),
+          '--config',
+          configFile,
+        ],
+        { cwd: webRoot }
+      )
+
+      expect(run.exitCode, Buffer.from(run.stderr).toString()).toBe(0)
+      const stylesheet = readFileSync(join(webRoot, 'src/shadcn.css'), 'utf8')
+      const productionImport = [...stylesheet.matchAll(/^@import '([^']+)';$/gm)]
+        .map((match) => match[1])
+        .find((path) => path?.endsWith('cortana-ui-tailwind-sources.css'))
+      expect(productionImport).toBe('../node_modules/.cache/cortana-ui-tailwind-sources.css')
+      expect(resolve(dirname(join(webRoot, 'src/shadcn.css')), productionImport!)).toBe(
+        join(webRoot, 'node_modules/.cache/cortana-ui-tailwind-sources.css')
+      )
+      expect(resolve(fixtureRoot, 'src', productionImport!)).toBe(generatedStylesheet)
+
+      const directives = readFileSync(generatedStylesheet, 'utf8')
+      expect(directives).toContain("@source '../@adea-ai/ui/src/lib/utils.ts';")
+      expect(JSON.parse(readFileSync(generatedManifest, 'utf8'))).toContain('src/lib/utils.ts')
+      expect(realpathSync(stablePackagePath)).toBe(
+        realpathSync(join(webRoot, 'node_modules/@adea-ai/ui'))
+      )
+      expect(generatedStylesheet).not.toBe(
+        join(webRoot, 'node_modules/.cache/cortana-ui-tailwind-sources.css')
+      )
+    } finally {
+      rmSync(fixtureRoot, { recursive: true, force: true })
+    }
   }, 30_000)
 })
 

@@ -11,4 +11,18 @@ import { resolveConfig } from 'vite'
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url))
 
-await resolveConfig({ root: webRoot, logLevel: 'error', configLoader: 'native' }, 'build')
+const args = process.argv.slice(2)
+const configFile = args[0] === '--config' ? args[1] : undefined
+if (args.length > 0 && (!configFile || args.length !== 2)) {
+  throw new Error('Usage: generate-ui-tailwind-sources.ts [--config <config-file>]')
+}
+
+await resolveConfig(
+  {
+    root: webRoot,
+    ...(configFile ? { configFile } : {}),
+    logLevel: 'error',
+    configLoader: 'native',
+  },
+  'build'
+)
