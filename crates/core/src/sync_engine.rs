@@ -11,7 +11,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -248,14 +248,14 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
     Ok(())
 }
 
-fn self_device_in_transaction(transaction: &Transaction<'_>) -> Option<String> {
-    transaction
+fn self_device_in_transaction(transaction: &Transaction<'_>) -> Result<Option<String>> {
+    Ok(transaction
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![SYNC_SELF_DEVICE_META],
             |row| row.get::<_, String>(0),
         )
-        .ok()
+        .optional()?)
 }
 
 /// Journal a canonical object change inside the caller's transaction.
@@ -268,7 +268,7 @@ pub(crate) fn journal_in_transaction(
     kind: &str,
     object_id: &str,
 ) -> Result<bool> {
-    let Some(origin_device) = self_device_in_transaction(transaction) else {
+    let Some(origin_device) = self_device_in_transaction(transaction)? else {
         return Ok(false);
     };
     let fingerprint = row_fingerprint_in_transaction(transaction, kind, object_id)?;
@@ -281,7 +281,7 @@ pub(crate) fn journal_in_transaction(
             params![kind, object_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .ok();
+        .optional()?;
     let (revision, changed_at) = match latest {
         Some((_revision, latest_fingerprint, latest_tombstone))
             if latest_fingerprint == fingerprint && latest_tombstone == tombstone =>
@@ -335,6 +335,7 @@ impl Store {
                 params![peer_device],
                 |row| row.get(0),
             )
+            .optional()?
             .unwrap_or(0);
         let mut statement = connection.prepare(
             "SELECT journal_id, object_kind, object_id, revision, origin_device, fingerprint,
@@ -363,8 +364,10 @@ impl Store {
             .last()
             .map(|entry| entry.journal_id)
             .unwrap_or(watermark);
-        for entry in &mut entries {
+        let mut deliverable = Vec::with_capacity(entries.len());
+        for mut entry in entries.drain(..) {
             if entry.tombstone {
+                deliverable.push(entry);
                 continue;
             }
             let (columns, table) = columns_for_kind(&entry.object_kind)?;
@@ -377,9 +380,23 @@ impl Store {
                     payload.insert((*column).to_string(), json_value_from_column(row, index)?);
                 }
                 entry.payload = Some(Value::Object(payload));
+            } else {
+                let latest_is_deleted: bool = connection.query_row(
+                    "SELECT tombstone FROM sync_journal WHERE object_kind=?1 AND object_id=?2
+                     ORDER BY journal_id DESC LIMIT 1",
+                    params![entry.object_kind, entry.object_id],
+                    |row| row.get(0),
+                )?;
+                if latest_is_deleted {
+                    // No historical payload is stored. The later tombstone
+                    // will carry the authoritative state, even across pages.
+                    continue;
+                }
+                bail!("latest sync journal entry is missing its object payload");
             }
+            deliverable.push(entry);
         }
-        Ok((entries, up_to))
+        Ok((deliverable, up_to))
     }
 
     /// Apply a peer's entries atomically and acknowledge their watermark.
@@ -419,7 +436,15 @@ impl Store {
             .lock()
             .expect("store lock poisoned");
         let transaction = connection.transaction()?;
-        let self_device = self_device_in_transaction(&transaction);
+        let self_device = self_device_in_transaction(&transaction)?;
+        // Validate existing state even though a watermark alone cannot prove replay.
+        let _: Option<i64> = transaction
+            .query_row(
+                "SELECT imported_watermark FROM sync_watermarks WHERE peer_device=?1",
+                params![peer_device],
+                |row| row.get(0),
+            )
+            .optional()?;
         for entry in entries {
             let local_latest: Option<(i64, String, String, i64, String)> = transaction
                 .query_row(
@@ -437,7 +462,7 @@ impl Store {
                         ))
                     },
                 )
-                .ok();
+                .optional()?;
             let Some((
                 local_revision,
                 local_fingerprint,
@@ -553,6 +578,7 @@ impl Store {
                 params![peer_device],
                 |row| row.get(0),
             )
+            .optional()?
             .unwrap_or(0))
     }
 
@@ -869,11 +895,21 @@ mod tests {
         recovery: &str,
         target: &Store,
     ) -> ApplyReport {
+        exchange_limit(sender, target_device, recovery, target, 500)
+    }
+
+    fn exchange_limit(
+        sender: &Store,
+        target_device: &str,
+        recovery: &str,
+        target: &Store,
+        limit: usize,
+    ) -> ApplyReport {
         let registry = device_identity::load(sender)
             .expect("load")
             .expect("registry");
         let (entries, up_to) = sender
-            .sync_export_entries(target_device, 500)
+            .sync_export_entries(target_device, limit)
             .expect("export");
         let payload = serde_json::json!({
             "entries": entries,
@@ -1474,6 +1510,275 @@ mod tests {
         assert_eq!(
             second.entries, 0,
             "watermark must suppress already-acked entries"
+        );
+    }
+
+    #[test]
+    fn restored_sender_must_not_silently_reuse_journal_ids() {
+        let peers = paired_stores();
+        let backup = peers._guard_a.path().join("before.sqlite3");
+        peers.store_a.backup(&backup).unwrap();
+        peers
+            .store_a
+            .upsert(&document("first", "one"), &[])
+            .unwrap();
+        let (first, first_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, first, first_watermark)
+            .unwrap();
+        let restored_path = peers._guard_a.path().join("restored.sqlite3");
+        Store::restore(&restored_path, &backup, None).unwrap();
+        let restored = Store::open(&restored_path).unwrap();
+        restored.upsert(&document("second", "two"), &[]).unwrap();
+        let (second, second_watermark) =
+            restored.sync_export_entries(&peers.device_b, 500).unwrap();
+        assert_eq!(
+            second_watermark, first_watermark,
+            "restore reuses the original journal id"
+        );
+        let result = peers
+            .store_b
+            .sync_import_entries(&peers.device_a, second, second_watermark);
+        assert!(
+            result.is_err() || document_content(&peers.store_b, "second").is_some(),
+            "reused id must fail closed or deliver the new document"
+        );
+    }
+
+    #[test]
+    fn restored_sender_ack_does_not_skip_undelivered_changes() {
+        let peers = paired_stores();
+        let backup = peers._guard_a.path().join("before.sqlite3");
+        peers.store_a.backup(&backup).unwrap();
+        for name in ["old1", "old2", "old3"] {
+            peers.store_a.upsert(&document(name, name), &[]).unwrap();
+        }
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            3
+        );
+
+        let restored_path = peers._guard_a.path().join("restored.sqlite3");
+        Store::restore(&restored_path, &backup, None).unwrap();
+        let restored = Store::open(&restored_path).unwrap();
+        for name in ["new1", "new2", "new3"] {
+            restored.upsert(&document(name, name), &[]).unwrap();
+        }
+        exchange_limit(
+            &restored,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+            1,
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "new1").as_deref(),
+            Some("new1")
+        );
+        exchange(&peers.store_b, &peers.device_a, &peers.recovery, &restored);
+        exchange(&restored, &peers.device_b, &peers.recovery, &peers.store_b);
+        assert_eq!(
+            document_content(&peers.store_b, "new2").as_deref(),
+            Some("new2")
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "new3").as_deref(),
+            Some("new3")
+        );
+    }
+
+    #[test]
+    fn restored_receiver_can_recover_a_previously_acknowledged_page() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("first", "one"), &[])
+            .unwrap();
+        let (first, first_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 1)
+            .unwrap();
+        // Sender retained an acknowledgement while the receiver was restored to before import.
+        peers
+            .store_a
+            .sync_acknowledge_peer(&peers.device_b, first_watermark)
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("second", "two"), &[])
+            .unwrap();
+        let (second, next_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 1)
+            .unwrap();
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, second, next_watermark)
+            .unwrap();
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, first, first_watermark)
+            .unwrap();
+        assert_eq!(
+            document_content(&peers.store_b, "first").as_deref(),
+            Some("one")
+        );
+    }
+
+    #[test]
+    fn overlapping_bundle_applies_newer_entries() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("same", "first"), &[])
+            .unwrap();
+        let (first, first_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, first, first_watermark)
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("same", "second"), &[])
+            .unwrap();
+        let (overlapping, next_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        assert!(
+            overlapping
+                .iter()
+                .any(|entry| entry.journal_id <= first_watermark)
+        );
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, overlapping, next_watermark)
+            .unwrap();
+        assert_eq!(
+            document_content(&peers.store_b, "same").as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            next_watermark
+        );
+    }
+
+    #[test]
+    fn create_then_delete_before_first_export_is_deliverable() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("short-lived", "original"), &[])
+            .unwrap();
+        peers.store_a.reconcile("test", "demo", &[]).unwrap();
+        let (entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.tombstone || entry.payload.is_some())
+        );
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].tombstone);
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, entries, up_to)
+            .unwrap();
+        assert!(document_content(&peers.store_b, "short-lived").is_none());
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            up_to
+        );
+    }
+
+    #[test]
+    fn deleted_object_can_cross_one_entry_pages() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("short-lived", "original"), &[])
+            .unwrap();
+        peers.store_a.reconcile("test", "demo", &[]).unwrap();
+        let (first, first_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 1)
+            .unwrap();
+        assert!(first.is_empty());
+        assert!(first_watermark > 0);
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, first, first_watermark)
+            .unwrap();
+        peers
+            .store_a
+            .sync_acknowledge_peer(&peers.device_b, first_watermark)
+            .unwrap();
+        let (second, next_watermark) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 1)
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].tombstone);
+        peers
+            .store_b
+            .sync_import_entries(&peers.device_a, second, next_watermark)
+            .unwrap();
+        assert!(document_content(&peers.store_b, "short-lived").is_none());
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            next_watermark
+        );
+    }
+
+    #[test]
+    fn latest_live_entry_without_payload_fails_export() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("missing", "content"), &[])
+            .unwrap();
+        {
+            let connection = peers.store_a.sync_write_connection().lock().unwrap();
+            connection
+                .execute(
+                    "DELETE FROM documents WHERE id=?1",
+                    [crate::store::stable_id("test", "missing")],
+                )
+                .unwrap();
+        }
+        assert!(
+            peers
+                .store_a
+                .sync_export_entries(&peers.device_b, 500)
+                .is_err()
         );
     }
 
@@ -2096,5 +2401,115 @@ mod tests {
             status.get("peers").and_then(Value::as_array).map(Vec::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn corrupt_journal_row_cannot_be_treated_as_absent_during_import() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("new", "first remote"), &[])
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("same", "remote"), &[])
+            .unwrap();
+        peers
+            .store_b
+            .upsert(&document("same", "local"), &[])
+            .unwrap();
+        let (entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .unwrap();
+        {
+            let connection = peers.store_b.sync_write_connection().lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE sync_journal SET revision='invalid' WHERE object_id=?1",
+                    [crate::store::stable_id("test", "same")],
+                )
+                .unwrap();
+        }
+        assert!(
+            peers
+                .store_b
+                .sync_import_entries(&peers.device_a, entries, up_to)
+                .is_err()
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "same").as_deref(),
+            Some("local")
+        );
+        assert!(document_content(&peers.store_b, "new").is_none());
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn corrupt_latest_revision_blocks_local_update() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("same", "original"), &[])
+            .unwrap();
+        {
+            let connection = peers.store_a.sync_write_connection().lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE sync_journal SET revision='invalid' WHERE object_id=?1",
+                    [crate::store::stable_id("test", "same")],
+                )
+                .unwrap();
+        }
+        assert!(
+            peers
+                .store_a
+                .upsert(&document("same", "updated"), &[])
+                .is_err()
+        );
+        assert_eq!(
+            document_content(&peers.store_a, "same").as_deref(),
+            Some("original")
+        );
+    }
+
+    #[test]
+    fn corrupt_self_identity_does_not_disable_journaling() {
+        let peers = paired_stores();
+        {
+            let connection = peers.store_a.sync_write_connection().lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE meta SET value=x'ff' WHERE key=?1",
+                    [SYNC_SELF_DEVICE_META],
+                )
+                .unwrap();
+        }
+        assert!(
+            peers
+                .store_a
+                .upsert(&document("new", "new content"), &[])
+                .is_err()
+        );
+        assert!(document_content(&peers.store_a, "new").is_none());
+    }
+
+    #[test]
+    fn corrupt_watermark_does_not_default_to_zero() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("s.sqlite3")).unwrap();
+        {
+            let connection = store.sync_write_connection().lock().unwrap();
+            connection.execute("INSERT INTO sync_watermarks(peer_device,acked_watermark,imported_watermark,updated_at) VALUES('peer','invalid','invalid','now')", []).unwrap();
+        }
+        assert!(store.sync_export_entries("peer", 10).is_err());
+        assert!(store.sync_imported_watermark("peer").is_err());
+        assert!(store.sync_import_entries("peer", Vec::new(), 0).is_err());
     }
 }

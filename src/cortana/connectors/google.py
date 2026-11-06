@@ -274,12 +274,16 @@ class GoogleSession:
     def __init__(self, token_path: Path, client: httpx.Client | None = None) -> None:
         self.token_path = validate_token_path(token_path)
         try:
-            credentials = json.loads(self.token_path.read_text(encoding="utf-8"))
+            token_bytes = self.token_path.read_bytes()
+            credentials = json.loads(token_bytes.decode("utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise RuntimeError(f"Google token file is not valid JSON: {self.token_path}") from error
         if not isinstance(credentials, dict):
             raise RuntimeError(f"Google token file must contain a JSON object: {self.token_path}")
         self.credentials = credentials
+        # Keep the initial bytes immutable: cache identity must describe the
+        # same credentials this session loaded, even if the file is replaced.
+        self._credential_snapshot = token_bytes
         self.client = client or httpx.Client(timeout=60, follow_redirects=False)
         self._owns_client = client is None
 
@@ -468,17 +472,39 @@ def fetch_drive(
     if max_documents is not None and max_documents <= 0:
         raise ValueError("max_documents must be greater than zero")
     strict = max_documents is None
-    cache = _drive_cache(cache_dir)
+    cache_lock: sqlite3.Connection | None = None
+    cache: sqlite3.Connection | None = None
     drive_scope: str | None = None
     drive_start_page_token: str | None = None
-    drive_cursor_eligible = strict and cache is not None and query.strip() == DRIVE_DEFAULT_QUERY
+    drive_cursor_eligible = (
+        strict and cache_dir is not None and query.strip() == DRIVE_DEFAULT_QUERY
+    )
     content_deferred = False
+    staged_rebind = False
+    preserve_previous_binding = False
     try:
+        if cache_dir is not None:
+            cache_lock = _google_cache_lock(cache_dir, "drive")
+        cache = _drive_cache(cache_dir)
         with GoogleSession(token_path, client) as session:
+            cached_page_token: str | None = None
+            if cache is not None:
+                drive_scope = _drive_scope_fingerprint(session._credential_snapshot, project, query)
+                binding = cache.execute("SELECT scope FROM sync_state LIMIT 1").fetchone()
+                if binding is None or str(binding[0]) != drive_scope:
+                    preserve_previous_binding = (
+                        binding is not None
+                        or cache.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None
+                    )
+                    # Keep the previous cache and cursor durable until the new
+                    # scope has produced a successful listing.
+                    cache.execute("SAVEPOINT drive_rebind")
+                    staged_rebind = True
+                    _drive_reset_cache(cache, drive_scope, commit=False)
+                else:
+                    cached_page_token = _drive_cached_page_token(cache, drive_scope)
             if drive_cursor_eligible:
-                assert cache is not None
-                drive_scope = _drive_scope_fingerprint(token_path, project, query)
-                cached_page_token = _drive_cached_page_token(cache, drive_scope)
+                assert cache is not None and drive_scope is not None
                 if cached_page_token is not None:
                     try:
                         yield from _fetch_drive_changes_delta(
@@ -491,10 +517,12 @@ def fetch_drive(
                         )
                         return
                     except _DriveChangesExpired:
-                        # Drive cursors are invalidated after long retention
-                        # gaps or account changes. Clear only the derived
-                        # snapshot and rebuild it with a fresh baseline token.
-                        _drive_reset_cache(cache)
+                        # Preserve the expired snapshot and cursor until a
+                        # complete replacement has been fetched.
+                        cache.execute("SAVEPOINT drive_rebind")
+                        staged_rebind = True
+                        preserve_previous_binding = True
+                        _drive_reset_cache(cache, drive_scope, commit=False)
                 drive_start_page_token = _drive_start_page_token(session)
             page_token: str | None = None
             pending_writes = 0
@@ -574,10 +602,10 @@ def fetch_drive(
                                         body = stale
                                         stale_ids.add(file_id)
                                     elif strict:
-                                        # One unreadable file must not fail the
-                                        # source. Keep the document with the
-                                        # explicit marker instead.
-                                        body = _DriveContent(DRIVE_NO_TEXT_MARKER, None, True)
+                                        raise RuntimeError(
+                                            f"Drive file content unavailable: id={file_id} "
+                                            f"error={error_name}; refusing incomplete snapshot"
+                                        )
                                     # Either way the degraded body never blesses
                                     # the cursor: the next run retries the fetch.
                                     # Bounded trials keep the empty body and skip
@@ -614,7 +642,7 @@ def fetch_drive(
                             pending_writes += 1
                         if cache is not None:
                             cache.execute("INSERT OR IGNORE INTO seen(id) VALUES(?)", (file_id,))
-                            if pending_writes >= 100:
+                            if pending_writes >= 100 and not staged_rebind:
                                 cache.commit()
                                 pending_writes = 0
                         if not body.strip():
@@ -702,10 +730,19 @@ def fetch_drive(
                         (drive_scope, drive_start_page_token or ""),
                     )
             # Small bounded probes must persist additive cache writes too.
-            cache.commit()
+            # A bounded run cannot prove that a new scope was listed fully;
+            # even warning paths must leave the prior cache untouched.
+            if staged_rebind and (content_deferred or (not strict and preserve_previous_binding)):
+                cache.rollback()
+            else:
+                cache.commit()
     finally:
-        if cache is not None:
-            cache.close()
+        try:
+            if cache is not None:
+                cache.close()
+        finally:
+            if cache_lock is not None:
+                cache_lock.close()
 
 
 def fetch_gmail(
@@ -718,15 +755,28 @@ def fetch_gmail(
     max_documents: int | None = None,
 ) -> Iterable[Document]:
     strict = max_documents is None
-    cache = _gmail_cache(cache_dir)
+    cache_lock: sqlite3.Connection | None = None
+    cache: sqlite3.Connection | None = None
     scope: str | None = None
     try:
+        if cache_dir is not None:
+            cache_lock = _gmail_cache_lock(cache_dir)
+        cache = _gmail_cache(cache_dir)
         with GoogleSession(token_path, client) as session:
-            if cache is not None and strict:
-                scope = _gmail_scope_fingerprint(token_path, project)
+            if cache is not None:
+                scope = _gmail_scope_fingerprint(session._credential_snapshot, project)
                 cached_history_id = _gmail_cached_history_id(cache, scope)
-                history_id = cached_history_id if not query and not labels else None
-                if not query and not labels and history_id is not None:
+                if strict and (query or labels):
+                    # A filtered full listing will replace the cached set. It
+                    # must not leave a cursor that certifies an unfiltered
+                    # snapshot, even if the filtered run later fails.
+                    cache.execute(
+                        "UPDATE sync_state SET history_id='', unfiltered_snapshot=0 WHERE scope=?",
+                        (scope,),
+                    )
+                    cache.commit()
+                history_id = cached_history_id if strict and not query and not labels else None
+                if history_id is not None:
                     try:
                         yield from _fetch_gmail_history_delta(
                             session, cache, project, scope, history_id
@@ -737,7 +787,10 @@ def fetch_gmail(
                         # snapshot forces the ordinary full listing below;
                         # no stale cursor can advance a partial reconciliation.
                         cache.execute("DELETE FROM messages")
-                        cache.execute("DELETE FROM sync_state")
+                        cache.execute(
+                            "UPDATE sync_state SET history_id='', unfiltered_snapshot=0 WHERE scope=?",
+                            (scope,),
+                        )
                         cache.commit()
             page_token: str | None = None
             pending_writes = 0
@@ -788,7 +841,14 @@ def fetch_gmail(
                             cache.execute("DELETE FROM messages WHERE id=?", (message_id,))
                         missing_ids.append(message_id)
                     else:
-                        messages[message_id] = message
+                        try:
+                            _gmail_document(message, project)
+                        except (AttributeError, TypeError, ValueError, KeyError):
+                            # Keep the old cached bytes until a replacement has
+                            # been fetched and validated successfully.
+                            missing_ids.append(message_id)
+                        else:
+                            messages[message_id] = message
                 if missing_ids:
                     with ThreadPoolExecutor(
                         max_workers=min(GMAIL_DETAIL_CONCURRENCY, len(missing_ids)),
@@ -871,19 +931,20 @@ def fetch_gmail(
                         history_id_missing = True
                     else:
                         history_ids.append(message_history_id)
-                    if message_id in missing_set and cache is not None:
-                        cache.execute(
-                            "INSERT OR REPLACE INTO messages(id,body) VALUES(?,?)",
-                            (message_id, json.dumps(message, separators=(",", ":"))),
-                        )
-                        pending_writes += 1
-                    if cache is not None:
-                        cache.execute("INSERT OR IGNORE INTO seen(id) VALUES(?)", (message_id,))
-                        if pending_writes >= 100:
-                            cache.commit()
-                            pending_writes = 0
                     try:
-                        yield _gmail_document(message, project)
+                        document = _gmail_document(message, project)
+                        if message_id in missing_set and cache is not None:
+                            cache.execute(
+                                "INSERT OR REPLACE INTO messages(id,body) VALUES(?,?)",
+                                (message_id, json.dumps(message, separators=(",", ":"))),
+                            )
+                            pending_writes += 1
+                        if cache is not None:
+                            cache.execute("INSERT OR IGNORE INTO seen(id) VALUES(?)", (message_id,))
+                            if pending_writes >= 100:
+                                cache.commit()
+                                pending_writes = 0
+                        yield document
                         emitted += 1
                         if max_documents is not None and emitted >= max_documents:
                             limit_reached = True
@@ -917,54 +978,67 @@ def fetch_gmail(
                 # messages it never listed; only a complete run reconciles the
                 # persistent message cache.
                 cache.execute("DELETE FROM messages WHERE id NOT IN (SELECT id FROM seen)")
-                if cache is not None and history_ids and not history_id_missing:
+                if not query and not labels and history_ids and not history_id_missing:
                     assert scope is not None
                     cache.execute("DELETE FROM sync_state")
                     cache.execute(
-                        "INSERT INTO sync_state(scope,history_id) VALUES(?,?)",
+                        "INSERT INTO sync_state(scope,history_id,unfiltered_snapshot) VALUES(?,?,1)",
                         (scope, str(min(history_ids))),
                     )
             cache.commit()
     finally:
-        if cache is not None:
-            cache.close()
+        try:
+            if cache is not None:
+                cache.close()
+        finally:
+            if cache_lock is not None:
+                cache_lock.close()
 
 
-def _gmail_scope_fingerprint(token_path: Path, project: str) -> str:
-    """Bind a Gmail cursor to the account and source scope, not access tokens."""
-    digest = hashlib.sha256()
-    token_bytes = token_path.read_bytes()
+def _google_cache_identity(token_bytes: bytes) -> bytes:
+    """Use stable account fields only when they identify an account."""
     try:
         credentials = json.loads(token_bytes)
     except (UnicodeDecodeError, json.JSONDecodeError):
         credentials = None
-    if isinstance(credentials, dict):
+    if isinstance(credentials, dict) and any(
+        isinstance(credentials.get(key), str) and credentials[key].strip()
+        for key in ("refresh_token", "sub", "email")
+    ):
         identity = {
             key: credentials.get(key)
             for key in ("refresh_token", "client_id", "token_uri", "sub", "email")
             if credentials.get(key)
         }
-        if identity:
-            token_bytes = json.dumps(identity, sort_keys=True).encode()
-    digest.update(token_bytes)
+        return json.dumps(identity, sort_keys=True).encode()
+    # An application identifier alone cannot distinguish accounts.
+    return token_bytes
+
+
+def _gmail_scope_fingerprint(token_bytes: bytes, project: str) -> str:
+    """Bind a Gmail cursor to the session credentials and source scope."""
+    digest = hashlib.sha256()
+    digest.update(_google_cache_identity(token_bytes))
     digest.update(b"\0")
     digest.update(project.encode())
     return digest.hexdigest()
 
 
 def _gmail_cached_history_id(cache: sqlite3.Connection, scope: str) -> str | None:
-    row = cache.execute("SELECT scope,history_id FROM sync_state LIMIT 1").fetchone()
-    if row is None:
-        return None
-    if str(row[0]) != scope:
-        # A source may be reauthorized to another account. Never let a
-        # document body from the previous identity survive that boundary.
+    row = cache.execute(
+        "SELECT scope,history_id,unfiltered_snapshot FROM sync_state LIMIT 1"
+    ).fetchone()
+    if row is None or str(row[0]) != scope:
+        # Legacy cache entries without a binding cannot be attributed safely.
+        # A source may also be reauthorized to a different account. Clear the
+        # disposable derived cache before any bounded or full run can reuse it.
         cache.execute("DELETE FROM messages")
         cache.execute("DELETE FROM sync_state")
+        cache.execute("INSERT INTO sync_state(scope,history_id) VALUES(?, '')", (scope,))
         cache.commit()
         return None
     history_id = str(row[1]).strip()
-    return history_id if history_id.isdigit() and int(history_id) > 0 else None
+    return history_id if row[2] == 1 and history_id.isdigit() and int(history_id) > 0 else None
 
 
 def _gmail_message_history_id(message: dict[str, Any]) -> int | None:
@@ -1023,6 +1097,10 @@ def _gmail_history_message_ids(
                 elif message_id not in deleted:
                     changed.add(message_id)
     return changed, deleted, history_id
+
+
+class _InvalidCachedGmailMessage(Exception):
+    pass
 
 
 def _fetch_gmail_history_delta(
@@ -1097,6 +1175,12 @@ def _fetch_gmail_history_delta(
                         f"Gmail history message detail id mismatch: requested={message_id}; "
                         "refusing incomplete delta"
                     )
+                try:
+                    _gmail_document(message, project)
+                except (AttributeError, TypeError, ValueError, KeyError) as error:
+                    raise RuntimeError(
+                        f"Gmail history message conversion failed: id={message_id}"
+                    ) from error
                 updates[message_id] = message
 
     cache.execute("BEGIN")
@@ -1108,27 +1192,42 @@ def _fetch_gmail_history_delta(
                 "INSERT OR REPLACE INTO messages(id,body) VALUES(?,?)",
                 (message_id, json.dumps(message, separators=(",", ":"))),
             )
+        # Validate the resulting snapshot before committing either the cache
+        # changes or its history cursor. This also detects older corrupt cache
+        # entries that would otherwise survive every history replay.
+        rows = cache.execute("SELECT id,body FROM messages ORDER BY id").fetchall()
+        for message_id, body in rows:
+            try:
+                message = json.loads(body)
+                if not isinstance(message, dict) or message.get("id") != message_id:
+                    raise ValueError("cached id mismatch")
+                _gmail_document(message, project)
+            except (AttributeError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
+                raise _InvalidCachedGmailMessage(message_id) from error
         cache.execute("DELETE FROM sync_state")
         cache.execute(
-            "INSERT INTO sync_state(scope,history_id) VALUES(?,?)",
+            "INSERT INTO sync_state(scope,history_id,unfiltered_snapshot) VALUES(?,?,1)",
             (scope, latest_history_id),
         )
         cache.commit()
+    except _InvalidCachedGmailMessage as error:
+        cache.rollback()
+        # Preserve cached bodies and their account/project binding. An empty
+        # cursor forces a full listing without losing the scope needed to
+        # invalidate these bodies if the account changes before recovery.
+        cache.execute(
+            "UPDATE sync_state SET history_id='', unfiltered_snapshot=0 WHERE scope=?", (scope,)
+        )
+        cache.commit()
+        raise RuntimeError(f"Gmail cached message conversion failed: id={error}") from error
     except Exception:
         cache.rollback()
         raise
 
-    rows = cache.execute("SELECT id,body FROM messages ORDER BY id").fetchall()
-    for message_id, body in rows:
-        try:
-            message = json.loads(body)
-            if not isinstance(message, dict) or message.get("id") != message_id:
-                raise ValueError("cached id mismatch")
-            yield _gmail_document(message, project)
-        except (AttributeError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-            raise RuntimeError(
-                f"Gmail cached message conversion failed: id={message_id}"
-            ) from error
+    # Reuse the validated immutable rows without retaining a second copy of
+    # all converted document bodies in memory.
+    for _, body in rows:
+        yield _gmail_document(json.loads(body), project)
 
 
 def _fetch_gmail_message(
@@ -1176,6 +1275,24 @@ def _fetch_gmail_message(
     return message
 
 
+def _google_cache_lock(cache_dir: Path, kind: str) -> sqlite3.Connection:
+    """Serialize each connector cache's scope check, reads and writes."""
+    try:
+        lock = _private_cache(cache_dir / f"{kind}-lock.sqlite3")
+    except sqlite3.Error as error:
+        raise RuntimeError(f"failed to open {kind} cache lock") from error
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+    except sqlite3.Error as error:
+        lock.close()
+        raise RuntimeError(f"failed to acquire {kind} cache lock") from error
+    return lock
+
+
+def _gmail_cache_lock(cache_dir: Path) -> sqlite3.Connection:
+    return _google_cache_lock(cache_dir, "gmail")
+
+
 def _gmail_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     if cache_dir is None:
         return None
@@ -1184,8 +1301,16 @@ def _gmail_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
         "CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,body TEXT NOT NULL)"
     )
     connection.execute(
-        "CREATE TABLE IF NOT EXISTS sync_state(scope TEXT PRIMARY KEY,history_id TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS sync_state("
+        "scope TEXT PRIMARY KEY,history_id TEXT NOT NULL,"
+        "unfiltered_snapshot INTEGER NOT NULL DEFAULT 0)"
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(sync_state)")}
+    if "unfiltered_snapshot" not in columns:
+        # Old cursors cannot prove whether their cached snapshot was filtered.
+        connection.execute(
+            "ALTER TABLE sync_state ADD COLUMN unfiltered_snapshot INTEGER NOT NULL DEFAULT 0"
+        )
     connection.execute("CREATE TEMP TABLE seen(id TEXT PRIMARY KEY)")
     return connection
 
@@ -1211,33 +1336,31 @@ def _calendar_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     except sqlite3.OperationalError as error:
         if "duplicate column name" not in str(error).lower():
             raise
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS cache_scope(id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL)"
+    )
     return connection
 
 
-def _calendar_scope_fingerprint(token_path: Path, project: str, query: str) -> str:
+def _calendar_scope_fingerprint(token_bytes: bytes, project: str, query: str) -> str:
     digest = hashlib.sha256()
-    token_bytes = token_path.read_bytes()
-    try:
-        credentials = json.loads(token_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        credentials = None
-    if isinstance(credentials, dict):
-        # Access tokens rotate during normal refreshes. Bind the cache to the
-        # account/client identity instead of invalidating a healthy calendar
-        # cursor every time the short-lived access token changes.
-        identity = {
-            key: credentials.get(key)
-            for key in ("refresh_token", "client_id", "token_uri", "sub", "email")
-            if credentials.get(key)
-        }
-        if identity:
-            token_bytes = json.dumps(identity, sort_keys=True).encode()
-    digest.update(token_bytes)
+    digest.update(_google_cache_identity(token_bytes))
     digest.update(b"\0")
     digest.update(project.encode())
     digest.update(b"\0")
     digest.update(query.encode())
     return digest.hexdigest()
+
+
+def _bind_calendar_cache(cache: sqlite3.Connection, scope: str) -> None:
+    row = cache.execute("SELECT scope FROM cache_scope WHERE id=1").fetchone()
+    if row is None or str(row[0]) != scope:
+        # Old caches have no provable binding, including calendars without a
+        # sync token. They are derived and must be refetched before reuse.
+        cache.execute("DELETE FROM events")
+        cache.execute("DELETE FROM sync_tokens")
+        cache.execute("INSERT OR REPLACE INTO cache_scope(id,scope) VALUES(1,?)", (scope,))
+        cache.commit()
 
 
 def _cached_calendar_token(cache: sqlite3.Connection, calendar_id: str, scope: str) -> str | None:
@@ -1294,6 +1417,9 @@ def _apply_calendar_pages(
 ) -> str | None:
     page_token: str | None = None
     next_sync_token: str | None = None
+    # Page tokens belong to a fixed query. Keep the cutoff stable while
+    # fetching every page, including when the clock advances mid-listing.
+    cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=365 * 5)).isoformat()
     while True:
         if sync_token:
             params: dict[str, Any] = {
@@ -1307,7 +1433,7 @@ def _apply_calendar_pages(
                 "singleEvents": "true",
                 "showDeleted": "false",
                 "orderBy": "startTime",
-                "timeMin": (dt.datetime.now(dt.UTC) - dt.timedelta(days=365 * 5)).isoformat(),
+                "timeMin": cutoff,
                 "maxResults": 2500,
             }
             if query:
@@ -1359,11 +1485,15 @@ def _fetch_calendar_cached(
     client: httpx.Client | None,
     cache_dir: Path,
 ) -> Iterable[Document]:
-    cache = _calendar_cache(cache_dir)
-    assert cache is not None
-    scope = _calendar_scope_fingerprint(token_path, project, query)
+    cache_lock: sqlite3.Connection | None = None
+    cache: sqlite3.Connection | None = None
     try:
+        cache_lock = _google_cache_lock(cache_dir, "calendar")
+        cache = _calendar_cache(cache_dir)
+        assert cache is not None
         with GoogleSession(token_path, client) as session:
+            scope = _calendar_scope_fingerprint(session._credential_snapshot, project, query)
+            _bind_calendar_cache(cache, scope)
             calendar_records: list[dict[str, Any]] = []
             page_token: str | None = None
             while True:
@@ -1407,6 +1537,16 @@ def _fetch_calendar_cached(
             try:
                 for calendar_id, calendar in active_calendars:
                     sync_token = _cached_calendar_token(cache, calendar_id, scope)
+                    # Google does not support combining a free-text query and
+                    # syncToken, so filtered sources must request a fresh
+                    # provider-filtered snapshot on every run.
+                    if query:
+                        sync_token = None
+                    if not sync_token:
+                        # A full listing replaces this calendar's cached set.
+                        # The enclosing transaction restores it if any page or
+                        # another calendar fails before the snapshot completes.
+                        cache.execute("DELETE FROM events WHERE calendar_id=?", (calendar_id,))
                     try:
                         next_sync_token = _apply_calendar_pages(
                             session, cache, calendar_id, query, sync_token
@@ -1424,7 +1564,7 @@ def _fetch_calendar_cached(
                     # malformed provider record must never bless a partial
                     # snapshot for the next reconciliation.
                     tuple(_iter_cached_calendar_documents(cache, calendar_id, calendar, project))
-                    if next_sync_token:
+                    if next_sync_token and not query:
                         cache.execute(
                             "INSERT OR REPLACE INTO sync_tokens(calendar_id,scope,token) VALUES(?,?,?)",
                             (calendar_id, scope, next_sync_token),
@@ -1454,7 +1594,12 @@ def _fetch_calendar_cached(
             for calendar_id, calendar in active_calendars:
                 yield from _iter_cached_calendar_documents(cache, calendar_id, calendar, project)
     finally:
-        cache.close()
+        try:
+            if cache is not None:
+                cache.close()
+        finally:
+            if cache_lock is not None:
+                cache_lock.close()
 
 
 def fetch_calendar(
@@ -1477,6 +1622,10 @@ def _drive_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     if cache_dir is None:
         return None
     connection = _private_cache(cache_dir / "drive.sqlite3")
+    # A scope rebind can hold a transaction across network I/O. A disk
+    # rollback journal protects the previous cache if the process is killed.
+    connection.execute("PRAGMA journal_mode=DELETE")
+    connection.execute("PRAGMA synchronous=FULL")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS files("
         "id TEXT PRIMARY KEY,modified_time TEXT NOT NULL,body TEXT NOT NULL,"
@@ -1502,24 +1651,11 @@ def _drive_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     return connection
 
 
-def _drive_scope_fingerprint(token_path: Path, project: str, query: str) -> str:
-    """Bind a Drive cursor to account identity and the exact source query."""
+def _drive_scope_fingerprint(token_bytes: bytes, project: str, query: str) -> str:
+    """Bind a Drive cursor to session credentials and the exact source query."""
 
     digest = hashlib.sha256()
-    token_bytes = token_path.read_bytes()
-    try:
-        credentials = json.loads(token_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        credentials = None
-    if isinstance(credentials, dict):
-        identity = {
-            key: credentials.get(key)
-            for key in ("refresh_token", "client_id", "token_uri", "sub", "email")
-            if credentials.get(key)
-        }
-        if identity:
-            token_bytes = json.dumps(identity, sort_keys=True).encode()
-    digest.update(token_bytes)
+    digest.update(_google_cache_identity(token_bytes))
     digest.update(b"\0")
     digest.update(project.encode())
     digest.update(b"\0")
@@ -1529,25 +1665,20 @@ def _drive_scope_fingerprint(token_path: Path, project: str, query: str) -> str:
 
 def _drive_cached_page_token(cache: sqlite3.Connection, scope: str) -> str | None:
     row = cache.execute("SELECT scope,page_token FROM sync_state LIMIT 1").fetchone()
-    if row is None:
-        # A pre-cursor cache has no account binding. Discard its derived
-        # bodies before the first cursor-backed snapshot so a reauthorized
-        # account can never reuse a matching file id and modified timestamp.
-        if cache.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None:
-            _drive_reset_cache(cache)
-        return None
-    if str(row[0]) != scope:
-        _drive_reset_cache(cache)
+    if row is None or str(row[0]) != scope:
+        _drive_reset_cache(cache, scope)
         return None
     token = str(row[1]).strip()
     return token or None
 
 
-def _drive_reset_cache(cache: sqlite3.Connection) -> None:
+def _drive_reset_cache(cache: sqlite3.Connection, scope: str, *, commit: bool = True) -> None:
     cache.execute("DELETE FROM files")
     cache.execute("DELETE FROM sync_state")
     cache.execute("DELETE FROM seen")
-    cache.commit()
+    cache.execute("INSERT INTO sync_state(scope,page_token) VALUES(?, '')", (scope,))
+    if commit:
+        cache.commit()
 
 
 def _drive_start_page_token(session: GoogleSession) -> str | None:
@@ -1722,15 +1853,23 @@ def _fetch_drive_changes_delta(
             if not isinstance(raw_file_id, str) or not raw_file_id.strip():
                 raise RuntimeError(f"Drive change record={index} has invalid fileId")
             file_id = raw_file_id.strip()
-            item = change.get("file")
-            if change.get("removed") or not isinstance(item, dict):
+            removed_flag = change.get("removed", False)
+            if not isinstance(removed_flag, bool):
+                raise RuntimeError(f"Drive change record={index} has invalid removed flag")
+            if removed_flag:
                 changed.pop(file_id, None)
                 removed.add(file_id)
                 continue
+            item = change.get("file")
+            if not isinstance(item, dict):
+                raise RuntimeError(f"Drive change record={index} is missing file metadata")
             item_id = item.get("id")
             if not isinstance(item_id, str) or item_id.strip() != file_id:
                 raise RuntimeError(f"Drive change record={index} has mismatched file id")
-            if item.get("trashed") or _is_drive_container(item):
+            trashed = item.get("trashed", False)
+            if not isinstance(trashed, bool):
+                raise RuntimeError(f"Drive change record={index} has invalid trashed flag")
+            if trashed or _is_drive_container(item):
                 changed.pop(file_id, None)
                 removed.add(file_id)
                 continue
@@ -1782,13 +1921,9 @@ def _fetch_drive_changes_delta(
                             file=sys.stderr,
                         )
                         continue
-                    # One unreadable file must not fail the source. Keep the
-                    # document with the explicit marker instead.
-                    body = _DriveContent(DRIVE_NO_TEXT_MARKER, None, True)
-                    print(
-                        "drive changed file content unavailable: "
-                        f"id={file_id} error={error_name} using_stale_cache=False",
-                        file=sys.stderr,
+                    raise RuntimeError(
+                        f"Drive file content unavailable: id={file_id} "
+                        f"error={error_name}; refusing incomplete snapshot"
                     )
                 updates[file_id] = (item, body)
 
@@ -1949,11 +2084,12 @@ def _fetch_calendar_uncached(
             encoded_calendar_id = quote(calendar_id, safe="")
             recurring_series: dict[str, dict[str, Any]] = {}
             page_token: str | None = None
+            cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=365 * 5)).isoformat()
             while True:
                 params: dict[str, Any] = {
                     "singleEvents": "true",
                     "orderBy": "startTime",
-                    "timeMin": (dt.datetime.now(dt.UTC) - dt.timedelta(days=365 * 5)).isoformat(),
+                    "timeMin": cutoff,
                     "maxResults": min(2500, max_documents or 2500),
                 }
                 if query:
@@ -2202,10 +2338,9 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
                     deadline=time.monotonic() + DRIVE_PDF_EXTRACTION_SECONDS,
                 )
             except _DrivePdfExtractionTimeout:
-                # The bytes were downloaded completely, so preserving an
-                # explicit unavailable marker is safer than failing the whole
-                # source snapshot because one parser page is pathological.
-                return _DriveContent(PDF_NO_TEXT_MARKER, None, truncated=True)
+                # A timeout is transient, unlike a successfully extracted
+                # empty or unsupported document. Do not replace indexed text.
+                raise
     if mime_type == DOCX_MIME_TYPE:
         try:
             with tempfile.NamedTemporaryFile(prefix="cortana-drive-", suffix=".docx") as output:
@@ -2446,13 +2581,16 @@ def _gmail_parts(payload: dict[str, Any]) -> str:
         return "\n".join(filter(None, (_gmail_parts(part) for part in parts)))
     body_value = payload.get("body")
     encoded = body_value.get("data") if isinstance(body_value, dict) else None
-    if not encoded:
+    if encoded is None or encoded == "":
         return ""
+    if not isinstance(encoded, str) or re.fullmatch(r"[A-Za-z0-9_-]*={0,2}", encoded) is None:
+        raise ValueError("invalid Gmail body base64 payload")
     try:
-        decoded = base64.urlsafe_b64decode(str(encoded) + "===")
-    except (binascii.Error, TypeError, ValueError):
-        _warn_skipped_record("Gmail body", "unknown", "invalid base64 payload")
-        return ""
+        decoded = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("invalid Gmail body base64 payload") from error
     text = decoded.decode("utf-8", errors="replace")
     return _plain_text(text, str(payload.get("mimeType") or "text/plain"))
 

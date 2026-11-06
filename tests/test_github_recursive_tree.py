@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 
 import httpx
 import pytest
@@ -13,15 +14,17 @@ def test_github_fetch_requests_recursive_tree_for_nested_files(
 ) -> None:
     monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
 
+    sha = hashlib.sha1(b"blob 4\0code", usedforsecurity=False).hexdigest()
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/acme/project":
             return httpx.Response(200, json={"default_branch": "main"}, request=request)
         if request.url.path == "/repos/acme/project/git/trees/main":
             tree = [{"type": "tree", "path": "src", "sha": "tree"}]
             if request.url.params.get("recursive") == "1":
-                tree.append({"type": "blob", "path": "src/main.py", "sha": "abc", "size": 4})
+                tree.append({"type": "blob", "path": "src/main.py", "sha": sha, "size": 4})
             return httpx.Response(200, json={"tree": tree, "truncated": False}, request=request)
-        if request.url.path == "/repos/acme/project/git/blobs/abc":
+        if request.url.path == f"/repos/acme/project/git/blobs/{sha}":
             return httpx.Response(
                 200,
                 json={"encoding": "base64", "content": base64.b64encode(b"code").decode()},

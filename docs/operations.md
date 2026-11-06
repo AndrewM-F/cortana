@@ -177,6 +177,12 @@ When Adea installs Cortana from the App Library, the host owns the lifecycle
 
 ## Backups
 
+Automatic `cortana backup` retention (`--keep`, default 14; 0 disables pruning) applies only to
+regular files in the default backup directory named `cortana-YYYYMMDD-HHMMSS.sqlite3`. Reserve
+that name pattern for automatically rotated snapshots. Explicitly named backup destinations do not
+trigger rotation; pre-restore, embedding-migration and embedding-rebuild recovery copies are not
+part of the automatic series and must be managed separately.
+
 Use the supported online SQLite snapshot operation. `cortana backup` creates a consistent snapshot
 of the full database, including canonical records, memories, ACL and revision metadata, derived
 indexes, and cache tables as stored at backup time. Configuration files and credentials held outside
@@ -315,7 +321,25 @@ Hermes or other legacy migration is recovery-first:
 5. remove only approved obsolete active runtime components;
 6. retain migration helpers and explicitly retained legacy data until separate deletion approval.
 
-A successful migration command does not authorize deletion.
+A successful migration command does not authorize deletion. Hermes migration
+publishes files using hard links to prevent overwriting a file created after the
+destination check or backup move. The destination filesystem must support hard links;
+if it does not, migration fails rather than replacing files. On any publication
+failure, Cortana leaves partial outputs and recovery files in place instead of
+automatically rolling them back, because another process may have edited them.
+The error lists destination, staging, and backup paths. These files may include
+credentials: preserve them securely, stop other writers, and inspect them before
+manually restoring or removing anything. A failure can leave a partially updated
+configuration. An abrupt stop may leave recovery files without an error report.
+On Unix, `--force` retains replaced originals in owner-only recovery directories,
+including after a successful run. The command and migration report list the
+directories, which may be empty. Backup files keep their original modes; access
+through existing links or open handles is unchanged. These directories can contain
+credentials and are never removed automatically. Stop all other writers, inspect
+and securely retain or remove the recovery files under the owner's retention policy.
+An open writer may continue changing a retained original until it is stopped.
+Forced migration fails on platforms where private recovery storage is unsupported.
+Choose a supported destination filesystem before retrying.
 
 ## Incident handling
 

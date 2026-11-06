@@ -24,8 +24,15 @@ field are retained as links; local paths, credentials, runtime paths, and unsupp
 are not exported. This version does not copy remote attachment bytes.
 
 Use `--dry-run` or Desktop Preview to inspect counts and paths without creating the destination.
-Repeated exports retain unchanged files without content rewrites. Progress and cancellation are
-available in Desktop; `SIGINT` or `SIGTERM` cancels the CLI before publication.
+An unchanged export leaves the existing vault in place. Before exporting, close Obsidian and
+other tools that may write to the vault. Cortana checks generated files against the manifest and
+stops if it finds local edits. Preserve those edits outside the generated vault, then remove or
+restore the generated file before retrying; missing generated files can be rebuilt. Cortana also
+checks staged documents against the new manifest. These checks do not lock external writers, so
+concurrent edits may still be missed. Changed exports copy retained documents and `.obsidian`
+settings into the replacement, so the current and previous vault do not share writable files.
+Progress and cancellation are available in Desktop; `SIGINT` or `SIGTERM` cancels the CLI before
+publication.
 
 ## Explicit recurring schedule
 

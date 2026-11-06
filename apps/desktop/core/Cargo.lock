@@ -380,6 +380,7 @@ name = "cortana-desktop-core"
 version = "0.0.0"
 dependencies = [
  "auto-launch",
+ "cortana-process-job",
  "dirs 6.0.0",
  "fs2",
  "keyring",
@@ -392,6 +393,13 @@ dependencies = [
  "tokio",
  "toml",
  "url",
+]
+
+[[package]]
+name = "cortana-process-job"
+version = "0.0.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

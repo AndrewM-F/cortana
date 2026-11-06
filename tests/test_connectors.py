@@ -1787,7 +1787,7 @@ def test_pdf_extraction_enforces_a_cooperative_wall_clock_budget() -> None:
         )
 
 
-def test_pdf_parser_timeout_preserves_an_explicit_unavailable_marker(
+def test_pdf_parser_timeout_is_a_transient_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Response:
@@ -1814,10 +1814,8 @@ def test_pdf_parser_timeout_preserves_an_explicit_unavailable_marker(
         raise google._DrivePdfExtractionTimeout("test timeout")
 
     monkeypatch.setattr(google, "_extract_pdf_text", timeout)
-    result = google._drive_content(Session(), {"id": "pdf", "mimeType": "application/pdf"})
-
-    assert result == google.PDF_NO_TEXT_MARKER
-    assert result.truncated is True
+    with pytest.raises(google._DrivePdfExtractionTimeout):
+        google._drive_content(Session(), {"id": "pdf", "mimeType": "application/pdf"})
 
 
 def test_google_gmail_detail_concurrency_is_four() -> None:
@@ -2545,6 +2543,64 @@ def test_google_drive_rebuilds_when_changes_cursor_expires(tmp_path: Path) -> No
         connection.close()
 
 
+def test_google_drive_expired_cursor_failed_rebuild_preserves_cache_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+    changes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response(
+                {"startPageToken": "100" if phase == "initial" else "200"}, request=request
+            )
+        if request.url.path.endswith("/changes"):
+            changes.append(request.url.params["pageToken"])
+            return response({}, status=410, request=request)
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "doc1",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        raise AssertionError(request.url.path)
+
+    def content(_session: GoogleSession, _item: dict[str, Any]) -> str:
+        if phase == "failure":
+            raise ValueError("temporary")
+        return "old" if phase == "initial" else "new"
+
+    monkeypatch.setattr(google, "_drive_content", content)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_drive(token, "work", client=client, cache_dir=cache))[0].content == "old"
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        old_files = db.execute("SELECT * FROM files").fetchall()
+        old_scope = db.execute("SELECT * FROM sync_state").fetchall()
+    phase = "failure"
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Drive file content unavailable"):
+            list(fetch_drive(token, "work", client=client, cache_dir=cache))
+        with sqlite3.connect(cache / "drive.sqlite3") as db:
+            assert db.execute("SELECT * FROM files").fetchall() == old_files
+            assert db.execute("SELECT * FROM sync_state").fetchall() == old_scope
+    phase = "recovered"
+    assert list(fetch_drive(token, "work", client=client, cache_dir=cache))[0].content == "new"
+    assert changes == ["100", "100", "100"]
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT page_token FROM sync_state").fetchone() == ("200",)
+
+
 def test_google_drive_invalidates_cursor_when_account_scope_changes(tmp_path: Path) -> None:
     token = tmp_path / "token.json"
     write_token(token, '{"token":"access","refresh_token":"account-one","client_id":"client"}')
@@ -2589,7 +2645,7 @@ def test_google_drive_invalidates_cursor_when_account_scope_changes(tmp_path: Pa
     assert changes_calls == 0
 
 
-def test_google_drive_failed_delta_marks_content_and_holds_cursor(
+def test_google_drive_failed_delta_preserves_cache_and_holds_cursor(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     token = tmp_path / "token.json"
@@ -2646,21 +2702,16 @@ def test_google_drive_failed_delta_marks_content_and_holds_cursor(
     client = httpx.Client(transport=httpx.MockTransport(handler))
     list(fetch_drive(token, "work", client=client, cache_dir=cache))
     fail_delta = True
-    # One unreadable file must not fail the source: the cached document keeps
-    # its last good body, a new file keeps an explicit marker, and the cursor is
-    # withheld so the next run retries the fetch.
-    documents = list(fetch_drive(token, "work", client=client, cache_dir=cache))
-    assert [document.source_id for document in documents] == ["doc1", "doc2"]
-    assert documents[0].content == "body-v1"
-    assert documents[1].content == google.DRIVE_NO_TEXT_MARKER
-    assert documents[1].metadata["content_unavailable"] is True
+    # The missing same-scope body for doc2 must fail the complete delta.
+    with pytest.raises(RuntimeError, match="Drive file content unavailable: id=doc2"):
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))
     diagnostics = capsys.readouterr().err
     assert "id=doc1 error=HTTPStatusError using_stale_cache=True" in diagnostics
-    assert "id=doc2 error=HTTPStatusError using_stale_cache=False" in diagnostics
 
     connection = sqlite3.connect(cache / "drive.sqlite3")
     try:
         assert connection.execute("SELECT page_token FROM sync_state").fetchone() == ("100",)
+        assert connection.execute("SELECT id,body FROM files").fetchall() == [("doc1", "body-v1")]
     finally:
         connection.close()
 
@@ -2806,7 +2857,7 @@ def test_google_drive_cache_preserves_unknown_pdf_character_count(
         connection.close()
 
 
-def test_google_drive_full_mode_marks_unresolved_content(
+def test_google_drive_full_mode_fails_unresolved_content(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     token = tmp_path / "token.json"
@@ -2834,15 +2885,9 @@ def test_google_drive_full_mode_marks_unresolved_content(
 
     monkeypatch.setattr(google, "_drive_content", content)
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    # One unreadable file must not fail the source: the document keeps its
-    # metadata under the explicit marker and stays visible to retrieval.
-    documents = list(fetch_drive(token, "work", client=client))
-    assert [document.source_id for document in documents] == ["doc1"]
-    assert documents[0].content == google.DRIVE_NO_TEXT_MARKER
-    assert documents[0].metadata["content_unavailable"] is True
-    diagnostic = capsys.readouterr().err
-    assert "drive file content unavailable: id=doc1 error=ValueError" in diagnostic
-    assert "sensitive provider detail" not in diagnostic
+    with pytest.raises(RuntimeError, match="Drive file content unavailable: id=doc1") as error:
+        list(fetch_drive(token, "work", client=client))
+    assert "sensitive provider detail" not in str(error.value)
 
     # Bounded trials keep the diagnostic skip for unresolved content.
     capped = list(fetch_drive(token, "work", client=client, max_documents=5))
@@ -3252,6 +3297,13 @@ def test_google_gmail_full_mode_rejects_cached_detail_id_mismatch(tmp_path: Path
                 '{"id":"other-id","payload":{"headers":[{"name":"Subject","value":"cached"}]}}',
             ),
         )
+        connection.execute(
+            "CREATE TABLE sync_state(scope TEXT PRIMARY KEY,history_id TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO sync_state VALUES(?, '')",
+            (google._gmail_scope_fingerprint(token.read_bytes(), "work"),),
+        )
         connection.commit()
     finally:
         connection.close()
@@ -3310,6 +3362,13 @@ def test_google_gmail_bounded_mode_skips_cached_detail_id_mismatch(
                 "m1",
                 '{"id":"other-id","payload":{"headers":[{"name":"Subject","value":"cached"}]}}',
             ),
+        )
+        connection.execute(
+            "CREATE TABLE sync_state(scope TEXT PRIMARY KEY,history_id TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO sync_state VALUES(?, '')",
+            (google._gmail_scope_fingerprint(token.read_bytes(), "work"),),
         )
         connection.commit()
     finally:
@@ -4042,6 +4101,208 @@ def test_google_calendar_normalizes_events(tmp_path: Path) -> None:
     assert documents[0].metadata["attendees"] == ["ada@example.test"]
 
 
+def test_calendar_full_listing_reuses_cutoff_across_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_datetime = dt.datetime
+    calls = 0
+
+    class Clock(real_datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            nonlocal calls
+            calls += 1
+            return real_datetime(2026, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=calls)
+
+    class Session:
+        requests: list[dict[str, Any]] = []
+
+        def request(self, *_args: Any, **kwargs: Any) -> httpx.Response:
+            params = kwargs["params"].copy()
+            self.requests.append(params)
+            if "pageToken" not in params:
+                return response({"items": [], "nextPageToken": "page-2"})
+            return response({"items": [], "nextSyncToken": "s1"})
+
+    monkeypatch.setattr(google.dt, "datetime", Clock)
+    session = Session()
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE events(calendar_id TEXT, event_id TEXT, body TEXT)")
+    assert google._apply_calendar_pages(session, db, "primary", "budget", None) == "s1"
+    assert len(session.requests) == 2
+    assert session.requests[0]["timeMin"] == session.requests[1]["timeMin"]
+
+
+def test_calendar_uncached_listing_reuses_cutoff_across_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    real_datetime = dt.datetime
+    calls = 0
+    requests: list[httpx.Request] = []
+
+    class Clock(real_datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            nonlocal calls
+            calls += 1
+            return real_datetime(2026, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=calls)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        requests.append(request)
+        if "pageToken" not in request.url.params:
+            return response({"items": [], "nextPageToken": "next"}, request=request)
+        return response({"items": []}, request=request)
+
+    monkeypatch.setattr(google.dt, "datetime", Clock)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_calendar(token, "work", client=client, max_documents=10)) == []
+    assert len(requests) == 2
+    assert requests[0].url.params["timeMin"] == requests[1].url.params["timeMin"]
+
+
+def test_filtered_calendar_rebuild_ages_out_old_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    real_datetime = dt.datetime
+    current = real_datetime(2026, 1, 1, tzinfo=dt.UTC)
+    event_end = real_datetime(2021, 1, 3, tzinfo=dt.UTC)
+
+    class Clock(real_datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return current
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        cutoff = real_datetime.fromisoformat(request.url.params["timeMin"])
+        event = {
+            "id": "old",
+            "summary": "Budget",
+            "start": {"dateTime": "2021-01-02T00:00:00Z"},
+            "end": {"dateTime": "2021-01-03T00:00:00Z"},
+        }
+        return response({"items": [event] if event_end > cutoff else []}, request=request)
+
+    monkeypatch.setattr(google.dt, "datetime", Clock)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    first = list(fetch_calendar(token, "work", query="budget", client=client, cache_dir=cache))
+    assert [doc.source_id for doc in first] == ["primary:old"]
+    current = real_datetime(2026, 1, 3, tzinfo=dt.UTC)
+    assert list(fetch_calendar(token, "work", query="budget", client=client, cache_dir=cache)) == []
+    with sqlite3.connect(cache / "calendar.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
+
+
+def test_calendar_tokenless_full_snapshots_replace_stale_cached_events(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        assert "syncToken" not in request.url.params
+        items = (
+            [{"id": "old", "summary": "Old event", "start": {"date": "2026-01-01"}}]
+            if phase == "initial"
+            else []
+        )
+        return response({"items": items}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert [
+        doc.source_id for doc in fetch_calendar(token, "work", client=client, cache_dir=cache)
+    ] == ["primary:old"]
+    phase = "later"
+    assert list(fetch_calendar(token, "work", client=client, cache_dir=cache)) == []
+
+
+def test_calendar_filtered_query_never_uses_unfiltered_delta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded_scopes: list[str] = []
+    original_scope = google._calendar_scope_fingerprint
+
+    def capture_scope(*args: Any) -> str:
+        scope = original_scope(*args)
+        recorded_scopes.append(scope)
+        return scope
+
+    monkeypatch.setattr(google, "_calendar_scope_fingerprint", capture_scope)
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        requests.append(request)
+        old = {"id": "old", "summary": "Budget", "start": {"date": "2026-01-01"}}
+        unrelated = {"id": "other", "summary": "Dentist", "start": {"date": "2026-01-01"}}
+        if "syncToken" in request.url.params:
+            return response({"items": [unrelated], "nextSyncToken": "s2"}, request=request)
+        return response(
+            {"items": [old] if phase == "initial" else [], "nextSyncToken": "s1"}, request=request
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert [
+        doc.source_id
+        for doc in fetch_calendar(token, "work", query="budget", client=client, cache_dir=cache)
+    ] == ["primary:old"]
+    # A previous version may have persisted a token for this filtered scope.
+    with sqlite3.connect(cache / "calendar.sqlite3") as db:
+        db.execute(
+            "INSERT INTO sync_tokens VALUES(?,?,?)", ("primary", recorded_scopes[0], "legacy")
+        )
+    phase = "later"
+    assert list(fetch_calendar(token, "work", query="budget", client=client, cache_dir=cache)) == []
+    with sqlite3.connect(cache / "calendar.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM sync_tokens").fetchone() == (0,)
+    assert all(
+        request.url.params.get("q") == "budget" and "syncToken" not in request.url.params
+        for request in requests
+    )
+
+
+def test_calendar_failed_full_rebuild_rolls_back_every_calendar(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "first"}, {"id": "second"}]}, request=request)
+        if phase == "failure" and "/second/" in request.url.path:
+            return response({"items": "malformed"}, request=request)
+        name = "first" if "/first/" in request.url.path else "second"
+        events = [{"id": name, "summary": phase, "start": {"date": "2026-01-01"}}]
+        return response({"items": events}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    initial = list(fetch_calendar(token, "work", client=client, cache_dir=cache))
+    assert {doc.source_id for doc in initial} == {"first:first", "second:second"}
+    phase = "failure"
+    with pytest.raises(RuntimeError, match="Calendar event list is not a list"):
+        list(fetch_calendar(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "calendar.sqlite3") as db:
+        rows = db.execute("SELECT calendar_id,body FROM events ORDER BY calendar_id").fetchall()
+    assert [(calendar, json.loads(body)["summary"]) for calendar, body in rows] == [
+        ("first", "initial"),
+        ("second", "initial"),
+    ]
+
+
 def test_google_calendar_reuses_persisted_sync_token_and_snapshot(
     tmp_path: Path,
 ) -> None:
@@ -4671,8 +4932,8 @@ def test_gmail_history_delta_refuses_missing_or_mismatched_details(
     connection = sqlite3.connect(":memory:")
     connection.executescript("""
         CREATE TABLE messages(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-        CREATE TABLE sync_state(scope TEXT, history_id TEXT);
-        INSERT INTO sync_state VALUES('scope', '100');
+        CREATE TABLE sync_state(scope TEXT, history_id TEXT, unfiltered_snapshot INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO sync_state(scope,history_id,unfiltered_snapshot) VALUES('scope', '100',1);
         INSERT INTO messages VALUES('old', '{"id":"old"}');
     """)
     monkeypatch.setattr(google, "_fetch_gmail_message", lambda *_args, **_kwargs: detail)
@@ -4736,3 +4997,1592 @@ def test_gmail_history_retries_from_unchanged_cursor_after_unavailable_detail(
         "updated"
     )
     assert history_starts == ["100", "100"]
+
+
+@pytest.mark.parametrize("encoded", ["!!!!", "a", "ab$%", 123])
+def test_gmail_rejects_malformed_encoded_bodies(encoded: object) -> None:
+    message = {
+        "id": "m1",
+        "snippet": "short",
+        "payload": {"mimeType": "text/plain", "body": {"data": encoded}},
+    }
+    with pytest.raises(ValueError, match="invalid Gmail body"):
+        _gmail_document(message, "work")
+
+
+def test_gmail_body_accepts_unpadded_base64url() -> None:
+    message = {"id": "m1", "payload": {"mimeType": "text/plain", "body": {"data": "aGk"}}}
+    assert _gmail_document(message, "work").content.endswith("hi")
+
+
+def test_gmail_history_bad_detail_keeps_cache_and_cursor_and_retries(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+    history_starts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/history"):
+            history_starts.append(request.url.params["startHistoryId"])
+            return response(
+                {
+                    "historyId": "120",
+                    "history": [{"id": "120", "messagesAdded": [{"message": {"id": "m1"}}]}],
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        data = {"initial": "b2xk", "invalid": "!!!!", "fixed": "bmV3"}[phase]
+        return response(
+            {
+                "id": "m1",
+                "historyId": "100",
+                "snippet": "short",
+                "payload": {"mimeType": "text/plain", "body": {"data": data}},
+            },
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "old"
+    )
+    phase = "invalid"
+    with pytest.raises(RuntimeError, match="Gmail .*conversion failed"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id FROM sync_state").fetchone() == ("100",)
+        assert (
+            json.loads(db.execute("SELECT body FROM messages").fetchone()[0])["payload"]["body"][
+                "data"
+            ]
+            == "b2xk"
+        )
+    phase = "fixed"
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "new"
+    )
+    assert history_starts == ["100", "100"]
+
+
+def test_gmail_recovers_malformed_cached_body_without_deleting_it_before_refetch(
+    tmp_path: Path,
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+    detail_requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal detail_requests
+        if request.url.path.endswith("/history"):
+            return response({"historyId": "120", "history": []}, request=request)
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        detail_requests += 1
+        if phase == "unavailable":
+            return response({}, status=404, request=request)
+        return response(
+            {
+                "id": "m1",
+                "historyId": "100",
+                "payload": {"mimeType": "text/plain", "body": {"data": "Zml4ZWQ="}},
+            },
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        bad = {"id": "m1", "payload": {"mimeType": "text/plain", "body": {"data": "!!!!"}}}
+        db.execute("UPDATE messages SET body=? WHERE id='m1'", (json.dumps(bad),))
+    with pytest.raises(RuntimeError, match="Gmail cached message conversion failed"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id FROM sync_state").fetchone() == ("",)
+        assert json.loads(db.execute("SELECT body FROM messages").fetchone()[0]) == bad
+    phase = "unavailable"
+    with pytest.raises(RuntimeError, match="Gmail message detail unavailable"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert json.loads(db.execute("SELECT body FROM messages").fetchone()[0]) == bad
+    phase = "fixed"
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "fixed"
+    )
+    assert detail_requests >= 3
+
+
+def test_gmail_full_and_bounded_runs_do_not_cache_malformed_body(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    invalid = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        return response(
+            {
+                "id": "m1",
+                "payload": {
+                    "mimeType": "text/plain",
+                    "body": {"data": "!!!!" if invalid else "Zml4ZWQ="},
+                },
+            },
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError, match="Gmail message conversion failed"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1)) == []
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+    invalid = False
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "fixed"
+    )
+
+
+def test_gmail_invalid_cached_body_rolls_back_other_history_changes() -> None:
+    class Session:
+        def request(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
+            return response(
+                {
+                    "historyId": "120",
+                    "history": [{"id": "120", "messagesDeleted": [{"message": {"id": "old"}}]}],
+                }
+            )
+
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE messages(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+        CREATE TABLE sync_state(scope TEXT PRIMARY KEY,history_id TEXT NOT NULL,unfiltered_snapshot INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO sync_state(scope,history_id,unfiltered_snapshot) VALUES('scope','100',1);
+    """)
+    old = {"id": "old", "snippet": "keep"}
+    bad = {"id": "bad", "payload": {"body": {"data": "!!!!"}}}
+    db.executemany(
+        "INSERT INTO messages VALUES(?,?)", [("old", json.dumps(old)), ("bad", json.dumps(bad))]
+    )
+    db.commit()
+    with pytest.raises(RuntimeError, match="Gmail cached message conversion failed"):
+        list(google._fetch_gmail_history_delta(Session(), db, "work", "scope", "100"))
+    assert db.execute("SELECT id FROM messages ORDER BY id").fetchall() == [("bad",), ("old",)]
+    assert db.execute("SELECT history_id FROM sync_state").fetchone() == ("",)
+
+
+def test_gmail_bad_cache_recovery_preserves_scope_across_account_switch(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"account-a"}')
+    cache = tmp_path / "cache"
+    account = "a"
+    unavailable = False
+    detail_requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/history"):
+            return response({"historyId": "120", "history": []}, request=request)
+        if request.url.path.endswith("/messages"):
+            ids = ["bad", "shared"] if account == "a" else ["shared"]
+            return response({"messages": [{"id": item} for item in ids]}, request=request)
+        message_id = request.url.path.rsplit("/", 1)[-1]
+        detail_requests.append((account, message_id))
+        if unavailable:
+            return response({}, status=404, request=request)
+        encoded = base64.urlsafe_b64encode(f"account-{account}".encode()).decode()
+        return response(
+            {
+                "id": message_id,
+                "historyId": "100",
+                "payload": {"mimeType": "text/plain", "body": {"data": encoded}},
+            },
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert len(list(fetch_gmail(token, "work", client=client, cache_dir=cache))) == 2
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        invalid = {"id": "bad", "payload": {"body": {"data": "!!!!"}}}
+        db.execute("UPDATE messages SET body=? WHERE id='bad'", (json.dumps(invalid),))
+    with pytest.raises(RuntimeError, match="Gmail cached message conversion failed"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    unavailable = True
+    with pytest.raises(RuntimeError, match="Gmail message detail unavailable"):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    unavailable = False
+    account = "b"
+    write_token(token, '{"token":"account-b"}')
+    documents = list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    assert len(documents) == 1
+    assert documents[0].content.endswith("account-b")
+    assert ("b", "shared") in detail_requests
+
+
+@pytest.mark.parametrize("first_limit", [None, 1])
+@pytest.mark.parametrize("second_limit", [None, 1])
+def test_gmail_cache_without_cursor_does_not_cross_accounts(
+    tmp_path: Path, first_limit: int | None, second_limit: int | None
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"account-a"}')
+    cache = tmp_path / "cache"
+    account = "a"
+    details: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        details.append(account)
+        encoded = base64.urlsafe_b64encode(f"account-{account}".encode()).decode()
+        return response({"id": "shared", "payload": {"body": {"data": encoded}}}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    first = list(
+        fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=first_limit)
+    )
+    assert first[0].content.endswith("account-a")
+    account = "b"
+    write_token(token, '{"token":"account-b"}')
+    second = list(
+        fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=second_limit)
+    )
+    assert second[0].content.endswith("account-b")
+    assert details == ["a", "b"]
+
+
+def test_gmail_unbound_legacy_cache_is_not_reused(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"new-account"}')
+    cache_dir = tmp_path / "cache"
+    db = google._gmail_cache(cache_dir)
+    assert db is not None
+    old = {"id": "shared", "snippet": "old account"}
+    db.execute("INSERT INTO messages VALUES(?,?)", ("shared", json.dumps(old)))
+    db.commit()
+    db.close()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        return response({"id": "shared", "snippet": "new account"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    docs = list(fetch_gmail(token, "work", client=client, cache_dir=cache_dir, max_documents=1))
+    assert docs[0].content.endswith("new account")
+
+
+def test_gmail_bounded_same_scope_preserves_history_cursor(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    history_starts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/history"):
+            history_starts.append(request.url.params["startHistoryId"])
+            return response({"historyId": "120", "history": []}, request=request)
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        return response({"id": "m1", "historyId": "100", "snippet": "kept"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id FROM sync_state").fetchone() == ("100",)
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "kept"
+    )
+    assert history_starts == ["100"]
+
+
+def test_gmail_bounded_cache_isolated_between_projects(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    detail_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal detail_count
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        detail_count += 1
+        return response({"id": "shared", "snippet": f"fetch {detail_count}"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_gmail(token, "a", client=client, cache_dir=cache, max_documents=1))[
+        0
+    ].content.endswith("fetch 1")
+    assert list(fetch_gmail(token, "b", client=client, cache_dir=cache, max_documents=1))[
+        0
+    ].content.endswith("fetch 2")
+
+
+def test_gmail_expired_history_keeps_scope_when_rebuild_has_no_cursor(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"account-a"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/history"):
+            return response({}, status=404, request=request)
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        message: dict[str, Any] = {"id": "shared", "snippet": phase}
+        if phase == "initial":
+            message["historyId"] = "100"
+        return response(message, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    phase = "rebuilt"
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache))[0].content.endswith(
+        "rebuilt"
+    )
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT scope,history_id FROM sync_state").fetchone() == (
+            google._gmail_scope_fingerprint(token.read_bytes(), "work"),
+            "",
+        )
+    phase = "new account"
+    write_token(token, '{"token":"account-b"}')
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))[
+        0
+    ].content.endswith("new account")
+
+
+def test_concurrent_gmail_fetches_cannot_cross_cache_scopes(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    token_a = tmp_path / "a.json"
+    token_b = tmp_path / "b.json"
+    write_token(token_a, '{"token":"account-a"}')
+    write_token(token_b, '{"token":"account-b"}')
+    cache = tmp_path / "cache"
+    a_listing = threading.Event()
+    release_a = threading.Event()
+    b_finished = threading.Event()
+
+    def handler_a(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            a_listing.set()
+            assert release_a.wait(10), "timed out waiting to release A"
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        return response({"id": "shared", "snippet": "account-a"}, request=request)
+
+    def handler_b(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        return response({"id": "shared", "snippet": "account-b"}, request=request)
+
+    def run_b() -> list[Document]:
+        try:
+            return list(
+                fetch_gmail(
+                    token_b,
+                    "work",
+                    client=httpx.Client(transport=httpx.MockTransport(handler_b)),
+                    cache_dir=cache,
+                    max_documents=1,
+                )
+            )
+        finally:
+            b_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(
+            lambda: list(
+                fetch_gmail(
+                    token_a,
+                    "work",
+                    client=httpx.Client(transport=httpx.MockTransport(handler_a)),
+                    cache_dir=cache,
+                    max_documents=1,
+                )
+            )
+        )
+        try:
+            assert a_listing.wait(10), "A did not reach listing"
+            b = pool.submit(run_b)
+            b_finished.wait(0.5)
+        finally:
+            release_a.set()
+        a_documents = a.result(timeout=10)
+        b_documents = b.result(timeout=10)
+    assert a_documents[0].content.endswith("account-a")
+    assert b_documents[0].content.endswith("account-b")
+
+
+def test_gmail_cache_lock_is_exclusive_across_processes(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    lock = google._gmail_cache_lock(cache_dir)
+    probe = (
+        "import sqlite3, sys\n"
+        "connection = sqlite3.connect(sys.argv[1], timeout=0.1)\n"
+        "connection.execute('BEGIN IMMEDIATE')\n"
+    )
+    try:
+        blocked = subprocess.run(
+            [sys.executable, "-c", probe, str(cache_dir / "gmail-lock.sqlite3")],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert blocked.returncode != 0
+        assert "locked" in blocked.stderr.lower()
+    finally:
+        lock.close()
+    released = subprocess.run(
+        [sys.executable, "-c", probe, str(cache_dir / "gmail-lock.sqlite3")],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert released.returncode == 0, released.stderr
+
+
+def test_gmail_generator_close_releases_cache_lock(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        return response({"id": "m1", "snippet": "value"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    documents = fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1)
+    assert next(iter(documents)).content.endswith("value")
+    documents.close()
+    lock = google._gmail_cache_lock(cache)
+    lock.close()
+
+
+def test_gmail_cache_open_failure_releases_cache_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+
+    def fail_open(_cache_dir: Path | None) -> sqlite3.Connection | None:
+        raise RuntimeError("injected cache failure")
+
+    monkeypatch.setattr(google, "_gmail_cache", fail_open)
+    with pytest.raises(RuntimeError, match="injected cache failure"):
+        list(fetch_gmail(tmp_path / "unused", "work", cache_dir=cache))
+    lock = google._gmail_cache_lock(cache)
+    lock.close()
+
+
+def test_gmail_cache_scope_uses_credentials_loaded_by_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    token_a = '{"token":"account-a"}'
+    token_b = '{"token":"account-b"}'
+    write_token(token, token_b)
+    cache = tmp_path / "cache"
+    seen_details: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        seen_details.append(account)
+        return response({"id": "shared", "snippet": account}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))[
+        0
+    ].content.endswith("account-b")
+    write_token(token, token_a)
+    original_enter = GoogleSession.__enter__
+
+    def replace_after_session_load(session: GoogleSession) -> GoogleSession:
+        write_token(token, token_b)
+        return original_enter(session)
+
+    monkeypatch.setattr(GoogleSession, "__enter__", replace_after_session_load)
+    result = list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))
+    assert result[0].content.endswith("account-a")
+    assert seen_details == ["account-b", "account-a"]
+
+
+def test_gmail_scope_keeps_cache_across_access_token_rotation(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    credentials = {"token": "one", "refresh_token": "refresh", "client_id": "client"}
+    write_token(token, json.dumps(credentials))
+    cache = tmp_path / "cache"
+    detail_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal detail_count
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        detail_count += 1
+        return response({"id": "shared", "snippet": "stable"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))
+    credentials["token"] = "two"
+    write_token(token, json.dumps(credentials))
+    docs = list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))
+    assert docs[0].content.endswith("stable")
+    assert detail_count == 1
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+@pytest.mark.parametrize(
+    "shared",
+    [
+        {"client_id": "shared-client"},
+        {"token_uri": "https://oauth2.googleapis.com/token"},
+        {"client_id": "shared-client", "token_uri": "https://oauth2.googleapis.com/token"},
+    ],
+)
+def test_google_cache_does_not_cross_accounts_with_shared_client_identity(
+    tmp_path: Path, kind: str, shared: dict[str, str]
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, json.dumps({"token": "account-a", **shared}))
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        if request.url.path.endswith("/events"):
+            events = (
+                []
+                if "syncToken" in request.url.params
+                else [{"id": "shared", "summary": account, "start": {"date": "2026-01-01"}}]
+            )
+            return response({"items": events, "nextSyncToken": "100"}, request=request)
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text=account, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    def fetch() -> str:
+        if kind == "drive":
+            return list(
+                fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)
+            )[0].content
+        return list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title
+
+    assert fetch() == "account-a"
+    write_token(token, json.dumps({"token": "account-b", **shared}))
+    assert fetch() == "account-b"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_drive_rebind_unavailable_content_fails_until_recovered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"account-a"}')
+    cache = tmp_path / "cache"
+    failing = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    def content(session: GoogleSession, _item: dict[str, Any]) -> str:
+        if failing:
+            raise ValueError("unavailable")
+        return str(session.credentials["token"])
+
+    monkeypatch.setattr(google, "_drive_content", content)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))[0].content == "account-a"
+    )
+    if legacy:
+        with sqlite3.connect(cache / "drive.sqlite3") as db:
+            db.execute("DELETE FROM sync_state")
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        original_files = db.execute("SELECT * FROM files").fetchall()
+        original_scope = db.execute("SELECT * FROM sync_state").fetchall()
+    write_token(token, '{"token":"account-b"}')
+    failing = True
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Drive file content unavailable"):
+            list(fetch_drive(token, "work", client=client, cache_dir=cache))
+        with sqlite3.connect(cache / "drive.sqlite3") as db:
+            assert db.execute("SELECT * FROM files").fetchall() == original_files
+            assert db.execute("SELECT * FROM sync_state").fetchall() == original_scope
+    assert list(fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)) == []
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT * FROM files").fetchall() == original_files
+        assert db.execute("SELECT * FROM sync_state").fetchall() == original_scope
+    failing = False
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))[0].content == "account-b"
+    )
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        [],
+        {"files": [None]},
+        {"files": [{"id": ""}]},
+        {"files": [], "nextPageToken": 42},
+        {"files": [], "incompleteSearch": True},
+    ],
+)
+def test_drive_bounded_incomplete_rebind_preserves_old_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: object
+) -> None:
+    token = tmp_path / "token.json"
+    cache = tmp_path / "cache"
+    write_token(token, '{"token":"account-a"}')
+    changed = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path.endswith("/files"):
+            if changed:
+                return response(listing, request=request)
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "old",
+                            "name": "old",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        raise AssertionError(request.url.path)
+
+    monkeypatch.setattr(google, "_drive_content", lambda *_args: "old-body")
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_drive(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        old_files = db.execute("SELECT * FROM files").fetchall()
+        old_scope = db.execute("SELECT * FROM sync_state").fetchall()
+    write_token(token, '{"token":"account-b"}')
+    changed = True
+    list(fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1))
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT * FROM files").fetchall() == old_files
+        assert db.execute("SELECT * FROM sync_state").fetchall() == old_scope
+
+
+def test_drive_rebind_large_listing_failure_and_close_restore_old_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    cache = tmp_path / "cache"
+    write_token(token, '{"token":"account-a"}')
+    phase = "initial"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path.endswith("/files"):
+            count = 1 if phase == "initial" else 130
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": f"doc-{index:03}",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                        for index in range(count)
+                    ]
+                },
+                request=request,
+            )
+        raise AssertionError(request.url.path)
+
+    def content(session: GoogleSession, item: dict[str, Any]) -> str:
+        if phase == "failure" and item["id"] == "doc-129":
+            raise ValueError("unavailable")
+        return str(session.credentials["token"])
+
+    monkeypatch.setattr(google, "_drive_content", content)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_drive(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        old_files = db.execute("SELECT * FROM files").fetchall()
+        old_scope = db.execute("SELECT * FROM sync_state").fetchall()
+    write_token(token, '{"token":"account-b"}')
+    phase = "failure"
+    with pytest.raises(RuntimeError, match="Drive file content unavailable"):
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT * FROM files").fetchall() == old_files
+        assert db.execute("SELECT * FROM sync_state").fetchall() == old_scope
+    phase = "closing"
+    iterator = iter(fetch_drive(token, "work", client=client, cache_dir=cache))
+    assert next(iterator).content == "account-b"
+    iterator.close()
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT * FROM files").fetchall() == old_files
+        assert db.execute("SELECT * FROM sync_state").fetchall() == old_scope
+    assert len(list(fetch_drive(token, "work", client=client, cache_dir=cache))) == 130
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process-kill recovery tested on POSIX")
+def test_drive_rebind_recovers_old_cache_after_process_kill(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    db = google._drive_cache(cache_dir)
+    assert db is not None
+    db.execute("INSERT INTO sync_state VALUES('old-scope', 'old-cursor')")
+    db.executemany(
+        "INSERT INTO files(id,modified_time,body) VALUES(?,?,?)",
+        [(f"old-{i:04}", "old-time", "old-body" * 512) for i in range(200)],
+    )
+    db.commit()
+    db.close()
+    script = """
+import sys, threading
+from pathlib import Path
+from cortana.connectors import google
+db = google._drive_cache(Path(sys.argv[1]))
+db.execute('PRAGMA cache_size=10')
+db.execute('SAVEPOINT drive_rebind')
+google._drive_reset_cache(db, 'new-scope', commit=False)
+db.executemany('INSERT INTO files(id,modified_time,body) VALUES(?,?,?)',
+    [(f'new-{i:04}', 'new-time', 'new-body' * 512) for i in range(200)])
+print('ready', flush=True)
+threading.Event().wait()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", script, str(cache_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(google.__file__).resolve().parents[2])},
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        assert (cache_dir / "drive.sqlite3-journal").exists()
+    finally:
+        child.kill()
+        child.communicate(timeout=5)
+    with sqlite3.connect(cache_dir / "drive.sqlite3") as recovered:
+        assert recovered.execute("SELECT * FROM sync_state").fetchall() == [
+            ("old-scope", "old-cursor")
+        ]
+        assert recovered.execute("SELECT count(*) FROM files").fetchone() == (200,)
+        assert recovered.execute(
+            "SELECT count(*) FROM files WHERE body != ?", ("old-body" * 512,)
+        ).fetchone() == (0,)
+
+
+def test_drive_scope_uses_session_loaded_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    token_a = '{"token":"account-a"}'
+    token_b = '{"token":"account-b"}'
+    write_token(token, token_b)
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path.endswith("/changes"):
+            return response({"changes": [], "newStartPageToken": "100"}, request=request)
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text=account, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))[0].content == "account-b"
+    )
+    write_token(token, token_a)
+    original_enter = GoogleSession.__enter__
+
+    def swap_after_session(session: GoogleSession) -> GoogleSession:
+        write_token(token, token_b)
+        return original_enter(session)
+
+    monkeypatch.setattr(GoogleSession, "__enter__", swap_after_session)
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))[0].content == "account-a"
+    )
+
+
+def test_calendar_scope_uses_session_loaded_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    token_a = '{"token":"account-a"}'
+    token_b = '{"token":"account-b"}'
+    write_token(token, token_b)
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        events = (
+            []
+            if "syncToken" in request.url.params
+            else [{"id": "shared", "summary": account, "start": {"date": "2026-01-01"}}]
+        )
+        return response({"items": events, "nextSyncToken": "100"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert (
+        list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title == "account-b"
+    )
+    original_init = GoogleSession.__init__
+
+    def swap_before_session(
+        session: GoogleSession, token_path: Path, client: httpx.Client | None = None
+    ) -> None:
+        write_token(token, token_a)
+        original_init(session, token_path, client)
+
+    monkeypatch.setattr(GoogleSession, "__init__", swap_before_session)
+    assert (
+        list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title == "account-a"
+    )
+
+
+def test_drive_bounded_cache_rechecks_account_scope(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"account-a"}')
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(
+            200, text=request.headers["authorization"].removeprefix("Bearer "), request=request
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1))[0].content
+        == "account-a"
+    )
+    write_token(token, '{"token":"account-b"}')
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1))[0].content
+        == "account-b"
+    )
+
+
+def test_concurrent_drive_fetches_cannot_cross_cache_scopes(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    token_a, token_b = tmp_path / "a.json", tmp_path / "b.json"
+    write_token(token_a, '{"token":"account-a"}')
+    write_token(token_b, '{"token":"account-b"}')
+    cache = tmp_path / "cache"
+    waiting = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/files"):
+            if account == "account-a":
+                waiting.set()
+                assert release.wait(10)
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text=account, request=request)
+
+    def run(token: Path) -> list[Document]:
+        try:
+            return list(
+                fetch_drive(
+                    token,
+                    "work",
+                    client=httpx.Client(transport=httpx.MockTransport(handler)),
+                    cache_dir=cache,
+                    max_documents=1,
+                )
+            )
+        finally:
+            if token == token_b:
+                finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(run, token_a)
+        try:
+            assert waiting.wait(10)
+            b = pool.submit(run, token_b)
+            finished.wait(0.5)
+        finally:
+            release.set()
+        a_docs = a.result(timeout=10)
+        b_docs = b.result(timeout=10)
+    assert a_docs[0].content == "account-a"
+    assert b_docs[0].content == "account-b"
+
+
+def test_concurrent_calendar_fetches_cannot_cross_cache_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    token_a, token_b = tmp_path / "a.json", tmp_path / "b.json"
+    write_token(token_a, '{"token":"account-a"}')
+    write_token(token_b, '{"token":"account-b"}')
+    cache = tmp_path / "cache"
+    waiting = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    original = google._iter_cached_calendar_documents
+
+    def wrapped(db: sqlite3.Connection, calendar_id: str, calendar: dict[str, Any], project: str):
+        if threading.current_thread().name.startswith("calendar-a") and not db.in_transaction:
+            waiting.set()
+            assert release.wait(10)
+        yield from original(db, calendar_id, calendar, project)
+
+    monkeypatch.setattr(google, "_iter_cached_calendar_documents", wrapped)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        return response(
+            {
+                "items": [{"id": "shared", "summary": account, "start": {"date": "2026-01-01"}}],
+                "nextSyncToken": "100",
+            },
+            request=request,
+        )
+
+    def run(token: Path) -> list[Document]:
+        try:
+            return list(
+                fetch_calendar(
+                    token,
+                    "work",
+                    client=httpx.Client(transport=httpx.MockTransport(handler)),
+                    cache_dir=cache,
+                )
+            )
+        finally:
+            if token == token_b:
+                finished.set()
+
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="calendar-a") as pool_a,
+        ThreadPoolExecutor(max_workers=1) as pool_b,
+    ):
+        a = pool_a.submit(run, token_a)
+        try:
+            assert waiting.wait(10)
+            b = pool_b.submit(run, token_b)
+            finished.wait(0.5)
+        finally:
+            release.set()
+        a_docs = a.result(timeout=10)
+        b_docs = b.result(timeout=10)
+    assert a_docs[0].title == "account-a"
+    assert b_docs[0].title == "account-b"
+
+
+def test_calendar_without_cursor_rebinds_cache_for_new_account(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"account-a"}')
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        events = (
+            [{"id": "old", "summary": account, "start": {"date": "2026-01-01"}}]
+            if account == "account-a"
+            else []
+        )
+        return response({"items": events}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert (
+        list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title == "account-a"
+    )
+    write_token(token, '{"token":"account-b"}')
+    assert list(fetch_calendar(token, "work", client=client, cache_dir=cache)) == []
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+def test_google_connector_cache_lock_excludes_other_processes(tmp_path: Path, kind: str) -> None:
+    cache = tmp_path / "cache"
+    lock = google._google_cache_lock(cache, kind)
+    probe = (
+        "import sqlite3,sys; sqlite3.connect(sys.argv[1], timeout=0.1).execute('BEGIN IMMEDIATE')"
+    )
+    try:
+        blocked = subprocess.run(
+            [sys.executable, "-c", probe, str(cache / f"{kind}-lock.sqlite3")],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert blocked.returncode != 0
+        assert "locked" in blocked.stderr.lower()
+    finally:
+        lock.close()
+    released = subprocess.run(
+        [sys.executable, "-c", probe, str(cache / f"{kind}-lock.sqlite3")],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert released.returncode == 0, released.stderr
+
+
+def test_drive_unbound_legacy_cache_is_not_reused(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"new-account"}')
+    cache = tmp_path / "cache"
+    db = google._drive_cache(cache)
+    assert db is not None
+    db.execute(
+        "INSERT INTO files(id,modified_time,body) VALUES(?,?,?)",
+        ("shared", "2026-01-01T00:00:00Z", "old account"),
+    )
+    db.commit()
+    db.close()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text="new account", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert (
+        list(fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1))[0].content
+        == "new account"
+    )
+
+
+def test_calendar_unbound_legacy_cache_is_not_reused(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"new-account"}')
+    cache = tmp_path / "cache"
+    db = google._calendar_cache(cache)
+    assert db is not None
+    old = {"id": "old", "summary": "old account", "start": {"date": "2026-01-01"}}
+    db.execute("INSERT INTO events VALUES(?,?,?)", ("primary", "old", json.dumps(old)))
+    db.commit()
+    db.close()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        return response({"items": []}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_calendar(token, "work", client=client, cache_dir=cache)) == []
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+def test_google_cache_lock_released_after_generator_close(tmp_path: Path, kind: str) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        if request.url.path.endswith("/events"):
+            return response(
+                {
+                    "items": [{"id": "event", "summary": "event", "start": {"date": "2026-01-01"}}],
+                    "nextSyncToken": "100",
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "file",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text="content", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    documents = (
+        fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)
+        if kind == "drive"
+        else fetch_calendar(token, "work", client=client, cache_dir=cache)
+    )
+    next(iter(documents))
+    documents.close()
+    lock = google._google_cache_lock(cache, kind)
+    lock.close()
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [
+        {"client_id": "shared-client"},
+        {"token_uri": "https://oauth2.googleapis.com/token"},
+        {"client_id": "shared-client", "token_uri": "https://oauth2.googleapis.com/token"},
+    ],
+)
+def test_gmail_cache_does_not_cross_accounts_with_shared_client_id(
+    tmp_path: Path, shared: dict[str, str]
+) -> None:
+    token = tmp_path / "token.json"
+    account_a = {"token": "account-a", **shared}
+    account_b = {"token": "account-b", **shared}
+    write_token(token, json.dumps(account_a))
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "shared"}]}, request=request)
+        return response(
+            {"id": "shared", "snippet": request.headers["authorization"].removeprefix("Bearer ")},
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))[
+        0
+    ].content.endswith("account-a")
+    write_token(token, json.dumps(account_b))
+    assert list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))[
+        0
+    ].content.endswith("account-b")
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+def test_google_cache_keeps_stable_account_across_access_token_rotation(
+    tmp_path: Path, kind: str
+) -> None:
+    token = tmp_path / "token.json"
+    creds = {"token": "access-one", "refresh_token": "stable-refresh", "client_id": "client"}
+    write_token(token, json.dumps(creds))
+    cache = tmp_path / "cache"
+    content_calls = 0
+    delta_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal content_calls, delta_calls
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        if request.url.path.endswith("/events"):
+            if "syncToken" in request.url.params:
+                delta_calls += 1
+                return response({"items": [], "nextSyncToken": "100"}, request=request)
+            return response(
+                {
+                    "items": [{"id": "event", "summary": "kept", "start": {"date": "2026-01-01"}}],
+                    "nextSyncToken": "100",
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        content_calls += 1
+        return httpx.Response(200, text="kept", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    def fetch() -> str:
+        if kind == "drive":
+            return list(
+                fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)
+            )[0].content
+        return list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title
+
+    assert fetch() == "kept"
+    creds["token"] = "access-two"
+    write_token(token, json.dumps(creds))
+    assert fetch() == "kept"
+    assert content_calls == (1 if kind == "drive" else 0)
+    assert delta_calls == (1 if kind == "calendar" else 0)
+
+
+@pytest.mark.parametrize("filter_kind", ["query", "labels"])
+def test_gmail_filtered_full_sync_does_not_authorize_unfiltered_history(
+    tmp_path: Path, filter_kind: str
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    filtered = True
+    history_calls = 0
+    listing_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal history_calls, listing_calls
+        if request.url.path.endswith("/history"):
+            history_calls += 1
+            return response({"historyId": "200", "history": []}, request=request)
+        if request.url.path.endswith("/messages"):
+            listing_calls += 1
+            ids = ["one"] if filtered else ["one", "two"]
+            return response({"messages": [{"id": item} for item in ids]}, request=request)
+        message_id = request.url.path.rsplit("/", 1)[-1]
+        return response(
+            {"id": message_id, "historyId": "100", "snippet": message_id}, request=request
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    args: dict[str, Any] = {"query": "budget"} if filter_kind == "query" else {"labels": ["INBOX"]}
+    first = list(fetch_gmail(token, "work", client=client, cache_dir=cache, **args))
+    assert [doc.source_id for doc in first] == ["one"]
+    filtered = False
+    second = list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    assert [doc.source_id for doc in second] == ["one", "two"]
+    assert history_calls == 0
+    assert listing_calls == 2
+
+
+def test_gmail_legacy_history_cursor_is_rebuilt_before_unfiltered_sync(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    scope = google._gmail_scope_fingerprint(token.read_bytes(), "work")
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        db.executescript("""
+            CREATE TABLE messages(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+            CREATE TABLE sync_state(scope TEXT PRIMARY KEY,history_id TEXT NOT NULL);
+        """)
+        db.execute("INSERT INTO sync_state VALUES(?,?)", (scope, "100"))
+        db.execute(
+            "INSERT INTO messages VALUES(?,?)",
+            ("one", json.dumps({"id": "one", "historyId": "100", "snippet": "one"})),
+        )
+    history_calls = 0
+    listing_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal history_calls, listing_calls
+        if request.url.path.endswith("/history"):
+            history_calls += 1
+            return response({"historyId": "200", "history": []}, request=request)
+        if request.url.path.endswith("/messages"):
+            listing_calls += 1
+            return response({"messages": [{"id": "one"}, {"id": "two"}]}, request=request)
+        item = request.url.path.rsplit("/", 1)[-1]
+        return response({"id": item, "historyId": "100", "snippet": item}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert [
+        doc.source_id for doc in fetch_gmail(token, "work", client=client, cache_dir=cache)
+    ] == ["one", "two"]
+    assert history_calls == 0 and listing_calls == 1
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id,unfiltered_snapshot FROM sync_state").fetchone() == (
+            "100",
+            1,
+        )
+
+
+def test_gmail_failed_filtered_listing_invalidates_prior_full_cursor(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    fail = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            if fail:
+                return response({"messages": "malformed"}, request=request)
+            return response({"messages": [{"id": "one"}]}, request=request)
+        return response({"id": "one", "historyId": "100", "snippet": "one"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id,unfiltered_snapshot FROM sync_state").fetchone() == (
+            "100",
+            1,
+        )
+    fail = True
+    with pytest.raises(RuntimeError, match="Gmail message list is not a list"):
+        list(fetch_gmail(token, "work", query="budget", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id,unfiltered_snapshot FROM sync_state").fetchone() == (
+            "",
+            0,
+        )
+        assert db.execute("SELECT id FROM messages").fetchall() == [("one",)]
+
+
+def test_gmail_bounded_filtered_run_preserves_unfiltered_cursor(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    history_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/history"):
+            history_calls.append(request.url.params["startHistoryId"])
+            return response({"historyId": "120", "history": []}, request=request)
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "one"}]}, request=request)
+        return response({"id": "one", "historyId": "100", "snippet": "one"}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    list(
+        fetch_gmail(token, "work", query="budget", client=client, cache_dir=cache, max_documents=1)
+    )
+    with sqlite3.connect(cache / "gmail.sqlite3") as db:
+        assert db.execute("SELECT history_id,unfiltered_snapshot FROM sync_state").fetchone() == (
+            "100",
+            1,
+        )
+    assert [
+        doc.source_id for doc in fetch_gmail(token, "work", client=client, cache_dir=cache)
+    ] == ["one"]
+    assert history_calls == ["100"]
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"fileId": "two"},
+        {"fileId": "two", "removed": False, "file": None},
+        {"fileId": "two", "removed": "false"},
+        {"fileId": "two", "removed": None},
+        {
+            "fileId": "two",
+            "file": {
+                "id": "two",
+                "trashed": "false",
+                "mimeType": "text/plain",
+                "modifiedTime": "2026-01-01T00:00:00Z",
+            },
+        },
+        {
+            "fileId": "two",
+            "file": {
+                "id": "two",
+                "trashed": None,
+                "mimeType": "text/plain",
+                "modifiedTime": "2026-01-01T00:00:00Z",
+            },
+        },
+    ],
+)
+def test_drive_malformed_change_cannot_delete_cached_snapshot(
+    tmp_path: Path, malformed: dict[str, Any]
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path.endswith("/changes"):
+            assert request.url.params["pageToken"] == "100"
+            changes = [{"fileId": "one", "removed": True}, malformed] if phase == "delta" else []
+            return response({"changes": changes, "newStartPageToken": "200"}, request=request)
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": item,
+                            "name": item,
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                        for item in ("one", "two")
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text="body", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert [
+        doc.source_id for doc in fetch_drive(token, "work", client=client, cache_dir=cache)
+    ] == ["one", "two"]
+    phase = "delta"
+    with pytest.raises(RuntimeError, match="Drive change"):
+        list(fetch_drive(token, "work", client=client, cache_dir=cache))
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT id FROM files ORDER BY id").fetchall() == [("one",), ("two",)]
+        assert db.execute("SELECT page_token FROM sync_state").fetchone() == ("100",)
+    phase = "recovered"
+    assert [
+        doc.source_id for doc in fetch_drive(token, "work", client=client, cache_dir=cache)
+    ] == ["one", "two"]
+
+
+def test_drive_valid_removed_and_trashed_changes_still_reconcile(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    phase = "initial"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/changes/startPageToken"):
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path.endswith("/changes"):
+            assert phase == "delta"
+            return response(
+                {
+                    "changes": [
+                        {"fileId": "one", "removed": True},
+                        {"fileId": "two", "file": {"id": "two", "trashed": True}},
+                        {
+                            "fileId": "three",
+                            "removed": False,
+                            "file": {
+                                "id": "three",
+                                "name": "updated",
+                                "trashed": False,
+                                "mimeType": "text/plain",
+                                "modifiedTime": "2026-01-02T00:00:00Z",
+                            },
+                        },
+                    ],
+                    "newStartPageToken": "200",
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": item,
+                            "name": item,
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                        for item in ("one", "two", "three")
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text="body", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert len(list(fetch_drive(token, "work", client=client, cache_dir=cache))) == 3
+    phase = "delta"
+    documents = list(fetch_drive(token, "work", client=client, cache_dir=cache))
+    assert [(doc.source_id, doc.title) for doc in documents] == [("three", "updated")]
+    with sqlite3.connect(cache / "drive.sqlite3") as db:
+        assert db.execute("SELECT id FROM files").fetchall() == [("three",)]
+        assert db.execute("SELECT page_token FROM sync_state").fetchone() == ("200",)

@@ -422,6 +422,7 @@ dependencies = [
  "clap",
  "cortana-core",
  "cortana-mcp",
+ "cortana-process-job",
  "cortana-retrieval",
  "cortana-server",
  "dirs",
@@ -494,6 +495,13 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "cortana-process-job"
+version = "0.0.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

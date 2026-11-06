@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import stat
@@ -10,6 +11,10 @@ import httpx
 import pytest
 
 from cortana.connectors import github
+
+
+def _sha(raw: bytes) -> str:
+    return hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
 
 
 def _response(request: httpx.Request, payload: object, status: int = 200) -> httpx.Response:
@@ -26,6 +31,7 @@ def _client(handler):
 def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
     blob = base64.b64encode(b"print('hello')\n").decode()
+    sha = _sha(b"print('hello')\n")
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/acme/project":
@@ -42,7 +48,7 @@ def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch
                         {
                             "type": "blob",
                             "path": "src/main.py",
-                            "sha": "abc",
+                            "sha": _sha(b"print('hello')\n"),
                             "size": len(b"print('hello')\n"),
                         },
                         {"type": "blob", "path": "target/generated.rs", "sha": "skip", "size": 10},
@@ -50,7 +56,7 @@ def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch
                     ],
                 },
             )
-        if request.url.path.endswith("/git/blobs/abc"):
+        if request.url.path.endswith(f"/git/blobs/{sha}"):
             return _response(request, {"encoding": "base64", "content": blob})
         raise AssertionError(f"unexpected GitHub request: {request.url}")
 
@@ -65,7 +71,7 @@ def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch
 
     assert len(documents) == 1
     assert documents[0].source == "github"
-    assert documents[0].source_id == "acme/project:src/main.py:abc"
+    assert documents[0].source_id == f"acme/project:src/main.py:{sha}"
     assert documents[0].project == "work"
     assert documents[0].metadata["repository"] == "acme/project"
     assert documents[0].uri == "https://github.com/acme/project/blob/main/src/main.py"
@@ -74,7 +80,11 @@ def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch
 def test_github_accepts_line_wrapped_base64() -> None:
     assert (
         github._decode_blob(
-            {"encoding": "base64", "content": "dGV4\r\ndA==\n"}, "acme/project", "file.py", 4
+            {"encoding": "base64", "content": "dGV4\r\ndA==\n"},
+            "acme/project",
+            "file.py",
+            4,
+            _sha(b"text"),
         )
         == "text"
     )
@@ -95,7 +105,7 @@ def test_github_rejects_duplicate_paths_across_entry_types(
                 {
                     "truncated": False,
                     "tree": [
-                        {"type": "blob", "path": "file.py", "sha": "one", "size": 4},
+                        {"type": "blob", "path": "file.py", "sha": _sha(b"text"), "size": 4},
                         {"type": kind, "path": "file.py", "sha": "two", "size": 4},
                     ],
                 },
@@ -120,7 +130,7 @@ def test_github_allows_same_path_in_different_repositories(monkeypatch: pytest.M
                 {
                     "truncated": False,
                     "tree": [
-                        {"type": "blob", "path": "file.py", "sha": "one", "size": 4},
+                        {"type": "blob", "path": "file.py", "sha": _sha(b"text"), "size": 4},
                     ],
                 },
             )
@@ -134,8 +144,8 @@ def test_github_allows_same_path_in_different_repositories(monkeypatch: pytest.M
         )
     )
     assert [document.source_id for document in documents] == [
-        "acme/one:file.py:one",
-        "acme/two:file.py:one",
+        f"acme/one:file.py:{_sha(b'text')}",
+        f"acme/two:file.py:{_sha(b'text')}",
     ]
 
 
@@ -144,7 +154,8 @@ def test_github_skips_binary_files_and_continues_snapshot(
     monkeypatch: pytest.MonkeyPatch, binary: bytes
 ) -> None:
     monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
-    blobs = {"binary": binary, "text": b"usable text\n"}
+    text_sha = _sha(b"usable text\n")
+    blobs = {_sha(binary): binary, text_sha: b"usable text\n"}
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/acme/project":
@@ -155,7 +166,12 @@ def test_github_skips_binary_files_and_continues_snapshot(
                 {
                     "truncated": False,
                     "tree": [
-                        {"type": "blob", "path": f"{sha}.py", "sha": sha, "size": len(content)}
+                        {
+                            "type": "blob",
+                            "path": f"{'binary' if content == binary else 'text'}.py",
+                            "sha": sha,
+                            "size": len(content),
+                        }
                         for sha, content in blobs.items()
                     ],
                 },
@@ -170,7 +186,7 @@ def test_github_skips_binary_files_and_continues_snapshot(
             ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
         )
     )
-    assert [document.source_id for document in documents] == ["acme/project:text.py:text"]
+    assert [document.source_id for document in documents] == [f"acme/project:text.py:{text_sha}"]
 
 
 @pytest.mark.parametrize("encoded", ["dGV4dA==!", "dGV4", "!!!!"])
@@ -187,7 +203,7 @@ def test_github_rejects_malformed_or_incomplete_blob_payloads(
                 request,
                 {
                     "truncated": False,
-                    "tree": [{"type": "blob", "path": "file.py", "sha": "one", "size": 4}],
+                    "tree": [{"type": "blob", "path": "file.py", "sha": _sha(b"text"), "size": 4}],
                 },
             )
         return _response(request, {"encoding": "base64", "content": encoded})
@@ -315,6 +331,7 @@ def test_github_bounds_documents_before_fetching_later_repositories(
     monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
     requests: list[str] = []
     blob = base64.b64encode(b"one\n").decode()
+    sha = _sha(b"one\n")
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request.url.path)
@@ -323,10 +340,10 @@ def test_github_bounds_documents_before_fetching_later_repositories(
                 request,
                 {
                     "truncated": False,
-                    "tree": [{"type": "blob", "path": "one.py", "sha": "one", "size": 4}],
+                    "tree": [{"type": "blob", "path": "one.py", "sha": _sha(b"one\n"), "size": 4}],
                 },
             )
-        if request.url.path.endswith("/git/blobs/one"):
+        if request.url.path.endswith(f"/git/blobs/{sha}"):
             return _response(request, {"encoding": "base64", "content": blob})
         if request.url.path.startswith("/repos/"):
             return _response(request, {"default_branch": "main"})
@@ -357,3 +374,102 @@ def test_github_requires_owner_repository_identifier(
                 [value], "work", token_env="GITHUB_TEST_TOKEN", client=_client(lambda *_: None)
             )
         )
+
+
+@pytest.mark.parametrize("raw", [b"", b"text", b"\x00\xff"])
+def test_blob_identity_accepts_valid_content(raw: bytes) -> None:
+    payload = {"encoding": "base64", "content": base64.b64encode(raw).decode()}
+    result = github._decode_blob(payload, "acme/project", "file.py", len(raw), _sha(raw))
+    assert result == (None if b"\x00" in raw else raw.decode())
+
+
+@pytest.mark.parametrize("returned", [b"evil", b"\x00\xffxx", b"\xff\xfexx"])
+def test_blob_identity_rejects_same_size_mismatch_before_binary_filter(returned: bytes) -> None:
+    payload = {"encoding": "base64", "content": base64.b64encode(returned).decode()}
+    with pytest.raises(RuntimeError, match="identity does not match"):
+        github._decode_blob(payload, "acme/project", "file.py", 4, _sha(b"safe"))
+
+
+@pytest.mark.parametrize("bad_sha", ["abc", "A" * 40, "g" * 40, "0" * 64])
+def test_github_rejects_unsupported_blob_identifiers(
+    monkeypatch: pytest.MonkeyPatch, bad_sha: str
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "synthetic")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "file.py", "sha": bad_sha, "size": 4}],
+                },
+            )
+        assert "/git/blobs/" not in request.url.path
+        return _response(request, {"default_branch": "main"})
+
+    with pytest.raises(RuntimeError, match="invalid blob metadata"):
+        list(
+            github.fetch(
+                ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+            )
+        )
+
+
+def test_github_does_not_fetch_oversized_blob(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "synthetic")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [
+                        {
+                            "type": "blob",
+                            "path": "file.py",
+                            "sha": "0" * 40,
+                            "size": github.MAX_BLOB_BYTES + 1,
+                        }
+                    ],
+                },
+            )
+        assert "/git/blobs/" not in request.url.path
+        return _response(request, {"default_branch": "main"})
+
+    assert (
+        list(
+            github.fetch(
+                ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+            )
+        )
+        == []
+    )
+
+
+def test_github_fetch_validates_known_git_blob_vector(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "synthetic")
+    sha = "ce013625030ba8dba906f756967f9e9ca394464a"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "hello.py", "sha": sha, "size": 6}],
+                },
+            )
+        if request.url.path.endswith(f"/git/blobs/{sha}"):
+            return _response(request, {"encoding": "base64", "content": "aGVsbG8K"})
+        return _response(request, {"default_branch": "main"})
+
+    docs = list(
+        github.fetch(
+            ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+        )
+    )
+    assert [(doc.source_id, doc.content) for doc in docs] == [
+        (f"acme/project:hello.py:{sha}", "hello\n")
+    ]

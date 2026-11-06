@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -170,7 +171,11 @@ def fetch(
                     continue
                 blob_sha = entry.get("sha")
                 size = _positive_int(entry.get("size"))
-                if not isinstance(blob_sha, str) or not blob_sha or size is None:
+                if (
+                    not isinstance(blob_sha, str)
+                    or re.fullmatch(r"[0-9a-f]{40}", blob_sha) is None
+                    or size is None
+                ):
                     raise RuntimeError(
                         f"GitHub repository tree has invalid blob metadata: {repository}:{path}"
                     )
@@ -181,7 +186,7 @@ def fetch(
                     f"/repos/{repository}/git/blobs/{quote(blob_sha, safe='')}",
                     token,
                 )
-                content = _decode_blob(payload, repository, path, size)
+                content = _decode_blob(payload, repository, path, size, blob_sha)
                 if content is None or not content.strip():
                     continue
                 owner, repo = repository.split("/", 1)
@@ -284,7 +289,9 @@ def _retry_after(response: httpx.Response, attempt: int) -> float:
     return min(30.0, 0.5 * float(2**attempt))
 
 
-def _decode_blob(payload: Any, repository: str, path: str, expected_size: int) -> str | None:
+def _decode_blob(
+    payload: Any, repository: str, path: str, expected_size: int, expected_sha: str
+) -> str | None:
     if not isinstance(payload, dict) or payload.get("encoding") != "base64":
         raise RuntimeError(f"GitHub blob has an unsupported encoding: {repository}:{path}")
     encoded = payload.get("content")
@@ -297,6 +304,9 @@ def _decode_blob(payload: Any, repository: str, path: str, expected_size: int) -
         raise RuntimeError(f"GitHub blob has invalid base64: {repository}:{path}") from error
     if len(raw) != expected_size:
         raise RuntimeError(f"GitHub blob size does not match tree: {repository}:{path}")
+    header = f"blob {len(raw)}\0".encode("ascii")
+    if hashlib.sha1(header + raw, usedforsecurity=False).hexdigest() != expected_sha:
+        raise RuntimeError(f"GitHub blob identity does not match tree: {repository}:{path}")
     if b"\x00" in raw:
         return None
     try:

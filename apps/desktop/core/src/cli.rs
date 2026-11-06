@@ -2,17 +2,23 @@
 //! beside the bridge (`Resources/app/sidecars`, where the host resolves it with
 //! the framework's `packagedSidecarPath`).
 //!
-//! Every command runs with `CORTANA_DESKTOP_PROCESS_GROUP=1`, so the CLI puts
-//! itself and the connector helpers it starts in one process group, and a
-//! timeout or cancellation ends the whole group.
+//! Every command runs with `CORTANA_DESKTOP_PROCESS_GROUP=1`. The CLI owns its
+//! process group; each connector gets a private group recorded in a per-command
+//! registry so cancellation can stop its descendants without affecting sibling
+//! connector work.
 
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
+#[cfg(windows)]
+use cortana_process_job::JobObject;
+#[cfg(windows)]
+use tokio::io::AsyncWriteExt;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
@@ -22,6 +28,155 @@ use tokio::{
 
 /// Environment variable that asks the CLI to lead its own process group.
 pub const PROCESS_GROUP_ENV: &str = "CORTANA_DESKTOP_PROCESS_GROUP";
+/// Private directory where the CLI registers independently owned connector
+/// process groups so its desktop wrapper can stop them during teardown.
+const CONNECTOR_GROUPS_ENV: &str = "CORTANA_CONNECTOR_GROUPS_DIR";
+#[cfg(unix)]
+const PARENT_LIVENESS_FD_ENV: &str = "CORTANA_DESKTOP_PARENT_LIVENESS_FD";
+#[cfg(windows)]
+const STARTUP_GATE_ENV: &str = "CORTANA_DESKTOP_STARTUP_GATE";
+
+static GROUP_REGISTRY_ID: AtomicU64 = AtomicU64::new(0);
+
+struct ProcessGroupRegistry {
+    path: PathBuf,
+    #[cfg(unix)]
+    parent_liveness_read: Option<std::os::unix::net::UnixStream>,
+    #[cfg(unix)]
+    _parent_liveness_write: std::os::unix::net::UnixStream,
+    #[cfg(windows)]
+    job: JobObject,
+}
+
+impl ProcessGroupRegistry {
+    #[cfg(unix)]
+    fn new() -> std::io::Result<Self> {
+        let (parent_liveness_read, parent_liveness_write) = std::os::unix::net::UnixStream::pair()?;
+        let parent_liveness_read = duplicate_above_standard_streams(parent_liveness_read)?;
+        let parent_liveness_write = duplicate_above_standard_streams(parent_liveness_write)?;
+        let parent = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let id = GROUP_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("cortana-groups-{pid}-{id}"));
+            #[cfg(unix)]
+            let result = {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let result = std::fs::create_dir(&path);
+            match result {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        parent_liveness_read: Some(parent_liveness_read),
+                        _parent_liveness_write: parent_liveness_write,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            path: PathBuf::new(),
+            job: JobObject::new()?,
+        })
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            path: PathBuf::new(),
+        })
+    }
+
+    #[cfg(unix)]
+    fn parent_liveness_fd(&self) -> std::io::Result<i32> {
+        use std::os::fd::AsRawFd;
+        self.parent_liveness_read
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "parent liveness pipe closed",
+                )
+            })
+    }
+
+    /// The child inherited the reader during spawn; close the parent's copy so
+    /// only this process controls when the liveness pipe reaches EOF.
+    #[cfg(unix)]
+    fn parent_did_spawn(&mut self) {
+        self.parent_liveness_read.take();
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_above_standard_streams(
+    stream: std::os::unix::net::UnixStream,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // F_DUPFD_CLOEXEC atomically picks an unused descriptor >= 3 and keeps it
+    // from leaking into unrelated children. The original may have landed on
+    // stdin/stdout/stderr when the embedding host closed those descriptors.
+    let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if fd == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a fresh descriptor for this socket endpoint.
+    Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
+}
+
+impl Drop for ProcessGroupRegistry {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            #[cfg(unix)]
+            kill_registered_groups_until_clear(&self.path);
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_registered_groups_until_clear(registry: &Path) {
+    for _ in 0..10 {
+        if !registry.exists() || kill_registered_groups(registry) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn lock_process_group_registry(registry: &Path) -> std::io::Result<std::fs::File> {
+    use fs2::FileExt;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry.join(".lock"))?;
+    for _ in 0..10 {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok(lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "connector group registry lock timed out",
+    ))
+}
 
 /// Base file name of the bundled runtime (`cortana.exe` on Windows).
 pub const CLI_NAME: &str = "cortana";
@@ -59,6 +214,7 @@ pub enum CliEvent {
 #[derive(Debug)]
 pub struct CliProcess {
     pid: Option<u32>,
+    group_registry: PathBuf,
     kill: Option<oneshot::Sender<()>>,
 }
 
@@ -90,31 +246,68 @@ impl CortanaCli {
         &self.executable
     }
 
-    fn command<I, S>(&self, args: I) -> Command
+    fn command<I, S>(&self, args: I) -> std::io::Result<(Command, ProcessGroupRegistry)>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let registry = ProcessGroupRegistry::new()?;
         let mut command = Command::new(&self.executable);
         command
             .args(args)
             .env(PROCESS_GROUP_ENV, "1")
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            let parent_liveness_fd = registry.parent_liveness_fd().map_err(|error| {
+                std::io::Error::other(format!("prepare parent liveness pipe: {error}"))
+            })?;
+            command
+                // Keep the public API's historic EOF-on-stdin contract. The
+                // parent lifetime signal uses its own inherited descriptor.
+                .stdin(Stdio::null())
+                .env(CONNECTOR_GROUPS_ENV, &registry.path)
+                .env(PARENT_LIVENESS_FD_ENV, parent_liveness_fd.to_string())
+                .process_group(0);
+            use std::os::unix::process::CommandExt;
+            // SAFETY: this only changes close-on-exec for an inherited pipe
+            // descriptor using async-signal-safe fcntl in the post-fork child.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    let flags = libc::fcntl(parent_liveness_fd, libc::F_GETFD);
+                    if flags == -1
+                        || libc::fcntl(parent_liveness_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC)
+                            == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            command.stdin(Stdio::piped()).env(STARTUP_GATE_ENV, "1");
+            #[cfg(not(windows))]
+            command.stdin(Stdio::null());
+        }
         #[cfg(windows)]
         {
             // Never flash a console window from a GUI app.
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            command
+                .creation_flags(CREATE_NO_WINDOW)
+                .env(STARTUP_GATE_ENV, "1");
         }
-        command
+        Ok((command, registry))
     }
 
     /// Run a command to completion, keeping at most `max_output_bytes` of
-    /// each stream. Past `limit` the process group is killed and the call
-    /// fails.
+    /// each stream. Stdin remains at EOF for compatibility with earlier
+    /// releases. Past `limit` the process group is killed and the call fails.
     pub async fn run<I, S>(
         &self,
         args: I,
@@ -125,10 +318,28 @@ impl CortanaCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = self
+        let (mut command, mut registry) = self
             .command(args)
+            .map_err(|error| format!("prepare connector process registry: {error}"))?;
+        let mut child = command
             .spawn()
             .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
+        #[cfg(unix)]
+        registry.parent_did_spawn();
+        #[cfg(windows)]
+        {
+            let process = child.raw_handle().ok_or_else(|| {
+                "bundled Cortana runtime exited before job assignment".to_string()
+            })?;
+            let release_gate = registry.job.assign_before_release(
+                process,
+                release_startup_gate(&mut child),
+            )
+            .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?;
+            release_gate
+                .await
+                .map_err(|error| format!("release bundled Cortana startup gate: {error}"))?;
+        }
         let stdout = tokio::spawn(read_bounded(child.stdout.take(), max_output_bytes));
         let stderr = tokio::spawn(read_bounded(child.stderr.take(), max_output_bytes));
         let status = match tokio::time::timeout(limit, child.wait()).await {
@@ -136,7 +347,7 @@ impl CortanaCli {
                 status.map_err(|error| format!("run bundled Cortana runtime: {error}"))?
             }
             Err(_) => {
-                kill_group(&mut child).await;
+                kill_group(&mut child, &registry).await;
                 stdout.abort();
                 stderr.abort();
                 return Err(format!(
@@ -160,10 +371,27 @@ impl CortanaCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = self
+        let (mut command, mut registry) = self
             .command(args)
+            .map_err(|error| format!("prepare connector process registry: {error}"))?;
+        let group_registry = registry.path.clone();
+        let mut child = command
             .spawn()
             .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
+        #[cfg(unix)]
+        registry.parent_did_spawn();
+        #[cfg(windows)]
+        let release_gate = {
+            let process = child.raw_handle().ok_or_else(|| {
+                "bundled Cortana runtime exited before job assignment".to_string()
+            })?;
+            let startup_gate = child.stdin.take();
+            registry.job.assign_before_release(
+                process,
+                release_startup_gate_writer(startup_gate),
+            )
+            .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?
+        };
         let pid = child.id();
         let (sender, receiver) = mpsc::channel(64);
         let (kill, killed) = oneshot::channel();
@@ -178,6 +406,40 @@ impl CortanaCli {
             CliEvent::Stderr,
         ));
         tokio::spawn(async move {
+            let _registry_guard = registry;
+            #[cfg(windows)]
+            let mut killed = killed;
+            #[cfg(windows)]
+            let gate_result = tokio::select! {
+                result = release_gate => Some(result),
+                _ = &mut killed => None,
+            };
+            #[cfg(windows)]
+            let event = match gate_result {
+                Some(Err(error)) => {
+                    let _ = _registry_guard.job.terminate();
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    CliEvent::Error(format!("release bundled Cortana startup gate: {error}"))
+                }
+                None => {
+                    let _ = _registry_guard.job.terminate();
+                    let _ = child.start_kill();
+                    CliEvent::Exited(child.wait().await.ok().and_then(|status| status.code()))
+                }
+                Some(Ok(())) => tokio::select! {
+                    status = child.wait() => match status {
+                        Ok(status) => CliEvent::Exited(status.code()),
+                        Err(error) => CliEvent::Error(format!("wait for bundled Cortana runtime: {error}")),
+                    },
+                    _ = &mut killed => {
+                        let _ = _registry_guard.job.terminate();
+                        let _ = child.start_kill();
+                        CliEvent::Exited(child.wait().await.ok().and_then(|status| status.code()))
+                    }
+                },
+            };
+            #[cfg(not(windows))]
             let event = tokio::select! {
                 status = child.wait() => match status {
                     Ok(status) => CliEvent::Exited(status.code()),
@@ -185,7 +447,7 @@ impl CortanaCli {
                 },
                 // A dropped handle also lands here and ends the process.
                 _ = killed => {
-                    kill_group(&mut child).await;
+                    kill_group(&mut child, &_registry_guard).await;
                     CliEvent::Exited(child.wait().await.ok().and_then(|status| status.code()))
                 }
             };
@@ -195,6 +457,7 @@ impl CortanaCli {
         Ok((
             CliProcess {
                 pid,
+                group_registry,
                 kill: Some(kill),
             },
             receiver,
@@ -202,10 +465,31 @@ impl CortanaCli {
     }
 }
 
+#[cfg(windows)]
+async fn release_startup_gate(child: &mut Child) -> std::io::Result<()> {
+    release_startup_gate_writer(child.stdin.take()).await
+}
+
+#[cfg(windows)]
+async fn release_startup_gate_writer(
+    gate: Option<tokio::process::ChildStdin>,
+) -> std::io::Result<()> {
+    let mut gate = gate.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "bundled Cortana runtime has no startup gate",
+        )
+    })?;
+    gate.write_all(&[1]).await?;
+    gate.shutdown().await
+}
+
 impl CliProcess {
     /// Ask the process group to stop (`SIGTERM`) so the CLI can clean up; on
     /// platforms without signals, or when the signal fails, kill it instead.
     pub fn terminate(&mut self) {
+        #[cfg(unix)]
+        kill_registered_groups_until_clear(&self.group_registry);
         #[cfg(unix)]
         if let Some(pid) = self.pid.filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
             // SAFETY: kill(2) with a negative pid signals that process group.
@@ -277,8 +561,14 @@ async fn read_bounded<R: AsyncRead + Unpin>(reader: Option<R>, maximum: usize) -
     bytes
 }
 
-/// Kill a child's whole process group, then the child itself.
-async fn kill_group(child: &mut Child) {
+/// Kill each registered connector group, then the CLI's process group.
+async fn kill_group(child: &mut Child, registry: &ProcessGroupRegistry) {
+    #[cfg(unix)]
+    kill_registered_groups_until_clear(&registry.path);
+    #[cfg(windows)]
+    let _ = registry.job.terminate();
+    #[cfg(all(not(unix), not(windows)))]
+    let _ = registry;
     #[cfg(unix)]
     if let Some(pid) = child.id().filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
         // SAFETY: kill(2) with a negative pid signals that process group.
@@ -287,6 +577,45 @@ async fn kill_group(child: &mut Child) {
         }
     }
     let _ = child.kill().await;
+}
+
+#[cfg(unix)]
+fn kill_registered_groups(registry: &Path) -> bool {
+    let Ok(_lock) = lock_process_group_registry(registry) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(registry) else {
+        return false;
+    };
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry.join(".closed"))
+        .is_err()
+    {
+        return false;
+    }
+    let mut cleared = true;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pgid) = name.parse::<i32>() else {
+            continue;
+        };
+        if pgid > 0 {
+            // SAFETY: the private registry is populated by this CLI's
+            // connector launcher with process-group leader PIDs.
+            let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            if result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                let _ = std::fs::remove_file(entry.path());
+            } else {
+                cleared = false;
+            }
+        }
+    }
+    cleared
 }
 
 /// Append `bytes` to `buffer`, keeping the buffer at or below `maximum`
@@ -416,6 +745,175 @@ mod tests {
             missing.starts_with("run bundled Cortana runtime: "),
             "{missing}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_keeps_stdin_at_eof_while_parent_liveness_uses_a_separate_pipe() {
+        let shell = CortanaCli::new("/bin/sh");
+        let output = shell
+            .run(
+                [
+                    "-c",
+                    "if IFS= read -r value; then printf input; else printf eof; fi",
+                ],
+                64,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("stdin reader receives EOF");
+        assert!(output.success);
+        assert_eq!(output.stdout, b"eof");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_stdio_liveness_fixture() {
+        if std::env::var_os("CORTANA_TEST_CLOSED_STDIO_FIXTURE").is_none() {
+            return;
+        }
+        let shell = CortanaCli::new("/bin/sh");
+        let output = shell
+            .run(
+                [
+                    "-c",
+                    "fd=$CORTANA_DESKTOP_PARENT_LIVENESS_FD; \
+                     test \"$fd\" -ge 3 && test -e /dev/fd/\"$fd\" && printf fd-ok",
+                ],
+                64,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("run with standard descriptors closed");
+        assert!(output.success);
+        assert_eq!(output.stdout, b"fd-ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn liveness_descriptors_stay_above_stdio_when_embedder_closed_them() {
+        use std::{os::unix::process::CommandExt, process::Stdio};
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        child
+            .args([
+                "--exact",
+                "cli::tests::closed_stdio_liveness_fixture",
+                "--nocapture",
+            ])
+            .env("CORTANA_TEST_CLOSED_STDIO_FIXTURE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: this isolated test subprocess deliberately closes its own
+        // standard descriptors after stdio actions are configured.
+        unsafe {
+            child.pre_exec(|| {
+                for fd in 0..=2 {
+                    if libc::close(fd) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let status = child.status().expect("run isolated closed-stdio test");
+        assert!(status.success(), "closed-stdio fixture failed: {status}");
+    }
+
+    // Re-executed under CortanaCli so the fixture owns an isolated process group.
+    #[cfg(unix)]
+    #[test]
+    fn desktop_group_fixture() {
+        if std::env::var_os(PROCESS_GROUP_ENV).is_none()
+            || !std::env::args().any(|arg| arg == "cli::tests::desktop_group_fixture")
+        {
+            return;
+        }
+        use std::{io::Write, os::unix::process::CommandExt};
+        let group_result = unsafe { libc::setpgid(0, 0) };
+        assert_eq!(group_result, 0, "fixture must own its group");
+        let directory =
+            std::env::temp_dir().join(format!("cortana-wrapper-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).expect("unique fixture directory");
+        let marker = directory.join("descendant-ran");
+        let registry = std::env::var_os(CONNECTOR_GROUPS_ENV)
+            .map(PathBuf::from)
+            .expect("wrapper provides the private group registry");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 2; touch \"$1\"", "sh"])
+            .arg(marker)
+            .process_group(0)
+            .spawn()
+            .expect("spawn descendant");
+        let child_pid = child.id();
+        std::fs::write(registry.join(child_pid.to_string()), child_pid.to_string())
+            .expect("register nested connector group");
+        println!("CORTANA_GROUP_READY");
+        std::io::stdout().flush().expect("flush readiness");
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_terminate_stops_owned_descendant_and_preserves_unrelated_process() {
+        let executable = std::env::current_exe().expect("test executable");
+        let cli = CortanaCli::new(executable);
+        struct TestChild(std::process::Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut unrelated = TestChild(
+            std::process::Command::new("/bin/sleep")
+                .arg("10")
+                .spawn()
+                .expect("unrelated process"),
+        );
+        let (mut process, mut events) = cli
+            .spawn([
+                "--exact",
+                "cli::tests::desktop_group_fixture",
+                "--nocapture",
+            ])
+            .expect("spawn fixture");
+        let directory = std::env::temp_dir().join(format!(
+            "cortana-wrapper-test-{}",
+            process.pid.expect("fixture pid")
+        ));
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut output = Vec::new();
+            while let Some(event) = events.recv().await {
+                if let CliEvent::Stdout(bytes) = event {
+                    output.extend_from_slice(&bytes);
+                    if String::from_utf8_lossy(&output).contains("CORTANA_GROUP_READY") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("fixture startup deadline");
+        assert!(ready, "fixture must start before cancellation");
+        process.terminate();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while events.recv().await.is_some() {}
+        })
+        .await
+        .expect("fixture terminates promptly");
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert!(
+            !directory.join("descendant-ran").exists(),
+            "descendant survived wrapper cancellation"
+        );
+        assert!(
+            unrelated.0.try_wait().expect("unrelated status").is_none(),
+            "unrelated process was terminated"
+        );
+        std::fs::remove_dir(&directory).expect("remove fixture directory");
     }
 
     #[cfg(unix)]

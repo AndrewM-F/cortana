@@ -98,7 +98,12 @@ def _wait_for_socket_close(control: socket.socket, deadline: float) -> bool:
             if not events:
                 return False
             for key, _events in events:
-                data = control.recv(4096)
+                try:
+                    data = control.recv(4096)
+                except ConnectionResetError:
+                    # Linux reports a peer that closed with unread data as a reset
+                    # rather than end-of-file; either way the peer is gone.
+                    data = b""
                 if not data:
                     selector.unregister(key.fileobj)
     return True

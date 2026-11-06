@@ -40,6 +40,8 @@ budgets: any failure is a stop-ship defect, not budgeted downtime.
   documented hardware baseline; the restore drill is the evidence.
 - **Backup integrity**: backups are verified (`cortana verify`) before trust and must pass a
   restore drill before being relied on; an unverified backup is not a backup.
+- **Sync state**: unreadable journal entries or peer watermarks fail the operation instead of
+  being treated as absent state. A failed bundle import rolls back its records and watermark.
 - **Key recovery**: account identity material is sealed under the owner recovery key (ADR 0004).
   Loss of the recovery key and every enrolled device is permanent by design; documented at
   generation time. Key recovery is therefore an owner procedure, not a service promise.
@@ -49,6 +51,9 @@ budgets: any failure is a stop-ship defect, not budgeted downtime.
   Sync bundles propagate deletion as tombstones with explicit historical-access semantics (ADRs
   0003 and 0004). The fleet-grant contract does not establish a remote executor deployment.
   Deletion cannot retroactively erase data already delivered to another device.
+- **Bundle replay limitation**: the current bundle format does not fence a restored peer or
+  prove that earlier pages were delivered. Replaying an old bundle may restore stale data; do not
+  treat imported watermarks as a complete replay defense.
 
 ## Observability
 
@@ -60,6 +65,12 @@ growth, fleet grant-verification rejections, readiness probe failure, error-budg
 Local operators get these signals through `readiness`, `sync-bundle status`, audit export, and
 metrics. Hosted dashboards and on-call runbooks would require a new owner decision to resume that
 deployment scope.
+
+## Journal export
+
+When a live journal entry has no remaining payload because a later tombstone is authoritative,
+export skips that obsolete entry and delivers the tombstone. A missing payload without an
+authoritative tombstone fails export.
 
 ## Chaos catalog
 

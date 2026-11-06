@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,6 +97,9 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
         .context("vault export destination must have a parent directory")?;
     reject_symlink(&output)?;
     let old_manifest = read_existing_manifest(&output)?;
+    if let Some(manifest) = &old_manifest {
+        validate_managed_files(&output, manifest, &options.cancel, true)?;
+    }
     let rendered = render_documents(store, options)?;
     let new_ids = rendered
         .iter()
@@ -180,11 +183,9 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
                 _ => None,
             };
             if let Some(source) = unchanged_source {
-                if fs::hard_link(&source, &destination).is_err() {
-                    fs::copy(&source, &destination).with_context(|| {
-                        format!("failed to retain unchanged vault file {}", source.display())
-                    })?;
-                }
+                fs::copy(&source, &destination).with_context(|| {
+                    format!("failed to retain unchanged vault file {}", source.display())
+                })?;
             } else {
                 write_new_file(&destination, &document.markdown, false)?;
             }
@@ -213,6 +214,12 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
         write_new_file(&stage.join(MANIFEST_NAME), &manifest_bytes, true)?;
         if options.cancel.load(Ordering::SeqCst) {
             bail!("vault export cancelled before publication");
+        }
+        // The live source can change and be restored while a copy is in
+        // progress; validate the actual bytes that would be published too.
+        validate_managed_files(&stage, &manifest, &options.cancel, false)?;
+        if let Some(manifest) = &old_manifest {
+            validate_managed_files(&output, manifest, &options.cancel, true)?;
         }
         publish_stage(&output, &stage, &backup)?;
         emit_progress(options, "complete", rendered.len(), rendered.len());
@@ -395,6 +402,91 @@ fn read_existing_manifest(output: &Path) -> Result<Option<VaultManifest>> {
     Ok(Some(manifest))
 }
 
+// A manifest describes what was generated, not what is currently on disk.
+// Refuse to carry forward or rotate away user edits to managed documents.
+fn validate_managed_files(
+    output: &Path,
+    manifest: &VaultManifest,
+    cancel: &AtomicBool,
+    allow_missing: bool,
+) -> Result<()> {
+    for entry in manifest.documents.values() {
+        let relative = Path::new(&entry.path);
+        anyhow::ensure!(
+            relative.components().next().is_some()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "vault manifest contains an invalid document path"
+        );
+        let mut path = output.to_path_buf();
+        let mut missing = false;
+        for component in relative.components() {
+            path.push(component.as_os_str());
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!(
+                        "vault document path cannot contain symbolic links: {}",
+                        path.display()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing = true;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if missing {
+            anyhow::ensure!(
+                allow_missing,
+                "staged vault document is missing: {}",
+                path.display()
+            );
+            continue;
+        }
+        anyhow::ensure!(
+            regular_file(&path)?,
+            "vault document is not a regular file: {}",
+            path.display()
+        );
+        let mut file = fs::File::open(&path)
+            .with_context(|| format!("read vault document {}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            anyhow::ensure!(
+                !cancel.load(Ordering::SeqCst),
+                "vault export cancelled while checking existing files"
+            );
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if digest != entry.content_sha256 {
+            if allow_missing {
+                bail!(
+                    "vault document has local edits; preserve them outside the generated vault before retrying: {}",
+                    path.display()
+                );
+            }
+            bail!(
+                "staged vault document does not match its manifest: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn publish_stage(output: &Path, stage: &Path, backup: &Path) -> Result<()> {
     if output.exists() {
         if directory_is_empty(output)? {
@@ -477,9 +569,7 @@ fn preserve_obsidian_state(output: &Path, stage: &Path) -> Result<()> {
             if files > MAX_OBSIDIAN_STATE_FILES || bytes > MAX_OBSIDIAN_STATE_BYTES {
                 bail!("vault .obsidian state exceeds the preservation budget");
             }
-            if fs::hard_link(entry.path(), &target).is_err() {
-                fs::copy(entry.path(), target)?;
-            }
+            fs::copy(entry.path(), target)?;
         }
     }
     Ok(())

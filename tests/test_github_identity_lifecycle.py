@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -50,14 +51,20 @@ def binary() -> Path:
     return path
 
 
-def github_document(path: str, sha: str, content: str) -> Document:
+def blob_sha(raw: bytes) -> str:
+    return hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+
+
+def github_document(path: str, content: str) -> Document:
+    sha = blob_sha(content.encode())
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/acme/project":
             payload = {"default_branch": "main", "pushed_at": "2026-08-01T12:00:00Z"}
         elif request.url.path == "/repos/acme/project/git/trees/main":
             payload = {
                 "truncated": False,
-                "tree": [{"type": "blob", "path": path, "sha": sha, "size": len(content)}],
+                "tree": [{"type": "blob", "path": path, "sha": sha, "size": len(content.encode())}],
             }
         elif request.url.path == f"/repos/acme/project/git/blobs/{sha}":
             payload = {"encoding": "base64", "content": base64.b64encode(content.encode()).decode()}
@@ -119,8 +126,9 @@ def rows(data: Path) -> list[tuple[str, str, str, str]]:
         ).fetchall()
 
 
-def test_duplicate_tree_path_fails_sync_and_preserves_index(
-    binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["duplicate", "blob_mismatch"])
+def test_incomplete_github_snapshot_preserves_index(
+    binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "synthetic")
     data = tmp_path / "data"
@@ -154,22 +162,29 @@ with httpx.Client(base_url='https://api.github.com', transport=httpx.MockTranspo
         encoding="utf-8",
     )
     command = [str(binary), "--offline", "--config", str(config), "sync", "--source", "github-demo"]
-    tree_file.write_text(json.dumps([{"type": "blob", "path": "one.py", "sha": "old", "size": 4}]))
+    tree_file.write_text(
+        json.dumps([{"type": "blob", "path": "one.py", "sha": blob_sha(b"text"), "size": 4}])
+    )
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     original = rows(data)
-    assert [(row[0], row[2]) for row in original] == [("acme/project:one.py:old", "text")]
-    tree_file.write_text(
-        json.dumps(
-            [
-                {"type": "blob", "path": "one.py", "sha": "new", "size": 4},
-                {"type": "blob", "path": "one.py", "sha": "other", "size": 4},
-            ]
-        )
+    assert [(row[0], row[2]) for row in original] == [
+        (f"acme/project:one.py:{blob_sha(b'text')}", "text")
+    ]
+    bad_tree = (
+        [
+            {"type": "blob", "path": "one.py", "sha": blob_sha(b"text"), "size": 4},
+            {"type": "blob", "path": "one.py", "sha": "other", "size": 4},
+        ]
+        if failure == "duplicate"
+        else [{"type": "blob", "path": "one.py", "sha": blob_sha(b"safe"), "size": 4}]
     )
+    tree_file.write_text(json.dumps(bad_tree))
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode != 0
-    assert "duplicate path" in result.stderr
+    assert (
+        "duplicate path" if failure == "duplicate" else "identity does not match"
+    ) in result.stderr
     assert rows(data) == original
 
 
@@ -178,7 +193,7 @@ def test_binary_replacement_is_removed_from_a_complete_text_snapshot(
 ) -> None:
     monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "test-token")
     data, config, snapshot = configure(tmp_path)
-    original = github_document("one.py", "a" * 40, "original")
+    original = github_document("one.py", "original")
     sync(binary, config, snapshot, original)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -188,12 +203,12 @@ def test_binary_replacement_is_removed_from_a_complete_text_snapshot(
             payload = {
                 "truncated": False,
                 "tree": [
-                    {"type": "blob", "path": "one.py", "sha": "new", "size": 2},
-                    {"type": "blob", "path": "two.py", "sha": "text", "size": 4},
+                    {"type": "blob", "path": "one.py", "sha": blob_sha(b"\xff\x00"), "size": 2},
+                    {"type": "blob", "path": "two.py", "sha": blob_sha(b"text"), "size": 4},
                 ],
             }
         else:
-            raw = b"\xff\x00" if request.url.path.endswith("/new") else b"text"
+            raw = b"\xff\x00" if request.url.path.endswith("/" + blob_sha(b"\xff\x00")) else b"text"
             payload = {"encoding": "base64", "content": base64.b64encode(raw).decode()}
         return httpx.Response(200, json=payload, request=request)
 
@@ -207,20 +222,19 @@ def test_binary_replacement_is_removed_from_a_complete_text_snapshot(
         )
     assert len(documents) == 1
     assert "deleted=1" in sync(binary, config, snapshot, documents)
-    assert [row[0] for row in rows(data)] == ["acme/project:two.py:text"]
+    assert [row[0] for row in rows(data)] == [f"acme/project:two.py:{blob_sha(b'text')}"]
 
 
-@pytest.mark.parametrize(
-    "path,sha,content", [("one.py", "b" * 40, "changed"), ("renamed.py", "a" * 40, "original")]
-)
+@pytest.mark.parametrize("path,content", [("one.py", "changed"), ("renamed.py", "original")])
 def test_github_changed_snapshot_keeps_old_identity_until_full_reconciliation(
-    binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, sha: str, content: str
+    binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, content: str
 ) -> None:
     monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "test-token")
     data, config, snapshot = configure(tmp_path)
-    original = github_document("one.py", "a" * 40, "original")
-    changed = github_document(path, sha, content)
-    assert original.source_id == f"acme/project:one.py:{'a' * 40}"
+    original = github_document("one.py", "original")
+    changed = github_document(path, content)
+    sha = blob_sha(content.encode())
+    assert original.source_id == f"acme/project:one.py:{blob_sha(b'original')}"
     assert changed.source_id == f"acme/project:{path}:{sha}"
     assert changed.metadata["blob_sha"] == sha
     sync(binary, config, snapshot, original)
@@ -248,7 +262,7 @@ def test_naively_removing_sha_changes_existing_document_identity(
 ) -> None:
     monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "test-token")
     data, config, snapshot = configure(tmp_path)
-    original = github_document("one.py", "a" * 40, "original")
+    original = github_document("one.py", "original")
     hypothetical = dataclasses.replace(original, source_id="acme/project:one.py")
     sync(binary, config, snapshot, original)
     old_id = rows(data)[0][1]
@@ -265,8 +279,8 @@ def test_naive_identity_change_collapses_multiple_existing_versions(
 ) -> None:
     monkeypatch.setenv("GITHUB_IDENTITY_TEST_TOKEN", "test-token")
     data, config, snapshot = configure(tmp_path)
-    first = github_document("one.py", "a" * 40, "original")
-    second = github_document("one.py", "b" * 40, "changed")
+    first = github_document("one.py", "original")
+    second = github_document("one.py", "changed")
     sync(binary, config, snapshot, first)
     sync(binary, config, snapshot, second, partial=True)
     old_ids = {row[1] for row in rows(data)}

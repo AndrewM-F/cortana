@@ -8,6 +8,51 @@ use predicates::prelude::*;
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[test]
+fn forced_hermes_migration_reports_private_recovery_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    fs::write(&config, "old configuration").unwrap();
+    let output = Command::cargo_bin("cortana")
+        .unwrap()
+        .arg("--config")
+        .arg(&config)
+        .arg("migrate-hermes")
+        .arg("--hermes-home")
+        .arg(directory.path().join("legacy"))
+        .arg("--developer-root")
+        .arg(directory.path().join("developer"))
+        .arg("--data-dir")
+        .arg(directory.path().join("data"))
+        .arg("--force")
+        .env("XDG_DATA_HOME", directory.path().join("xdg"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(config_dir.join("hermes-migration-report.json")).unwrap())
+            .unwrap();
+    let roots = report["recovery_directories"].as_array().unwrap();
+    assert_eq!(roots.len(), 1);
+    let path = std::path::PathBuf::from(roots[0].as_str().unwrap());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let backup = fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(backup).unwrap(), "old configuration");
+}
+
 #[test]
 fn model_evaluation_is_opt_in_without_changing_safe_runtime_default() {
     let directory = tempdir().expect("temporary directory");
@@ -2324,6 +2369,404 @@ fn sync_terminates_connector_on_shutdown_signal() {
         started.elapsed() < std::time::Duration::from_secs(5),
         "connector cancellation must not wait for its normal timeout"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn connector_supervisor_waits_for_parent_registration_and_cleanup() {
+    use std::{
+        io::Write,
+        os::unix::process::CommandExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const SUPERVISOR_ARG: &str = "--cortana-internal-connector-supervisor";
+    let directory = tempdir().expect("temporary directory");
+    let status = directory.path().join("connector.status");
+    let marker = directory.path().join("connector-started");
+    fs::write(&status, "").expect("create private status file");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cortana"))
+        .arg(SUPERVISOR_ARG)
+        .arg(&status)
+        .arg("/bin/sh")
+        .args(["-c", "touch \"$1\"", "sh"])
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn gated supervisor");
+    let pgid = child.id();
+
+    thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists(), "connector ran before group registration");
+    fs::write(directory.path().join(pgid.to_string()), pgid.to_string())
+        .expect("register process group");
+    let mut gate = child.stdin.take().expect("supervisor startup gate");
+    gate.write_all(&[1])
+        .expect("release supervisor after registration");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&status).is_ok_and(|value| value.trim().is_empty())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_to_string(&status).unwrap().trim(), "0");
+    assert!(marker.exists(), "registered connector should run");
+    assert!(
+        child.try_wait().expect("supervisor status").is_none(),
+        "supervisor must hold its group until parent cleanup"
+    );
+
+    // SAFETY: this test created the supervisor as the sole process-group leader.
+    unsafe {
+        libc::kill(-(pgid as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn connector_supervisor_kills_group_when_parent_pipe_closes() {
+    use std::{
+        io::Write,
+        os::unix::process::CommandExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const SUPERVISOR_ARG: &str = "--cortana-internal-connector-supervisor";
+    let directory = tempdir().expect("temporary directory");
+    let status = directory.path().join("connector.status");
+    let ready = directory.path().join("connector-ready");
+    let marker = directory.path().join("descendant-ran");
+    fs::write(&status, "").expect("create private status file");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cortana"))
+        .arg(SUPERVISOR_ARG)
+        .arg(&status)
+        .arg("/bin/sh")
+        .args(["-c", "(sleep 1; touch \"$1\") & touch \"$2\"; wait", "sh"])
+        .arg(&marker)
+        .arg(&ready)
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn gated supervisor");
+    let pgid = child.id();
+    fs::write(directory.path().join(pgid.to_string()), pgid.to_string())
+        .expect("register process group");
+    let mut gate = child.stdin.take().expect("supervisor startup gate");
+    gate.write_all(&[1])
+        .expect("release supervisor after registration");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "registered connector should start");
+    drop(gate); // Simulate abrupt loss of the desktop parent.
+    let _ = child.wait();
+    thread::sleep(Duration::from_millis(1300));
+    assert!(
+        !marker.exists(),
+        "connector descendant survived parent-pipe closure"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_parent_pipe_loss_stops_cli_and_connector_descendants() {
+    use std::{
+        os::unix::process::CommandExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let directory = tempdir().expect("temporary directory");
+    let data = directory.path().join("data");
+    let config = directory.path().join("config.toml");
+    let registry = directory.path().join("connector-groups");
+    let ready = directory.path().join("connector-ready");
+    let marker = directory.path().join("descendant-ran");
+    fs::create_dir(&registry).expect("create private group registry");
+    fs::write(
+        &config,
+        format!(
+            "data_dir = {data:?}\n[[sources]]\nname = \"desktop-loss\"\nkind = \"external\"\nproject = \"demo\"\ncommand = [\"sh\", \"-c\", {:?}]\n",
+            format!(
+                "(sleep 1; touch '{}') & touch '{}'; wait",
+                marker.display(),
+                ready.display()
+            )
+        ),
+    )
+    .expect("write connector config");
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cortana"))
+        .args(["--config"])
+        .arg(&config)
+        .args(["sync", "--source", "desktop-loss"])
+        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
+        .env("CORTANA_CONNECTOR_GROUPS_DIR", &registry)
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn desktop CLI child");
+    let parent_pipe = child.stdin.take().expect("native parent liveness pipe");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready.exists(),
+        "connector should be active before parent loss"
+    );
+    drop(parent_pipe);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("desktop CLI status") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "desktop CLI survived parent loss"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !status.success(),
+        "desktop CLI should terminate after parent loss"
+    );
+    thread::sleep(Duration::from_millis(1300));
+    assert!(
+        !marker.exists(),
+        "connector descendant survived desktop parent loss"
+    );
+    assert!(
+        !registry.exists(),
+        "orphaned process registry was not removed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_parent_liveness_fd_preserves_stdin_eof_and_stops_connector_descendants() {
+    use std::{
+        os::{fd::AsRawFd, unix::process::CommandExt},
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let directory = tempdir().expect("temporary directory");
+    let data = directory.path().join("data");
+    let config = directory.path().join("config.toml");
+    let registry = directory.path().join("connector-groups");
+    let ready = directory.path().join("connector-ready");
+    let marker = directory.path().join("descendant-ran");
+    fs::create_dir(&registry).expect("create private group registry");
+    fs::write(
+        &config,
+        format!(
+            "data_dir = {data:?}\n[[sources]]\nname = \"desktop-fd-loss\"\nkind = \"external\"\nproject = \"demo\"\ncommand = [\"sh\", \"-c\", {:?}]\n",
+            format!(
+                "(sleep 1; touch '{}') & touch '{}'; wait",
+                marker.display(),
+                ready.display()
+            )
+        ),
+    )
+    .expect("write connector config");
+
+    let (parent_reader, parent_writer) =
+        std::os::unix::net::UnixStream::pair().expect("create independent parent-liveness pipe");
+    let fd = parent_reader.as_raw_fd();
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cortana"));
+    command
+        .args(["--config"])
+        .arg(&config)
+        .args(["sync", "--source", "desktop-fd-loss"])
+        .env("CORTANA_DESKTOP_PROCESS_GROUP", "1")
+        .env("CORTANA_CONNECTOR_GROUPS_DIR", &registry)
+        .env("CORTANA_DESKTOP_PARENT_LIVENESS_FD", fd.to_string())
+        .stdin(Stdio::null())
+        .process_group(0);
+    // SAFETY: only clear close-on-exec on the dedicated parent-liveness read
+    // descriptor in the child before it execs Cortana.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("start desktop CLI child");
+    drop(parent_reader);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready.exists(),
+        "connector should start while liveness pipe is open"
+    );
+    drop(parent_writer);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("desktop CLI status") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "desktop CLI survived parent loss"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !status.success(),
+        "desktop CLI should terminate after parent loss"
+    );
+    thread::sleep(Duration::from_millis(1300));
+    assert!(
+        !marker.exists(),
+        "connector descendant survived parent loss"
+    );
+    assert!(
+        !registry.exists(),
+        "orphaned process registry was not removed"
+    );
+}
+
+#[test]
+fn automatic_backup_retention_preserves_recovery_and_user_snapshots() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let config = directory.path().join("config.toml");
+    let backups = data.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    fs::write(&config, format!("data_dir = {data:?}\n")).unwrap();
+    for name in [
+        "cortana-20200101-000000.sqlite3",
+        "pre-restore-20200101-000000.sqlite3",
+        "cortana-embedding-migration-20200101-000000-id.sqlite3",
+        "cortana-embedding-rebuild-20200101-000000-id.sqlite3",
+        "my-personal-backup.sqlite3",
+        "cortana-20209999-999999.sqlite3",
+    ] {
+        fs::write(backups.join(name), name).unwrap();
+    }
+    Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["backup", "--keep", "1"])
+        .assert()
+        .success();
+    assert!(!backups.join("cortana-20200101-000000.sqlite3").exists());
+    for name in [
+        "pre-restore-20200101-000000.sqlite3",
+        "cortana-embedding-migration-20200101-000000-id.sqlite3",
+        "cortana-embedding-rebuild-20200101-000000-id.sqlite3",
+        "my-personal-backup.sqlite3",
+        "cortana-20209999-999999.sqlite3",
+    ] {
+        assert_eq!(fs::read_to_string(backups.join(name)).unwrap(), name);
+    }
+}
+
+#[test]
+fn explicitly_named_backup_does_not_prune_automatic_backups() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let config = directory.path().join("config.toml");
+    let backups = data.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    fs::write(&config, format!("data_dir = {data:?}\n")).unwrap();
+    let existing = backups.join("cortana-20200101-000000.sqlite3");
+    fs::write(&existing, "old automatic snapshot").unwrap();
+    let custom = backups.join("custom.sqlite3");
+    Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .arg("backup")
+        .arg(&custom)
+        .args(["--keep", "1"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(existing).unwrap(),
+        "old automatic snapshot"
+    );
+    assert!(custom.exists());
+}
+
+#[test]
+fn automatic_backup_retention_keeps_newest_and_zero_disables_pruning() {
+    for keep in ["0", "2"] {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let config = directory.path().join("config.toml");
+        let backups = data.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        fs::write(&config, format!("data_dir = {data:?}\n")).unwrap();
+        let names = [
+            "cortana-20180101-000000.sqlite3",
+            "cortana-20190101-000000.sqlite3",
+            "cortana-20200101-000000.sqlite3",
+        ];
+        for name in names {
+            fs::write(backups.join(name), name).unwrap();
+        }
+        Command::cargo_bin("cortana")
+            .unwrap()
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args(["backup", "--keep", keep])
+            .assert()
+            .success();
+        assert_eq!(backups.join(names[0]).exists(), keep == "0");
+        assert_eq!(backups.join(names[1]).exists(), keep == "0");
+        assert!(backups.join(names[2]).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_backup_retention_does_not_remove_a_named_symlink() {
+    use std::os::unix::fs::symlink;
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let config = directory.path().join("config.toml");
+    let backups = data.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    fs::write(&config, format!("data_dir = {data:?}\n")).unwrap();
+    let outside = directory.path().join("outside.sqlite3");
+    fs::write(&outside, "keep").unwrap();
+    let link = backups.join("cortana-20200101-000000.sqlite3");
+    symlink(&outside, &link).unwrap();
+    Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["backup", "--keep", "1"])
+        .assert()
+        .success();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
 }
 
 #[test]

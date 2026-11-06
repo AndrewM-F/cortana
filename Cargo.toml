@@ -18,6 +18,7 @@ cortana-core = { path = "crates/core" }
 cortana-retrieval = { path = "crates/retrieval" }
 cortana-server = { path = "crates/server" }
 cortana-mcp = { path = "crates/mcp" }
+cortana-process-job = { path = "crates/process-job" }
 
 anyhow = "1.0"
 async-trait = "0.1"
@@ -76,6 +77,7 @@ cortana-core.workspace = true
 cortana-retrieval.workspace = true
 cortana-server.workspace = true
 cortana-mcp.workspace = true
+cortana-process-job.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

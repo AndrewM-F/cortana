@@ -19,6 +19,7 @@ path = "src/bin/cortana-desktop-bridge.rs"
 
 [dependencies]
 auto-launch = "0.5"
+cortana-process-job = { path = "../../../crates/process-job" }
 dirs = "6.0"
 fs2 = "0.4"
 keyring = "4.1.6"

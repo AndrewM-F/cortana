@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,39 @@ pub struct HermesMigrationReport {
     pub google_accounts: Vec<String>,
     pub configured_sources: Vec<String>,
     pub legacy_indexes_retained: Vec<PathBuf>,
+    pub recovery_directories: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+struct RecoveryPaths(String);
+
+#[derive(Debug)]
+struct RecoveryUnsupported;
+
+impl std::fmt::Display for RecoveryUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "forced migration recovery storage is unsupported on this platform"
+        )
+    }
+}
+
+impl std::fmt::Display for RecoveryPaths {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// Retain recovery locations while suppressing arbitrary underlying errors.
+pub fn redacted_migration_error(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<RecoveryPaths>() {
+        Some(paths) => anyhow::anyhow!("Hermes migration failed; {paths}"),
+        None if error.downcast_ref::<RecoveryUnsupported>().is_some() => {
+            anyhow::anyhow!("Hermes migration failed; {RecoveryUnsupported}")
+        }
+        None => anyhow::anyhow!("Hermes migration failed"),
+    }
 }
 
 pub fn migrate_hermes(options: &HermesMigrationOptions) -> Result<HermesMigrationReport> {
@@ -223,6 +257,10 @@ pub fn migrate_hermes(options: &HermesMigrationOptions) -> Result<HermesMigratio
         .map(|name| options.hermes_home.join(name))
         .filter(|path| path.exists())
         .collect::<Vec<_>>();
+    transaction.stage(
+        &options.config_path,
+        toml::to_string_pretty(&config)?.as_bytes(),
+    )?;
     let report = HermesMigrationReport {
         migrated_at: Utc::now().to_rfc3339(),
         config_path: options.config_path.clone(),
@@ -230,11 +268,8 @@ pub fn migrate_hermes(options: &HermesMigrationOptions) -> Result<HermesMigratio
         google_accounts: migrated_accounts,
         configured_sources,
         legacy_indexes_retained,
+        recovery_directories: transaction.recovery_dirs.values().cloned().collect(),
     };
-    transaction.stage(
-        &options.config_path,
-        toml::to_string_pretty(&config)?.as_bytes(),
-    )?;
     transaction.stage(&report_path, serde_json::to_vec_pretty(&report)?.as_slice())?;
     fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("failed to create {}", config.data_dir.display()))?;
@@ -337,13 +372,14 @@ fn find_embedding_router() -> Option<PathBuf> {
 struct MigrationTransaction {
     outputs: Vec<PendingOutput>,
     replace: bool,
+    preserve_on_drop: bool,
+    recovery_dirs: BTreeMap<PathBuf, PathBuf>,
 }
 
 struct PendingOutput {
     path: PathBuf,
     temporary: PathBuf,
     backup: Option<PathBuf>,
-    published: bool,
 }
 
 impl MigrationTransaction {
@@ -351,6 +387,8 @@ impl MigrationTransaction {
         Self {
             outputs: Vec::new(),
             replace,
+            preserve_on_drop: false,
+            recovery_dirs: BTreeMap::new(),
         }
     }
 
@@ -383,6 +421,7 @@ impl MigrationTransaction {
             .parent()
             .context("secure output path must have a parent directory")?;
         fs::create_dir_all(parent)?;
+        self.prepare_recovery_dir(parent)?;
         let temporary = parent.join(format!(
             ".{}.{}.tmp",
             path.file_name()
@@ -395,16 +434,46 @@ impl MigrationTransaction {
             path: path.to_path_buf(),
             temporary,
             backup: None,
-            published: false,
         });
         Ok(())
+    }
+
+    fn prepare_recovery_dir(&mut self, parent: &Path) -> Result<()> {
+        if !self.replace || self.recovery_dirs.contains_key(parent) {
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        return Err(anyhow::anyhow!("private recovery unavailable").context(RecoveryUnsupported));
+        #[cfg(unix)]
+        {
+            let path = tempfile::Builder::new()
+                .prefix(".cortana-migration-recovery-")
+                .tempdir_in(parent)?
+                .keep();
+            // The recovery directory holds the user's originals: make it owner-only
+            // whatever mode the temporary-directory builder and umask produce.
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+            self.recovery_dirs.insert(parent.to_path_buf(), path);
+            Ok(())
+        }
     }
 
     fn publish(self) -> Result<()> {
         self.publish_with_failure(None)
     }
 
-    fn publish_with_failure(mut self, fail_at: Option<usize>) -> Result<()> {
+    fn publish_with_failure(self, fail_at: Option<usize>) -> Result<()> {
+        self.publish_with_hook(fail_at, |_| {})
+    }
+
+    fn publish_with_hook(
+        mut self,
+        fail_at: Option<usize>,
+        mut before_publish: impl FnMut(usize),
+    ) -> Result<()> {
+        // Once publication starts, another process can modify a visible output.
+        // Retain all artifacts on error or unwind rather than guessing ownership.
+        self.preserve_on_drop = true;
         let result = (|| {
             for (index, output) in self.outputs.iter_mut().enumerate() {
                 if fail_at == Some(index) {
@@ -421,7 +490,11 @@ impl MigrationTransaction {
                         .path
                         .parent()
                         .context("secure output path must have a parent directory")?;
-                    let backup = parent.join(format!(
+                    let recovery_dir = self
+                        .recovery_dirs
+                        .get(parent)
+                        .context("missing private migration recovery directory")?;
+                    let backup = recovery_dir.join(format!(
                         ".{}.{}.bak",
                         output
                             .path
@@ -438,86 +511,58 @@ impl MigrationTransaction {
                     })?;
                     output.backup = Some(backup);
                 }
-                fs::rename(&output.temporary, &output.path)
-                    .with_context(|| format!("failed to publish {}", output.path.display()))?;
-                output.published = true;
+                before_publish(index);
+                // The existence check and backup move cannot reserve the name.
+                // A sibling hard link fails atomically if another writer claims it.
+                fs::hard_link(&output.temporary, &output.path).with_context(|| {
+                    format!(
+                        "failed to publish {} without replacement",
+                        output.path.display()
+                    )
+                })?;
+                fs::remove_file(&output.temporary).with_context(|| {
+                    format!("failed to remove staged {}", output.temporary.display())
+                })?;
             }
             Ok::<(), anyhow::Error>(())
         })();
 
         match result {
-            Ok(()) => {
-                for output in &self.outputs {
-                    if let Some(backup) = &output.backup
-                        && let Err(error) = fs::remove_file(backup)
-                    {
-                        tracing::warn!(
-                            path = %backup.display(),
-                            %error,
-                            "failed to remove migration backup after successful publication"
-                        );
-                    }
-                }
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) => {
-                let rollback_error = self.rollback();
-                if let Err(rollback_error) = rollback_error {
-                    Err(error.context(format!(
-                        "migration publication failed and rollback was incomplete: {rollback_error}"
-                    )))
-                } else {
-                    Err(error)
-                }
+                let paths = self
+                    .outputs
+                    .iter()
+                    .map(|output| {
+                        let backup = output
+                            .backup
+                            .as_ref()
+                            .map_or_else(|| "none".to_owned(), |path| path.display().to_string());
+                        format!(
+                            "destination={}, staged={}, backup={backup}",
+                            output.path.display(),
+                            output.temporary.display()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(error.context(RecoveryPaths(format!(
+                    "migration publication failed; partial outputs and recovery files may remain; \
+                     automatic rollback was withheld to preserve concurrent edits: {paths}"
+                ))))
             }
-        }
-    }
-
-    fn rollback(&mut self) -> Result<()> {
-        let mut first_error = None;
-        for output in self.outputs.iter_mut().rev() {
-            if output.published
-                && let Err(error) = fs::remove_file(&output.path)
-                && error.kind() != std::io::ErrorKind::NotFound
-                && first_error.is_none()
-            {
-                first_error = Some(anyhow::anyhow!(
-                    "failed to remove partially published {}: {error}",
-                    output.path.display()
-                ));
-            }
-            if let Some(backup) = output.backup.take()
-                && let Err(error) = fs::rename(&backup, &output.path)
-                && first_error.is_none()
-            {
-                first_error = Some(anyhow::anyhow!(
-                    "failed to restore {} from backup: {error}",
-                    output.path.display()
-                ));
-            }
-            if let Err(error) = fs::remove_file(&output.temporary)
-                && error.kind() != std::io::ErrorKind::NotFound
-                && first_error.is_none()
-            {
-                first_error = Some(anyhow::anyhow!(
-                    "failed to remove staged {}: {error}",
-                    output.path.display()
-                ));
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
         }
     }
 }
 
 impl Drop for MigrationTransaction {
     fn drop(&mut self) {
-        for output in &self.outputs {
-            let _ = fs::remove_file(&output.temporary);
-            if let Some(backup) = &output.backup {
-                let _ = fs::remove_file(backup);
+        if !self.preserve_on_drop {
+            for output in &self.outputs {
+                let _ = fs::remove_file(&output.temporary);
+            }
+            for path in self.recovery_dirs.values() {
+                let _ = fs::remove_dir(path);
             }
         }
     }
@@ -575,6 +620,26 @@ fn regular_file_no_symlink(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery_backup(root: &Path) -> PathBuf {
+        let directory = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".cortana-migration-recovery-")
+            })
+            .expect("recovery directory");
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
+            .expect("recovery backup")
+    }
 
     fn options(root: &Path) -> HermesMigrationOptions {
         HermesMigrationOptions {
@@ -649,6 +714,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn forced_migration_reports_private_recovery_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = options(directory.path());
+        options.force = true;
+        options.google_accounts = vec!["work".into()];
+        let config_dir = options.config_path.parent().unwrap();
+        let source_dir = options.hermes_home.join("google-tokens");
+        let target_dir = config_dir.join("google-tokens");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(source_dir.join("work.json"), "synthetic-new").unwrap();
+        fs::write(target_dir.join("work.json"), "synthetic-old").unwrap();
+        fs::write(&options.config_path, "old-config").unwrap();
+        fs::write(
+            config_dir.join("hermes-migration-report.json"),
+            "old-report",
+        )
+        .unwrap();
+
+        let report = migrate_hermes(&options).unwrap();
+        assert_eq!(report.recovery_directories.len(), 2);
+        let persisted: serde_json::Value = serde_json::from_slice(
+            &fs::read(config_dir.join("hermes-migration-report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted["recovery_directories"],
+            serde_json::to_value(&report.recovery_directories).unwrap()
+        );
+        let mut backups = Vec::new();
+        for root in &report.recovery_directories {
+            assert_eq!(
+                fs::metadata(root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            for entry in fs::read_dir(root).unwrap() {
+                backups.push(fs::read_to_string(entry.unwrap().path()).unwrap());
+            }
+        }
+        backups.sort();
+        assert_eq!(backups, ["old-config", "old-report", "synthetic-old"]);
+        assert_eq!(
+            fs::read_to_string(target_dir.join("work.json")).unwrap(),
+            "synthetic-new"
+        );
+    }
+
+    #[test]
+    fn redacted_error_exposes_recovery_paths_without_underlying_details() {
+        use anyhow::Context as _;
+
+        let error = Err::<(), _>(anyhow::anyhow!("synthetic-secret"))
+            .context(RecoveryPaths("backup=/safe/location".into()))
+            .unwrap_err();
+        let rendered = format!("{:#}", redacted_migration_error(error));
+        assert!(rendered.contains("backup=/safe/location"));
+        assert!(!rendered.contains("synthetic-secret"));
+        assert_eq!(
+            redacted_migration_error(anyhow::anyhow!("synthetic-secret")).to_string(),
+            "Hermes migration failed"
+        );
+        let unsupported = Err::<(), _>(anyhow::anyhow!("synthetic-secret"))
+            .context(RecoveryUnsupported)
+            .unwrap_err();
+        let rendered = format!("{:#}", redacted_migration_error(unsupported));
+        assert!(rendered.contains("unsupported on this platform"));
+        assert!(!rendered.contains("synthetic-secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn writes_migrated_credentials_with_owner_only_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -708,7 +846,282 @@ mod tests {
     }
 
     #[test]
-    fn rolls_back_partial_publication_without_leaving_staged_files() {
+    fn concurrent_output_creation_does_not_get_overwritten_without_force() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.json");
+        let second = directory.path().join("second.json");
+        let mut transaction = MigrationTransaction::new(false);
+        transaction.stage(&first, b"new-first").unwrap();
+        transaction.stage(&second, b"new-second").unwrap();
+        let result = transaction.publish_with_hook(None, |index| {
+            if index == 1 {
+                fs::write(&second, "concurrent data").unwrap();
+            }
+        });
+        assert!(result.is_err(), "concurrent output must abort migration");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "concurrent data");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "new-first");
+    }
+
+    #[test]
+    fn migration_external_writer_helper() {
+        let Some(path) = std::env::var_os("CORTANA_TEST_MIGRATION_WRITER_PATH") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        if let Some(ready) = std::env::var_os("CORTANA_TEST_MIGRATION_WRITER_READY") {
+            let go = PathBuf::from(std::env::var_os("CORTANA_TEST_MIGRATION_WRITER_GO").unwrap());
+            let done =
+                PathBuf::from(std::env::var_os("CORTANA_TEST_MIGRATION_WRITER_DONE").unwrap());
+            let mut file = OpenOptions::new().write(true).open(path).unwrap();
+            fs::write(ready, "ready").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !go.exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            file.write_all(b"external").unwrap();
+            file.sync_all().unwrap();
+            fs::write(done, "done").unwrap();
+            return;
+        }
+        if std::env::var_os("CORTANA_TEST_MIGRATION_WRITER_REPLACE").is_some() {
+            let replacement = path.with_extension("writer-new");
+            fs::write(&replacement, "external edit").unwrap();
+            fs::rename(replacement, path).unwrap();
+        } else {
+            fs::write(path, "external edit").unwrap();
+        }
+    }
+
+    fn check_failed_publication_preserves_external_process_edits(force: bool, replace: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.json");
+        let second = directory.path().join("second.json");
+        if force {
+            fs::write(&first, "original").unwrap();
+        }
+        let mut transaction = MigrationTransaction::new(force);
+        transaction.stage(&first, b"new-first").unwrap();
+        transaction.stage(&second, b"new-second").unwrap();
+        let staged_second = transaction.outputs[1].temporary.clone();
+        let result = transaction.publish_with_hook(None, |index| {
+            if index == 1 {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "migration::tests::migration_external_writer_helper",
+                    ])
+                    .env("CORTANA_TEST_MIGRATION_WRITER_PATH", &first);
+                if replace {
+                    command.env("CORTANA_TEST_MIGRATION_WRITER_REPLACE", "1");
+                }
+                let child = command.output().unwrap();
+                assert!(child.status.success());
+                if force {
+                    fs::remove_file(&staged_second).unwrap();
+                } else {
+                    fs::write(&second, "concurrent creation").unwrap();
+                }
+            }
+        });
+        let error = result.expect_err("publication must fail");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "external edit");
+        if force {
+            let backup = recovery_backup(directory.path());
+            assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
+            assert!(format!("{error:#}").contains(&backup.display().to_string()));
+        } else {
+            assert_eq!(fs::read_to_string(&second).unwrap(), "concurrent creation");
+        }
+    }
+
+    #[test]
+    fn failed_no_force_publication_preserves_external_process_edits() {
+        check_failed_publication_preserves_external_process_edits(false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_force_publication_preserves_external_process_edits() {
+        check_failed_publication_preserves_external_process_edits(true, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_publication_preserves_external_atomic_replacements() {
+        check_failed_publication_preserves_external_process_edits(false, true);
+        check_failed_publication_preserves_external_process_edits(true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_publication_preserves_file_created_after_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output.json");
+        fs::write(&output, "original").unwrap();
+        let mut transaction = MigrationTransaction::new(true);
+        transaction.stage(&output, b"migrated").unwrap();
+        let result = transaction.publish_with_hook(None, |_| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "migration::tests::migration_external_writer_helper",
+                ])
+                .env("CORTANA_TEST_MIGRATION_WRITER_PATH", &output)
+                .output()
+                .unwrap();
+            assert!(child.status.success());
+        });
+        let error = result.expect_err("a newly claimed destination must stop publication");
+        assert_eq!(fs::read_to_string(output).unwrap(), "external edit");
+        let backup = recovery_backup(directory.path());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
+        assert!(format!("{error:#}").contains(&backup.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_force_retains_private_backup_with_external_open_handle_edit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("credential.json");
+        fs::write(&output, "original").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o644)).unwrap();
+        let ready = directory.path().join("ready");
+        let go = directory.path().join("go");
+        let done = directory.path().join("done");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "migration::tests::migration_external_writer_helper",
+            ])
+            .env("CORTANA_TEST_MIGRATION_WRITER_PATH", &output)
+            .env("CORTANA_TEST_MIGRATION_WRITER_READY", &ready)
+            .env("CORTANA_TEST_MIGRATION_WRITER_GO", &go)
+            .env("CORTANA_TEST_MIGRATION_WRITER_DONE", &done)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut transaction = MigrationTransaction::new(true);
+        transaction.stage(&output, b"replacement").unwrap();
+        transaction.publish().unwrap();
+        fs::write(&go, "go").unwrap();
+        while !done.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "replacement");
+        let backup = recovery_backup(directory.path());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "external");
+        let private = backup.parent().unwrap();
+        assert_eq!(
+            fs::metadata(private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_unwind_preserves_backup_and_concurrent_edit() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.json");
+        let second = directory.path().join("second.json");
+        fs::write(&first, "original").unwrap();
+        let mut transaction = MigrationTransaction::new(true);
+        transaction.stage(&first, b"new-first").unwrap();
+        transaction.stage(&second, b"new-second").unwrap();
+        let staged_second = transaction.outputs[1].temporary.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            transaction.publish_with_hook(None, |index| {
+                if index == 1 {
+                    fs::write(&first, "external edit").unwrap();
+                    panic!("injected publication interruption");
+                }
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "external edit");
+        assert_eq!(fs::read_to_string(staged_second).unwrap(), "new-second");
+        let backup = recovery_backup(directory.path());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "original");
+    }
+
+    #[test]
+    fn staging_failure_still_cleans_private_temporaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output.json");
+        {
+            let mut transaction = MigrationTransaction::new(false);
+            transaction.stage(&output, b"staged").unwrap();
+            assert!(transaction.stage(&output, b"duplicate").is_err());
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_staging_failure_removes_empty_recovery_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output.json");
+        {
+            let mut transaction = MigrationTransaction::new(true);
+            transaction.stage(&output, b"staged").unwrap();
+            assert!(transaction.stage(&output, b"duplicate").is_err());
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_no_replace_publication_retains_earlier_outputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.json");
+        let second = directory.path().join("second.json");
+        let mut transaction = MigrationTransaction::new(false);
+        transaction.stage(&first, b"new-first").unwrap();
+        transaction.stage(&second, b"new-second").unwrap();
+        let staged_second = transaction.outputs[1].temporary.clone();
+        let result = transaction.publish_with_hook(None, |index| {
+            if index == 1 {
+                fs::remove_file(&staged_second).unwrap();
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "new-first");
+        assert!(!second.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_still_replaces_existing_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing.json");
+        fs::write(&path, "old").unwrap();
+        let mut transaction = MigrationTransaction::new(true);
+        transaction.stage(&path, b"new").unwrap();
+        transaction.publish().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(recovery_backup(directory.path())).unwrap(),
+            "old"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_publication_retains_staged_files_for_recovery() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let first = directory.path().join("first.json");
         let second = directory.path().join("second.json");
@@ -724,13 +1137,9 @@ mod tests {
         let error = transaction
             .publish_with_failure(Some(1))
             .expect_err("injected failure must abort publication");
-        assert!(
-            error
-                .to_string()
-                .contains("injected migration publication failure")
-        );
+        assert!(format!("{error:#}").contains("injected migration publication failure"));
 
-        assert!(!first.exists(), "new outputs must be removed on rollback");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "new-first");
         assert_eq!(fs::read_to_string(&second).expect("restored output"), "old");
         let entries = fs::read_dir(directory.path())
             .expect("read directory")
@@ -738,8 +1147,8 @@ mod tests {
             .expect("directory entries");
         assert_eq!(
             entries.len(),
-            1,
-            "temporary and backup files must be cleaned up"
+            4,
+            "the unpublished staged file and recovery directory are retained"
         );
     }
 }

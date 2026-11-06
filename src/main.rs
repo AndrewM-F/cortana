@@ -1,5 +1,13 @@
 use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(windows)]
+use std::io::Read;
 use std::io::{BufRead, Write};
+#[cfg(unix)]
+use std::os::fd::FromRawFd;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,9 +30,13 @@ use cortana::{
     api, buzz_communities, discord_rpc, github_oauth, google_oauth, mcp, migration,
     provider_models, service, slack_oauth, source_status, source_validation, supervisor,
 };
+#[cfg(windows)]
+use cortana_process_job::JobObject;
 use fs2::FileExt;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
+#[cfg(all(any(unix, windows), not(test)))]
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command as ProcessCommand;
 
 // Leave half of the default local TEI permits available for interactive agents.
@@ -42,6 +54,16 @@ const DIRECT_INGEST_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const DIRECT_INGEST_MAX_SECONDS: u64 = 15 * 60;
 const MAX_JSONL_LINE_BYTES: usize = 8 * 1024 * 1024;
 const QUARANTINE_ACL_LABEL: &str = "__quarantine__";
+#[cfg(unix)]
+const CONNECTOR_SUPERVISOR_ARG: &str = "--cortana-internal-connector-supervisor";
+#[cfg(unix)]
+const CONNECTOR_GROUPS_ENV: &str = "CORTANA_CONNECTOR_GROUPS_DIR";
+#[cfg(unix)]
+const PARENT_LIVENESS_FD_ENV: &str = "CORTANA_DESKTOP_PARENT_LIVENESS_FD";
+#[cfg(windows)]
+const CONNECTOR_SUPERVISOR_ARG: &str = "--cortana-internal-connector-supervisor";
+#[cfg(windows)]
+const DESKTOP_STARTUP_GATE_ENV: &str = "CORTANA_DESKTOP_STARTUP_GATE";
 
 #[derive(Debug, Parser)]
 #[command(name = "cortana", version, about = "Agent-native second brain")]
@@ -1120,7 +1142,25 @@ const MAX_AUDIT_EXPORT_EVENTS: usize = 100_000;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    configure_desktop_process_group();
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CONNECTOR_SUPERVISOR_ARG))
+    {
+        return run_windows_connector_supervisor();
+    }
+    #[cfg(windows)]
+    if std::env::var_os(DESKTOP_STARTUP_GATE_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let mut gate = [0_u8; 1];
+        std::io::stdin()
+            .read_exact(&mut gate)
+            .context("wait for desktop process job assignment")?;
+        anyhow::ensure!(gate == [1], "desktop startup gate was not released");
+    }
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CONNECTOR_SUPERVISOR_ARG))
+    {
+        return run_connector_supervisor();
+    }
+    configure_desktop_process_group()?;
     init_tracing();
     let cli = Cli::parse();
     if let Some(Command::Init {
@@ -1147,7 +1187,7 @@ async fn main() -> Result<()> {
     {
         let home = dirs::home_dir().context("cannot resolve the home directory")?;
         let config_path = cli.config.clone().unwrap_or_else(default_config_path);
-        migration::migrate_hermes(&migration::HermesMigrationOptions {
+        let report = migration::migrate_hermes(&migration::HermesMigrationOptions {
             config_path,
             hermes_home: hermes_home.clone().unwrap_or_else(|| home.join(".hermes")),
             developer_root: developer_root
@@ -1159,8 +1199,11 @@ async fn main() -> Result<()> {
             slack_channels: slack_channels.clone(),
             force: *force,
         })
-        .map_err(|_| anyhow::anyhow!("Hermes migration failed"))?;
+        .map_err(migration::redacted_migration_error)?;
         println!("migrated Hermes configuration");
+        for directory in report.recovery_directories {
+            eprintln!("migration recovery directory: {}", directory.display());
+        }
         return Ok(());
     }
     if let Some(Command::Eval {
@@ -1962,20 +2005,299 @@ async fn main() -> Result<()> {
     }
 }
 
-fn configure_desktop_process_group() {
+/// Runs connector code only after its parent has assigned this process to a
+/// kill-on-close Job Object. The process stays in that job while it launches
+/// the connector, so descendants inherit the same cancellation boundary.
+#[cfg(windows)]
+fn run_windows_connector_supervisor() -> Result<()> {
+    let mut gate = [0_u8; 1];
+    std::io::stdin()
+        .read_exact(&mut gate)
+        .context("wait for connector Job Object assignment")?;
+    anyhow::ensure!(gate == [1], "connector startup gate was not released");
+
+    let mut arguments = std::env::args_os().skip(2);
+    let executable = arguments
+        .next()
+        .context("connector supervisor is missing its executable")?;
+    let status = std::process::Command::new(executable)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .context("start connector command")?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// Private gated launcher for Unix connector jobs. The desktop parent records
+/// this process group before releasing stdin. EOF before startup prevents the
+/// connector from running; EOF during execution tears down the owned group.
+#[cfg(unix)]
+fn run_connector_supervisor() -> Result<()> {
+    // Refuse manual invocation from a terminal or another shared process
+    // group: the parent-loss handler is allowed to signal this whole group.
+    anyhow::ensure!(
+        unsafe { libc::getpgrp() } == unsafe { libc::getpid() },
+        "connector supervisor must lead a dedicated process group"
+    );
+    let mut gate = [0_u8; 1];
+    std::io::stdin()
+        .read_exact(&mut gate)
+        .context("wait for connector process-group registration")?;
+    anyhow::ensure!(gate == [1], "connector startup gate was not released");
+    let mut arguments = std::env::args_os().skip(2);
+    let status_path = arguments
+        .next()
+        .context("connector supervisor is missing its status file")?;
+    let executable = arguments
+        .next()
+        .context("connector supervisor is missing its executable")?;
+    let parent_watch = std::thread::spawn(|| {
+        let mut byte = [0_u8; 1];
+        loop {
+            match std::io::stdin().read(&mut byte) {
+                Ok(0) => {
+                    kill_owned_connector_process_group();
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    kill_owned_connector_process_group();
+                    return;
+                }
+            }
+        }
+    });
+    let status = std::process::Command::new(executable)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    let code = match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("start connector command: {error}");
+            127
+        }
+    };
+    let mut result = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(status_path)
+        .context("open connector supervisor status file")?;
+    writeln!(result, "{code}").context("write connector supervisor status")?;
+    // Keep the process-group leader alive until the parent sees the status and
+    // kills the group, preventing PGID reuse before descendant cleanup. If
+    // the parent disappears first, the concurrent watcher kills this group.
+    let _ = parent_watch.join();
+    std::process::exit(code);
+}
+
+#[cfg(unix)]
+fn kill_owned_connector_process_group() {
+    let pid = unsafe { libc::getpid() };
+    if unsafe { libc::getpgrp() } != pid {
+        return;
+    }
+    let Some(registry) = std::env::var_os(CONNECTOR_GROUPS_ENV).map(PathBuf::from) else {
+        // SAFETY: the supervisor verified that it leads a dedicated group.
+        unsafe {
+            libc::kill(0, libc::SIGKILL);
+        }
+        return;
+    };
+    for _ in 0..10 {
+        match lock_connector_group_registry(&registry) {
+            Ok(_lock) => {
+                let marker = registry.join(pid.to_string());
+                if marker.exists() {
+                    // Remove our registration while holding the lock before
+                    // killing ourselves. Other owners then cannot signal a
+                    // stale PGID after this supervisor is reaped.
+                    let _ = std::fs::remove_file(marker);
+                    // SAFETY: this process verified that it leads the group.
+                    unsafe {
+                        libc::kill(0, libc::SIGKILL);
+                    }
+                }
+                return;
+            }
+            Err(_) if !registry.exists() => {
+                // The native owner removes this directory only after it has
+                // closed the registry and swept every registered connector.
+                // Still stop this verified group in case teardown raced us.
+                unsafe {
+                    libc::kill(0, libc::SIGKILL);
+                }
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    // The registry is unavailable. Stop this verified process group after a
+    // bounded wait; the owner cannot safely signal an unverified PGID.
+    unsafe {
+        libc::kill(0, libc::SIGKILL);
+    }
+}
+
+fn configure_desktop_process_group() -> Result<()> {
     #[cfg(unix)]
     if std::env::var_os("CORTANA_DESKTOP_PROCESS_GROUP").is_some() {
         // Desktop source jobs are cancelled as a unit. Keep the wrapper and
         // its connector children in one process group without changing the
         // terminal job-control behavior of normal CLI invocations.
         let result = unsafe { libc::setpgid(0, 0) };
-        if result != 0 {
-            eprintln!(
-                "warning: could not isolate Desktop source job process group: {}",
+        anyhow::ensure!(
+            result == 0,
+            "could not isolate Desktop source job process group: {}",
+            std::io::Error::last_os_error()
+        );
+        let pid = unsafe { libc::getpid() };
+        anyhow::ensure!(
+            unsafe { libc::getpgrp() } == pid,
+            "Desktop source job does not own its process group"
+        );
+        let registry = std::env::var_os(CONNECTOR_GROUPS_ENV).map(PathBuf::from);
+        let parent_reader = if let Some(raw_fd) = std::env::var_os(PARENT_LIVENESS_FD_ENV) {
+            let raw_fd: libc::c_int = raw_fd
+                .to_string_lossy()
+                .parse()
+                .context("invalid desktop parent-liveness file descriptor")?;
+            // Mark the inherited descriptor close-on-exec before any command
+            // can spawn. Connector children use their own gated stdin pipe.
+            let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+            anyhow::ensure!(
+                flags != -1,
+                "read parent-liveness descriptor flags: {}",
                 std::io::Error::last_os_error()
             );
+            let result = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            anyhow::ensure!(
+                result != -1,
+                "protect parent-liveness descriptor: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: the desktop bridge transferred ownership of this live
+            // Unix stream descriptor to this process.
+            Some(unsafe { std::fs::File::from_raw_fd(raw_fd) })
+        } else {
+            None
+        };
+        std::thread::spawn(move || match parent_reader {
+            Some(reader) => watch_desktop_parent(reader, registry),
+            None => {
+                let stdin = std::io::stdin();
+                watch_desktop_parent(stdin.lock(), registry);
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn watch_desktop_parent(mut input: impl Read, registry: Option<PathBuf>) {
+    let mut byte = [0_u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => {
+                stop_desktop_group_after_parent_loss(&registry);
+                return;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                stop_desktop_group_after_parent_loss(&registry);
+                return;
+            }
         }
     }
+}
+
+#[cfg(unix)]
+fn stop_desktop_group_after_parent_loss(registry: &Option<PathBuf>) {
+    if let Some(path) = registry {
+        let mut cleared = !path.exists();
+        for _ in 0..10 {
+            if !path.exists() || kill_registered_connector_groups(path) {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if cleared {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+    // SAFETY: configure_desktop_process_group verified that this process
+    // leads its own group. Parent EOF means the native wrapper is gone.
+    unsafe {
+        libc::kill(0, libc::SIGKILL);
+    }
+}
+
+#[cfg(unix)]
+fn kill_registered_connector_groups(registry: &Path) -> bool {
+    let Ok(_lock) = lock_connector_group_registry(registry) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(registry) else {
+        return false;
+    };
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry.join(".closed"))
+        .is_err()
+    {
+        return false;
+    }
+    let mut cleared = true;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pgid) = name.parse::<i32>() else {
+            continue;
+        };
+        if pgid > 0 {
+            // SAFETY: only the desktop wrapper can write to this private dir.
+            let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            if result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                let _ = std::fs::remove_file(entry.path());
+            } else {
+                cleared = false;
+            }
+        }
+    }
+    cleared
+}
+
+#[cfg(unix)]
+fn lock_connector_group_registry(registry: &Path) -> std::io::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry.join(".lock"))?;
+    for _ in 0..10 {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok(lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "connector group registry lock timed out",
+    ))
 }
 
 fn mcp_source_groups(config: &Config) -> (Vec<String>, Vec<String>) {
@@ -4216,7 +4538,7 @@ fn backup_database(config: &Config, output: Option<&std::path::Path>, keep: usiz
     let store = Store::open(&config.database_path())?;
     store.integrity_check()?;
     store.backup(&destination)?;
-    if destination.parent() == Some(directory.as_path()) {
+    if output.is_none() {
         prune_backups(&directory, keep, Some(&destination))?;
     }
     println!("backup verified: {}", destination.display());
@@ -4434,14 +4756,37 @@ fn prune_backups(
     if keep == 0 || !directory.is_dir() {
         return Ok(());
     }
-    let mut backups = std::fs::read_dir(directory)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "sqlite3")
-                && protected.is_none_or(|protected| path != protected)
-        })
-        .collect::<Vec<_>>();
+    let mut backups = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(timestamp) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("cortana-"))
+            .and_then(|name| name.strip_suffix(".sqlite3"))
+        else {
+            continue;
+        };
+        // Only the exact automatically generated name belongs to this
+        // retention series. Recovery and explicitly named backups are separate.
+        if timestamp.len() != 15
+            || !timestamp.bytes().enumerate().all(|(index, byte)| {
+                if index == 8 {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit()
+                }
+            })
+            || chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%d-%H%M%S").is_err()
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let path = entry.path();
+        if protected.is_none_or(|protected| path != protected) {
+            backups.push(path);
+        }
+    }
     backups.sort();
     let remove = backups.len().saturating_sub(keep.saturating_sub(1));
     for path in backups.into_iter().take(remove) {
@@ -5278,6 +5623,222 @@ fn validate_connector_spool(
     })
 }
 
+// Owns staging and the running child until a successful result is handed off.
+// Drop also runs when an async task is aborted, where async cleanup is unavailable.
+struct ConnectorProcessGuard {
+    child: Option<tokio::process::Child>,
+    #[cfg(all(any(unix, windows), not(test)))]
+    gate: Option<tokio::process::ChildStdin>,
+    spool: PathBuf,
+    diagnostics: PathBuf,
+    #[cfg(all(unix, not(test)))]
+    status_file: PathBuf,
+    #[cfg(unix)]
+    group_id: Option<u32>,
+    #[cfg(unix)]
+    group_marker: Option<PathBuf>,
+    #[cfg(all(windows, not(test)))]
+    job: Option<JobObject>,
+    completed: bool,
+}
+
+impl Drop for ConnectorProcessGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            self.kill_owned_group();
+            let _ = child.start_kill();
+            drop(child);
+        }
+        let _ = std::fs::remove_file(&self.spool);
+        let _ = std::fs::remove_file(&self.diagnostics);
+        #[cfg(all(unix, not(test)))]
+        let _ = std::fs::remove_file(&self.status_file);
+    }
+}
+
+impl ConnectorProcessGuard {
+    #[cfg(all(unix, not(test)))]
+    async fn release_gate(&mut self) -> Result<()> {
+        let gate = self
+            .gate
+            .as_mut()
+            .context("connector supervisor has no startup gate")?;
+        gate.write_all(&[1])
+            .await
+            .context("release connector startup gate")?;
+        Ok(())
+    }
+
+    #[cfg(all(windows, not(test)))]
+    async fn assign_job_before_releasing_gate(&mut self) -> Result<()> {
+        let child = self
+            .child
+            .as_ref()
+            .context("connector supervisor is missing")?;
+        let process = child
+            .raw_handle()
+            .context("connector supervisor exited before Job Object assignment")?;
+        let job = self.job.as_ref().context("connector has no Job Object")?;
+        let gate = self
+            .gate
+            .as_mut()
+            .context("connector supervisor has no startup gate")?;
+        let release = job
+            .assign_before_release(process, async {
+                gate.write_all(&[1])
+                    .await
+                    .context("release connector startup gate")
+            })
+            .context("assign connector supervisor to its Job Object")?;
+        release.await
+    }
+
+    #[cfg(unix)]
+    fn register_group(&mut self, registry: Option<&Path>, pid: Option<u32>) -> Result<()> {
+        let Some(registry) = registry else {
+            return Ok(());
+        };
+        let Some(pid) = pid.filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) else {
+            anyhow::bail!("connector process has no valid process-group ID");
+        };
+        let _lock = lock_connector_group_registry(registry)?;
+        anyhow::ensure!(
+            !registry.join(".closed").exists(),
+            "connector process registry is shutting down"
+        );
+        let marker = registry.join(pid.to_string());
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .with_context(|| format!("register connector process group {pid}"))?;
+        self.group_marker = Some(marker);
+        writeln!(file, "{pid}")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn kill_owned_group(&mut self) -> bool {
+        if let Some(marker) = self.group_marker.take() {
+            let Some(registry) = marker.parent() else {
+                return false;
+            };
+            for _ in 0..10 {
+                match lock_connector_group_registry(registry) {
+                    Ok(_lock) => {
+                        if marker.exists() {
+                            kill_connector_group(self.group_id);
+                            let _ = std::fs::remove_file(marker);
+                        }
+                        return true;
+                    }
+                    Err(_) if !marker.exists() => return true,
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            self.group_marker = Some(marker);
+            false
+        } else {
+            kill_connector_group(self.group_id);
+            true
+        }
+    }
+
+    #[cfg(all(unix, not(test)))]
+    async fn finish(&mut self) {
+        // The supervisor keeps the group leader alive until this point, so
+        // process-group identity cannot be reused before cleanup completes.
+        let group_cleaned = self.kill_owned_group();
+        if !group_cleaned {
+            // Closing the pipe asks the gated supervisor to finish its own
+            // bounded cleanup before we wait for it.
+            self.gate.take();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait().await;
+        }
+        self.gate.take();
+        let _ = std::fs::remove_file(&self.status_file);
+        self.completed = true;
+    }
+
+    async fn terminate(&mut self) {
+        #[cfg(unix)]
+        let group_cleaned = self.kill_owned_group();
+        #[cfg(windows)]
+        let group_cleaned = self.job.as_ref().is_some_and(|job| job.terminate().is_ok());
+        #[cfg(all(not(unix), not(windows)))]
+        let group_cleaned = false;
+
+        #[cfg(all(windows, not(test)))]
+        if !group_cleaned {
+            // Closing the kill-on-close handle is the bounded fallback if the
+            // explicit TerminateJobObject call failed.
+            self.job.take();
+        }
+
+        if !group_cleaned {
+            // If registry locking failed, closing the liveness pipe lets the
+            // supervisor perform its own bounded process-group cleanup.
+            #[cfg(all(unix, not(test)))]
+            self.gate.take();
+            #[cfg(all(unix, test))]
+            kill_connector_group(self.group_id);
+        }
+
+        if let Some(mut child) = self.child.take() {
+            #[cfg(all(not(unix), not(windows)))]
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+
+        #[cfg(all(unix, not(test)))]
+        self.gate.take();
+        #[cfg(unix)]
+        {
+            // The marker was removed before signaling (or the supervisor
+            // took over after gate closure). Drop must not signal this ID
+            // again after the supervisor is reaped.
+            self.group_id = None;
+            self.group_marker = None;
+        }
+    }
+
+    #[cfg(all(windows, not(test)))]
+    async fn finish(&mut self) {
+        // Closing a kill-on-close job also stops descendants left behind by a
+        // connector that exited normally.
+        self.job.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait().await;
+        }
+        self.gate.take();
+        self.completed = true;
+    }
+
+    #[cfg(all(unix, test))]
+    fn complete(&mut self) {
+        let _ = self.kill_owned_group();
+        self.completed = true;
+    }
+}
+
+#[cfg(unix)]
+fn kill_connector_group(pid: Option<u32>) {
+    if let Some(pid) = pid.filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
+        // SAFETY: connector children are launched into a process group whose
+        // leader is this PID; the group contains no sibling connector work.
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
 async fn run_connector_to_spool(
     config: &Config,
     source: &SourceConfig,
@@ -5285,46 +5846,181 @@ async fn run_connector_to_spool(
     document_cap: Option<usize>,
     no_cache: bool,
 ) -> Result<(PathBuf, PathBuf)> {
+    let timeout = Duration::from_secs(config.connectors.timeout_seconds.max(1))
+        .min(control.remaining(&source.name)?);
+    let started = std::time::Instant::now();
+    let mut command = configured_connector_command(config, source, document_cap, no_cache)?;
     let staging = prepare_connector_staging(&config.data_dir, true)?;
     let identifier = uuid::Uuid::new_v4();
     let spool = staging.join(format!("connector-{identifier}.jsonl"));
     let diagnostics = staging.join(format!("connector-{identifier}.stderr"));
+    #[cfg(all(unix, not(test)))]
+    let status_file = Some(staging.join(format!("connector-{identifier}.status")));
+    #[cfg(all(unix, test))]
+    let status_file: Option<PathBuf> = None;
+    #[cfg(all(windows, not(test)))]
+    let windows_supervisor = std::env::current_exe().context("locate connector supervisor")?;
+    #[cfg(all(windows, not(test)))]
+    let windows_job = JobObject::new().context("create connector Job Object")?;
     let stdout = private_file(&spool)?;
-    let stderr = private_file(&diagnostics)?;
-    let mut command = configured_connector_command(config, source, document_cap, no_cache)?;
+    let stderr = match private_file(&diagnostics) {
+        Ok(file) => file,
+        Err(error) => {
+            drop(stdout);
+            let _ = std::fs::remove_file(&spool);
+            return Err(error);
+        }
+    };
+    #[cfg(all(unix, not(test)))]
+    match private_file(status_file.as_ref().expect("production status file")) {
+        Ok(file) => drop(file),
+        Err(error) => {
+            drop(stdout);
+            drop(stderr);
+            let _ = std::fs::remove_file(&spool);
+            let _ = std::fs::remove_file(&diagnostics);
+            return Err(error);
+        }
+    }
+    #[cfg(unix)]
+    let registry = std::env::var_os(CONNECTOR_GROUPS_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            config
+                .environment
+                .get(CONNECTOR_GROUPS_ENV)
+                .map(PathBuf::from)
+        });
     let executable = command.remove(0);
+    #[cfg(all(unix, not(test)))]
+    let mut process = {
+        let supervisor = std::env::current_exe().context("locate connector supervisor")?;
+        ProcessCommand::new(supervisor)
+    };
+    #[cfg(all(unix, test))]
     let mut process = ProcessCommand::new(&executable);
+    #[cfg(all(windows, not(test)))]
+    let mut process = ProcessCommand::new(windows_supervisor);
+    #[cfg(all(windows, test))]
+    let mut process = ProcessCommand::new(&executable);
+    #[cfg(all(not(unix), not(windows)))]
+    let mut process = ProcessCommand::new(&executable);
+    #[cfg(all(unix, not(test)))]
+    process
+        .arg(CONNECTOR_SUPERVISOR_ARG)
+        .arg(status_file.as_ref().expect("production status file"))
+        .arg(&executable)
+        .args(&command)
+        .envs(&config.environment)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(true);
+    #[cfg(all(unix, test))]
     process
         .args(&command)
         .envs(&config.environment)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(true);
+    #[cfg(all(windows, not(test)))]
+    process
+        .arg(CONNECTOR_SUPERVISOR_ARG)
+        .arg(&executable)
+        .args(&command)
+        .envs(&config.environment)
+        .env_remove(DESKTOP_STARTUP_GATE_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(true);
+    #[cfg(all(windows, test))]
+    process
+        .args(&command)
+        .envs(&config.environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(true);
+    #[cfg(all(not(unix), not(windows)))]
+    process
+        .args(&command)
+        .envs(&config.environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(true);
     #[cfg(unix)]
-    if std::env::var_os("CORTANA_DESKTOP_PROCESS_GROUP").is_none() {
-        // Normal CLI/service runs isolate the connector so cancellation can
-        // terminate helpers without touching the caller's process group.
-        process.process_group(0);
+    // This descriptor belongs to the desktop CLI, not to connector
+    // supervisors or external connector programs.
+    process.env_remove(PARENT_LIVENESS_FD_ENV);
+    #[cfg(unix)]
+    if let Some(registry) = registry.as_deref() {
+        process.env(CONNECTOR_GROUPS_ENV, registry);
+    }
+    #[cfg(unix)]
+    // Every connector owns a separate group. This lets task cancellation stop
+    // one connector without signaling siblings or the Desktop wrapper group.
+    process.process_group(0);
+    if let Err(error) = control.check(&source.name) {
+        drop(process);
+        let _ = std::fs::remove_file(&spool);
+        let _ = std::fs::remove_file(&diagnostics);
+        #[cfg(unix)]
+        if let Some(path) = &status_file {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
     }
     let child = process
         .spawn()
         .with_context(|| format!("failed to run connector command {executable}"));
-    let mut child = match child {
+    drop(process);
+    let child = match child {
         Ok(child) => child,
         Err(error) => {
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
+            #[cfg(unix)]
+            if let Some(path) = &status_file {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(error);
         }
     };
-    let timeout = Duration::from_secs(config.connectors.timeout_seconds.max(1))
-        .min(control.remaining(&source.name)?);
+    #[cfg(all(any(unix, windows), not(test)))]
+    let mut child = child;
+    let mut guard = ConnectorProcessGuard {
+        #[cfg(unix)]
+        group_id: child.id(),
+        #[cfg(all(any(unix, windows), not(test)))]
+        gate: child.stdin.take(),
+        child: Some(child),
+        spool: spool.clone(),
+        diagnostics: diagnostics.clone(),
+        #[cfg(all(unix, not(test)))]
+        status_file: status_file
+            .as_ref()
+            .expect("production status file")
+            .clone(),
+        #[cfg(unix)]
+        group_marker: None,
+        #[cfg(all(windows, not(test)))]
+        job: Some(windows_job),
+        completed: false,
+    };
+    #[cfg(unix)]
+    guard.register_group(registry.as_deref(), guard.group_id)?;
+    #[cfg(all(windows, not(test)))]
+    guard.assign_job_before_releasing_gate().await?;
+    #[cfg(all(unix, not(test)))]
+    guard.release_gate().await?;
     let maximum_spool_bytes = maximum_connector_spool_bytes(&control.limits);
     const MAXIMUM_DIAGNOSTIC_BYTES: u64 = 16 * 1024 * 1024;
-    let started = std::time::Instant::now();
-    let status = loop {
+    let status_success = loop {
         if control.cancellation.is_requested() {
-            terminate_connector(&mut child).await;
+            guard.terminate().await;
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
             anyhow::bail!("connector {} cancelled before reconciliation", source.name);
@@ -5332,7 +6028,7 @@ async fn run_connector_to_spool(
         let spool_bytes = std::fs::metadata(&spool).map_or(0, |metadata| metadata.len());
         let diagnostic_bytes = std::fs::metadata(&diagnostics).map_or(0, |metadata| metadata.len());
         if spool_bytes > maximum_spool_bytes || diagnostic_bytes > MAXIMUM_DIAGNOSTIC_BYTES {
-            terminate_connector(&mut child).await;
+            guard.terminate().await;
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
             anyhow::bail!(
@@ -5340,11 +6036,40 @@ async fn run_connector_to_spool(
                 source.name
             );
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
+        #[cfg(all(unix, not(test)))]
+        if let Ok(value) =
+            std::fs::read_to_string(status_file.as_ref().expect("production status file"))
+            && let Ok(code) = value.trim().parse::<i32>()
+        {
+            guard.finish().await;
+            break code == 0;
+        }
+        match guard.child.as_mut().expect("connector child").try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(all(unix, not(test)))]
+                {
+                    guard.finish().await;
+                    anyhow::bail!("connector supervisor exited before reporting status: {status}");
+                }
+                #[cfg(any(not(unix), test))]
+                {
+                    #[cfg(all(unix, test))]
+                    guard.complete();
+                    #[cfg(all(windows, not(test)))]
+                    guard.finish().await;
+                    break status.success();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                guard.terminate().await;
+                let _ = std::fs::remove_file(&spool);
+                let _ = std::fs::remove_file(&diagnostics);
+                return Err(error).context("failed to poll connector process");
+            }
         }
         if started.elapsed() >= timeout {
-            terminate_connector(&mut child).await;
+            guard.terminate().await;
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
             anyhow::bail!(
@@ -5355,7 +6080,7 @@ async fn run_connector_to_spool(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    if !status.success() {
+    if !status_success {
         let message = std::fs::read_to_string(&diagnostics).unwrap_or_default();
         let _ = std::fs::remove_file(&spool);
         let _ = std::fs::remove_file(&diagnostics);
@@ -5365,22 +6090,11 @@ async fn run_connector_to_spool(
             message.trim().chars().take(16_384).collect::<String>()
         );
     }
-    Ok((spool, diagnostics))
-}
-
-async fn terminate_connector(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id().filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
-        // Normal CLI/service runs make the connector a process-group leader,
-        // so a negative PID terminates helpers spawned by it too. Desktop
-        // source jobs inherit their wrapper's isolated group and are killed
-        // as a unit by the native Desktop cancellation path instead.
-        unsafe {
-            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+    #[cfg(any(not(unix), test))]
+    {
+        guard.completed = true;
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    Ok((spool, diagnostics))
 }
 
 fn prepare_connector_staging(data_dir: &std::path::Path, create: bool) -> Result<PathBuf> {
@@ -6798,6 +7512,283 @@ mod tests {
                 "cancelled connector artifacts must be cleaned up"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborted_connector_kills_descendants_and_removes_spool() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let marker = path.join("descendant-ran");
+        let ready = path.join("ready");
+        let config = Config {
+            data_dir: path.clone(),
+            ..Config::default()
+        };
+        // Reproduce the desktop wrapper's environment: the CLI itself is
+        // process-group leader, but each connector must still own its group.
+        let mut config = config;
+        config
+            .environment
+            .insert("CORTANA_DESKTOP_PROCESS_GROUP".into(), "1".into());
+        let mut source = filesystem_source("abort");
+        source.kind = "external".into();
+        source.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "(sleep 1; touch '{}') & echo ready > '{}'; wait",
+                marker.display(),
+                ready.display()
+            ),
+        ];
+        let task = tokio::spawn(async move {
+            let cancellation = Cancellation::inert();
+            let control = SourceControl {
+                limits: SourceLimits {
+                    max_documents: 1,
+                    max_bytes: 1024,
+                    max_seconds: 30,
+                    document_batch_size: 1,
+                    request_concurrency: 1,
+                },
+                started: Instant::now(),
+                cancellation: &cancellation,
+                progress: None,
+            };
+            run_connector_to_spool(&config, &source, &control, None, false).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ready.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connector should start");
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!marker.exists(), "descendant survived task abort");
+        assert_eq!(std::fs::read_dir(path.join("staging")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_one_desktop_connector_preserves_sibling_connector() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let aborted_marker = path.join("aborted-descendant-ran");
+        let aborted_ready = path.join("aborted-ready");
+        let sibling_marker = path.join("sibling-ran");
+        let mut config = Config {
+            data_dir: path.clone(),
+            ..Config::default()
+        };
+        config
+            .environment
+            .insert("CORTANA_DESKTOP_PROCESS_GROUP".into(), "1".into());
+
+        let mut aborted_source = filesystem_source("aborted");
+        aborted_source.kind = "external".into();
+        aborted_source.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "(sleep 1; touch '{}') & touch '{}'; wait",
+                aborted_marker.display(),
+                aborted_ready.display()
+            ),
+        ];
+        let mut sibling_source = filesystem_source("sibling");
+        sibling_source.kind = "external".into();
+        sibling_source.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("sleep 0.5; touch '{}'", sibling_marker.display()),
+        ];
+
+        let aborted_config = config.clone();
+        let aborted = tokio::spawn(async move {
+            let cancellation = Cancellation::inert();
+            let control = SourceControl {
+                limits: SourceLimits {
+                    max_documents: 1,
+                    max_bytes: 1024,
+                    max_seconds: 30,
+                    document_batch_size: 1,
+                    request_concurrency: 1,
+                },
+                started: Instant::now(),
+                cancellation: &cancellation,
+                progress: None,
+            };
+            run_connector_to_spool(&aborted_config, &aborted_source, &control, None, false).await
+        });
+        let sibling_config = config;
+        let sibling = tokio::spawn(async move {
+            let cancellation = Cancellation::inert();
+            let control = SourceControl {
+                limits: SourceLimits {
+                    max_documents: 1,
+                    max_bytes: 1024,
+                    max_seconds: 30,
+                    document_batch_size: 1,
+                    request_concurrency: 1,
+                },
+                started: Instant::now(),
+                cancellation: &cancellation,
+                progress: None,
+            };
+            run_connector_to_spool(&sibling_config, &sibling_source, &control, None, false).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !aborted_ready.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("aborted connector should start");
+        aborted.abort();
+        let _ = aborted.await;
+        let (spool, diagnostics) = tokio::time::timeout(Duration::from_secs(3), sibling)
+            .await
+            .expect("sibling connector should finish")
+            .expect("sibling task should not panic")
+            .expect("sibling connector should succeed");
+        let _ = std::fs::remove_file(spool);
+        let _ = std::fs::remove_file(diagnostics);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(sibling_marker.exists(), "sibling connector was terminated");
+        assert!(
+            !aborted_marker.exists(),
+            "aborted connector descendant survived"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_connector_reaps_background_descendant() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let marker = path.join("background-descendant-ran");
+        let config = Config {
+            data_dir: path.clone(),
+            ..Config::default()
+        };
+        let mut source = filesystem_source("background");
+        source.kind = "external".into();
+        source.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("(sleep 1; touch '{}') & exit 0", marker.display()),
+        ];
+        let cancellation = Cancellation::inert();
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 1,
+                max_bytes: 1024,
+                max_seconds: 30,
+                document_batch_size: 1,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        let (spool, diagnostics) = run_connector_to_spool(&config, &source, &control, None, false)
+            .await
+            .expect("connector succeeds");
+        std::fs::remove_file(spool).unwrap();
+        std::fs::remove_file(diagnostics).unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(
+            !marker.exists(),
+            "background descendant survived connector exit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_connector_does_not_spawn_or_leave_spool_files() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            data_dir: directory.path().to_path_buf(),
+            ..Config::default()
+        };
+        let marker = directory.path().join("spawned");
+        let mut source = filesystem_source("cancelled");
+        source.kind = "external".into();
+        source.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("touch '{}'", marker.display()),
+        ];
+        let cancellation = Cancellation::inert();
+        cancellation.requested.store(true, Ordering::Release);
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 1,
+                max_bytes: 1024,
+                max_seconds: 30,
+                document_batch_size: 1,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        assert!(
+            run_connector_to_spool(&config, &source, &control, None, false)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!marker.exists(), "cancelled connector must not run");
+        let staging = directory.path().join("staging");
+        assert!(!staging.exists() || std::fs::read_dir(staging).unwrap().count() == 0);
+        cancellation.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_connector_does_not_spawn_or_leave_spool_files() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            data_dir: directory.path().to_path_buf(),
+            ..Config::default()
+        };
+        let marker = directory.path().join("spawned");
+        let mut source = filesystem_source("expired");
+        source.kind = "external".into();
+        source.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("touch '{}'", marker.display()),
+        ];
+        let cancellation = Cancellation::inert();
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 1,
+                max_bytes: 1024,
+                max_seconds: 1,
+                document_batch_size: 1,
+                request_concurrency: 1,
+            },
+            started: Instant::now() - Duration::from_secs(2),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        assert!(
+            run_connector_to_spool(&config, &source, &control, None, false)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!marker.exists(), "expired connector must not run");
+        let staging = directory.path().join("staging");
+        assert!(!staging.exists() || std::fs::read_dir(staging).unwrap().count() == 0);
+        cancellation.stop();
     }
 
     struct BatchRecordingEmbedder {

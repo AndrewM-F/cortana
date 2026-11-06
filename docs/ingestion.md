@@ -112,7 +112,18 @@ Google Drive and Gmail keep owner-only derived caches under
 `data_dir/connector-cache/<source>/`. Complete runs still list every item ID for correct deletion
 reconciliation, but Drive content is downloaded only when its modification timestamp changes and
 immutable Gmail message bodies are downloaded only once. The caches are disposable and can always
-be rebuilt from Google. First-time Drive content and Gmail detail retrieval use bounded one-worker
+be rebuilt from Google. Before a cached Google source reads data, its cache scope uses a fingerprint
+derived from the credential bytes captured when the session is created and the configured workspace;
+Drive and Calendar also include the query. This fingerprint isolates the disposable connector cache
+only; it does not verify the active Google account or bind canonical indexed records. ADR 0012 remains
+a proposal; canonical-source account migration and safe deletion/reconciliation remain unresolved.
+Drive stages a changed or unbound scope in a transaction, preserving the old cache and cursor on
+failure without reusing them for the new scope. Other changed or unbound caches are rebuilt from
+Google. If none of the credential JSON's `refresh_token`, `sub`, or `email` fields is nonempty, the
+full credential snapshot is fingerprinted, so access-token rotation also changes the cache scope.
+Concurrent fetches of the same connector sharing a
+cache are serialized; a caller that cannot acquire the cache lock fails and can retry. First-time Drive
+content and Gmail detail retrieval use bounded one-worker
 and four-worker pools respectively; cache writes and emitted documents remain ordered on the main
 connector thread. Drive downloads are processed in 32-file batches, text and export responses are
 consumed as bounded head/tail streams, and PDF responses are spooled to a temporary file with a 64 MiB cap
@@ -122,24 +133,28 @@ reached. Both paths set `content_truncated=true` and `content_original_chars=nul
 content was intentionally not counted. Smaller PDFs preserve the exact character count. The cache
 preserves this metadata, so a later cache hit does not hide that a provider response was sampled. A
 valid PDF with no extractable text is retained with an explicit metadata-only placeholder and
-`content_unavailable=true`, so one scanned or malformed PDF cannot abort an otherwise complete listing;
-the original Drive link remains the recovery path. Other binary or otherwise unsupported Drive items
+`content_unavailable=true`; the original Drive link remains the recovery path. Extraction timeouts
+are treated as failures so a later run can retry them. Other binary or otherwise unsupported Drive items
 are retained with the same explicit metadata-only marker in complete runs; Cortana does not claim to
 have extracted their contents. Drive installs pypdf's AES support.
 Full, uncapped Gmail runs also persist a private `sync_state` cursor in
 `data_dir/connector-cache/<source>/gmail.sqlite3`. For an unfiltered mailbox, later runs use
 Gmail history deltas for additions, deletions, and label changes instead of relisting every message.
-The cursor is bound to the OAuth account identity and workspace; changing either clears the cached
-bodies. Expired cursors rebuild the full snapshot, while bounded validation and filtered runs never
-advance the cursor. Delta mutations and cursor advancement commit together, so a failed history
-page or message fetch cannot bless a partial snapshot.
+The Gmail cursor uses the same credential-snapshot and workspace fingerprint; a fingerprint change
+clears the cached bodies. Expired cursors rebuild the full snapshot. A filtered full run invalidates
+the unfiltered cursor before listing; the next unfiltered run rebuilds a complete snapshot before
+using history.
+Existing cursors without recorded snapshot provenance also require a one-time full rebuild. Bounded
+runs preserve an existing cursor and do not advance it. Delta mutations and cursor advancement
+commit together, so a failed history page or message fetch cannot bless a partial snapshot.
 Full, uncapped Google Drive runs use the same durable cache contract in
 `data_dir/connector-cache/<source>/drive.sqlite3`: the first complete unfiltered listing captures a
 Drive `startPageToken`, and later runs request only provider changes, including file additions,
 updates, trash/removal events, and shared-drive items. Change application and the replacement
-cursor commit atomically before Cortana emits the resulting complete snapshot. A 400/404/410
-expired cursor or an account/workspace/query fingerprint change clears only the derived Drive
-cache and performs a fresh full listing. Bounded, filtered, or failed runs never advance the
+cursor commit atomically before Cortana emits the resulting complete snapshot. Missing file metadata
+or malformed removal/trash flags fail the delta rather than deleting cached documents. A 400/404/410
+expired cursor or a credential-snapshot/workspace/query fingerprint change clears only the derived
+Drive cache and performs a fresh full listing. Bounded, filtered, or failed runs never advance the
 cursor; if Drive does not return a usable start token, Cortana safely falls back to a complete
 listing without claiming incremental progress.
 Idempotent Google GET/HEAD calls retry bounded transport failures and standard transient HTTP
@@ -156,12 +171,11 @@ Gmail rejects malformed message listings, invalid pagination cursors, cached or
 fresh detail IDs that do not match the listed ID, message details that remain denied or
 unavailable after the recovery pass below, and messages that fail document conversion. Calendar
 applies the same strict listing, event, and cursor checks and paginates the calendar list.
-Per-file content failures never fail a Drive source. A file whose content download or conversion
-failed is emitted with its prior cached body, marked `content_stale` in metadata, when the cache
-holds one, and with the explicit `content_unavailable` marker otherwise; diagnostics expose only
-the exception class. Both cases withhold the changes cursor while still emitting the rest of the
-snapshot, so the next run replays the change and retries the fetch instead of indexing a degraded
-body until the file changes again. Bounded trials keep the diagnostic skip instead.
+When a Drive download or conversion fails, a same-scope cached body can be retained and the
+changes cursor is withheld so the next run retries it. Full-listing fallback marks the body with
+`content_stale` metadata. If no same-scope body is available, a full sync fails before reconciliation
+instead of emitting a placeholder that could replace indexed content; diagnostics expose only the
+exception class. Bounded trials keep the diagnostic skip instead.
 Because a denied Gmail detail is usually an account-level quota window rather than an inaccessible
 message, a strict run retries the details a first pass could not fetch after a pause, and
 announces only the skips that survive that pass.
@@ -204,7 +218,10 @@ limited to UTF-8 text/code files; generated trees, vendored dependencies, binary
 larger than 512 KiB are skipped. A truncated or malformed tree fails closed rather than pretending that a
 partial repository is a complete snapshot. A previously indexed file that becomes binary is absent
 from a completed text-only snapshot and is removed by normal reconciliation. Invalid base64 or a
-blob whose decoded size differs from the tree fails the run without reconciliation. The connector
+blob whose decoded size or Git blob SHA-1 differs from the tree fails the run without reconciliation.
+Selected blobs must have lowercase 40-character SHA-1 identifiers; unsupported identifier formats
+fail closed. Files over the size limit are not fetched or verified. The hash check verifies
+consistency with the reported tree, not the authenticity of the source. The connector
 does not search the account, follow
 repository links, or clone arbitrary URLs. Bounded validation and trial syncs stop before the
 configured document cap and never reconcile deletions.
@@ -273,13 +290,15 @@ configured document cap and never reconcile deletions.
 - A Google source may use `token_env` instead of `token` when the named environment value contains
   an absolute OAuth token JSON path. The Desktop editor stores that path value write-only in its
   managed secret file; it does not accept inline token JSON.
-- Google Calendar full snapshots persist the provider's `nextSyncToken` and the complete event
-  snapshot in the source's private `connector-cache/<source>/calendar.sqlite3` cache. Later full
-  runs request only the provider delta, apply additions, updates, and deletions to the cached
-  snapshot, and emit the resulting complete snapshot so reconciliation remains safe. The cursor
-  is scoped to the token file, workspace, and query configuration; a changed scope or expired
-  Google token causes a clean full rebuild. Bounded validation and capped non-reconciling trials
-  never read or advance this cache.
+- Google Calendar stores the event snapshot in the source's private
+  `connector-cache/<source>/calendar.sqlite3` cache. Unfiltered sources persist the provider's
+  `nextSyncToken`; later full runs apply the provider's additions, updates, and deletions to the
+  cache and emit the resulting snapshot. A changed scope, expired token, or missing token causes
+  a full rebuild. Sources with a free-text query always rebuild from a provider-filtered listing,
+  because Google does not support that filter with incremental tokens. Full listings request events
+  ending after a moving cutoff of 1,825 days before the listing. On a filtered rebuild, an event
+  that ages out of that window is omitted and can be removed from the index by reconciliation.
+  Bounded validation and capped non-reconciling trials never read or advance this cache.
 - Apple Notes uses the local macOS Notes automation permission and stores no credential. Desktop's
   **Grant Apple Notes access** action opens macOS Privacy & Security → Automation; allow Cortana
   (or the invoking terminal) to control Notes before validating. Each Apple Notes source may set
