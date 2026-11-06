@@ -22,7 +22,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, SupportsIndex
+from typing import IO, Any, SupportsIndex
 from urllib.parse import quote
 
 import httpx
@@ -2196,8 +2196,9 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
                     output.write(chunk)
             output.flush()
             try:
+                output.seek(0)
                 return _extract_pdf_text(
-                    PdfReader(output.name, strict=False),
+                    PdfReader(output.file, strict=False),
                     deadline=time.monotonic() + DRIVE_PDF_EXTRACTION_SECONDS,
                 )
             except _DrivePdfExtractionTimeout:
@@ -2222,7 +2223,8 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
                             )
                         output.write(chunk)
                 output.flush()
-                return _extract_docx_text(output.name)
+                output.seek(0)
+                return _extract_docx_text(output.file)
         except zipfile.BadZipFile as error:
             raise RuntimeError(f"Drive Word document is not a valid DOCX: id={file_id}") from error
     return ""
@@ -2334,10 +2336,10 @@ def _extract_pdf_text(reader: Any, *, deadline: float | None = None) -> _DriveCo
     return _DriveContent(sampled, None, truncated=True)
 
 
-def _extract_docx_text(path: str) -> _DriveContent:
-    """Extract bounded Word text without trusting ZIP member sizes."""
+def _extract_docx_text(source: str | Path | IO[bytes]) -> _DriveContent:
+    """Extract bounded Word text from a path or open handle without trusting ZIP sizes."""
 
-    with zipfile.ZipFile(path) as archive:
+    with zipfile.ZipFile(source) as archive:
         members = archive.infolist()
         total_uncompressed = 0
         for member in members:

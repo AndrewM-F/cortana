@@ -619,7 +619,10 @@ class _DiscordRpc:
             raise RuntimeError("Discord RPC returned an unsupported opcode")
         if length > self._MAX_FRAME_BYTES:
             raise RuntimeError("Discord RPC response exceeded the safety limit")
-        value = json.loads(_read_exact(self._socket, length).decode("utf-8"))
+        try:
+            value = json.loads(_read_exact(self._socket, length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError("Discord RPC returned invalid JSON") from error
         if not isinstance(value, dict):
             raise RuntimeError("Discord RPC returned invalid JSON")
         return value
