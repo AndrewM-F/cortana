@@ -25,7 +25,7 @@
     "release:finalize": "bun node_modules/@adea-ai/app-framework/dist/cli/release-finalize-cli.js"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.25.0"
+    "@adea-ai/app-framework": "0.25.1"
   },
   "devDependencies": {
     "electrobun": "2.0.5"
