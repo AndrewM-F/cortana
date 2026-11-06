@@ -5760,6 +5760,22 @@ impl Store {
     }
 
     pub fn cached_embedding(&self, fingerprint: &str, content: &str) -> Result<Option<Vec<f32>>> {
+        self.cached_embedding_with_dimension(fingerprint, content, None)
+    }
+
+    /// Read an embedding only when it satisfies the provider's explicit dimension contract.
+    /// A rejected row is evicted only if its bytes are still the ones observed here, so a
+    /// concurrent repair cannot be removed by a stale reader.
+    pub fn cached_embedding_with_dimension(
+        &self,
+        fingerprint: &str,
+        content: &str,
+        expected_dimension: Option<usize>,
+    ) -> Result<Option<Vec<f32>>> {
+        anyhow::ensure!(
+            expected_dimension != Some(0),
+            "expected embedding dimension must be greater than zero"
+        );
         let hash = hex_digest(content.as_bytes());
         let connection = self.connection.lock().expect("store lock poisoned");
         let value: Option<(Option<Vec<u8>>, String)> = connection
@@ -5778,9 +5794,7 @@ impl Store {
             None => serde_json::from_str(&json).map_err(Into::into),
         };
         let vector = match decoded {
-            Ok(vector) if !vector.is_empty() && vector.iter().all(|value| value.is_finite()) => {
-                vector
-            }
+            Ok(vector) if embedding_is_compatible(&vector, expected_dimension) => vector,
             _ => {
                 // Evict only the bytes we actually read: another process may
                 // have repaired this entry between the read and the delete.
@@ -5802,6 +5816,96 @@ impl Store {
             )
         })?;
         Ok(Some(vector))
+    }
+
+    /// Atomically cache a provider batch. Existing entries that satisfy the explicit dimension
+    /// contract win over a result computed after a cache miss, which prevents a slower repair
+    /// from overwriting a newer valid repair. Returns the vectors selected for the batch, or
+    /// `None` when the best-effort cache write could not acquire SQLite's write lock.
+    pub fn cache_embeddings_if_available_with_dimension(
+        &self,
+        fingerprint: &str,
+        embeddings: &[(&str, &[f32])],
+        expected_dimension: Option<usize>,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        anyhow::ensure!(
+            expected_dimension != Some(0),
+            "expected embedding dimension must be greater than zero"
+        );
+        for (_, embedding) in embeddings {
+            anyhow::ensure!(
+                embedding_is_compatible(embedding, expected_dimension),
+                "embedding does not satisfy the nonempty, finite dimension contract"
+            );
+        }
+        if embeddings.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        connection.busy_timeout(Duration::ZERO)?;
+        let result = (|| -> rusqlite::Result<Vec<Vec<f32>>> {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut selected = Vec::with_capacity(embeddings.len());
+            let now = Utc::now().to_rfc3339();
+            for (content, embedding) in embeddings {
+                let hash = hex_digest(content.as_bytes());
+                let cached: Option<(Option<Vec<u8>>, String)> = transaction
+                    .query_row(
+                        "SELECT embedding_blob,embedding_json FROM embedding_cache
+                         WHERE fingerprint=?1 AND content_hash=?2",
+                        params![fingerprint, hash],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let compatible = cached.and_then(|(blob, json)| {
+                    let decoded = match blob.as_deref() {
+                        Some(bytes) => decode_embedding(bytes).ok(),
+                        None => serde_json::from_str(&json).ok(),
+                    }?;
+                    embedding_is_compatible(&decoded, expected_dimension).then_some(decoded)
+                });
+                if let Some(vector) = compatible {
+                    transaction.execute(
+                        "UPDATE embedding_cache SET hits=hits+1,last_used_at=?3
+                         WHERE fingerprint=?1 AND content_hash=?2",
+                        params![fingerprint, hash, now],
+                    )?;
+                    selected.push(vector);
+                    continue;
+                }
+
+                transaction.execute(
+                    "INSERT INTO embedding_cache(
+                       fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
+                     VALUES(?1,?2,'[]',?3,0,?4,?4)
+                     ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
+                       embedding_json='[]',embedding_blob=excluded.embedding_blob,
+                       last_used_at=excluded.last_used_at",
+                    params![fingerprint, hash, encode_embedding(embedding), now],
+                )?;
+                selected.push(embedding.to_vec());
+            }
+            transaction.commit()?;
+            Ok(selected)
+        })();
+        let timeout_reset = connection.busy_timeout(DATABASE_BUSY_TIMEOUT);
+        if let Err(error) = timeout_reset {
+            return Err(error.into());
+        }
+        match result {
+            Ok(vectors) => Ok(Some(vectors)),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn cache_embedding(
@@ -6856,6 +6960,12 @@ fn decode_embedding(value: &[u8]) -> Result<Vec<f32>> {
         .iter()
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect())
+}
+
+fn embedding_is_compatible(embedding: &[f32], expected_dimension: Option<usize>) -> bool {
+    !embedding.is_empty()
+        && expected_dimension.is_none_or(|dimension| embedding.len() == dimension)
+        && embedding.iter().all(|value| value.is_finite())
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f32 {
@@ -10315,6 +10425,176 @@ mod tests {
         assert_eq!(
             store.cached_embedding("model", "text").unwrap(),
             Some(vec![2.0])
+        );
+    }
+
+    #[test]
+    fn stale_wrong_dimension_snapshot_does_not_delete_a_concurrent_repair() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        store.cache_embedding("model", "text", &[1.0]).unwrap();
+        let stale_blob = encode_embedding(&[1.0]);
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE embedding_cache SET embedding_blob=?1",
+                [encode_embedding(&[2.0, 3.0])],
+            )
+            .unwrap();
+
+        let connection = store.connection.lock().unwrap();
+        assert_eq!(
+            evict_embedding_if_unchanged(
+                &connection,
+                "model",
+                &hex_digest(b"text"),
+                Some(&stale_blob),
+                "[]"
+            )
+            .unwrap(),
+            Some(0)
+        );
+        drop(connection);
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("model", "text", Some(2))
+                .unwrap(),
+            Some(vec![2.0, 3.0])
+        );
+    }
+
+    #[test]
+    fn dimension_aware_cache_read_evicts_a_finite_wrong_length_vector() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store.cache_embedding("model", "text", &[1.0]).unwrap();
+
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("model", "text", Some(2))
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.stats().unwrap().embedding_cache_entries, 0);
+    }
+
+    #[test]
+    fn dimension_aware_batch_cache_write_preserves_a_concurrent_valid_repair() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store.cache_embedding("model", "text", &[1.0]).unwrap();
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("model", "text", Some(2))
+                .unwrap(),
+            None
+        );
+        store.cache_embedding("model", "text", &[2.0, 3.0]).unwrap();
+
+        let selected = store
+            .cache_embeddings_if_available_with_dimension(
+                "model",
+                &[("text", &[8.0, 9.0])],
+                Some(2),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, vec![vec![2.0, 3.0]]);
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("model", "text", Some(2))
+                .unwrap(),
+            Some(vec![2.0, 3.0])
+        );
+    }
+
+    #[test]
+    fn dimension_aware_batch_cache_write_validates_every_vector_before_writing() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+
+        let error = store
+            .cache_embeddings_if_available_with_dimension(
+                "model",
+                &[("valid", &[1.0, 2.0]), ("invalid", &[3.0])],
+                Some(2),
+            )
+            .expect_err("one malformed vector must reject the entire batch");
+        assert!(error.to_string().contains("dimension contract"));
+        assert_eq!(store.stats().unwrap().embedding_cache_entries, 0);
+    }
+
+    #[test]
+    fn zero_dimension_is_rejected_without_reading_or_mutating_cache_rows() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store.cache_embedding("model", "text", &[1.0, 2.0]).unwrap();
+
+        assert!(
+            store
+                .cached_embedding_with_dimension("model", "text", Some(0))
+                .expect_err("zero dimension must fail before reading")
+                .to_string()
+                .contains("greater than zero")
+        );
+        assert!(
+            store
+                .cache_embeddings_if_available_with_dimension("model", &[], Some(0))
+                .expect_err("zero dimension must fail for an empty batch")
+                .to_string()
+                .contains("greater than zero")
+        );
+        assert_eq!(
+            store.cached_embedding("model", "text").unwrap(),
+            Some(vec![1.0, 2.0])
+        );
+    }
+
+    #[test]
+    fn busy_dimension_aware_batch_write_is_atomic_and_can_retry() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let blocker = Connection::open(&path).unwrap();
+        blocker
+            .execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
+            .unwrap();
+
+        assert_eq!(
+            store
+                .cache_embeddings_if_available_with_dimension(
+                    "model",
+                    &[("first", &[1.0, 2.0]), ("second", &[3.0, 4.0])],
+                    Some(2),
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.stats().unwrap().embedding_cache_entries, 0);
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        assert_eq!(
+            store
+                .cache_embeddings_if_available_with_dimension(
+                    "model",
+                    &[("first", &[1.0, 2.0]), ("second", &[3.0, 4.0])],
+                    Some(2),
+                )
+                .unwrap(),
+            Some(vec![vec![1.0, 2.0], vec![3.0, 4.0]])
+        );
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("model", "first", Some(2))
+                .unwrap(),
+            Some(vec![1.0, 2.0])
+        );
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("model", "second", Some(2))
+                .unwrap(),
+            Some(vec![3.0, 4.0])
         );
     }
 

@@ -19,18 +19,63 @@ const MAX_EMBEDDING_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub trait Embedder: Send + Sync {
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>>;
     fn fingerprint(&self) -> String;
+    /// The expected output dimension, when the implementation has one.
+    ///
+    /// Unknown dimensions remain supported for custom embedders; their cache entries are
+    /// checked for nonempty finite values, but their length is not inferred from the fingerprint.
+    fn expected_dimension(&self) -> Option<usize> {
+        None
+    }
+
     fn request_concurrency(&self) -> usize {
         1
     }
 
     async fn probe(&self) -> Result<()> {
+        validate_expected_dimension(self.expected_dimension())?;
         let vectors = self.embed(&["__cortana_probe__".into()]).await?;
-        anyhow::ensure!(
-            vectors.first().is_some_and(|vector| !vector.is_empty()),
-            "embedding provider returned no probe vector"
-        );
+        validate_embedding_batch(&vectors, 1, self.expected_dimension(), "probe")?;
         Ok(())
     }
+}
+
+fn validate_expected_dimension(expected_dimension: Option<usize>) -> Result<()> {
+    anyhow::ensure!(
+        expected_dimension != Some(0),
+        "embedder declared an invalid zero dimension"
+    );
+    Ok(())
+}
+
+fn validate_embedding_batch(
+    vectors: &[Vec<f32>],
+    expected_count: usize,
+    expected_dimension: Option<usize>,
+    source: &str,
+) -> Result<()> {
+    validate_expected_dimension(expected_dimension)?;
+    anyhow::ensure!(
+        vectors.len() == expected_count,
+        "embedding {source} returned an unexpected vector count"
+    );
+    for vector in vectors {
+        anyhow::ensure!(
+            !vector.is_empty(),
+            "embedding {source} returned an empty vector"
+        );
+        if let Some(dimension) = expected_dimension {
+            anyhow::ensure!(
+                vector.len() == dimension,
+                "embedding {source} returned dimension {}, expected {dimension}",
+                vector.len()
+            );
+        }
+        anyhow::ensure!(
+            vector.iter().all(|value| value.is_finite()),
+            "embedding {source} returned a non-finite vector"
+        );
+    }
+    Ok(())
 }
 
 pub struct CachedEmbedder {
@@ -108,10 +153,16 @@ impl CachedEmbedder {
     }
 
     async fn embed_single_cached(&self, text: &str) -> Result<Vec<f32>> {
+        let expected_dimension = self.expected_dimension();
+        validate_expected_dimension(expected_dimension)?;
         let fingerprint = self.fingerprint();
         let key = format!("{fingerprint}\u{0}{text}");
         loop {
-            if let Some(vector) = self.store.cached_embedding(&fingerprint, text)? {
+            if let Some(vector) = self.store.cached_embedding_with_dimension(
+                &fingerprint,
+                text,
+                expected_dimension,
+            )? {
                 return Ok(vector);
             }
 
@@ -125,24 +176,29 @@ impl CachedEmbedder {
 
             let result = async {
                 let vectors = self.inner.embed(&[text.to_string()]).await?;
-                anyhow::ensure!(
-                    vectors.len() == 1,
-                    "embedding provider returned an unexpected vector count"
-                );
-                let vector = vectors
-                    .into_iter()
-                    .next()
-                    .context("embedding provider returned no vector")?;
+                validate_embedding_batch(
+                    &vectors,
+                    1,
+                    expected_dimension,
+                    "provider",
+                )?;
+                let mut vector = vectors.into_iter().next().context("validated vector")?;
                 if self.max_entries > 0 {
-                    if !self
-                        .store
-                        .cache_embedding_if_available(&fingerprint, text, &vector)?
-                    {
-                        tracing::warn!(
-                            "embedding cache write skipped because another index writer is active"
-                        );
+                    match self.store.cache_embeddings_if_available_with_dimension(
+                        &fingerprint,
+                        &[(text, vector.as_slice())],
+                        expected_dimension,
+                    )? {
+                        Some(mut selected) => {
+                            vector = selected.pop().context("cache write returned no vector")?;
+                            self.store.prune_embedding_cache(self.max_entries)?;
+                        }
+                        None => {
+                            tracing::warn!(
+                                "embedding cache write skipped because another index writer is active"
+                            );
+                        }
                     }
-                    self.store.prune_embedding_cache(self.max_entries)?;
                 }
                 Ok(vector)
             }
@@ -154,6 +210,8 @@ impl CachedEmbedder {
     }
 
     async fn embed_batch_cached(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        let expected_dimension = self.expected_dimension();
+        validate_expected_dimension(expected_dimension)?;
         let fingerprint = self.fingerprint();
         let mut resolved = HashMap::<String, Vec<f32>>::new();
         let mut output = vec![None; input.len()];
@@ -163,7 +221,11 @@ impl CachedEmbedder {
             for (index, text) in input.iter().enumerate() {
                 let vector = match resolved.get(text) {
                     Some(vector) => Some(vector.clone()),
-                    None => self.store.cached_embedding(&fingerprint, text)?,
+                    None => self.store.cached_embedding_with_dimension(
+                        &fingerprint,
+                        text,
+                        expected_dimension,
+                    )?,
                 };
                 if let Some(vector) = vector {
                     output[index] = Some(vector);
@@ -213,28 +275,39 @@ impl CachedEmbedder {
                     .await
                 {
                     Ok(vectors) => {
-                        anyhow::ensure!(
-                            vectors.len() == leader_texts.len(),
-                            "embedding provider returned an unexpected vector count"
-                        );
-                        let pairs = leader_texts
+                        validate_embedding_batch(
+                            &vectors,
+                            leader_texts.len(),
+                            expected_dimension,
+                            "provider",
+                        )?;
+                        let mut pairs = leader_texts
                             .iter()
                             .cloned()
                             .zip(vectors)
                             .collect::<Vec<_>>();
                         if self.max_entries > 0 {
-                            for (text, vector) in &pairs {
-                                if !self.store.cache_embedding_if_available(
-                                    &fingerprint,
-                                    text,
-                                    vector,
-                                )? {
+                            let cache_input = pairs
+                                .iter()
+                                .map(|(text, vector)| (text.as_str(), vector.as_slice()))
+                                .collect::<Vec<_>>();
+                            match self.store.cache_embeddings_if_available_with_dimension(
+                                &fingerprint,
+                                &cache_input,
+                                expected_dimension,
+                            )? {
+                                Some(selected) => {
+                                    for ((_, vector), cached) in pairs.iter_mut().zip(selected) {
+                                        *vector = cached;
+                                    }
+                                    self.store.prune_embedding_cache(self.max_entries)?;
+                                }
+                                None => {
                                     tracing::warn!(
                                         "embedding cache write skipped because another index writer is active"
                                     );
                                 }
                             }
-                            self.store.prune_embedding_cache(self.max_entries)?;
                         }
                         Ok(pairs)
                     }
@@ -268,12 +341,20 @@ impl Embedder for CachedEmbedder {
         self.inner.fingerprint()
     }
 
+    fn expected_dimension(&self) -> Option<usize> {
+        self.inner.expected_dimension()
+    }
+
     fn request_concurrency(&self) -> usize {
         self.inner.request_concurrency()
     }
 
+    /// Delegate the provider's health check. The default `Embedder::probe` validates a sample
+    /// vector; custom overrides define their own probe behavior and do not expose vectors here.
     async fn probe(&self) -> Result<()> {
-        self.inner.probe().await
+        validate_expected_dimension(self.expected_dimension())?;
+        self.inner.probe().await?;
+        Ok(())
     }
 }
 
@@ -393,7 +474,17 @@ impl Embedder for OpenAiEmbedder {
         {
             bail!("embedding response count or dimension mismatch");
         }
-        Ok(vectors.into_iter().map(|item| item.embedding).collect())
+        let vectors = vectors
+            .into_iter()
+            .map(|item| item.embedding)
+            .collect::<Vec<_>>();
+        validate_embedding_batch(
+            &vectors,
+            input.len(),
+            Some(self.config.dimension),
+            "provider",
+        )?;
+        Ok(vectors)
     }
 
     fn fingerprint(&self) -> String {
@@ -403,6 +494,10 @@ impl Embedder for OpenAiEmbedder {
             self.config.model,
             self.config.dimension
         )
+    }
+
+    fn expected_dimension(&self) -> Option<usize> {
+        Some(self.config.dimension)
     }
 
     fn request_concurrency(&self) -> usize {
@@ -450,7 +545,8 @@ impl DeterministicEmbedder {
 #[async_trait]
 impl Embedder for DeterministicEmbedder {
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
-        Ok(input
+        validate_expected_dimension(Some(self.dimension))?;
+        let vectors = input
             .iter()
             .map(|text| {
                 let mut values = vec![0.0; self.dimension];
@@ -462,11 +558,17 @@ impl Embedder for DeterministicEmbedder {
                 }
                 normalize(values)
             })
-            .collect())
+            .collect::<Vec<_>>();
+        validate_embedding_batch(&vectors, input.len(), Some(self.dimension), "provider")?;
+        Ok(vectors)
     }
 
     fn fingerprint(&self) -> String {
         format!("deterministic:{}", self.dimension)
+    }
+
+    fn expected_dimension(&self) -> Option<usize> {
+        Some(self.dimension)
     }
 }
 
@@ -485,7 +587,7 @@ mod tests {
     use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::Notify;
+    use tokio::sync::{Barrier, Notify};
 
     use super::*;
 
@@ -501,6 +603,21 @@ mod tests {
         started: Notify,
         release: Notify,
         first_call: FirstCall,
+    }
+    struct ContractEmbedder {
+        calls: AtomicUsize,
+        texts: AtomicUsize,
+        expected_dimension: Option<usize>,
+        fingerprint: &'static str,
+        outputs: Vec<Vec<f32>>,
+    }
+    struct ConcurrentRepairEmbedder {
+        calls: AtomicUsize,
+        barrier: Barrier,
+    }
+    struct OverrideProbeEmbedder {
+        embed_calls: AtomicUsize,
+        probe_calls: AtomicUsize,
     }
 
     #[derive(Clone, Copy)]
@@ -562,6 +679,72 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl Embedder for ContractEmbedder {
+        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.texts.fetch_add(input.len(), Ordering::SeqCst);
+            Ok(input
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    self.outputs
+                        .get(index)
+                        .or_else(|| self.outputs.last())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect())
+        }
+
+        fn fingerprint(&self) -> String {
+            self.fingerprint.into()
+        }
+
+        fn expected_dimension(&self) -> Option<usize> {
+            self.expected_dimension
+        }
+    }
+
+    #[async_trait]
+    impl Embedder for ConcurrentRepairEmbedder {
+        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.barrier.wait().await;
+            let vector = vec![call as f32 + 1.0, 9.0];
+            Ok(input.iter().map(|_| vector.clone()).collect())
+        }
+
+        fn fingerprint(&self) -> String {
+            "opaque-concurrent-provider".into()
+        }
+
+        fn expected_dimension(&self) -> Option<usize> {
+            Some(2)
+        }
+    }
+
+    #[async_trait]
+    impl Embedder for OverrideProbeEmbedder {
+        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+            self.embed_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(input.iter().map(|_| vec![1.0]).collect())
+        }
+
+        fn fingerprint(&self) -> String {
+            "probe-provider".into()
+        }
+
+        fn expected_dimension(&self) -> Option<usize> {
+            Some(2)
+        }
+
+        async fn probe(&self) -> Result<()> {
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     async fn wait_for_receivers(cached: &CachedEmbedder, text: &str, count: usize) {
         let key = format!("{}\u{0}{text}", cached.fingerprint());
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -612,6 +795,232 @@ mod tests {
         let stats = store.stats().expect("cache stats");
         assert_eq!(stats.embedding_cache_entries, 2);
         assert_eq!(stats.embedding_cache_hits, 3);
+    }
+
+    fn contract_embedder(
+        expected_dimension: Option<usize>,
+        fingerprint: &'static str,
+        outputs: Vec<Vec<f32>>,
+    ) -> Arc<ContractEmbedder> {
+        Arc::new(ContractEmbedder {
+            calls: AtomicUsize::new(0),
+            texts: AtomicUsize::new(0),
+            expected_dimension,
+            fingerprint,
+            outputs,
+        })
+    }
+
+    #[tokio::test]
+    async fn wrong_dimension_cached_single_is_recomputed_and_reused() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store
+            .cache_embedding("opaque-provider-key", "same", &[4.0])
+            .unwrap();
+        let inner = contract_embedder(Some(2), "opaque-provider-key", vec![vec![2.0, 3.0]]);
+        let cached = CachedEmbedder::new(store.clone(), inner.clone());
+
+        let expected = vec![vec![2.0, 3.0]];
+        assert_eq!(cached.embed(&["same".into()]).await.unwrap(), expected);
+        assert_eq!(cached.embed(&["same".into()]).await.unwrap(), expected);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("opaque-provider-key", "same", Some(2))
+                .unwrap(),
+            Some(expected[0].clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_dimension_cached_batch_repairs_only_bad_entries_and_reuses_results() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store
+            .cache_embedding("opaque-provider-key", "same", &[4.0])
+            .unwrap();
+        store
+            .cache_embedding("opaque-provider-key", "other", &[5.0, 6.0])
+            .unwrap();
+        let inner = contract_embedder(Some(2), "opaque-provider-key", vec![vec![2.0, 3.0]]);
+        let cached = CachedEmbedder::new(store, inner.clone());
+        let input = vec!["same".into(), "other".into(), "same".into()];
+        let expected = vec![vec![2.0, 3.0], vec![5.0, 6.0], vec![2.0, 3.0]];
+
+        assert_eq!(cached.embed(&input).await.unwrap(), expected);
+        assert_eq!(cached.embed(&input).await.unwrap(), expected);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.texts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_wrong_dimension_is_rejected_without_cache_writes() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let inner = contract_embedder(Some(2), "wrong-provider-output", vec![vec![1.0]]);
+        let cached = CachedEmbedder::new(store.clone(), inner.clone());
+
+        let error = cached
+            .embed(&["single".into()])
+            .await
+            .expect_err("wrong-sized provider output must fail");
+        assert!(error.to_string().contains("expected 2"));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stats().unwrap().embedding_cache_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_batch_provider_output_is_rejected_before_any_cache_write() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let inner = contract_embedder(
+            Some(2),
+            "malformed-batch-provider",
+            vec![vec![1.0, 2.0], vec![3.0]],
+        );
+        let cached = CachedEmbedder::new(store.clone(), inner.clone());
+
+        let error = cached
+            .embed(&["valid shape".into(), "bad shape".into()])
+            .await
+            .expect_err("every vector in a provider batch must validate");
+        assert!(error.to_string().contains("expected 2"));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stats().unwrap().embedding_cache_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn empty_and_nonfinite_provider_vectors_are_rejected() {
+        for (fingerprint, output, expected_error) in [
+            ("empty-output", vec![], "empty vector"),
+            ("nan-output", vec![f32::NAN], "non-finite"),
+            ("infinite-output", vec![f32::INFINITY], "non-finite"),
+        ] {
+            let directory = tempdir().unwrap();
+            let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+            let inner = contract_embedder(None, fingerprint, vec![output]);
+            let cached = CachedEmbedder::new(store.clone(), inner);
+
+            let error = cached
+                .embed(&["bad vector".into()])
+                .await
+                .expect_err("malformed provider vectors must fail");
+            assert!(error.to_string().contains(expected_error));
+            assert_eq!(store.stats().unwrap().embedding_cache_entries, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_custom_dimension_keeps_legacy_nonempty_finite_vectors_compatible() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store
+            .cache_embedding("custom:dimension=2", "legacy", &[4.0])
+            .unwrap();
+        let inner = contract_embedder(None, "custom:dimension=2", vec![vec![1.0, 2.0, 3.0]]);
+        let cached = CachedEmbedder::new(store, inner.clone());
+
+        assert_eq!(
+            cached.embed(&["legacy".into()]).await.unwrap(),
+            vec![vec![4.0]]
+        );
+        assert_eq!(
+            cached.embed(&["new".into()]).await.unwrap(),
+            vec![vec![1.0, 2.0, 3.0]]
+        );
+        assert_eq!(
+            cached.embed(&["new".into()]).await.unwrap(),
+            vec![vec![1.0, 2.0, 3.0]]
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.expected_dimension(), None);
+    }
+
+    #[tokio::test]
+    async fn zero_dimension_is_rejected_without_provider_calls_or_modulo_panic() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let inner = contract_embedder(Some(0), "zero-dimension", vec![vec![1.0]]);
+        let cached = CachedEmbedder::new(store, inner.clone());
+
+        let error = cached
+            .embed(&["text".into()])
+            .await
+            .expect_err("zero dimensions are invalid");
+        assert!(error.to_string().contains("zero dimension"));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+        let error = cached
+            .probe()
+            .await
+            .expect_err("zero-dimensional probe is invalid");
+        assert!(error.to_string().contains("zero dimension"));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+
+        let deterministic = DeterministicEmbedder::new(0);
+        assert_eq!(deterministic.expected_dimension(), Some(0));
+        let error = deterministic
+            .embed(&["text".into()])
+            .await
+            .expect_err("zero-dimensional deterministic embeddings are invalid");
+        assert!(error.to_string().contains("zero dimension"));
+    }
+
+    #[tokio::test]
+    async fn cached_probe_preserves_custom_probe_without_extra_embedding_request() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let inner = Arc::new(OverrideProbeEmbedder {
+            embed_calls: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+        });
+        let cached = CachedEmbedder::new(store, inner.clone());
+
+        cached.probe().await.expect("custom probe succeeds");
+        assert_eq!(inner.embed_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(inner.probe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn default_probe_validates_provider_dimensions() {
+        let inner = contract_embedder(Some(2), "default-probe", vec![vec![1.0]]);
+
+        let error = inner
+            .probe()
+            .await
+            .expect_err("default probe validates its actual sample vector");
+        assert!(error.to_string().contains("expected 2"));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_repairs_preserve_the_first_valid_cache_vector() {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store
+            .cache_embedding("opaque-concurrent-provider", "same", &[4.0])
+            .unwrap();
+        let inner = Arc::new(ConcurrentRepairEmbedder {
+            calls: AtomicUsize::new(0),
+            barrier: Barrier::new(2),
+        });
+        let first = CachedEmbedder::new(store.clone(), inner.clone());
+        let second = CachedEmbedder::new(store.clone(), inner.clone());
+        let input = ["same".into()];
+        let first_result = first.embed(&input);
+        let second_result = second.embed(&input);
+        let (first_result, second_result) = tokio::join!(first_result, second_result);
+        let first_result = first_result.unwrap();
+        let second_result = second_result.unwrap();
+
+        assert_eq!(first_result, second_result);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            store
+                .cached_embedding_with_dimension("opaque-concurrent-provider", "same", Some(2))
+                .unwrap(),
+            Some(first_result[0].clone())
+        );
     }
 
     async fn corrupt_cached_vector_is_recomputed(blob: Option<Vec<u8>>, json: &str) {
@@ -729,6 +1138,11 @@ mod tests {
 
         assert_ne!(local.fingerprint(), cloud.fingerprint());
         assert_eq!(local.fingerprint(), normalized.fingerprint());
+        assert_eq!(
+            local.expected_dimension(),
+            Some(EmbeddingConfig::default().dimension)
+        );
+        assert_eq!(DeterministicEmbedder::new(7).expected_dimension(), Some(7));
     }
 
     #[tokio::test]
