@@ -25,7 +25,7 @@ def test_malformed_apple_notes_export_never_reconciles(tmp_path: Path) -> None:
         "from cortana.connectors import apple_notes; "
         "from cortana.connectors.model import emit; "
         "p=pathlib.Path(sys.argv[1]); "
-        "apple_notes.subprocess.run=lambda *a,**k: subprocess.CompletedProcess([],0,p.read_text(),''); "
+        "apple_notes._run_export=lambda *a,**k: subprocess.CompletedProcess([],0,p.read_text(),''); "
         "emit(apple_notes.fetch(project='demo'),sys.stdout)"
     )
     config.write_text(

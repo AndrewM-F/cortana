@@ -114,7 +114,7 @@ def test_apple_notes_normalizes_jxa_rows(monkeypatch: pytest.MonkeyPatch) -> Non
         ),
         stderr="",
     )
-    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: completed)
+    monkeypatch.setattr(apple_notes, "_run_export", lambda *_args, **_kwargs: completed)
 
     documents = list(apple_notes.fetch(project="personal"))
 
@@ -137,7 +137,7 @@ def test_apple_notes_honors_document_cap(monkeypatch: pytest.MonkeyPatch) -> Non
     completed = subprocess.CompletedProcess(
         args=[], returncode=0, stdout=json.dumps(rows), stderr=""
     )
-    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: completed)
+    monkeypatch.setattr(apple_notes, "_run_export", lambda *_args, **_kwargs: completed)
 
     documents = list(apple_notes.fetch(project="personal", max_documents=1))
 
@@ -153,7 +153,7 @@ def test_apple_notes_bounds_script_when_max_documents_is_set(
         captured["args"] = args
         return subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(apple_notes, "_run_export", run)
 
     list(apple_notes.fetch(project="personal", max_documents=2))
 
@@ -172,7 +172,7 @@ def test_apple_notes_passes_exact_folder_filters_to_jxa(
         captured["args"] = args
         return subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(apple_notes, "_run_export", run)
 
     list(
         apple_notes.fetch(
@@ -197,7 +197,7 @@ def test_apple_notes_uses_unbounded_script_when_not_capped(
         captured["args"] = args
         return subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(apple_notes, "_run_export", run)
 
     list(apple_notes.fetch(project="personal"))
 
@@ -209,7 +209,7 @@ def test_apple_notes_reports_actionable_timeout(monkeypatch: pytest.MonkeyPatch)
     def timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(["osascript"], 120)
 
-    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr(apple_notes, "_run_export", timeout)
 
     with pytest.raises(RuntimeError, match="grant Automation access"):
         list(apple_notes.fetch())
@@ -225,7 +225,7 @@ def test_apple_notes_reports_actionable_permission_denial(
             stderr="Not authorized to send Apple events to Notes.",
         )
 
-    monkeypatch.setattr(subprocess, "run", denied)
+    monkeypatch.setattr(apple_notes, "_run_export", denied)
 
     with pytest.raises(RuntimeError, match="Automation access to Apple Notes was denied"):
         list(apple_notes.fetch())
@@ -235,14 +235,14 @@ def test_apple_notes_rejects_malformed_or_oversized_exports(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     malformed = subprocess.CompletedProcess(args=[], returncode=0, stdout="{}", stderr="")
-    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: malformed)
+    monkeypatch.setattr(apple_notes, "_run_export", lambda *_args, **_kwargs: malformed)
     with pytest.raises(RuntimeError, match="invalid export shape"):
         list(apple_notes.fetch())
 
     oversized = subprocess.CompletedProcess(
         args=[], returncode=0, stdout="x" * (apple_notes.MAX_EXPORT_BYTES + 1), stderr=""
     )
-    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: oversized)
+    monkeypatch.setattr(apple_notes, "_run_export", lambda *_args, **_kwargs: oversized)
     with pytest.raises(RuntimeError, match="safety limit"):
         list(apple_notes.fetch())
 
