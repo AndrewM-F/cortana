@@ -75,6 +75,36 @@ def test_certification_rejects_duplicate_ids_secrets_and_incompatible_versions()
         validate_run(incompatible, run)
 
 
+def test_certification_applies_runner_source_id_rules() -> None:
+    manifest = BUILTIN_MANIFESTS["external-reference"]
+    original = fixture_run("external-reference", "succeeded")
+
+    def run_with(*documents):
+        size = sum(len(document.as_json().encode()) + 1 for document in documents)
+        return dataclasses.replace(
+            original,
+            documents=documents,
+            progress_documents=len(documents),
+            progress_bytes=size,
+            stdout_bytes=size,
+        )
+
+    first = dataclasses.replace(original.documents[0], source="alpha", source_id="same")
+    second = dataclasses.replace(first, source="beta")
+    with pytest.raises(RuntimeError, match="duplicate source identity"):
+        validate_run(manifest, run_with(first, second))
+    for value in ("", " \t\n", "\u2003\u00a0"):
+        with pytest.raises(RuntimeError, match="incomplete Document"):
+            validate_run(manifest, run_with(dataclasses.replace(first, source_id=value)))
+
+    # The runner checks uniqueness without trimming stored IDs.
+    spaced = dataclasses.replace(second, source_id=" same ")
+    assert validate_run(manifest, run_with(first, spaced)).reconcile_allowed
+    # Rust does not trim the information separators Python treats as space.
+    separator = dataclasses.replace(first, source_id="\x1c")
+    assert validate_run(manifest, run_with(separator)).reconcile_allowed
+
+
 def test_certification_rejects_invalid_fingerprints_cursors_paths_and_progress() -> None:
     manifest = BUILTIN_MANIFESTS["external-reference"]
     run = fixture_run("external-reference", "succeeded")

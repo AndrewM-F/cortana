@@ -13,6 +13,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,6 +40,7 @@ SCENARIO_STATUSES: Mapping[str, RunStatus] = {
     "revoked": "revoked",
     "rate_limited": "rate_limited",
 }
+_FIXTURE_ENVIRONMENT_LOCK = threading.RLock()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,17 +106,27 @@ def stable_document_id(document: Document) -> str:
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
+def _runner_blank_identity(value: str) -> bool:
+    # Python treats four information separators as whitespace in addition to
+    # the Unicode White_Space characters used by Rust's str::trim.
+    return all(character.isspace() and character not in "\x1c\x1d\x1e\x1f" for character in value)
+
+
 @contextmanager
 def _temporary_environment(name: str, value: str) -> Iterator[None]:
-    previous = os.environ.get(name)
-    os.environ[name] = value
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = previous
+    # Serialize cooperating certification fixtures for the entire period in
+    # which they use a process-global environment variable. This lock cannot
+    # coordinate unrelated code that reads or mutates os.environ directly.
+    with _FIXTURE_ENVIRONMENT_LOCK:
+        previous = os.environ.get(name)
+        os.environ[name] = value
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = previous
 
 
 def validate_run(manifest: ConnectorManifest, run: ConnectorRun) -> ValidatedRun:
@@ -152,13 +164,19 @@ def validate_run(manifest: ConnectorManifest, run: ConnectorRun) -> ValidatedRun
         raise RuntimeError("connector document budget exceeded")
     expected_bytes = 0
     identities: list[str] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[str] = set()
     for document in run.documents:
-        if not document.source or not document.source_id or not document.content.strip():
+        if (
+            not document.source
+            or _runner_blank_identity(document.source_id)
+            or not document.content.strip()
+        ):
             raise RuntimeError("connector emitted an incomplete Document")
-        if (document.source, document.source_id) in seen:
+        # The runner normalizes every emitted source to its configured source
+        # before ingestion; source_id alone must be unique in the spool.
+        if document.source_id in seen:
             raise RuntimeError("connector emitted a duplicate source identity")
-        seen.add((document.source, document.source_id))
+        seen.add(document.source_id)
         line = document.as_json().encode()
         if len(line) > MAX_LINE_BYTES:
             raise RuntimeError("connector JSONL row exceeds the line budget")

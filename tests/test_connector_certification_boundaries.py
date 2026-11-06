@@ -217,6 +217,7 @@ def test_certification_rejects_missing_or_failing_scenarios() -> None:
     assert not missing_report.approved
     assert not missing_report.checks["required_scenarios"]
     assert not missing_report.checks["failures_do_not_reconcile"]
+    assert all(missing_report.checks[f"scenario_{name}"] for name in scenarios)
 
     scenarios = dict(fixture_scenarios("external-reference"))
     scenarios["revoked"] = lambda: (_ for _ in ()).throw(ValueError("fixture failure"))
@@ -252,6 +253,8 @@ def test_rejected_and_unknown_builtin_connectors_cannot_be_approved() -> None:
     rejected = dataclasses.replace(BUILTIN_MANIFESTS["external-reference"], status="rejected")
     report = certify(rejected, fixture_scenarios("external-reference"))
 
+    assert all(report.checks.values())
+    assert report.support_status == "rejected"
     assert not report.approved
     with pytest.raises(RuntimeError, match="unknown certification manifest"):
         certify_builtin("unknown")

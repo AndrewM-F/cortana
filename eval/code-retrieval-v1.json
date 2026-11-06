@@ -70,7 +70,7 @@
       "id": "certify",
       "path": "src/cortana/connectors/certification.py",
       "symbol": "certify_builtin",
-      "expected_line": 666,
+      "expected_line": 684,
       "expected_fragment": "def certify_builtin"
     },
     {
