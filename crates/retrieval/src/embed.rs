@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +8,7 @@ use futures_util::future::join_all;
 use reqwest::{Client, StatusCode, header::RETRY_AFTER, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 
 use crate::config::{EmbeddingConfig, validate_provider_base_url};
 use crate::store::Store;
@@ -37,7 +37,60 @@ pub struct CachedEmbedder {
     inner: Arc<dyn Embedder>,
     store: Store,
     max_entries: usize,
-    inflight: Arc<AsyncMutex<HashMap<String, watch::Sender<bool>>>>,
+    inflight: Arc<SyncMutex<HashMap<String, Arc<InflightEntry>>>>,
+}
+
+struct InflightEntry {
+    ready: watch::Sender<bool>,
+}
+
+struct InflightLeader {
+    key: String,
+    entry: Arc<InflightEntry>,
+    registry: Arc<SyncMutex<HashMap<String, Arc<InflightEntry>>>>,
+}
+
+impl Drop for InflightLeader {
+    fn drop(&mut self) {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.entry))
+        {
+            registry.remove(&self.key);
+            self.entry.ready.send_replace(true);
+        }
+    }
+}
+
+enum InflightRegistration {
+    Leader(InflightLeader),
+    Waiter(watch::Receiver<bool>),
+}
+
+fn acquire_inflight(
+    registry: &Arc<SyncMutex<HashMap<String, Arc<InflightEntry>>>>,
+    key: String,
+) -> InflightRegistration {
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = entries.get(&key) {
+        return InflightRegistration::Waiter(entry.ready.subscribe());
+    }
+
+    let (ready, receiver) = watch::channel(false);
+    drop(receiver);
+    let entry = Arc::new(InflightEntry { ready });
+    entries.insert(key.clone(), entry.clone());
+    InflightRegistration::Leader(InflightLeader {
+        key,
+        entry,
+        registry: registry.clone(),
+    })
 }
 
 impl CachedEmbedder {
@@ -50,7 +103,7 @@ impl CachedEmbedder {
             inner,
             store,
             max_entries,
-            inflight: Arc::new(AsyncMutex::new(HashMap::new())),
+            inflight: Arc::new(SyncMutex::new(HashMap::new())),
         }
     }
 
@@ -62,20 +115,13 @@ impl CachedEmbedder {
                 return Ok(vector);
             }
 
-            let (leader, mut ready) = {
-                let mut inflight = self.inflight.lock().await;
-                if let Some(sender) = inflight.get(&key) {
-                    (false, sender.subscribe())
-                } else {
-                    let (sender, receiver) = watch::channel(false);
-                    inflight.insert(key.clone(), sender);
-                    (true, receiver)
+            let leader = match acquire_inflight(&self.inflight, key.clone()) {
+                InflightRegistration::Leader(leader) => leader,
+                InflightRegistration::Waiter(mut ready) => {
+                    let _ = ready.wait_for(|value| *value).await;
+                    continue;
                 }
             };
-            if !leader {
-                let _ = ready.wait_for(|value| *value).await;
-                continue;
-            }
 
             let result = async {
                 let vectors = self.inner.embed(&[text.to_string()]).await?;
@@ -102,11 +148,7 @@ impl CachedEmbedder {
             }
             .await;
 
-            let mut inflight = self.inflight.lock().await;
-            if let Some(sender) = inflight.remove(&key) {
-                let _ = sender.send(true);
-            }
-            drop(inflight);
+            drop(leader);
             return result;
         }
     }
@@ -136,38 +178,33 @@ impl CachedEmbedder {
                     .collect();
             }
 
-            let mut leaders = Vec::<(String, watch::Sender<bool>)>::new();
+            let mut leaders = Vec::<(String, InflightLeader)>::new();
             let mut waiters = Vec::<watch::Receiver<bool>>::new();
-            {
-                let mut inflight = self.inflight.lock().await;
-                for text in missing.keys() {
-                    let key = format!("{fingerprint}\u{0}{text}");
-                    if let Some(sender) = inflight.get(&key) {
-                        waiters.push(sender.subscribe());
-                    } else {
-                        let (sender, receiver) = watch::channel(false);
-                        inflight.insert(key, sender.clone());
-                        drop(receiver);
-                        leaders.push((text.clone(), sender));
+            for text in missing.keys() {
+                let key = format!("{fingerprint}\u{0}{text}");
+                match acquire_inflight(&self.inflight, key) {
+                    InflightRegistration::Leader(leader) => {
+                        leaders.push((text.clone(), leader));
                     }
+                    InflightRegistration::Waiter(waiter) => waiters.push(waiter),
                 }
             }
 
-            let waiting = join_all(waiters.into_iter().map(|mut receiver| async move {
-                let _ = receiver.wait_for(|value| *value).await;
-            }));
+            let waiting = async {
+                join_all(waiters.into_iter().map(|mut receiver| async move {
+                    let _ = receiver.wait_for(|value| *value).await;
+                }))
+                .await;
+                Ok::<(), anyhow::Error>(())
+            };
             if leaders.is_empty() {
-                waiting.await;
+                waiting.await?;
                 continue;
             }
 
             let leader_texts = leaders
                 .iter()
                 .map(|(text, _)| text.clone())
-                .collect::<Vec<_>>();
-            let leader_keys = leaders
-                .iter()
-                .map(|(text, sender)| (format!("{fingerprint}\u{0}{text}"), sender.clone()))
                 .collect::<Vec<_>>();
             let leader_result = async {
                 let result: Result<Vec<(String, Vec<f32>)>> = match self
@@ -203,15 +240,15 @@ impl CachedEmbedder {
                     }
                     Err(error) => Err(error),
                 };
-                let mut inflight = self.inflight.lock().await;
-                for (key, sender) in leader_keys {
-                    inflight.remove(&key);
-                    let _ = sender.send(true);
-                }
                 result
             };
-            let (_waited, result) = tokio::join!(waiting, leader_result);
-            for (text, vector) in result? {
+            let finish_leaders = async {
+                let result = leader_result.await;
+                drop(leaders);
+                result
+            };
+            let (_waited, result) = tokio::try_join!(waiting, finish_leaders)?;
+            for (text, vector) in result {
                 resolved.insert(text, vector);
             }
         }
@@ -448,6 +485,7 @@ mod tests {
     use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -457,6 +495,19 @@ mod tests {
     }
     struct DelayedCountingEmbedder {
         calls: AtomicUsize,
+    }
+    struct GatedEmbedder {
+        calls: AtomicUsize,
+        started: Notify,
+        release: Notify,
+        first_call: FirstCall,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FirstCall {
+        Pending,
+        PendingThenWrongVectorCount,
+        WrongVectorCount,
     }
 
     #[async_trait]
@@ -483,6 +534,62 @@ mod tests {
         fn fingerprint(&self) -> String {
             "delayed-counting:1".into()
         }
+    }
+
+    #[async_trait]
+    impl Embedder for GatedEmbedder {
+        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            if call == 0 {
+                match self.first_call {
+                    FirstCall::Pending | FirstCall::PendingThenWrongVectorCount => {
+                        std::future::pending::<()>().await
+                    }
+                    FirstCall::WrongVectorCount => self.release.notified().await,
+                }
+            }
+            if (call == 0 && matches!(self.first_call, FirstCall::WrongVectorCount))
+                || (call == 1 && matches!(self.first_call, FirstCall::PendingThenWrongVectorCount))
+            {
+                return Ok(Vec::new());
+            }
+            Ok(input.iter().map(|text| vec![text.len() as f32]).collect())
+        }
+
+        fn fingerprint(&self) -> String {
+            "gated:1".into()
+        }
+    }
+
+    async fn wait_for_receivers(cached: &CachedEmbedder, text: &str, count: usize) {
+        let key = format!("{}\u{0}{text}", cached.fingerprint());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let receivers = cached
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    .map(|entry| entry.ready.receiver_count())
+                    .unwrap_or_default();
+                if receivers >= count {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight waiter registered");
+    }
+
+    fn gated(first_call: FirstCall) -> Arc<GatedEmbedder> {
+        Arc::new(GatedEmbedder {
+            calls: AtomicUsize::new(0),
+            started: Notify::new(),
+            release: Notify::new(),
+            first_call,
+        })
     }
 
     #[tokio::test]
@@ -589,6 +696,181 @@ mod tests {
 
         assert_eq!(first.expect("first batch"), second.expect("second batch"));
         assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_single_embedding_releases_waiters_and_allows_retry() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let inner = gated(FirstCall::Pending);
+        let cached = Arc::new(CachedEmbedder::new(store, inner.clone()));
+        let leader_input = ["same".to_string()];
+        let leader_cached = cached.clone();
+        let leader = tokio::spawn(async move { leader_cached.embed(&leader_input).await });
+        tokio::time::timeout(Duration::from_secs(2), inner.started.notified())
+            .await
+            .expect("provider leader started");
+
+        let waiter_input = ["same".to_string()];
+        let waiter_cached = cached.clone();
+        let waiter = tokio::spawn(async move { waiter_cached.embed(&waiter_input).await });
+        wait_for_receivers(&cached, "same", 1).await;
+
+        leader.abort();
+        assert!(
+            leader
+                .await
+                .expect_err("leader is cancelled")
+                .is_cancelled()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("cancelled leader wakes its waiter")
+            .expect("waiter task")
+            .expect("waiter retries successfully");
+        assert_eq!(result, vec![vec![4.0]]);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wrong_batch_vector_count_releases_waiters_and_allows_retry() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let inner = gated(FirstCall::WrongVectorCount);
+        let cached = Arc::new(CachedEmbedder::new(store, inner.clone()));
+        let input = vec!["same".to_string(), "other".to_string()];
+        let leader_input = input.clone();
+        let leader_cached = cached.clone();
+        let leader = tokio::spawn(async move { leader_cached.embed(&leader_input).await });
+        tokio::time::timeout(Duration::from_secs(2), inner.started.notified())
+            .await
+            .expect("provider leader started");
+
+        let waiter_input = input.clone();
+        let waiter_cached = cached.clone();
+        let waiter = tokio::spawn(async move { waiter_cached.embed(&waiter_input).await });
+        for text in ["same", "other"] {
+            wait_for_receivers(&cached, text, 1).await;
+        }
+        inner.release.notify_one();
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), leader)
+                .await
+                .expect("wrong-count leader completes")
+                .expect("leader task")
+                .is_err()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("failed leader wakes its waiters")
+            .expect("waiter task")
+            .expect("waiter retries successfully");
+        assert_eq!(result, vec![vec![4.0], vec![5.0]]);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_batch_embedding_releases_waiters_and_allows_retry() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let inner = gated(FirstCall::Pending);
+        let cached = Arc::new(CachedEmbedder::new(store, inner.clone()));
+        let input = vec!["same".to_string(), "other".to_string()];
+        let leader_input = input.clone();
+        let leader_cached = cached.clone();
+        let leader = tokio::spawn(async move { leader_cached.embed(&leader_input).await });
+        tokio::time::timeout(Duration::from_secs(2), inner.started.notified())
+            .await
+            .expect("provider leader started");
+
+        let waiter_input = input.clone();
+        let waiter_cached = cached.clone();
+        let waiter = tokio::spawn(async move { waiter_cached.embed(&waiter_input).await });
+        for text in ["same", "other"] {
+            wait_for_receivers(&cached, text, 1).await;
+        }
+
+        leader.abort();
+        assert!(
+            leader
+                .await
+                .expect_err("leader is cancelled")
+                .is_cancelled()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("cancelled leader wakes its waiters")
+            .expect("waiter task")
+            .expect("waiter retries successfully");
+        assert_eq!(result, vec![vec![4.0], vec![5.0]]);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn batch_error_does_not_wait_for_unrelated_pending_owner() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+        let inner = gated(FirstCall::PendingThenWrongVectorCount);
+        let cached = Arc::new(CachedEmbedder::new(store, inner.clone()));
+
+        let pending_input = ["other".to_string()];
+        let pending_cached = cached.clone();
+        let pending_owner = tokio::spawn(async move { pending_cached.embed(&pending_input).await });
+        tokio::time::timeout(Duration::from_secs(2), inner.started.notified())
+            .await
+            .expect("unrelated provider owner started");
+
+        let batch_input = vec!["same".to_string(), "other".to_string()];
+        let batch_cached = cached.clone();
+        let batch = tokio::spawn(async move { batch_cached.embed(&batch_input).await });
+        tokio::time::timeout(Duration::from_secs(2), inner.started.notified())
+            .await
+            .expect("batch provider leader started");
+
+        let error = tokio::time::timeout(Duration::from_secs(2), batch)
+            .await
+            .expect("batch error is not blocked by an unrelated owner")
+            .expect("batch task")
+            .expect_err("wrong vector count is an error");
+        assert!(error.to_string().contains("unexpected vector count"));
+        assert!(
+            !pending_owner.is_finished(),
+            "batch did not cancel the other owner"
+        );
+
+        {
+            let inflight = cached
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same_key = format!("{}\u{0}same", cached.fingerprint());
+            let other_key = format!("{}\u{0}other", cached.fingerprint());
+            assert!(
+                !inflight.contains_key(&same_key),
+                "failed leader was released"
+            );
+            let other = inflight
+                .get(&other_key)
+                .expect("unrelated pending owner remains registered");
+            assert_eq!(other.ready.receiver_count(), 0, "batch waiter was dropped");
+        }
+
+        pending_owner.abort();
+        assert!(
+            pending_owner
+                .await
+                .expect_err("owner is cancelled")
+                .is_cancelled()
+        );
+        let other_key = format!("{}\u{0}other", cached.fingerprint());
+        assert!(
+            !cached
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&other_key)
+        );
     }
 
     #[test]
