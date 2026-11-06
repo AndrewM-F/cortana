@@ -26,6 +26,7 @@ Cortana documentation is divided by authority. Each document should define one d
 | Architecture diagrams                                   | [Architecture](architecture/)                                                                                                     |
 | Multi-device sync and managed-mode boundaries           | [ADR 0003](architecture/0003-multi-device-and-managed-modes.md)                                                                   |
 | Proposed sync replay fencing and recovery               | [ADR 0011](architecture/0011-sync-replay-fencing.md)                                                                              |
+| Restore incarnation fence for sync v1                   | [ADR 0013](architecture/0013-v1-restore-incarnation-fence.md)                                                                     |
 | Managed and multi-device threat model                   | [Managed threat model](architecture/managed-threat-model.md)                                                                      |
 | Canonical entities and persistence                      | [Core entity contract](contracts/core-entities.md)                                                                                |
 | Structured retrieval units                              | [Structured chunking](chunking.md)                                                                                                |

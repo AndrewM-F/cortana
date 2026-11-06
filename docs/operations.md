@@ -215,6 +215,28 @@ reports an error. Cleanup is best effort, so a temporary file may also remain if
 
 Restore is destructive and confirmation-gated.
 
+Restoring a snapshot that holds this device's sync identity starts a new journal incarnation
+([ADR 0013](architecture/0013-v1-restore-incarnation-fence.md)). Journal IDs after a restore reuse
+numbers the backup already issued, so the restore generates a fresh incarnation, resets every peer's
+acknowledgement of this device's journal, and keeps what the backup really holds imported. On the
+next `sync-bundle push` and `pull` each peer notices the new incarnation, resets its cursors for this
+device, and resends what the backup lacks; edits that diverged are kept in the conflict queue
+(`sync-bundle conflicts`, `sync-bundle resolve`). Expect one full latest-state export per peer. If
+`sync-bundle pull` reports that a peer assumed this device holds changes it does not, push a bundle
+to that peer so it resends.
+
+The restore is still refused, before staging or creating a recovery copy, when the snapshot or
+destination has partial identity or sync history without an identity, or when a snapshot that is not
+this device's own would replace this device's identity (that would erase its keys or clone a device
+that may still be running). Restore a snapshot taken by this device, or restore into an empty
+database path. Local-only and legacy snapshots with no identity or sync history are unchanged.
+
+The CLI serializes restore with its identity, fleet, and bundle commands using the data-directory
+`sync.lock`; Desktop additionally requires all installed services to be stopped. Callers of the
+library-level `Store::restore` must also quiesce other writers. Direct SQLite file replacement and
+older Cortana releases bypass the restore fence and are outside its guarantee; so is restoring one
+snapshot onto two machines with the same device identity.
+
 Before restore:
 
 - stop or quiesce mutating writers;

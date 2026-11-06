@@ -204,6 +204,13 @@ def test_exporter_descendants_are_cleaned_after_every_outcome(
         while time.monotonic() < deadline and not ready.exists():
             time.sleep(0.01)
         assert ready.exists(), "fixture descendant did not become ready"
+        # The exporter records its pid only after it sees `ready`, so wait for it
+        # (and the descendant's, which precedes `ready`) rather than racing it.
+        while time.monotonic() < deadline and not (
+            exporter_pid_file.exists() and exporter_pid_file.read_text().strip()
+        ):
+            time.sleep(0.01)
+        assert exporter_pid_file.exists(), "fixture exporter did not record its pid"
         assert recorded_processes, "supervisor process was not recorded"
         supervisor_pid = recorded_processes[0].pid
 

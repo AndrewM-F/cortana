@@ -186,6 +186,9 @@ external anti-rollback authority, bounded durable recovery state, and a mixed-ve
 
 ## Consequences
 
+- [ADR 0013](0013-v1-restore-incarnation-fence.md) fences restores that go through the supported
+  restore path in v1. It needs no external authority and does not replace this proposal: raw file
+  restores and the signed-event guarantees remain with v2.
 - This proposal does not fix #2742. A runtime implementation, migration, recovery UX, relay
   integration, cryptographic review, and restore evidence are still required.
 - Offline or stale freshness authority pauses sync. Durable pending/quarantine storage requires

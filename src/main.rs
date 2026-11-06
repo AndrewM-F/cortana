@@ -1472,23 +1472,7 @@ async fn main() -> Result<()> {
     // below may write metadata. Acquire the same process-wide lock before
     // opening the store for commands that mutate the index so startup work
     // cannot overlap another sync, backup, or restore.
-    let startup_lock = if matches!(
-        cli.command.as_ref(),
-        Some(
-            Command::Ingest { .. }
-                | Command::ImportEmbeddings { .. }
-                | Command::SyncFiles { plan: false, .. }
-                | Command::Sync { plan: false, .. }
-                | Command::Acl {
-                    action: AclAction::Apply { .. },
-                }
-                | Command::Memory {
-                    action: MemoryAction::Remember { .. }
-                        | MemoryAction::Forget { .. }
-                        | MemoryAction::Candidate { .. },
-                }
-        )
-    ) {
+    let startup_lock = if command_requires_sync_lock(cli.command.as_ref()) {
         Some(SyncLock::acquire(&config.data_dir.join("sync.lock"))?)
     } else {
         None
@@ -3902,7 +3886,6 @@ fn manage_identity(config: &Config, store: &Store, action: &IdentityAction) -> R
 
 async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) -> Result<()> {
     use cortana::device_identity;
-    use cortana::sync_engine::SyncEntry;
     let _ = config;
     match action {
         SyncBundleAction::Export {
@@ -3921,12 +3904,9 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                 output.display()
             );
             reject_symlink_path(output)?;
-            let (entries, up_to) = store.sync_export_entries(device_id, *limit)?;
-            let payload = serde_json::json!({
-                "entries": entries,
-                "up_to_journal_id": up_to,
-                "sender_device": store.sync_self_device()?,
-            });
+            let export = store.sync_export_bundle(device_id, *limit)?;
+            let (entries, up_to) = (&export.entries, export.up_to);
+            let payload = export.payload(store.sync_self_device()?);
             let bundle = device_identity::seal_sync_bundle(
                 store,
                 &registry,
@@ -3976,21 +3956,16 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                 .ok_or_else(|| anyhow::anyhow!("bundle header is missing the sender"))?
                 .to_string();
             let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
-            let entries: Vec<SyncEntry> = serde_json::from_value(
-                payload
-                    .get("entries")
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("bundle payload is missing entries"))?,
-            )?;
-            let up_to = payload
-                .get("up_to_journal_id")
-                .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| anyhow::anyhow!("bundle payload is missing the watermark"))?;
-            let report = store.sync_import_entries(&sender_device, entries, up_to)?;
-            if let Some(ack) = header
-                .get("ack_for_peer")
-                .and_then(serde_json::Value::as_i64)
+            let (entries, up_to, fence) = cortana::sync_engine::parse_sync_payload(&payload)?;
+            let report =
+                store.sync_import_bundle(&sender_device, fence.as_ref(), entries, up_to)?;
+            if fence.is_none()
+                && let Some(ack) = header
+                    .get("ack_for_peer")
+                    .and_then(serde_json::Value::as_i64)
             {
+                // Bundles from binaries that predate restore fencing carry the
+                // ack only in the header.
                 store.sync_acknowledge_peer(&sender_device, ack)?;
             }
             println!(
@@ -4026,11 +4001,9 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
-            let (entries, up_to) = store.sync_export_entries(device_id, *limit)?;
-            let payload = serde_json::json!({
-                "entries": entries,
-                "up_to_journal_id": up_to,
-            });
+            let export = store.sync_export_bundle(device_id, *limit)?;
+            let (entries, up_to) = (&export.entries, export.up_to);
+            let payload = export.payload(None);
             let bundle = cortana::device_identity::seal_sync_bundle(
                 store,
                 &registry,
@@ -4085,20 +4058,13 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                     .ok_or_else(|| anyhow::anyhow!("bundle header is missing the sender"))?
                     .to_string();
                 let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
-                let entries: Vec<cortana::sync_engine::SyncEntry> = serde_json::from_value(
-                    payload
-                        .get("entries")
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("bundle payload is missing entries"))?,
-                )?;
-                let up_to = payload
-                    .get("up_to_journal_id")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| anyhow::anyhow!("bundle payload is missing the watermark"))?;
-                let report = store.sync_import_entries(&sender_device, entries, up_to)?;
-                if let Some(ack) = header
-                    .get("ack_for_peer")
-                    .and_then(serde_json::Value::as_i64)
+                let (entries, up_to, fence) = cortana::sync_engine::parse_sync_payload(&payload)?;
+                let report =
+                    store.sync_import_bundle(&sender_device, fence.as_ref(), entries, up_to)?;
+                if fence.is_none()
+                    && let Some(ack) = header
+                        .get("ack_for_peer")
+                        .and_then(serde_json::Value::as_i64)
                 {
                     store.sync_acknowledge_peer(&sender_device, ack)?;
                 }
@@ -4113,6 +4079,19 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                     "applied bundle {}: applied {} acknowledged {} conflicts recorded {}",
                     bundle.id, report.applied, report.acknowledged, report.conflicts_recorded_local
                 );
+                if report.peer_restored {
+                    println!(
+                        "peer {sender_device} was restored from a backup: its state was \
+                         reconciled as a recovery; review conflicts with `sync-bundle conflicts`"
+                    );
+                }
+                if report.needs_resync {
+                    println!(
+                        "peer {sender_device} assumed this device holds changes it does not \
+                         (this device was restored or lost a bundle): nothing was applied; push \
+                         a bundle to {sender_device} so it resends from this device's watermark"
+                    );
+                }
             }
             println!("pull complete: {bundles_len} bundles processed");
         }
@@ -4746,6 +4725,32 @@ fn restore_database(config: &Config, input: &std::path::Path, force: bool) -> Re
         println!("previous index retained at {}", path.display());
     }
     Ok(())
+}
+
+fn command_requires_sync_lock(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        Some(
+            Command::Ingest { .. }
+                | Command::ImportEmbeddings { .. }
+                | Command::SyncFiles { plan: false, .. }
+                | Command::Sync { plan: false, .. }
+                | Command::Acl {
+                    action: AclAction::Apply { .. },
+                }
+                | Command::Memory {
+                    action: MemoryAction::Remember { .. }
+                        | MemoryAction::Forget { .. }
+                        | MemoryAction::Candidate { .. },
+                }
+                // Identity, fleet, and bundle operations can change or emit
+                // sync-capable state. Lock them before opening the Store so a
+                // restore cannot pass preflight while one is being committed.
+                | Command::Identity { .. }
+                | Command::SyncBundle { .. }
+                | Command::Fleet { .. }
+        )
+    )
 }
 
 fn prune_backups(
@@ -6474,13 +6479,13 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        AclAction, Cancellation, Cli, Command, DEFAULT_CONTEXT_LIMIT, MemoryAction, ServiceAction,
-        SourceControl, SourceLimits, SyncLock, SyncOverrides, SyncRunStatus,
-        cleanup_connector_spools, configured_connector_command, context_bundle,
-        ensure_recurring_sync_validated, failure_status, flush_ingest_batch, ingest_documents,
-        is_budget_exceeded, manage_memory, private_file, require_sync_validation,
-        run_connector_to_spool, validate_configured_source, validate_connector_spool,
-        validation_overrides, write_bounded_candidate_json,
+        AclAction, Cancellation, Cli, Command, DEFAULT_CONTEXT_LIMIT, FleetAction, IdentityAction,
+        MemoryAction, ServiceAction, SourceControl, SourceLimits, SyncBundleAction, SyncLock,
+        SyncOverrides, SyncRunStatus, cleanup_connector_spools, command_requires_sync_lock,
+        configured_connector_command, context_bundle, ensure_recurring_sync_validated,
+        failure_status, flush_ingest_batch, ingest_documents, is_budget_exceeded, manage_memory,
+        private_file, require_sync_validation, run_connector_to_spool, validate_configured_source,
+        validate_connector_spool, validation_overrides, write_bounded_candidate_json,
     };
     use cortana::chunking::chunk_document;
     use cortana::config::{Config, SourceConfig};
@@ -8141,6 +8146,29 @@ mod tests {
         assert!(SyncLock::acquire(&path).is_err());
         drop(first);
         SyncLock::acquire(&path).expect("lock after release");
+    }
+
+    #[test]
+    fn identity_fleet_and_bundle_commands_share_the_restore_lock() {
+        let commands = [
+            Command::Identity {
+                action: IdentityAction::Show,
+            },
+            Command::Fleet {
+                action: FleetAction::Verify {
+                    token_file: std::path::PathBuf::from("grant.json"),
+                },
+            },
+            Command::SyncBundle {
+                action: SyncBundleAction::Status,
+            },
+        ];
+        for command in commands {
+            assert!(
+                command_requires_sync_lock(Some(&command)),
+                "{command:?} must serialize with restore"
+            );
+        }
     }
 
     #[cfg(unix)]

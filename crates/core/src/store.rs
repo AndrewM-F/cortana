@@ -37,6 +37,28 @@ const MAX_CODE_INDEX_SCAN: usize = 10_000;
 const MAX_CODE_SYMBOL_SCAN: usize = 100_000;
 const MAX_CODE_RELATION_SCAN: usize = 100_000;
 
+const DEVICE_IDENTITY_META_KEY: &str = "device_identity.v1";
+const SYNC_SELF_DEVICE_META_KEY: &str = "sync.self_device";
+const SYNC_INCARNATION_META_KEY: &str = crate::sync_engine::SYNC_INCARNATION_META;
+const SYNC_GENERATION_META_KEY: &str = crate::sync_engine::SYNC_GENERATION_META;
+const SYNC_STATE_TABLES: &[&str] = &[
+    "sync_journal",
+    "sync_watermarks",
+    "sync_peer_objects",
+    "sync_conflicts",
+];
+const SYNC_RESTORE_INCONSISTENT_MESSAGE: &str = concat!(
+    "refusing to restore a database with partial device identity or sync history but no ",
+    "device identity: it cannot be fenced against its peers. No database contents were ",
+    "replaced and no recovery copy was created. Keep the snapshot and any current database copies."
+);
+const SYNC_RESTORE_IDENTITY_MESSAGE: &str = concat!(
+    "refusing to restore a snapshot that is not this device's own over this device's sync ",
+    "identity: the restore would erase this device's keys or turn it into another device that ",
+    "may still be running. Restore a snapshot taken by this device, or restore into an empty ",
+    "database path. No database contents were replaced and no recovery copy was created."
+);
+
 struct ExistingMemory {
     id: String,
     kind: String,
@@ -505,7 +527,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS sync_watermarks(
                peer_device TEXT PRIMARY KEY,
                imported_watermark INTEGER NOT NULL DEFAULT 0,
+               legacy_imported_watermark INTEGER NOT NULL DEFAULT 0,
                acked_watermark INTEGER NOT NULL DEFAULT 0,
+               peer_incarnation TEXT,
+               recovery_high_water INTEGER NOT NULL DEFAULT 0,
                updated_at TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS sync_conflicts(
                conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -517,8 +542,21 @@ impl Store {
                remote_origin TEXT NOT NULL,
                resolution TEXT NOT NULL,
                payload_json TEXT NOT NULL,
+               remote_tombstone INTEGER NOT NULL DEFAULT 0,
+               local_payload_json TEXT,
+               remote_peer_device TEXT,
+               remote_journal_id INTEGER,
+               remote_fingerprint TEXT,
+               remote_changed_at TEXT,
                created_at TEXT NOT NULL,
                resolved_at TEXT);
+             CREATE TABLE IF NOT EXISTS sync_peer_objects(
+               peer_device TEXT NOT NULL,
+               object_kind TEXT NOT NULL,
+               object_id TEXT NOT NULL,
+               remote_journal_id INTEGER NOT NULL,
+               entry_digest TEXT NOT NULL,
+               PRIMARY KEY(peer_device, object_kind, object_id));
              CREATE TABLE IF NOT EXISTS memories(
                id TEXT PRIMARY KEY,
                kind TEXT NOT NULL,
@@ -642,6 +680,43 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&connection, "sync_runs", "progress_updated_at", "TEXT")?;
+        let had_legacy_import_watermark =
+            column_exists(&connection, "sync_watermarks", "legacy_imported_watermark")?;
+        ensure_column(
+            &connection,
+            "sync_watermarks",
+            "legacy_imported_watermark",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        if !had_legacy_import_watermark {
+            connection.execute(
+                "UPDATE sync_watermarks SET legacy_imported_watermark=imported_watermark",
+                [],
+            )?;
+        }
+        ensure_column(&connection, "sync_watermarks", "peer_incarnation", "TEXT")?;
+        ensure_column(
+            &connection,
+            "sync_watermarks",
+            "recovery_high_water",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "sync_conflicts",
+            "remote_tombstone",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&connection, "sync_conflicts", "local_payload_json", "TEXT")?;
+        ensure_column(&connection, "sync_conflicts", "remote_peer_device", "TEXT")?;
+        ensure_column(
+            &connection,
+            "sync_conflicts",
+            "remote_journal_id",
+            "INTEGER",
+        )?;
+        ensure_column(&connection, "sync_conflicts", "remote_fingerprint", "TEXT")?;
+        ensure_column(&connection, "sync_conflicts", "remote_changed_at", "TEXT")?;
         backfill_document_links(&mut connection)?;
         migrate_embedding_blobs(&mut connection)?;
         migrate_memory_axes(&mut connection)?;
@@ -6029,6 +6104,28 @@ impl Store {
         // before touching the destination, so source/destination aliases do not
         // hold a read lock while the destination or recovery backup is written.
         let source_connection = open_verified_database(source)?;
+        let source_sync = inspect_sync_snapshot(&source_connection)
+            .context("inspect sync state in restore source")?;
+        let destination_sync = if database.exists() {
+            database_sync_snapshot(database).with_context(|| {
+                format!(
+                    "cannot safely inspect existing database {}; restore refused before changing files",
+                    database.display()
+                )
+            })?
+        } else {
+            SyncSnapshot::absent()
+        };
+        anyhow::ensure!(
+            source_sync.consistent && destination_sync.consistent,
+            "{SYNC_RESTORE_INCONSISTENT_MESSAGE}"
+        );
+        if let Some(device) = destination_sync.self_device.as_deref() {
+            anyhow::ensure!(
+                source_sync.self_device.as_deref() == Some(device),
+                "{SYNC_RESTORE_IDENTITY_MESSAGE}"
+            );
+        }
         after_verification()?;
         let parent = database
             .parent()
@@ -6053,6 +6150,17 @@ impl Store {
             backup.run_to_completion(128, Duration::from_millis(10), None)?;
         }
         drop(source_connection);
+        if source_sync.self_device.is_some() {
+            // A restore forks this device's journal history: IDs issued after
+            // the backup was taken may already sit in peers' cursors and acks.
+            // Fence the private staged copy so the replacement and the new
+            // incarnation land together.
+            let generation = source_sync
+                .generation
+                .max(destination_sync.generation)
+                .saturating_add(1);
+            fence_restored_snapshot(staged.path(), generation)?;
+        }
         let staged_connection = open_verified_database(staged.path())?;
         if database.exists()
             && let Some(recovery) = recovery_backup
@@ -6067,6 +6175,130 @@ impl Store {
         secure_database_files(database)?;
         verify_database(database)
     }
+}
+
+/// What a database image says about this device's sync identity.
+struct SyncSnapshot {
+    /// Identity blob and device id agree, and history implies an identity.
+    /// False (unknown or partial) fails closed; a plain local-only image is
+    /// consistent.
+    consistent: bool,
+    self_device: Option<String>,
+    generation: i64,
+}
+
+impl SyncSnapshot {
+    /// No database at all: nothing to be inconsistent with.
+    fn absent() -> Self {
+        Self {
+            consistent: true,
+            self_device: None,
+            generation: 0,
+        }
+    }
+
+    /// An image whose state could not be understood.
+    fn unknown() -> Self {
+        Self {
+            consistent: false,
+            ..Self::absent()
+        }
+    }
+}
+
+/// Inspect identity, restore generation, and history. Missing sync tables are
+/// expected in legacy snapshots. A missing `meta` table is treated as unknown
+/// rather than local-only, so it cannot bypass the checks.
+fn inspect_sync_snapshot(connection: &Connection) -> Result<SyncSnapshot> {
+    let has_meta: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_meta {
+        return Ok(SyncSnapshot::unknown());
+    }
+    let meta = |key: &str| -> Result<Option<String>> {
+        Ok(connection
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?)
+    };
+    let has_blob = meta(DEVICE_IDENTITY_META_KEY)?.is_some();
+    let self_device = meta(SYNC_SELF_DEVICE_META_KEY)?;
+    let generation = meta(SYNC_GENERATION_META_KEY)?
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut has_history = false;
+    for table in SYNC_STATE_TABLES {
+        let table_exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if table_exists {
+            // Table names come from the fixed allowlist above.
+            let has_rows: bool = connection
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} LIMIT 1)"),
+                    [],
+                    |row| row.get(0),
+                )
+                .with_context(|| format!("inspect {table} restore state"))?;
+            has_history |= has_rows;
+        }
+    }
+    let consistent = has_blob == self_device.is_some() && (has_blob || !has_history);
+    Ok(SyncSnapshot {
+        consistent,
+        self_device,
+        generation,
+    })
+}
+
+fn database_sync_snapshot(path: &Path) -> Result<SyncSnapshot> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open {} read-only for restore preflight", path.display()))?;
+    connection.execute_batch("BEGIN")?;
+    inspect_sync_snapshot(&connection)
+}
+
+/// Start a new journal incarnation in a staged restore image.
+///
+/// Journal IDs from the backup will be reused by changes made after the
+/// restore, so peers must stop treating them as the same sequence. The image
+/// keeps its imported watermarks and per-object cursors (they describe what
+/// the backup really holds), but every acknowledgement of *its own* journal is
+/// dropped: no peer has acknowledged anything in the new incarnation, so the
+/// next export sends each peer the latest state of every object.
+fn fence_restored_snapshot(staged: &Path, generation: i64) -> Result<()> {
+    let mut connection = Connection::open(staged)
+        .with_context(|| format!("open staged restore image {}", staged.display()))?;
+    let transaction = connection.transaction()?;
+    for (key, value) in [
+        (
+            SYNC_INCARNATION_META_KEY,
+            uuid::Uuid::new_v4().simple().to_string(),
+        ),
+        (SYNC_GENERATION_META_KEY, generation.to_string()),
+    ] {
+        transaction.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+    }
+    let has_watermarks: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_watermarks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_watermarks {
+        transaction.execute("UPDATE sync_watermarks SET acked_watermark=0", [])?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 fn publish_verified_backup(temporary: &Path, destination: &Path) -> Result<()> {
@@ -6878,17 +7110,21 @@ fn ensure_column(
     column: &str,
     declaration: &str,
 ) -> Result<()> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
-    if !columns.iter().any(|existing| existing == column) {
+    if !column_exists(connection, table, column)? {
         connection.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
         ))?;
     }
     Ok(())
+}
+
+fn column_exists(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    Ok(columns.iter().any(|existing| existing == column))
 }
 
 fn reconstruct_chunk_rows(rows: &mut rusqlite::Rows<'_>, maximum: usize) -> Result<(String, bool)> {
@@ -7324,6 +7560,31 @@ mod tests {
             project: "demo".into(),
             acl: Vec::new(),
             metadata: serde_json::json!({}),
+        }
+    }
+
+    fn create_legacy_restore_fixture(path: &Path, metadata: Option<(&str, &str)>) {
+        let connection = Connection::open(path).expect("open legacy fixture");
+        connection
+            .execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE documents(
+                   id TEXT PRIMARY KEY,source TEXT NOT NULL,source_id TEXT NOT NULL,
+                   title TEXT NOT NULL,uri TEXT,content_hash TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,project TEXT NOT NULL,acl_json TEXT NOT NULL,
+                   metadata_json TEXT NOT NULL,UNIQUE(source,source_id));
+                 CREATE TABLE chunks(
+                   id TEXT PRIMARY KEY,document_id TEXT NOT NULL,ordinal INTEGER NOT NULL,
+                   content TEXT NOT NULL,embedding_json TEXT NOT NULL);",
+            )
+            .expect("create legacy core schema");
+        if let Some((key, value)) = metadata {
+            connection
+                .execute(
+                    "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                    params![key, value],
+                )
+                .expect("insert legacy metadata");
         }
     }
 
@@ -8386,6 +8647,268 @@ mod tests {
             )
             .unwrap();
         assert_eq!(chunk, "original chunk");
+    }
+
+    #[test]
+    fn restore_refuses_partial_sync_identity_in_legacy_snapshots_before_writing() {
+        let directory = tempdir().expect("temporary directory");
+        for key in [DEVICE_IDENTITY_META_KEY, SYNC_SELF_DEVICE_META_KEY] {
+            let source = directory.path().join(format!("{key}.sqlite3"));
+            let target = directory.path().join(format!("target-{key}.sqlite3"));
+            let recovery = directory.path().join(format!("recovery-{key}.sqlite3"));
+            create_legacy_restore_fixture(&source, Some((key, "present")));
+            Store::verify(&source).expect("legacy snapshot without sync tables verifies");
+            let source_before = std::fs::read(&source).expect("source bytes");
+
+            let error = Store::restore(&target, &source, Some(&recovery))
+                .expect_err("identity-bearing restore must stop before replacement");
+
+            assert!(
+                error.to_string().contains("partial device identity"),
+                "{error:#}"
+            );
+            assert!(!target.exists(), "refused restore must not create a target");
+            assert!(
+                !recovery.exists(),
+                "refused restore must not create a recovery copy"
+            );
+            assert_eq!(
+                std::fs::read(&source).expect("source remains readable"),
+                source_before,
+                "the verified source snapshot must remain unchanged"
+            );
+        }
+        assert!(
+            std::fs::read_dir(directory.path())
+                .expect("inspect restore staging")
+                .all(|entry| !entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".cortana-restore-")),
+            "preflight refusal must not create a staging directory"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_sync_history_without_identity_metadata() {
+        let directory = tempdir().expect("temporary directory");
+        let source = directory.path().join("history.sqlite3");
+        let target = directory.path().join("restored.sqlite3");
+        let store = Store::open(&source).expect("open local store");
+        drop(store);
+        let connection = Connection::open(&source).expect("open sync tables");
+        connection
+            .execute(
+                "INSERT INTO sync_watermarks(peer_device,imported_watermark,
+                   legacy_imported_watermark,acked_watermark,updated_at)
+                 VALUES('old-peer',1,0,1,'2026-11-05T00:00:00Z')",
+                [],
+            )
+            .expect("write sync history without identity metadata");
+        let has_identity: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN (?1,?2))",
+                params![DEVICE_IDENTITY_META_KEY, SYNC_SELF_DEVICE_META_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_identity, "fixture has history only");
+        drop(connection);
+        let source_before = std::fs::read(&source).expect("source bytes");
+
+        let error = Store::restore(&target, &source, None)
+            .expect_err("peer history must stop restore without identity metadata");
+
+        assert!(
+            error.to_string().contains("partial device identity"),
+            "{error:#}"
+        );
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), source_before);
+    }
+
+    #[test]
+    fn restore_refuses_local_snapshot_over_sync_enabled_destination() {
+        let directory = tempdir().expect("temporary directory");
+        let source_path = directory.path().join("local-only.sqlite3");
+        let destination_path = directory.path().join("active.sqlite3");
+        let recovery_path = directory.path().join("recovery.sqlite3");
+        let source = Store::open(&source_path).expect("open local-only source");
+        source
+            .upsert(&document("restore-source", "local source"), &[])
+            .expect("insert source document");
+        drop(source);
+
+        let destination = Store::open(&destination_path).expect("open sync destination");
+        destination
+            .upsert(&document("active-data", "keep current data"), &[])
+            .expect("insert destination document");
+        destination
+            .meta_set(SYNC_SELF_DEVICE_META_KEY, "active-device")
+            .expect("mark destination enrolled");
+        destination
+            .meta_set(DEVICE_IDENTITY_META_KEY, "{}")
+            .expect("store destination identity");
+        drop(destination);
+
+        let error = Store::restore(&destination_path, &source_path, Some(&recovery_path))
+            .expect_err("restore must not erase destination identity or history");
+
+        assert!(
+            error.to_string().contains("not this device's own"),
+            "{error:#}"
+        );
+        assert!(
+            !recovery_path.exists(),
+            "preflight runs before recovery backup"
+        );
+        let destination = Store::open(&destination_path).expect("reopen preserved destination");
+        let content: String = destination
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT content FROM documents WHERE source_id='active-data'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("destination document remains");
+        assert_eq!(content, "keep current data");
+        assert_eq!(
+            destination
+                .meta_get(SYNC_SELF_DEVICE_META_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("active-device")
+        );
+    }
+
+    fn enroll_fixture(store: &Store, device: &str) {
+        store
+            .meta_set(SYNC_SELF_DEVICE_META_KEY, device)
+            .expect("device id");
+        store
+            .meta_set(DEVICE_IDENTITY_META_KEY, "{}")
+            .expect("identity blob");
+    }
+
+    #[test]
+    fn restore_starts_a_new_journal_incarnation_and_drops_acknowledgements() {
+        let directory = tempdir().expect("temporary directory");
+        let source_path = directory.path().join("backup.sqlite3");
+        let target_path = directory.path().join("restored.sqlite3");
+        let store = Store::open(&source_path).expect("open");
+        enroll_fixture(&store, "device-a");
+        store
+            .meta_set("sync.incarnation", "old-incarnation")
+            .unwrap();
+        store.meta_set("sync.generation", "2").unwrap();
+        store
+            .sync_write_connection()
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sync_watermarks(peer_device,imported_watermark,acked_watermark,
+                   peer_incarnation,updated_at)
+                 VALUES('peer-b',3,5,'peer-incarnation','2026-11-06T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        drop(store);
+
+        Store::restore(&target_path, &source_path, None).expect("restore this device's snapshot");
+
+        let restored = Store::open(&target_path).expect("open restored");
+        let incarnation = restored.meta_get("sync.incarnation").unwrap().unwrap();
+        assert_ne!(
+            incarnation, "old-incarnation",
+            "a restore forks the journal"
+        );
+        assert_eq!(
+            restored.meta_get("sync.generation").unwrap().as_deref(),
+            Some("3")
+        );
+        let (imported, acked, peer_incarnation): (i64, i64, String) = restored
+            .sync_write_connection()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT imported_watermark,acked_watermark,peer_incarnation
+                 FROM sync_watermarks WHERE peer_device='peer-b'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(imported, 3, "what the backup holds stays imported");
+        assert_eq!(acked, 0, "no peer has acknowledged the new incarnation");
+        assert_eq!(peer_incarnation, "peer-incarnation");
+        // The backup itself is untouched.
+        let original = Store::open(&source_path).unwrap();
+        assert_eq!(
+            original.meta_get("sync.incarnation").unwrap().as_deref(),
+            Some("old-incarnation")
+        );
+    }
+
+    #[test]
+    fn restore_refuses_another_devices_snapshot_over_this_identity() {
+        let directory = tempdir().expect("temporary directory");
+        let source_path = directory.path().join("other.sqlite3");
+        let destination_path = directory.path().join("active.sqlite3");
+        let source = Store::open(&source_path).unwrap();
+        enroll_fixture(&source, "device-b");
+        drop(source);
+        let destination = Store::open(&destination_path).unwrap();
+        enroll_fixture(&destination, "device-a");
+        drop(destination);
+
+        let error = Store::restore(&destination_path, &source_path, None)
+            .expect_err("another device's snapshot must not replace this identity");
+
+        assert!(
+            error.to_string().contains("not this device's own"),
+            "{error:#}"
+        );
+        let destination = Store::open(&destination_path).unwrap();
+        assert_eq!(
+            destination
+                .meta_get(SYNC_SELF_DEVICE_META_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("device-a")
+        );
+    }
+
+    #[test]
+    fn restore_refuses_uninspectable_destination_without_creating_recovery_copy() {
+        let directory = tempdir().expect("temporary directory");
+        let source_path = directory.path().join("local-only.sqlite3");
+        let destination_path = directory.path().join("unreadable.sqlite3");
+        let recovery_path = directory.path().join("recovery.sqlite3");
+        let source = Store::open(&source_path).expect("open local-only source");
+        source
+            .upsert(&document("restore-source", "local source"), &[])
+            .expect("insert source document");
+        drop(source);
+        std::fs::write(&destination_path, b"not a SQLite database").unwrap();
+        let destination_before = std::fs::read(&destination_path).unwrap();
+
+        let error = Store::restore(&destination_path, &source_path, Some(&recovery_path))
+            .expect_err("unknown destination state must fail closed");
+
+        assert!(
+            error
+                .to_string()
+                .contains("cannot safely inspect existing database"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read(&destination_path).unwrap(),
+            destination_before,
+            "uninspectable destination remains untouched"
+        );
+        assert!(!recovery_path.exists());
     }
 
     #[cfg(unix)]
@@ -10073,6 +10596,85 @@ mod tests {
         let stats = store.stats().expect("upgraded stats");
         assert_eq!(stats.sync_runs[0].progress_documents, 2);
         assert_eq!(stats.sync_runs[0].progress_bytes, 128);
+    }
+
+    #[test]
+    fn old_sync_conflict_schema_is_upgraded_with_remote_tombstone_flag() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let connection = Connection::open(&path).expect("legacy database");
+        connection
+            .execute_batch(
+                "CREATE TABLE sync_conflicts(
+                   conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   object_kind TEXT NOT NULL,
+                   object_id TEXT NOT NULL,
+                   local_revision INTEGER NOT NULL,
+                   remote_revision INTEGER NOT NULL,
+                   local_origin TEXT NOT NULL,
+                   remote_origin TEXT NOT NULL,
+                   resolution TEXT NOT NULL,
+                   payload_json TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   resolved_at TEXT
+                 );
+                 INSERT INTO sync_conflicts(object_kind,object_id,local_revision,remote_revision,
+                   local_origin,remote_origin,resolution,payload_json,created_at)
+                 VALUES('document','legacy',1,2,'local','remote','pending','{}','2026-01-01T00:00:00Z');
+                 CREATE TABLE sync_watermarks(
+                   peer_device TEXT PRIMARY KEY,
+                   imported_watermark INTEGER NOT NULL DEFAULT 0,
+                   acked_watermark INTEGER NOT NULL DEFAULT 0,
+                   updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO sync_watermarks(peer_device,imported_watermark,acked_watermark,updated_at)
+                 VALUES('legacy-peer',7,3,'2026-01-01T00:00:00Z');",
+            )
+            .expect("legacy sync_conflicts schema");
+        drop(connection);
+
+        let store = Store::open(&path).expect("upgrade legacy database");
+        let connection = store.connection.lock().expect("store lock");
+        let remote_tombstone: i64 = connection
+            .query_row(
+                "SELECT remote_tombstone FROM sync_conflicts WHERE object_id='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migrated tombstone flag");
+        assert_eq!(remote_tombstone, 0, "existing payload conflicts stay edits");
+        let local_payload: Option<String> = connection
+            .query_row(
+                "SELECT local_payload_json FROM sync_conflicts WHERE object_id='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migrated local payload");
+        assert!(
+            local_payload.is_none(),
+            "legacy conflicts have no local snapshot"
+        );
+        let remote_event: (Option<String>, Option<i64>, Option<String>, Option<String>) =
+            connection
+                .query_row(
+                    "SELECT remote_peer_device, remote_journal_id, remote_fingerprint, remote_changed_at
+                     FROM sync_conflicts WHERE object_id='legacy'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("migrated remote event identity");
+        assert_eq!(remote_event, (None, None, None, None));
+        let legacy_watermark: i64 = connection
+            .query_row(
+                "SELECT legacy_imported_watermark FROM sync_watermarks WHERE peer_device='legacy-peer'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migrated legacy watermark");
+        assert_eq!(
+            legacy_watermark, 7,
+            "old acknowledgements remain replay fences"
+        );
     }
 
     #[test]

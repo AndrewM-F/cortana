@@ -1333,7 +1333,12 @@ function ServicesSection(incoming: {
     const confirmation =
       action === 'backup'
         ? 'Export a verified Cortana database snapshot?\n\nThe native picker will choose a new .sqlite3 file. No sync or service is started.'
-        : 'Restore this Cortana database snapshot?\n\nThis replaces the active index and keeps a pre-restore recovery copy. All Cortana services must already be stopped. No sync is run.'
+        : [
+            'Restore this Cortana database snapshot?',
+            '',
+            'This replaces the active index and keeps a pre-restore recovery copy. A snapshot that holds this device’s sync identity starts a new sync history: peers resend what the snapshot lacks, and edits that diverged are kept as conflicts to review. A snapshot from another device is refused.',
+            'All Cortana services must already be stopped. No sync is run.',
+          ].join('\n')
     if (!(await confirm(confirmation))) return
     setDatabaseBusy(action)
     setDatabaseResult(null)
@@ -1738,7 +1743,12 @@ function ServicesSection(incoming: {
           <AlertDescription>
             <span>
               {databaseError() ||
-                `${databaseResult()?.action === 'backup' ? 'Verified backup exported' : 'Database restored'} to ${databaseResult()?.path} (${databaseResult()?.bytes} bytes).`}
+                [
+                  `${databaseResult()?.action === 'backup' ? 'Verified backup exported' : 'Database restored'} to ${databaseResult()?.path} (${databaseResult()?.bytes} bytes).`,
+                  databaseResult()?.detail ?? '',
+                ]
+                  .filter((part) => part.length > 0)
+                  .join(' ')}
             </span>
           </AlertDescription>
         </Alert>
