@@ -225,6 +225,16 @@ device, and resends what the backup lacks; edits that diverged are kept in the c
 `sync-bundle pull` reports that a peer assumed this device holds changes it does not, push a bundle
 to that peer so it resends.
 
+A relay can deliver bundles late, twice, or out of order. `sync-bundle pull` treats a replay of
+changes it provably received as a no-op, and reconciles a bundle queued before a peer's restore as
+recovery candidates (conflict queue) without reopening that peer's old journal. A bundle that
+contradicts what the peer already delivered (its journal went backwards, or reused an ID for
+different content, which a copied database file does), or an older version this device cannot
+prove it received (including one superseded in transit), is not applied and not dropped: it is kept
+in quarantine, `sync-bundle status` counts it under `quarantined_bundles`, and
+`sync-bundle quarantine` prints its decoded entries for manual salvage. Find out how the peer was
+rolled back before trusting further bundles from it.
+
 The restore is still refused, before staging or creating a recovery copy, when the snapshot or
 destination has partial identity or sync history without an identity, or when a snapshot that is not
 this device's own would replace this device's identity (that would erase its keys or clone a device

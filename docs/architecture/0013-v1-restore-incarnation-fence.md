@@ -56,9 +56,29 @@ another device that may still be running.
 
 `sync_import_bundle` decides before applying anything, in one transaction:
 
-- **Same incarnation.** Normal incremental import. A sender whose `journal_high_water` is below what
-  we already imported, without a new incarnation, was rolled back outside the fence (a copied
-  database file): fail closed.
+- **Same incarnation.** Normal incremental import, after checking every entry against what this
+  device provably received from that incarnation. A per-object cursor only says a later version
+  arrived; it does not prove an earlier ID carried the content now claimed. So each received entry's
+  digest is also kept by journal ID (`sync_peer_receipts`), and an older entry counts as received
+  only when that ID and digest match or the local journal holds the same version.
+  - an entry that reuses a received journal ID for different content, or a `journal_high_water`
+    below what we already imported together with any entry not provably received, cannot be told
+    apart from a rollback outside the fence (a copied database file writing different content at an
+    earlier ID). Apply nothing, move no watermark or ack, and keep the decoded bundle in
+    `sync_quarantine` for the owner (`sync-bundle quarantine`).
+  - a `journal_high_water` below what we already imported where every entry is provably received is
+    a replayed bundle (#2742): a no-op that reports `stale_replay`. Its watermark, base and ack are
+    stale and move nothing. A hard error here would leave the bundle at the relay and stall every
+    later pull.
+  - in a bundle that is otherwise current, an entry older than a received version of the same object
+    is never applied; it is acknowledged when provably received and otherwise kept in quarantine
+    (`quarantined_entries`) while the rest of the bundle applies. A bundle superseded in transit
+    therefore lands in quarantine rather than being dropped: v1 cannot tell it from divergent content.
+- **Retired incarnation.** A fence whose generation is below the peer's current generation was
+  queued before the peer's restore. Do not reopen that incarnation: leave its cursors, watermark
+  and ack alone, and reconcile its entries as recovery candidates. A version we already held is old
+  history and acknowledged; any other difference goes through the conflict queue, so a version the
+  restore lost is preserved even when the restored peer later wrote a newer one.
 - **New incarnation (peer restored).** Delete that peer's per-object cursors, reset its imported
   watermark, and reconcile its snapshot as a _recovery_: for entries up to the high water it had
   when we noticed, if the same device authored both versions and ours is newer, keep ours quietly
@@ -88,8 +108,10 @@ peer that has ever sent a fence (no downgrade across a restore). The unfenced
 - Raw file replacement, older binaries restoring a store, or restoring the same snapshot onto two
   machines with the same device identity (each gets its own incarnation, so peers keep resetting
   cursors and surface conflicts instead of losing data, but identity cloning itself is not fixed).
-- External relay queues holding bundles from before a restore: their acks name the old incarnation and
-  are ignored, their entries are idempotent by fingerprint.
+- External relay queues holding bundles from before a restore are handled as a retired incarnation
+  (above) only once the receiver has recorded the peer's generation, which every fenced import
+  since this change does. A receiver that last imported from the peer before upgrading treats the
+  first old-incarnation bundle like a restore; it still preserves differences as conflicts.
 - The v2 guarantees of ADR 0011 (signed events, causal parents, rollback-resistant authority). This
   fence needs no external state and is correct only when the restore goes through `Store::restore`.
   The high-water check catches some rollbacks outside it, not all.

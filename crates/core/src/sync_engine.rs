@@ -155,6 +155,25 @@ pub struct ApplyReport {
     /// restored, or lost a bundle): nothing was applied, and our next bundle
     /// to the peer carries the facts it needs to resend from our watermark.
     pub needs_resync: bool,
+    /// Every entry was already received from this peer's current incarnation
+    /// (a replayed or delayed older bundle): nothing changed and no watermark
+    /// or acknowledgement moved.
+    pub stale_replay: bool,
+    /// The bundle came from an incarnation the peer has since replaced by a
+    /// restore (it was queued before the restore). Its entries were reconciled
+    /// as recovery candidates without reopening that incarnation's cursors,
+    /// watermark or acknowledgement.
+    pub stale_incarnation: bool,
+    /// The bundle contradicts what this peer's current incarnation already
+    /// delivered (its journal went backwards, or reused an ID for different
+    /// content) and cannot be told apart from a rollback outside the fenced
+    /// restore path. Nothing was applied; the bundle is kept in
+    /// `sync_quarantine` for owner review.
+    pub quarantined: bool,
+    /// Entries older than a later received entry for the same object whose
+    /// content this device cannot prove it received. They were not applied
+    /// and are kept in `sync_quarantine`; the rest of the bundle applied.
+    pub quarantined_entries: usize,
     pub applied: usize,
     pub acknowledged: usize,
     pub tombstones_applied: usize,
@@ -741,6 +760,10 @@ impl Store {
         let mut report = ApplyReport {
             peer_restored: false,
             needs_resync: false,
+            stale_replay: false,
+            stale_incarnation: false,
+            quarantined: false,
+            quarantined_entries: 0,
             applied: 0,
             acknowledged: 0,
             tombstones_applied: 0,
@@ -760,18 +783,30 @@ impl Store {
             mut imported_watermark,
             mut legacy_imported_watermark,
             known_incarnation,
+            known_generation,
             recovery_high,
-        ): (i64, i64, Option<String>, i64) = transaction
+        ): (i64, i64, Option<String>, Option<i64>, i64) = transaction
             .query_row(
                 "SELECT imported_watermark, legacy_imported_watermark, peer_incarnation,
-                        recovery_high_water
+                        peer_generation, recovery_high_water
                  FROM sync_watermarks WHERE peer_device=?1",
                 params![peer_device],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?
-            .unwrap_or((0, 0, None, 0));
+            .unwrap_or((0, 0, None, None, 0));
         let mut recovery_high_water = recovery_high;
+        // Set when the bundle comes from an incarnation the peer already
+        // replaced by a restore: reconcile it, but never reopen its cursors.
+        let mut retired = false;
         match fence {
             None => ensure!(
                 known_incarnation.is_none(),
@@ -791,16 +826,66 @@ impl Store {
                 );
                 match known_incarnation.as_deref() {
                     Some(known) if known == fence.incarnation => {
-                        // A sender whose journal sits below what we already imported
-                        // from it, without a new incarnation, was rolled back by
-                        // something other than a fenced restore (a copied database
-                        // file, say). Fail closed rather than skip its new entries.
-                        ensure!(
-                            fence.journal_high_water >= imported_watermark,
-                            "peer {peer_device} journal regressed below an imported watermark \
-                             without a new incarnation; it was likely restored outside the \
-                             fenced restore path"
-                        );
+                        let coverage = receipt_coverage(
+                            &transaction,
+                            peer_device,
+                            &entries,
+                            legacy_imported_watermark,
+                        )?;
+                        let contradiction = if let Some(journal_id) = coverage.reused_journal_id {
+                            Some(format!(
+                                "peer reused journal ID {journal_id} with different content \
+                                 without a new incarnation"
+                            ))
+                        } else if fence.journal_high_water < imported_watermark
+                            && !coverage.all_verified
+                        {
+                            Some(
+                                "peer journal regressed below an imported watermark without a \
+                                 new incarnation and carries entries this device cannot prove \
+                                 it received"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = contradiction {
+                            // Either the sender was rolled back by something other
+                            // than a fenced restore (a copied database file, say) or
+                            // the bundle is not what it claims. Applying it could
+                            // skip or overwrite data, and dropping it could lose
+                            // data: keep it, change nothing, and let the owner decide.
+                            quarantine_bundle(
+                                &transaction,
+                                peer_device,
+                                &reason,
+                                Some(fence),
+                                &entries,
+                                up_to,
+                            )?;
+                            transaction.commit()?;
+                            report.quarantined = true;
+                            return Ok(report);
+                        }
+                        if fence.journal_high_water < imported_watermark {
+                            // A replayed older bundle: a newer one from the same
+                            // incarnation already arrived and every entry here is
+                            // one this device provably received (same journal ID
+                            // and digest) or already holds. Its watermark, base and ack are
+                            // stale, so none of them may move anything.
+                            transaction.commit()?;
+                            report.stale_replay = true;
+                            report.acknowledged = report.entries;
+                            return Ok(report);
+                        }
+                    }
+                    Some(_) if known_generation.is_some_and(|known| fence.generation < known) => {
+                        // Queued before the peer's restore and delivered after we
+                        // adopted its new incarnation. Those journal IDs belong to
+                        // a retired ID space; reconcile the entries as recovery
+                        // candidates without touching the current cursors.
+                        retired = true;
+                        report.stale_incarnation = true;
                     }
                     None if fence.generation == 0 => {
                         // Never restored, and we only knew it from before fencing:
@@ -814,58 +899,68 @@ impl Store {
                             "DELETE FROM sync_peer_objects WHERE peer_device=?1",
                             params![peer_device],
                         )?;
+                        transaction.execute(
+                            "DELETE FROM sync_peer_receipts WHERE peer_device=?1",
+                            params![peer_device],
+                        )?;
                         imported_watermark = 0;
                         legacy_imported_watermark = 0;
                         recovery_high_water = fence.journal_high_water;
                         report.peer_restored = true;
                     }
                 }
-                transaction.execute(
-                    "INSERT INTO sync_watermarks(peer_device,imported_watermark,
-                       legacy_imported_watermark,peer_incarnation,recovery_high_water,updated_at)
-                     VALUES(?1,?2,?3,?4,?5,?6)
-                     ON CONFLICT(peer_device) DO UPDATE SET
-                       imported_watermark=excluded.imported_watermark,
-                       legacy_imported_watermark=excluded.legacy_imported_watermark,
-                       peer_incarnation=excluded.peer_incarnation,
-                       recovery_high_water=excluded.recovery_high_water,
-                       updated_at=excluded.updated_at",
-                    params![
-                        peer_device,
-                        imported_watermark,
-                        legacy_imported_watermark,
-                        fence.incarnation,
-                        recovery_high_water,
-                        chrono::Utc::now().to_rfc3339()
-                    ],
-                )?;
-                // The peer's acknowledgement counts only for our current
-                // incarnation. When the peer was restored it is the authority on
-                // what it still holds, so it may lower our record; otherwise it
-                // only ever advances.
-                let ack_applies = fence.ack_peer_incarnation.as_deref() == Some(&*own_incarnation);
-                if report.peer_restored {
-                    let ack = if ack_applies { fence.ack_for_peer } else { 0 };
+                if !retired {
                     transaction.execute(
-                        "UPDATE sync_watermarks SET acked_watermark=?2 WHERE peer_device=?1",
-                        params![peer_device, ack],
+                        "INSERT INTO sync_watermarks(peer_device,imported_watermark,
+                           legacy_imported_watermark,peer_incarnation,peer_generation,recovery_high_water,
+                           updated_at)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7)
+                         ON CONFLICT(peer_device) DO UPDATE SET
+                           imported_watermark=excluded.imported_watermark,
+                           legacy_imported_watermark=excluded.legacy_imported_watermark,
+                           peer_incarnation=excluded.peer_incarnation,
+                           peer_generation=excluded.peer_generation,
+                           recovery_high_water=excluded.recovery_high_water,
+                           updated_at=excluded.updated_at",
+                        params![
+                            peer_device,
+                            imported_watermark,
+                            legacy_imported_watermark,
+                            fence.incarnation,
+                            fence.generation,
+                            recovery_high_water,
+                            chrono::Utc::now().to_rfc3339()
+                        ],
                     )?;
-                } else if ack_applies {
-                    transaction.execute(
-                        "UPDATE sync_watermarks SET acked_watermark=MAX(acked_watermark,?2)
-                         WHERE peer_device=?1",
-                        params![peer_device, fence.ack_for_peer],
-                    )?;
-                }
-                if fence.base_watermark > imported_watermark {
-                    // The sender believes we hold journal IDs we do not. Applying
-                    // this page would move our watermark over the gap and the
-                    // sender would never resend it; apply nothing and let our next
-                    // bundle (which carries our new incarnation and real watermark)
-                    // make it resend from what we actually have.
-                    report.needs_resync = true;
-                    transaction.commit()?;
-                    return Ok(report);
+                    // The peer's acknowledgement counts only for our current
+                    // incarnation. When the peer was restored it is the authority on
+                    // what it still holds, so it may lower our record; otherwise it
+                    // only ever advances.
+                    let ack_applies =
+                        fence.ack_peer_incarnation.as_deref() == Some(&*own_incarnation);
+                    if report.peer_restored {
+                        let ack = if ack_applies { fence.ack_for_peer } else { 0 };
+                        transaction.execute(
+                            "UPDATE sync_watermarks SET acked_watermark=?2 WHERE peer_device=?1",
+                            params![peer_device, ack],
+                        )?;
+                    } else if ack_applies {
+                        transaction.execute(
+                            "UPDATE sync_watermarks SET acked_watermark=MAX(acked_watermark,?2)
+                             WHERE peer_device=?1",
+                            params![peer_device, fence.ack_for_peer],
+                        )?;
+                    }
+                    if fence.base_watermark > imported_watermark {
+                        // The sender believes we hold journal IDs we do not. Applying
+                        // this page would move our watermark over the gap and the
+                        // sender would never resend it; apply nothing and let our next
+                        // bundle (which carries our new incarnation and real watermark)
+                        // make it resend from what we actually have.
+                        report.needs_resync = true;
+                        transaction.commit()?;
+                        return Ok(report);
+                    }
                 }
             }
         }
@@ -873,30 +968,43 @@ impl Store {
             !entries.is_empty() || up_to <= imported_watermark,
             "an empty bundle cannot advance the imported watermark"
         );
+        let mut unverified = Vec::new();
         for entry in entries {
-            if entry.journal_id <= legacy_imported_watermark {
+            if !retired && entry.journal_id <= legacy_imported_watermark {
                 // Before per-object receipts existed, this peer's imported
                 // watermark is the only durable record of prior entries.
                 report.acknowledged += 1;
                 continue;
             }
             let entry_digest = sync_entry_digest(&entry)?;
-            let prior_peer_object: Option<(i64, String)> = transaction
-                .query_row(
-                    "SELECT remote_journal_id, entry_digest FROM sync_peer_objects
+            let prior_peer_object: Option<(i64, String)> = if retired {
+                // Cursors describe the current incarnation's journal IDs only.
+                None
+            } else {
+                transaction
+                    .query_row(
+                        "SELECT remote_journal_id, entry_digest FROM sync_peer_objects
                      WHERE peer_device=?1 AND object_kind=?2 AND object_id=?3",
-                    params![peer_device, entry.object_kind, entry.object_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
+                        params![peer_device, entry.object_kind, entry.object_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+            };
             if let Some((remote_journal_id, prior_digest)) = prior_peer_object {
                 if remote_journal_id > entry.journal_id {
                     // A later change for this object already arrived from this
-                    // peer. Do not let a delayed earlier bundle restore stale
-                    // content, but continue accepting unseen entries for
-                    // different objects even when their journal IDs are lower
-                    // than the peer-wide watermark.
-                    report.acknowledged += 1;
+                    // peer, so this entry must not overwrite it. A later receipt
+                    // does not prove this content was ever received, though: a
+                    // sender rolled back outside the fence can write different
+                    // content at an earlier ID. Acknowledge it only when it is
+                    // provably old; otherwise keep it rather than drop it.
+                    // Unseen entries for other objects still apply even when
+                    // their IDs are below the peer-wide watermark.
+                    if entry_verified(&transaction, peer_device, &entry, &entry_digest)? {
+                        report.acknowledged += 1;
+                    } else {
+                        unverified.push(entry);
+                    }
                     continue;
                 }
                 if remote_journal_id == entry.journal_id {
@@ -911,21 +1019,24 @@ impl Store {
                     continue;
                 }
             }
-            transaction.execute(
-                "INSERT INTO sync_peer_objects(peer_device,object_kind,object_id,
-                   remote_journal_id,entry_digest)
-                 VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(peer_device,object_kind,object_id) DO UPDATE SET
-                   remote_journal_id=excluded.remote_journal_id,
-                   entry_digest=excluded.entry_digest",
-                params![
-                    peer_device,
-                    entry.object_kind,
-                    entry.object_id,
-                    entry.journal_id,
-                    entry_digest
-                ],
-            )?;
+            if !retired {
+                record_receipt(&transaction, peer_device, entry.journal_id, &entry_digest)?;
+                transaction.execute(
+                    "INSERT INTO sync_peer_objects(peer_device,object_kind,object_id,
+                       remote_journal_id,entry_digest)
+                     VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(peer_device,object_kind,object_id) DO UPDATE SET
+                       remote_journal_id=excluded.remote_journal_id,
+                       entry_digest=excluded.entry_digest",
+                    params![
+                        peer_device,
+                        entry.object_kind,
+                        entry.object_id,
+                        entry.journal_id,
+                        entry_digest
+                    ],
+                )?;
+            }
             if !entry.tombstone && entry.payload.is_none() {
                 // Older v1 exporters hydrated historical rows from the
                 // current canonical table. If that object has since been
@@ -989,8 +1100,16 @@ impl Store {
             // Entries from a restored peer's snapshot (journal IDs up to the high
             // water it had when we noticed the new incarnation) are state it
             // rebuilt from a backup, not a continuation of what we already hold.
-            let recovering = recovery_high_water > 0 && entry.journal_id <= recovery_high_water;
+            let recovering =
+                retired || (recovery_high_water > 0 && entry.journal_id <= recovery_high_water);
+            if retired && journal_held_fingerprint(&transaction, &entry)? {
+                // We already held exactly this version earlier: it is old
+                // history, not something the restore lost.
+                report.acknowledged += 1;
+                continue;
+            }
             if recovering
+                && !retired
                 && local_origin == entry.origin_device
                 && entry.changed_at <= local_changed_at
             {
@@ -1049,7 +1168,20 @@ impl Store {
             }
             apply_incoming(&transaction, &entry, local_revision)?;
         }
-        transaction.execute(
+        if !unverified.is_empty() {
+            quarantine_bundle(
+                &transaction,
+                peer_device,
+                "older than a received entry for the same object, with content this device \
+                 cannot prove it received",
+                fence,
+                &unverified,
+                up_to,
+            )?;
+            report.quarantined_entries = unverified.len();
+        }
+        if !retired {
+            transaction.execute(
             "INSERT INTO sync_watermarks(peer_device,imported_watermark,updated_at) VALUES(?1,?2,?3)
              ON CONFLICT(peer_device) DO UPDATE SET
                imported_watermark=MAX(sync_watermarks.imported_watermark, excluded.imported_watermark),
@@ -1060,6 +1192,7 @@ impl Store {
                updated_at=excluded.updated_at",
             params![peer_device, up_to, chrono::Utc::now().to_rfc3339()],
         )?;
+        }
         transaction.commit()?;
         // Release the connection mutex before compacting; sync_compact takes
         // the same lock and std Mutexes are not reentrant.
@@ -1142,6 +1275,11 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        let quarantined_bundles: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sync_quarantine WHERE released_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
         let mut peers_statement = connection.prepare(
             "SELECT peer_device, imported_watermark, acked_watermark, updated_at,
                     peer_incarnation, recovery_high_water
@@ -1165,8 +1303,50 @@ impl Store {
             "restore_generation": generation.and_then(|text| text.parse::<i64>().ok()).unwrap_or(0),
             "journal_entries": journal_entries,
             "open_conflicts": open_conflicts,
+            "quarantined_bundles": quarantined_bundles,
             "peers": peers,
         }))
+    }
+
+    /// List quarantined bundles newest-first, with their decoded fence and
+    /// entries, so the owner can inspect or salvage what they carry.
+    pub fn sync_list_quarantine(&self, limit: usize) -> Result<Vec<Value>> {
+        let connection = self
+            .sync_write_connection()
+            .lock()
+            .expect("store lock poisoned");
+        let mut statement = connection.prepare(
+            "SELECT quarantine_id, peer_device, reason, fence_json, entries_json,
+                    up_to_journal_id, created_at
+             FROM sync_quarantine WHERE released_at IS NULL
+             ORDER BY quarantine_id DESC LIMIT ?1",
+        )?;
+        let rows = statement
+            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, peer, reason, fence, entries, up_to, created_at)| {
+                Ok(json!({
+                    "quarantine_id": id,
+                    "peer_device": peer,
+                    "reason": reason,
+                    "fence": fence.map(|text| serde_json::from_str::<Value>(&text)).transpose()?,
+                    "entries": serde_json::from_str::<Value>(&entries)?,
+                    "up_to_journal_id": up_to,
+                    "created_at": created_at,
+                }))
+            })
+            .collect()
     }
 
     /// List conflicts newest-first, including unresolved ones.
@@ -1366,6 +1546,151 @@ fn apply_incoming(
 }
 
 /// Delete one canonical sync object and invalidate its derived indexes.
+/// How a bundle's entries relate to the receipts already recorded for the
+/// peer's current incarnation.
+struct ReceiptCoverage {
+    /// Every entry has a receipt for its object at the same or a later
+    /// journal ID, and its own content is provably received (receipt digest
+    /// for its journal ID, or a version the local journal holds), or it sits
+    /// below the pre-receipt legacy watermark.
+    all_verified: bool,
+    /// An entry reuses a received journal ID for different content.
+    reused_journal_id: Option<i64>,
+}
+
+fn receipt_coverage(
+    transaction: &Transaction<'_>,
+    peer_device: &str,
+    entries: &[SyncEntry],
+    legacy_imported_watermark: i64,
+) -> Result<ReceiptCoverage> {
+    let mut coverage = ReceiptCoverage {
+        all_verified: true,
+        reused_journal_id: None,
+    };
+    for entry in entries {
+        if entry.journal_id <= legacy_imported_watermark {
+            continue;
+        }
+        let receipt: Option<(i64, String)> = transaction
+            .query_row(
+                "SELECT remote_journal_id, entry_digest FROM sync_peer_objects
+                 WHERE peer_device=?1 AND object_kind=?2 AND object_id=?3",
+                params![peer_device, entry.object_kind, entry.object_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let entry_digest = sync_entry_digest(entry)?;
+        let received_digest: Option<String> = transaction
+            .query_row(
+                "SELECT entry_digest FROM sync_peer_receipts
+                 WHERE peer_device=?1 AND remote_journal_id=?2",
+                params![peer_device, entry.journal_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if received_digest
+            .as_ref()
+            .is_some_and(|digest| *digest != entry_digest)
+        {
+            coverage.reused_journal_id.get_or_insert(entry.journal_id);
+            coverage.all_verified = false;
+            continue;
+        }
+        match receipt {
+            Some((received, _)) if received > entry.journal_id => {
+                if !entry_verified(transaction, peer_device, entry, &entry_digest)? {
+                    coverage.all_verified = false;
+                }
+            }
+            Some((received, digest)) if received == entry.journal_id => {
+                if digest != entry_digest {
+                    coverage.reused_journal_id.get_or_insert(entry.journal_id);
+                    coverage.all_verified = false;
+                }
+            }
+            _ => coverage.all_verified = false,
+        }
+    }
+    Ok(coverage)
+}
+
+/// Whether this device provably received this entry before: the same
+/// journal ID with the same digest, or the same version of the object is in
+/// the local journal.
+fn entry_verified(
+    transaction: &Transaction<'_>,
+    peer_device: &str,
+    entry: &SyncEntry,
+    entry_digest: &str,
+) -> Result<bool> {
+    let received: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_peer_receipts
+           WHERE peer_device=?1 AND remote_journal_id=?2 AND entry_digest=?3)",
+        params![peer_device, entry.journal_id, entry_digest],
+        |row| row.get(0),
+    )?;
+    Ok(received || journal_held_fingerprint(transaction, entry)?)
+}
+
+/// Remember the digest of every entry received from a peer's current
+/// incarnation, so a later replay of it can be told apart from different
+/// content reusing its journal ID.
+fn record_receipt(
+    transaction: &Transaction<'_>,
+    peer_device: &str,
+    journal_id: i64,
+    entry_digest: &str,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO sync_peer_receipts(peer_device,remote_journal_id,entry_digest)
+         VALUES(?1,?2,?3)",
+        params![peer_device, journal_id, entry_digest],
+    )?;
+    Ok(())
+}
+
+/// Whether this exact version of the object is still in the local journal.
+fn journal_held_fingerprint(transaction: &Transaction<'_>, entry: &SyncEntry) -> Result<bool> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_journal
+           WHERE object_kind=?1 AND object_id=?2 AND fingerprint=?3 AND tombstone=?4)",
+        params![
+            entry.object_kind,
+            entry.object_id,
+            entry.fingerprint,
+            i64::from(entry.tombstone)
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Keep a bundle that cannot be applied safely, byte for byte as decoded, so
+/// nothing it carries is lost while the owner decides.
+fn quarantine_bundle(
+    transaction: &Transaction<'_>,
+    peer_device: &str,
+    reason: &str,
+    fence: Option<&SyncFence>,
+    entries: &[SyncEntry],
+    up_to: i64,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO sync_quarantine(peer_device,reason,fence_json,entries_json,
+           up_to_journal_id,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            peer_device,
+            reason,
+            fence.map(serde_json::to_string).transpose()?,
+            serde_json::to_string(entries)?,
+            up_to,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
 fn delete_synced_object(transaction: &Transaction<'_>, kind: &str, object_id: &str) -> Result<()> {
     match kind {
         "document" => {
@@ -2299,23 +2624,57 @@ mod tests {
             3
         );
         // A copied database file would keep the incarnation but lose later IDs.
+        // With nothing new in it, the page cannot be told apart from a replayed
+        // older page and changes nothing.
         let mut export = peers
             .store_a
             .sync_export_bundle(&peers.device_b, 10)
             .unwrap();
-        export.entries.clear();
-        export.up_to = 0;
         export.fence.journal_high_water = 1;
-        let error = peers
+        let report = peers
             .store_b
             .sync_import_bundle(&peers.device_a, Some(&export.fence), Vec::new(), 0)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("outside the fenced restore path"),
-            "{error:#}"
+            .unwrap();
+        assert!(report.stale_replay && !report.quarantined);
+        // Once the copy writes, it reuses journal ID 2 for an object this device
+        // never received from it. That is kept, not applied and not dropped.
+        let mut reused = export.clone();
+        reused.fence.journal_high_water = 2;
+        let mut entry = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 10)
+            .unwrap()
+            .0
+            .remove(1);
+        entry.object_id = crate::store::stable_id("test", "after-copy");
+        entry.payload = None;
+        entry.fingerprint = "after-copy".into();
+        let report = peers
+            .store_b
+            .sync_import_bundle(
+                &peers.device_a,
+                Some(&reused.fence),
+                vec![entry.clone()],
+                entry.journal_id,
+            )
+            .unwrap();
+        assert!(report.quarantined);
+        assert_eq!(report.applied, 0);
+        assert!(document_content(&peers.store_b, "after-copy").is_none());
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            3
         );
+        assert_eq!(
+            peers.store_b.sync_status().unwrap()["quarantined_bundles"],
+            1
+        );
+        let kept = peers.store_b.sync_list_quarantine(10).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["entries"][0]["fingerprint"], "after-copy");
         // A page claiming entries beyond its own high water is malformed too.
         let mut export = peers
             .store_a
@@ -3013,7 +3372,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_order_bundles_apply_unseen_objects_and_ignore_stale_object_replays() {
+    fn out_of_order_bundles_apply_unseen_objects_and_keep_unproven_older_versions() {
         let peers = paired_stores();
         peers
             .store_a
@@ -3077,8 +3436,12 @@ mod tests {
         let replay = peers
             .store_b
             .sync_import_entries(&peers.device_a, vec![old_first], old_entries[0].journal_id)
-            .expect("stale same-object event is ignored");
-        assert_eq!(replay.acknowledged, 1);
+            .expect("older same-object event is handled");
+        // This device never received "old first", so it cannot tell a stale
+        // event from a different value written at that ID: keep it aside.
+        assert_eq!(replay.acknowledged, 0);
+        assert_eq!(replay.quarantined_entries, 1);
+        assert_eq!(peers.store_b.sync_list_quarantine(10).unwrap().len(), 1);
         assert_eq!(
             document_content(&peers.store_b, "first").as_deref(),
             Some("new first")
@@ -5186,5 +5549,344 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// Seal the next A -> B bundle without applying it, so a test can deliver
+    /// it later (out of order or more than once).
+    fn seal_next(sender: &Store, target_device: &str, recovery: &str) -> Vec<u8> {
+        let registry = device_identity::load(sender)
+            .expect("load")
+            .expect("registry");
+        let export = sender
+            .sync_export_bundle(target_device, 500)
+            .expect("export");
+        device_identity::seal_sync_bundle(
+            sender,
+            &registry,
+            recovery,
+            target_device,
+            export.payload(None).to_string().as_bytes(),
+        )
+        .expect("seal bundle")
+    }
+
+    fn deliver_sealed(target: &Store, recovery: &str, bundle: &[u8]) -> ApplyReport {
+        let target_registry = device_identity::load(target)
+            .expect("load")
+            .expect("registry");
+        let (header, payload_bytes) =
+            device_identity::open_sync_bundle(target, &target_registry, recovery, bundle)
+                .expect("open bundle");
+        let sender_device = header
+            .get("sender_device")
+            .and_then(Value::as_str)
+            .expect("sender")
+            .to_string();
+        let payload: Value = serde_json::from_slice(&payload_bytes).expect("payload json");
+        let (entries, up_to, fence) = parse_sync_payload(&payload).expect("payload");
+        target
+            .sync_import_bundle(&sender_device, fence.as_ref(), entries, up_to)
+            .expect("apply")
+    }
+
+    #[test]
+    fn replayed_signed_bundle_does_not_overwrite_newer_same_peer_state() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("replayed", "older content"), &[])
+            .unwrap();
+        let older = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+        peers
+            .store_a
+            .upsert(&document("replayed", "newer content"), &[])
+            .unwrap();
+        let newer = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+
+        deliver_sealed(&peers.store_b, &peers.recovery, &newer);
+        let watermark = peers
+            .store_b
+            .sync_imported_watermark(&peers.device_a)
+            .unwrap();
+        let report = deliver_sealed(&peers.store_b, &peers.recovery, &older);
+        // B never received "older content": kept aside, never applied.
+        assert!(report.quarantined && !report.stale_replay, "{report:?}");
+        assert_eq!(
+            document_content(&peers.store_b, "replayed").as_deref(),
+            Some("newer content")
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            watermark,
+            "a replay never moves the imported watermark back"
+        );
+        assert!(peers.store_b.sync_list_conflicts(10).unwrap().is_empty());
+
+        // Equal/duplicate delivery of the newest bundle is idempotent too.
+        deliver_sealed(&peers.store_b, &peers.recovery, &newer);
+        assert_eq!(
+            document_content(&peers.store_b, "replayed").as_deref(),
+            Some("newer content")
+        );
+        assert!(peers.store_b.sync_list_conflicts(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replayed_signed_bundle_does_not_resurrect_a_newer_tombstone() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("deleted-later", "live"), &[])
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("kept", "kept"), &[])
+            .unwrap();
+        let live = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+        peers
+            .store_a
+            .reconcile("test", "demo", &["kept".to_string()])
+            .unwrap();
+        let tombstone = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+
+        deliver_sealed(&peers.store_b, &peers.recovery, &tombstone);
+        assert!(document_content(&peers.store_b, "deleted-later").is_none());
+        deliver_sealed(&peers.store_b, &peers.recovery, &live);
+        assert!(
+            document_content(&peers.store_b, "deleted-later").is_none(),
+            "an older live bundle cannot undo a newer tombstone"
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "kept").as_deref(),
+            Some("kept")
+        );
+    }
+
+    #[test]
+    fn replayed_signed_tombstone_does_not_delete_newer_content() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("recreated", "first life"), &[])
+            .unwrap();
+        peers
+            .store_a
+            .upsert(&document("kept", "kept"), &[])
+            .unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        peers
+            .store_a
+            .reconcile("test", "demo", &["kept".to_string()])
+            .unwrap();
+        let tombstone = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+        peers
+            .store_a
+            .upsert(&document("recreated", "second life"), &[])
+            .unwrap();
+        let recreated = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+
+        deliver_sealed(&peers.store_b, &peers.recovery, &recreated);
+        assert_eq!(
+            document_content(&peers.store_b, "recreated").as_deref(),
+            Some("second life")
+        );
+        deliver_sealed(&peers.store_b, &peers.recovery, &tombstone);
+        assert_eq!(
+            document_content(&peers.store_b, "recreated").as_deref(),
+            Some("second life"),
+            "an older tombstone cannot delete newer content"
+        );
+    }
+
+    #[test]
+    fn delayed_bundle_from_a_retired_incarnation_does_not_reopen_it() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("kept", "before backup"), &[])
+            .unwrap();
+        deliver(
+            &peers.store_a,
+            &peers.device_a,
+            &peers.store_b,
+            &peers.device_b,
+            10,
+        );
+        let backup = peers._guard_a.path().join("retired-before.sqlite3");
+        peers.store_a.backup(&backup).unwrap();
+        peers
+            .store_a
+            .upsert(&document("retired", "lost by the restore"), &[])
+            .unwrap();
+        // Queued at a relay, delivered only after the sender is restored.
+        let delayed = peers
+            .store_a
+            .sync_export_bundle(&peers.device_b, 10)
+            .unwrap();
+
+        let restored = restore_into(&peers._guard_a, "retired-restored.sqlite3", &backup);
+        restored
+            .upsert(&document("retired", "written after restore"), &[])
+            .unwrap();
+        let current = restored.sync_export_bundle(&peers.device_b, 10).unwrap();
+        assert!(current.fence.generation > delayed.fence.generation);
+        let report = peers
+            .store_b
+            .sync_import_bundle(
+                &peers.device_a,
+                Some(&current.fence),
+                current.entries,
+                current.up_to,
+            )
+            .unwrap();
+        assert!(report.peer_restored);
+        let watermark = peers
+            .store_b
+            .sync_imported_watermark(&peers.device_a)
+            .unwrap();
+
+        let report = peers
+            .store_b
+            .sync_import_bundle(
+                &peers.device_a,
+                Some(&delayed.fence),
+                delayed.entries,
+                delayed.up_to,
+            )
+            .expect("a retired incarnation's bundle is handled, not an error");
+        assert!(report.stale_incarnation);
+        assert!(
+            !report.peer_restored,
+            "it must not reopen the retired incarnation"
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "retired").as_deref(),
+            Some("written after restore")
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            watermark
+        );
+        // The version the restore lost is kept for review rather than dropped.
+        assert!(
+            peers
+                .store_b
+                .sync_list_conflicts(10)
+                .unwrap()
+                .iter()
+                .any(|conflict| conflict.object_id == crate::store::stable_id("test", "retired"))
+        );
+
+        // The current incarnation keeps flowing without another recovery.
+        restored.upsert(&document("retired", "third"), &[]).unwrap();
+        let next = restored.sync_export_bundle(&peers.device_b, 10).unwrap();
+        let report = peers
+            .store_b
+            .sync_import_bundle(&peers.device_a, Some(&next.fence), next.entries, next.up_to)
+            .unwrap();
+        assert!(!report.peer_restored);
+        assert_eq!(
+            document_content(&peers.store_b, "retired").as_deref(),
+            Some("third")
+        );
+    }
+
+    #[test]
+    fn divergent_earlier_journal_id_for_a_received_object_is_quarantined() {
+        let peers = paired_stores();
+        peers.store_a.upsert(&document("x", "first"), &[]).unwrap();
+        peers
+            .store_a
+            .upsert(&document("x", "received"), &[])
+            .unwrap();
+        // B only ever receives the latest version, at journal ID 2.
+        deliver(
+            &peers.store_a,
+            &peers.device_a,
+            &peers.store_b,
+            &peers.device_b,
+            10,
+        );
+        let received = peers
+            .store_b
+            .sync_imported_watermark(&peers.device_a)
+            .unwrap();
+        assert_eq!(received, 2);
+
+        // A sender rolled back outside the fence writes different content for
+        // the same object at the earlier ID 1 and sends high water 1.
+        let mut export = peers
+            .store_a
+            .sync_export_bundle(&peers.device_b, 10)
+            .unwrap();
+        let mut entry = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 10)
+            .unwrap()
+            .0
+            .remove(0);
+        entry.journal_id = 1;
+        entry.fingerprint = "divergent".into();
+        entry.payload = None;
+        export.fence.journal_high_water = 1;
+        export.fence.base_watermark = 0;
+        let report = peers
+            .store_b
+            .sync_import_bundle(&peers.device_a, Some(&export.fence), vec![entry], 1)
+            .unwrap();
+        assert!(report.quarantined, "{report:?}");
+        assert!(!report.stale_replay);
+        assert_eq!(
+            document_content(&peers.store_b, "x").as_deref(),
+            Some("received")
+        );
+        assert_eq!(
+            peers
+                .store_b
+                .sync_imported_watermark(&peers.device_a)
+                .unwrap(),
+            received
+        );
+        let kept = peers.store_b.sync_list_quarantine(10).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["entries"][0]["fingerprint"], "divergent");
+    }
+
+    #[test]
+    fn replaying_a_bundle_this_device_received_is_an_idempotent_no_op() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("replayed", "older content"), &[])
+            .unwrap();
+        let older = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+        deliver_sealed(&peers.store_b, &peers.recovery, &older);
+        peers
+            .store_a
+            .upsert(&document("replayed", "newer content"), &[])
+            .unwrap();
+        let newer = seal_next(&peers.store_a, &peers.device_b, &peers.recovery);
+        deliver_sealed(&peers.store_b, &peers.recovery, &newer);
+
+        let report = deliver_sealed(&peers.store_b, &peers.recovery, &older);
+        assert!(report.stale_replay && !report.quarantined, "{report:?}");
+        assert_eq!(report.quarantined_entries, 0);
+        assert_eq!(
+            document_content(&peers.store_b, "replayed").as_deref(),
+            Some("newer content")
+        );
+        assert!(peers.store_b.sync_list_quarantine(10).unwrap().is_empty());
+        assert!(peers.store_b.sync_list_conflicts(10).unwrap().is_empty());
     }
 }

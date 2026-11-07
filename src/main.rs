@@ -1086,6 +1086,12 @@ enum SyncBundleAction {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// List bundles kept in quarantine because they contradict what the
+    /// sender already delivered; nothing in them was applied.
+    Quarantine {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Drop superseded journal entries every peer has acknowledged.
     Compact,
     /// Resolve a conflict by accepting the preserved remote payload.
@@ -3983,6 +3989,12 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                 serde_json::to_string_pretty(&store.sync_list_conflicts(*limit)?)?
             );
         }
+        SyncBundleAction::Quarantine { limit } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.sync_list_quarantine(*limit)?)?
+            );
+        }
         SyncBundleAction::Compact => {
             let removed = store.sync_compact()?;
             println!("compacted {removed} journal entries");
@@ -4083,6 +4095,37 @@ async fn manage_sync(config: &Config, store: &Store, action: &SyncBundleAction) 
                     println!(
                         "peer {sender_device} was restored from a backup: its state was \
                          reconciled as a recovery; review conflicts with `sync-bundle conflicts`"
+                    );
+                }
+                if report.stale_replay {
+                    println!(
+                        "bundle {} from {sender_device} was an older copy of changes already \
+                         applied: nothing changed",
+                        bundle.id
+                    );
+                }
+                if report.stale_incarnation {
+                    println!(
+                        "bundle {} from {sender_device} was queued before that peer was \
+                         restored: its entries were reconciled as recovery candidates; review \
+                         conflicts with `sync-bundle conflicts`",
+                        bundle.id
+                    );
+                }
+                if report.quarantined {
+                    println!(
+                        "bundle {} from {sender_device} contradicts what that peer already sent \
+                         (it was likely rolled back outside a fenced restore): nothing was \
+                         applied and the bundle is kept; inspect it with `sync-bundle quarantine`",
+                        bundle.id
+                    );
+                }
+                if report.quarantined_entries > 0 {
+                    println!(
+                        "bundle {} from {sender_device}: {} older entries this device cannot \
+                         prove it received were kept, not applied; inspect them with \
+                         `sync-bundle quarantine`",
+                        bundle.id, report.quarantined_entries
                     );
                 }
                 if report.needs_resync {

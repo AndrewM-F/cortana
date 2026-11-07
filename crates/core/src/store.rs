@@ -45,7 +45,9 @@ const SYNC_STATE_TABLES: &[&str] = &[
     "sync_journal",
     "sync_watermarks",
     "sync_peer_objects",
+    "sync_peer_receipts",
     "sync_conflicts",
+    "sync_quarantine",
 ];
 const SYNC_RESTORE_INCONSISTENT_MESSAGE: &str = concat!(
     "refusing to restore a database with partial device identity or sync history but no ",
@@ -530,6 +532,7 @@ impl Store {
                legacy_imported_watermark INTEGER NOT NULL DEFAULT 0,
                acked_watermark INTEGER NOT NULL DEFAULT 0,
                peer_incarnation TEXT,
+               peer_generation INTEGER,
                recovery_high_water INTEGER NOT NULL DEFAULT 0,
                updated_at TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS sync_conflicts(
@@ -550,6 +553,20 @@ impl Store {
                remote_changed_at TEXT,
                created_at TEXT NOT NULL,
                resolved_at TEXT);
+             CREATE TABLE IF NOT EXISTS sync_quarantine(
+               quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               peer_device TEXT NOT NULL,
+               reason TEXT NOT NULL,
+               fence_json TEXT,
+               entries_json TEXT NOT NULL,
+               up_to_journal_id INTEGER NOT NULL,
+               created_at TEXT NOT NULL,
+               released_at TEXT);
+             CREATE TABLE IF NOT EXISTS sync_peer_receipts(
+               peer_device TEXT NOT NULL,
+               remote_journal_id INTEGER NOT NULL,
+               entry_digest TEXT NOT NULL,
+               PRIMARY KEY(peer_device, remote_journal_id));
              CREATE TABLE IF NOT EXISTS sync_peer_objects(
                peer_device TEXT NOT NULL,
                object_kind TEXT NOT NULL,
@@ -695,6 +712,7 @@ impl Store {
             )?;
         }
         ensure_column(&connection, "sync_watermarks", "peer_incarnation", "TEXT")?;
+        ensure_column(&connection, "sync_watermarks", "peer_generation", "INTEGER")?;
         ensure_column(
             &connection,
             "sync_watermarks",
