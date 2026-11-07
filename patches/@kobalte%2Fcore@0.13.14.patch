@@ -1,0 +1,48 @@
+diff --git a/dist/chunk/2FYCRCMB.js b/dist/chunk/2FYCRCMB.js
+index e91a575eecab6129123d81a6af826ce0a192501e..4cc08675cb69ae0f33349007dae9856c877e6ae2 100644
+--- a/dist/chunk/2FYCRCMB.js
++++ b/dist/chunk/2FYCRCMB.js
+@@ -55,7 +55,10 @@ function ariaHideOutside(targets, root = document.body) {
+     }
+     if (refCount === 0) {
+       setTimeout(
+-        () => requestAnimationFrame(() => node.setAttribute("aria-hidden", "true"))
++        () => requestAnimationFrame(() => {
++          // A hide whose owner already released the node (a 4 ms nested-timer clamp lets the removal timer win) must not land: adea-ai/ui#573.
++          if ((refCountMap.get(node) ?? 0) > 0) node.setAttribute("aria-hidden", "true");
++        })
+       );
+     }
+     hiddenNodes.add(node);
+diff --git a/dist/chunk/TDEUK6C2.jsx b/dist/chunk/TDEUK6C2.jsx
+index 732c64fcc3ea4457ded326caa101a4add63e7252..0d545e3d9c7e5688655a9064e4578a446fd895ca 100644
+--- a/dist/chunk/TDEUK6C2.jsx
++++ b/dist/chunk/TDEUK6C2.jsx
+@@ -60,7 +60,10 @@ function ariaHideOutside(targets, root = document.body) {
+     }
+     if (refCount === 0) {
+       setTimeout(
+-        () => requestAnimationFrame(() => node.setAttribute("aria-hidden", "true"))
++        () => requestAnimationFrame(() => {
++          // A hide whose owner already released the node (a 4 ms nested-timer clamp lets the removal timer win) must not land: adea-ai/ui#573.
++          if ((refCountMap.get(node) ?? 0) > 0) node.setAttribute("aria-hidden", "true");
++        })
+       );
+     }
+     hiddenNodes.add(node);
+diff --git a/src/primitives/create-hide-outside/create-hide-outside.ts b/src/primitives/create-hide-outside/create-hide-outside.ts
+index e6f751b8a0090506273fcc33b5c4875a0ac96f90..299a31aa822f9e482958393405ed33f8285edeb4 100644
+--- a/src/primitives/create-hide-outside/create-hide-outside.ts
++++ b/src/primitives/create-hide-outside/create-hide-outside.ts
+@@ -131,7 +131,10 @@ export function ariaHideOutside(targets: Element[], root = document.body) {
+ 			// focus"). Deferring lets focus settle inside the overlay first.
+ 			// Steady-state hiding is unchanged. See createHideOutside notes.
+ 			setTimeout(() =>
+-				requestAnimationFrame(() => node.setAttribute("aria-hidden", "true")),
++				requestAnimationFrame(() => {
++					// A hide whose owner already released the node (a 4 ms nested-timer clamp lets the removal timer win) must not land: adea-ai/ui#573.
++					if ((refCountMap.get(node) ?? 0) > 0) node.setAttribute("aria-hidden", "true");
++				}),
+ 			);
+ 		}
+ 

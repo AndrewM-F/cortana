@@ -56,6 +56,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@kobalte/core@0.13.14": "patches/@kobalte%2Fcore@0.13.14.patch",
+  },
   "overrides": {
     "happy-dom": "21.0.4",
     "seroval": "1.7.6",
