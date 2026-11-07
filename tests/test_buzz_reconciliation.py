@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -14,8 +15,27 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
+def make_fifo_or_skip(path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("named pipes are unavailable")
+    try:
+        os.mkfifo(path)
+    except OSError as error:
+        if error.errno in {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM}:
+            pytest.skip(f"named pipes are unavailable: {error}")
+        raise
+
+
 @pytest.mark.parametrize(
-    "failure", ["missing_agents", "missing_database", "missing_logs", "bad_timestamp"]
+    "failure",
+    [
+        "missing_agents",
+        "missing_database",
+        "missing_logs",
+        "bad_timestamp",
+        "log_directory",
+        "log_fifo",
+    ],
 )
 def test_incomplete_buzz_snapshot_does_not_delete(tmp_path: Path, failure: str) -> None:
     binary = os.environ.get("CORTANA_IDENTITY_TEST_BINARY")
@@ -53,9 +73,15 @@ def test_incomplete_buzz_snapshot_does_not_delete(tmp_path: Path, failure: str) 
         database.rename(agents / "retention-unavailable.db")
     elif failure == "missing_logs":
         logs.rename(agents / "logs-unavailable")
-    else:
+    elif failure == "bad_timestamp":
         with sqlite3.connect(database) as connection:
             connection.execute("UPDATE persona_events SET created_at = 'invalid'")
+    else:
+        (logs / "agent.log").rename(logs / "original.backup")
+        if failure == "log_directory":
+            (logs / "agent.log").mkdir()
+        else:
+            make_fifo_or_skip(logs / "agent.log")
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode != 0
     with sqlite3.connect(data / "cortana.sqlite3") as connection:

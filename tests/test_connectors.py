@@ -292,8 +292,9 @@ def test_buzz_rejects_log_growth_after_metadata_check(
     path = logs / "agent.log"
     path.write_bytes(b"small")
     monkeypatch.setattr(buzz, "MAX_LOG_BYTES", 32)
-    original_stat = Path.stat
-    original_open = Path.open
+    inode = path.stat().st_ino
+    original_fstat = os.fstat
+    original_fdopen = os.fdopen
     calls = 0
     read_sizes: list[int] = []
 
@@ -307,28 +308,31 @@ def test_buzz_rejects_log_growth_after_metadata_check(
         def __exit__(self, *_args: object) -> None:
             self.stream.close()
 
+        def fileno(self) -> int:
+            return self.stream.fileno()
+
         def read(self, size: int) -> bytes:
             read_sizes.append(size)
             return self.stream.read(size)
 
-    def tracking_open(self: Path, *args: Any, **kwargs: Any) -> Any:
-        stream = original_open(self, *args, **kwargs)
-        if self == path and args and args[0] == "rb":
-            return TrackingReader(stream)
-        return stream
+    def tracking_fdopen(descriptor: int, *args: Any, **kwargs: Any) -> Any:
+        stream = original_fdopen(descriptor, *args, **kwargs)
+        return TrackingReader(stream) if original_fstat(descriptor).st_ino == inode else stream
 
-    def growing_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+    def growing_fstat(descriptor: int) -> os.stat_result:
         nonlocal calls
-        result = original_stat(self, *args, **kwargs)
-        if self == path:
+        result = original_fstat(descriptor)
+        if result.st_ino == inode:
             calls += 1
-            if calls == 3:
+            # Call 1 verifies the entry when it is opened; call 2 is the size
+            # check. Growth after that must still be bounded by the read.
+            if calls == 2:
                 with path.open("ab") as stream:
                     stream.write(b"x" * 40)
         return result
 
-    monkeypatch.setattr(Path, "stat", growing_stat)
-    monkeypatch.setattr(Path, "open", tracking_open)
+    monkeypatch.setattr(os, "fstat", growing_fstat)
+    monkeypatch.setattr(os, "fdopen", tracking_fdopen)
     with pytest.raises(RuntimeError, match="Buzz log exceeds"):
         list(buzz.fetch(tmp_path, max_documents=1))
     assert read_sizes == [33]
@@ -378,18 +382,20 @@ def test_buzz_log_stat_failure_fails_snapshot(
     logs.mkdir(parents=True)
     path = logs / "agent.log"
     path.write_text("content", encoding="utf-8")
-    original_stat = Path.stat
+    inode = path.stat().st_ino
+    original_fstat = os.fstat
     calls = 0
 
-    def failed_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+    def failed_fstat(descriptor: int) -> os.stat_result:
         nonlocal calls
-        if self == path:
+        result = original_fstat(descriptor)
+        if result.st_ino == inode:
             calls += 1
-            if calls == 3:
+            if calls == 2:
                 raise OSError("synthetic stat failure")
-        return original_stat(self, *args, **kwargs)
+        return result
 
-    monkeypatch.setattr(Path, "stat", failed_stat)
+    monkeypatch.setattr(os, "fstat", failed_fstat)
     with pytest.raises(OSError, match="synthetic stat failure"):
         list(buzz.fetch(tmp_path, max_documents=1))
 

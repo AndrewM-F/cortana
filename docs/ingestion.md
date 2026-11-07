@@ -308,6 +308,18 @@ configured document cap and never reconcile deletions.
   incomplete snapshot cannot reconcile away previously indexed notes; empty notes are omitted.
 - Buzz opens the retention database read-only. Community identity comes from the
   read-only `agents/teams.json` file; see `cortana buzz-communities SOURCE` above.
+  A complete snapshot fails if a `*.log` entry is not a regular file; a bounded scan skips it.
+  Replacement races are fenced on POSIX: the connector opens each directory without following
+  symlinks and opens every entry relative to that directory's descriptor, then verifies the
+  opened descriptor is a regular file (FIFOs and devices never block or get read). Swapping a
+  directory or file for a symlink, FIFO, or other file mid-sync cannot redirect a read. SQLite
+  cannot open a descriptor, so the retention database and its `-wal` file are copied through
+  verified descriptors into a private temporary directory (capped at 1 GiB) and the copy is
+  queried; if either file is renamed or changes while it is copied, or a rollback journal shows
+  an unfinished write, the copy is retried and then the sync fails. Windows has no descriptor-relative open: a replaced file is detected by comparing the
+  opened handle with the checked entry, but a replaced parent directory is not fenced there.
+  The database and the logs are still read at different moments, so a sync is not one atomic
+  snapshot across both.
 
 Never place secret values in `config.toml`, logs, or the repository. Use a secret manager,
 launchd/systemd environment file with restrictive permissions, or the host platform's secret
