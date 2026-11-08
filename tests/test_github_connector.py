@@ -28,6 +28,47 @@ def _client(handler):
     )
 
 
+def test_github_retry_after_http_dates_keep_existing_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cortana.connectors.http.time.time", lambda: 1445412480.0)
+    request = httpx.Request("GET", "https://api.github.test")
+    for header, expected in [
+        ("30", 30.0),
+        ("Wed, 21 Oct 2015 07:28:20 GMT", 20.0),
+        ("Wed, 21 Oct 2015 07:30:00 GMT", None),
+        ("Wed, 21 Oct 2015 07:27:59 GMT", 0.1),
+        ("invalid", 0.5),
+        ("nan", 0.5),
+        ("9" * 400, None),
+    ]:
+        response = httpx.Response(429, headers={"retry-after": header}, request=request)
+        assert github._retry_after(response, 0) == expected
+
+
+@pytest.mark.parametrize("header", ["31", "Wed, 21 Oct 2015 07:30:00 GMT", "9" * 400])
+def test_github_stops_when_server_retry_exceeds_budget(
+    monkeypatch: pytest.MonkeyPatch, header: str
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers={"retry-after": header}, request=request)
+
+    monkeypatch.setattr("cortana.connectors.http.time.time", lambda: 1445412480.0)
+    monkeypatch.setattr(github.time, "sleep", sleeps.append)
+    with (
+        _client(handler) as client,
+        pytest.raises(RuntimeError, match=r"GitHub API request failed \(429\)"),
+    ):
+        github._get_json(client, "/rate-limited", "test-token")
+    assert calls == 1
+    assert sleeps == []
+
+
 def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
     blob = base64.b64encode(b"print('hello')\n").decode()

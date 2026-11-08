@@ -16,7 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from . import _token_path
-from .http import json_payload
+from .http import json_payload, retry_after_seconds
 from .model import Document
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -269,8 +269,9 @@ def _get_json(client: httpx.Client, path: str, token: str) -> Any:
         )
         if response.status_code in {429, 500, 502, 503, 504} and attempt < 3:
             delay = _retry_after(response, attempt)
-            time.sleep(delay)
-            continue
+            if delay is not None:
+                time.sleep(delay)
+                continue
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as error:
@@ -279,13 +280,11 @@ def _get_json(client: httpx.Client, path: str, token: str) -> Any:
     raise RuntimeError("GitHub API request retry budget exhausted")
 
 
-def _retry_after(response: httpx.Response, attempt: int) -> float:
-    header = response.headers.get("retry-after")
-    try:
-        if header is not None:
-            return min(30.0, max(0.1, float(header)))
-    except ValueError:
-        pass
+def _retry_after(response: httpx.Response, attempt: int) -> float | None:
+    """Return None when a server-directed wait exceeds the per-retry budget."""
+    delay = retry_after_seconds(response.headers.get("retry-after"))
+    if delay is not None:
+        return max(0.1, delay) if delay <= 30.0 else None
     return min(30.0, 0.5 * float(2**attempt))
 
 

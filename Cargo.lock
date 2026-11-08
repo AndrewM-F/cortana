@@ -514,6 +514,7 @@ dependencies = [
  "chrono",
  "cortana-core",
  "futures-util",
+ "httpdate",
  "reqwest",
  "rusqlite",
  "schemars",

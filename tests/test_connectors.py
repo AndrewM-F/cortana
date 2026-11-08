@@ -32,7 +32,7 @@ from cortana.connectors.google import (
     fetch_drive,
     fetch_gmail,
 )
-from cortana.connectors.http import MAX_JSON_RESPONSE_BYTES, json_payload
+from cortana.connectors.http import MAX_JSON_RESPONSE_BYTES, json_payload, retry_after_seconds
 from cortana.connectors.model import Document, emit
 
 
@@ -536,6 +536,27 @@ class FakeDiscordRpc:
         self.closed = True
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2.5", 2.5),
+        ("Wed, 21 Oct 2015 07:28:20 GMT", 20.0),
+        ("Wednesday, 21-Oct-15 07:28:20 GMT", 20.0),
+        ("Wed Oct 21 07:28:20 2015", 20.0),
+        ("Wed, 21 Oct 2015 07:27:59 GMT", -1.0),
+        ("invalid", None),
+        ("nan", None),
+        ("inf", None),
+        ("9" * 400, sys.float_info.max),
+        ("1e999", sys.float_info.max),
+    ],
+)
+def test_retry_after_seconds_parses_numeric_and_http_date(
+    value: str, expected: float | None
+) -> None:
+    assert retry_after_seconds(value, now=1445412480.0) == expected
+
+
 def test_chat_retries_server_directed_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
     delays: list[float] = []
@@ -552,6 +573,7 @@ def test_chat_retries_server_directed_rate_limits(monkeypatch: pytest.MonkeyPatc
         return httpx.Response(200, json={"ok": True}, request=request)
 
     monkeypatch.setattr(chat.time, "sleep", delays.append)
+    monkeypatch.setattr(chat.time, "monotonic", lambda: 1000.0)
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         result = chat._get_with_backoff(client, "https://api.test/messages", params={})
 
@@ -560,10 +582,86 @@ def test_chat_retries_server_directed_rate_limits(monkeypatch: pytest.MonkeyPatc
     assert delays == [0.25]
 
 
+@pytest.mark.parametrize(
+    ("headers", "payload"),
+    [
+        ({"retry-after": "61"}, {}),
+        ({"retry-after": "Wed, 21 Oct 2015 07:30:00 GMT"}, {}),
+        ({}, {"retry_after": 61}),
+    ],
+)
+def test_chat_stops_when_server_retry_exceeds_budget(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], payload: dict[str, Any]
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers=headers, json=payload, request=request)
+
+    monkeypatch.setattr("cortana.connectors.http.time.time", lambda: 1445412480.0)
+    monkeypatch.setattr(chat.time, "sleep", sleeps.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = chat._get_with_backoff(client, "https://api.test/messages", params={})
+    assert result.status_code == 429
+    assert calls == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [(b'{"retry_after": 1e999}', None), (b'{"retry_after": -1e999}', 0.0)],
+)
+def test_chat_handles_overflowed_json_retry_values(body: bytes, expected: float | None) -> None:
+    request = httpx.Request("GET", "https://api.test/messages")
+    response = httpx.Response(429, content=body, request=request)
+    assert chat._retry_after(response, 0) == expected
+
+
 def test_chat_retry_policy_respects_headers_and_bounded_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = httpx.Request("GET", "https://api.test/messages")
+    monkeypatch.setattr("cortana.connectors.http.time.time", lambda: 1445412480.0)
+    assert (
+        chat._retry_after(httpx.Response(429, headers={"retry-after": "60"}, request=request), 0)
+        == 60.0
+    )
+    assert (
+        chat._retry_after(
+            httpx.Response(429, headers={"retry-after": "9" * 400}, request=request), 0
+        )
+        is None
+    )
+    assert (
+        chat._retry_after(
+            httpx.Response(
+                429, headers={"retry-after": "Wed, 21 Oct 2015 07:28:20 GMT"}, request=request
+            ),
+            0,
+        )
+        == 20.0
+    )
+    assert (
+        chat._retry_after(
+            httpx.Response(
+                429, headers={"retry-after": "Wed, 21 Oct 2015 07:30:00 GMT"}, request=request
+            ),
+            0,
+        )
+        is None
+    )
+    assert (
+        chat._retry_after(
+            httpx.Response(
+                429, headers={"retry-after": "Wed, 21 Oct 2015 07:27:59 GMT"}, request=request
+            ),
+            0,
+        )
+        == 0.0
+    )
     assert (
         chat._retry_after(
             httpx.Response(429, headers={"retry-after": "2.5"}, request=request),
@@ -584,24 +682,6 @@ def test_chat_retry_policy_respects_headers_and_bounded_fallback(
         == 0.5
     )
     assert chat._retry_after(httpx.Response(503, text="not-json", request=request), 3) == 8.0
-
-    delays: list[float] = []
-    monkeypatch.setattr(chat.time, "sleep", delays.append)
-    chat._respect_rate_limit_headers(
-        httpx.Response(
-            200,
-            headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "0.75"},
-            request=request,
-        )
-    )
-    chat._respect_rate_limit_headers(
-        httpx.Response(
-            200,
-            headers={"x-ratelimit-remaining": "1"},
-            request=request,
-        )
-    )
-    assert delays == [0.75]
 
 
 def test_chat_returns_final_retryable_response_after_bound() -> None:

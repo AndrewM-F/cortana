@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -18,7 +20,7 @@ from typing import Any, cast
 import httpx
 
 from . import _cache_dir
-from .http import json_payload
+from .http import json_payload, retry_after_seconds
 from .model import Document
 
 MAX_SLACK_THREAD_MESSAGES = 10_000
@@ -62,6 +64,7 @@ def fetch_slack(
                 channel_ids,
                 project,
                 max_documents=max_documents,
+                rate_limit=_SlackRateLimit(cache_dir),
             )
 
 
@@ -70,8 +73,11 @@ def _fetch_slack_uncached(
     channel_ids: list[str],
     project: str,
     max_documents: int | None = None,
+    rate_limit: _SlackRateLimit | None = None,
 ) -> Iterable[Document]:
     emitted = 0
+    if rate_limit is None:
+        rate_limit = _SlackRateLimit()
     for channel_id in channel_ids:
         cursor = ""
         seen_cursors: set[str] = set()
@@ -84,11 +90,12 @@ def _fetch_slack_uncached(
                     "limit": min(200, max_documents or 200),
                     "cursor": cursor,
                 },
+                rate_limit=rate_limit,
             )
             payload = _slack_payload(response)
             for parent in _slack_messages(payload, strict=max_documents is None):
                 thread = _slack_thread_messages(
-                    client, channel_id, parent, strict=max_documents is None
+                    client, channel_id, parent, strict=max_documents is None, rate_limit=rate_limit
                 )
                 document = _slack_document_from_thread(channel_id, project, parent, thread)
                 if document is None:
@@ -126,6 +133,7 @@ def _slack_thread_messages(
     *,
     strict: bool = False,
     cached_replies: bool = False,
+    rate_limit: _SlackRateLimit | None = None,
 ) -> list[dict[str, Any]]:
     if _slack_timestamp(parent.get("ts")) is None:
         if strict:
@@ -135,6 +143,8 @@ def _slack_thread_messages(
     reply_count = _slack_reply_count(parent)
     has_replies = reply_count > 0 or cached_replies or parent.get("thread_ts") == parent.get("ts")
     if has_replies:
+        if rate_limit is None:
+            rate_limit = _SlackRateLimit()
         thread = []
         cursor = ""
         seen_cursors: set[str] = set()
@@ -142,7 +152,9 @@ def _slack_thread_messages(
             params: dict[str, Any] = {"channel": channel_id, "ts": parent["ts"], "limit": 200}
             if cursor:
                 params["cursor"] = cursor
-            replies = _get_with_backoff(client, "/conversations.replies", params=params)
+            replies = _get_with_backoff(
+                client, "/conversations.replies", params=params, rate_limit=rate_limit
+            )
             payload = _slack_payload(replies)
             thread.extend(_slack_messages(payload, strict=strict))
             if len(thread) > MAX_SLACK_THREAD_MESSAGES:
@@ -233,6 +245,7 @@ def _fetch_slack_cached(
     max_documents: int | None = None,
 ) -> Iterable[Document]:
     cache = _slack_cache(cache_dir)
+    rate_limit = _SlackRateLimit(cache_dir)
     try:
         for channel_id in channel_ids:
             cache.execute("DELETE FROM slack_seen WHERE channel_id=?", (channel_id,))
@@ -266,7 +279,9 @@ def _fetch_slack_cached(
                     params["cursor"] = cursor
                 elif not full and cached_cursor is not None:
                     params["oldest"] = latest_ts
-                response = _get_with_backoff(client, "/conversations.history", params=params)
+                response = _get_with_backoff(
+                    client, "/conversations.history", params=params, rate_limit=rate_limit
+                )
                 payload = _slack_payload(response)
                 messages = _slack_messages(payload, strict=True)
                 for parent in messages:
@@ -326,7 +341,12 @@ def _fetch_slack_cached(
                             # A complete replies read can repair it without guessing.
                             cached_replies = True
                     thread = _slack_thread_messages(
-                        client, channel_id, parent, strict=True, cached_replies=cached_replies
+                        client,
+                        channel_id,
+                        parent,
+                        strict=True,
+                        cached_replies=cached_replies,
+                        rate_limit=rate_limit,
                     )
                     document = _slack_document_from_thread(channel_id, project, parent, thread)
                     if document is None:
@@ -336,7 +356,8 @@ def _fetch_slack_cached(
                         )
                     else:
                         cache.execute(
-                            "INSERT OR REPLACE INTO slack_threads(channel_id,parent_ts,body) VALUES(?,?,?)",
+                            "INSERT OR REPLACE INTO slack_threads(channel_id,parent_ts,body) "
+                            "VALUES(?,?,?)",
                             (
                                 channel_id,
                                 parent_key,
@@ -361,7 +382,8 @@ def _fetch_slack_cached(
                     (channel_id, channel_id),
                 )
             cache.execute(
-                "INSERT OR REPLACE INTO slack_channels(channel_id,latest_ts,last_full) VALUES(?,?,?)",
+                "INSERT OR REPLACE INTO slack_channels(channel_id,latest_ts,last_full) "
+                "VALUES(?,?,?)",
                 (
                     channel_id,
                     newest_ts,
@@ -445,9 +467,9 @@ def _slack_order_timestamp(value: object) -> Decimal | None:
     return Decimal(value)
 
 
-def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
+def _slack_database(cache_dir: Path, name: str) -> sqlite3.Connection:
     _cache_dir.prepare_private_cache_directory(cache_dir, "Slack")
-    path = cache_dir / "slack.sqlite3"
+    path = cache_dir / name
     if path.is_symlink():
         raise RuntimeError(f"Slack cache path must not be a symlink: {path}")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
@@ -458,6 +480,11 @@ def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(path)
     connection.execute("PRAGMA journal_mode=DELETE")
     connection.execute("PRAGMA synchronous=FULL")
+    return connection
+
+
+def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
+    connection = _slack_database(cache_dir, "slack.sqlite3")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS slack_threads("
         "channel_id TEXT NOT NULL,parent_ts TEXT NOT NULL,body TEXT NOT NULL,"
@@ -1005,46 +1032,137 @@ def _get_with_backoff(
     *,
     params: dict[str, Any],
     max_attempts: int = 8,
+    rate_limit: _SlackRateLimit | None = None,
 ) -> httpx.Response:
+    if rate_limit is None:
+        rate_limit = _SlackRateLimit()
     for attempt in range(max_attempts):
+        rate_limit.wait_before_request()
         response = client.get(url, params=params)
+        server_delay = None
+        if response.status_code == 429:
+            server_delay = _server_retry_after(response)
+            if server_delay is not None and server_delay > 0:
+                rate_limit.record_delay(server_delay)
         if response.status_code not in {429, 500, 502, 503, 504}:
-            _respect_rate_limit_headers(response)
+            rate_limit.observe(response)
             return response
         if attempt + 1 == max_attempts:
             return response
-        time.sleep(_retry_after(response, attempt))
+        delay = _retry_after(response, attempt)
+        if delay is None:
+            return response
+        # A recorded 429 deadline is honored at the start of the next
+        # iteration. Other retryable responses use the ordinary backoff.
+        if server_delay is None or server_delay <= 0:
+            time.sleep(delay)
     raise AssertionError("retry loop must return")
 
 
-def _retry_after(response: httpx.Response, attempt: int) -> float:
-    header = response.headers.get("retry-after")
-    if header:
-        try:
-            return min(max(float(header), 0.0), 60.0)
-        except ValueError:
-            pass
-    try:
-        payload = json_payload(response)
-        if isinstance(payload, dict) and payload.get("retry_after") is not None:
-            return min(max(float(payload["retry_after"]), 0.0), 60.0)
-    except (RuntimeError, TypeError, ValueError):
-        pass
+def _retry_after(response: httpx.Response, attempt: int) -> float | None:
+    """Return None when a server-directed wait exceeds the per-retry budget."""
+    delay = _server_retry_after(response)
+    if delay is not None:
+        return max(delay, 0.0) if delay <= 60.0 else None
     return min(float(2**attempt), 30.0)
 
 
-def _respect_rate_limit_headers(response: httpx.Response) -> None:
-    if response.headers.get("x-ratelimit-remaining") != "0":
-        return
-    reset_after = response.headers.get("x-ratelimit-reset-after")
-    if not reset_after:
-        return
+def _server_retry_after(response: httpx.Response) -> float | None:
+    """Extract a valid server delay without applying the per-call wait budget."""
+    delay = retry_after_seconds(response.headers.get("retry-after"))
+    if delay is not None:
+        return delay
     try:
-        delay = min(max(float(reset_after), 0.0), 60.0)
-    except ValueError:
-        return
-    if delay:
-        time.sleep(delay)
+        payload = json_payload(response)
+        if isinstance(payload, dict) and payload.get("retry_after") is not None:
+            raw = payload["retry_after"]
+            if not isinstance(raw, bool) and isinstance(raw, (str, int, float)):
+                # JSON numeric overflow becomes infinity before we inspect it.
+                if isinstance(raw, float) and math.isinf(raw):
+                    return sys.float_info.max if raw > 0 else -sys.float_info.max
+                delay = retry_after_seconds(str(raw))
+                if delay is not None:
+                    return delay
+    except (RuntimeError, TypeError, ValueError):
+        pass
+    return None
+
+
+class _SlackRateLimit:
+    """Gate future requests without throwing away the response that set the limit."""
+
+    def __init__(self, cache_dir: Path | None = None) -> None:
+        self._deadline = 0.0
+        self._budget_exceeded = False
+        self._cache_dir = cache_dir
+
+    def _persistent(self) -> sqlite3.Connection:
+        assert self._cache_dir is not None
+        db = _slack_database(self._cache_dir, "slack-rate-limit.sqlite3")
+        try:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS slack_rate_limit ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), deadline REAL NOT NULL, "
+                "budget_exceeded INTEGER NOT NULL)"
+            )
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def observe(self, response: httpx.Response) -> None:
+        if response.headers.get("x-ratelimit-remaining") != "0":
+            return
+        raw = response.headers.get("x-ratelimit-reset-after")
+        if raw is None:
+            return
+        try:
+            delay = float(raw)
+        except ValueError:
+            return
+        # Literal NaN/Infinity are invalid hints. Preserve numeric overflow as
+        # a long reset, as with Retry-After, rather than retrying too early.
+        if (not math.isfinite(delay) and retry_after_seconds(raw) is None) or delay <= 0:
+            return
+        self.record_delay(delay)
+        time.sleep(min(delay, 60.0))
+
+    def record_delay(self, delay: float) -> None:
+        deadline = time.monotonic() + delay
+        budget_exceeded = delay > 60.0
+        if deadline > self._deadline:
+            self._deadline = deadline
+            self._budget_exceeded = budget_exceeded
+        if self._cache_dir is not None:
+            with closing(self._persistent()) as db, db:
+                db.execute(
+                    "INSERT INTO slack_rate_limit VALUES (1, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "budget_exceeded=CASE WHEN excluded.deadline > deadline "
+                    "THEN excluded.budget_exceeded ELSE budget_exceeded END, "
+                    "deadline=MAX(deadline, excluded.deadline)",
+                    (time.time() + delay, budget_exceeded),
+                )
+
+    def wait_before_request(self) -> None:
+        delay = self._deadline - time.monotonic()
+        if self._cache_dir is not None and (self._cache_dir / "slack-rate-limit.sqlite3").exists():
+            with closing(self._persistent()) as db:
+                row = db.execute(
+                    "SELECT deadline, budget_exceeded FROM slack_rate_limit WHERE id=1"
+                ).fetchone()
+            if row is not None and row[0] - time.time() > delay:
+                delay = row[0] - time.time()
+                self._budget_exceeded = bool(row[1])
+        if self._budget_exceeded and delay > 0:
+            remaining = str(math.ceil(delay)) if math.isfinite(delay) else "an unbounded number of"
+            raise RuntimeError(
+                "Slack rate limit reset exceeds the 60-second wait budget; "
+                f"wait at least {remaining} seconds before retrying"
+            )
+        if delay > 0:
+            time.sleep(delay)
+        self._deadline = 0.0
 
 
 def _slack_payload(response: httpx.Response) -> dict[str, Any]:

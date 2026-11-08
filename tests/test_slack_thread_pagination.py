@@ -2,12 +2,397 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
 import pytest
 
 from cortana.connectors import chat
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("hint", ["120", "Thu, 01 Jan 1970 00:18:40 GMT"])
+def test_slack_429_retry_after_survives_next_fetch_and_new_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bounded: bool, hint: str
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    monkeypatch.setattr(chat.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(chat.time, "monotonic", lambda: 1000.0)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers={"Retry-After": hint}, request=request)
+
+    def fetch() -> list[chat.Document]:
+        return list(
+            chat.fetch_slack(
+                ["C1"],
+                "work",
+                "SLACK_TEST_TOKEN",
+                cache_dir=tmp_path,
+                max_documents=1 if bounded else None,
+                transport=httpx.MockTransport(handler),
+            )
+        )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        fetch()
+    with pytest.raises(RuntimeError, match="wait at least 120 seconds"):
+        fetch()
+    assert calls == 1
+    program = """
+import sys
+from pathlib import Path
+from cortana.connectors import chat
+chat.time.time = lambda: 1030.0
+chat.time.monotonic = lambda: 1030.0
+try:
+    chat._SlackRateLimit(Path(sys.argv[1])).wait_before_request()
+except RuntimeError as error:
+    print(error)
+else:
+    raise SystemExit('deadline was lost')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert "wait at least 90 seconds" in result.stdout
+
+
+def test_slack_429_final_attempt_persists_retry_after(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chat.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(chat.time, "monotonic", lambda: 1000.0)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(429, headers={"Retry-After": "120"}, request=request)
+    )
+    with httpx.Client(transport=transport) as client:
+        assert (
+            chat._get_with_backoff(
+                client,
+                "https://api.test/messages",
+                params={},
+                max_attempts=1,
+                rate_limit=chat._SlackRateLimit(tmp_path),
+            ).status_code
+            == 429
+        )
+    with pytest.raises(RuntimeError, match="wait at least 120 seconds"):
+        chat._SlackRateLimit(tmp_path).wait_before_request()
+
+
+def test_slack_429_body_retry_after_does_not_shorten_existing_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chat.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(chat.time, "monotonic", lambda: 1000.0)
+    limit = chat._SlackRateLimit(tmp_path)
+    limit.record_delay(180)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(429, json={"retry_after": 120}, request=request)
+    )
+    with httpx.Client(transport=transport) as client:
+        response = client.get("https://api.test/messages")
+    delay = chat._server_retry_after(response)
+    assert delay == 120
+    limit.record_delay(delay)
+    with pytest.raises(RuntimeError, match="wait at least 180 seconds"):
+        chat._SlackRateLimit(tmp_path).wait_before_request()
+
+
+@pytest.mark.parametrize("delay", ["inf", "+Infinity", "NaN"])
+def test_invalid_nonfinite_reset_does_not_block_next_page(
+    monkeypatch: pytest.MonkeyPatch, delay: str
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    sleeps: list[float] = []
+    monkeypatch.setattr(chat.time, "sleep", sleeps.append)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": delay},
+                json={"ok": True, "messages": [], "response_metadata": {"next_cursor": "next"}},
+            )
+        return httpx.Response(200, json={"ok": True, "messages": []})
+
+    assert (
+        list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", transport=httpx.MockTransport(handler)
+            )
+        )
+        == []
+    )
+    assert calls == 2
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("delay", ["90", "1e999"])
+def test_long_reset_allows_final_page_after_bounded_wait(
+    monkeypatch: pytest.MonkeyPatch, delay: str
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    sleeps: list[float] = []
+    monkeypatch.setattr(chat.time, "sleep", sleeps.append)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": delay},
+            json={"ok": True, "messages": [{"ts": "1.0", "text": "last page"}]},
+            request=request,
+        )
+    )
+    documents = list(chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", transport=transport))
+    assert [document.content for document in documents] == ["unknown: last page"]
+    assert sleeps == [60.0]
+
+
+@pytest.mark.parametrize("first_bounded", [False, True])
+@pytest.mark.parametrize("second_bounded", [False, True])
+def test_long_reset_survives_between_fetches_with_a_cache_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first_bounded: bool, second_bounded: bool
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    clock = [1000.0]
+    monkeypatch.setattr(chat.time, "time", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "90"},
+                json={"ok": True, "messages": []},
+            )
+        return httpx.Response(200, json={"ok": True, "messages": []})
+
+    def fetch(bounded: bool) -> list[chat.Document]:
+        return list(
+            chat.fetch_slack(
+                ["C1"],
+                "work",
+                "SLACK_TEST_TOKEN",
+                cache_dir=tmp_path / "cache",
+                max_documents=1 if bounded else None,
+                transport=httpx.MockTransport(handler),
+            )
+        )
+
+    assert fetch(first_bounded) == []
+    with pytest.raises(RuntimeError, match="wait at least 30 seconds"):
+        fetch(second_bounded)
+    assert calls == 1
+    clock[0] += 30
+    assert fetch(second_bounded) == []
+    assert calls == 2
+
+
+def test_cached_reset_survives_a_new_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chat.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(chat.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(chat.time, "sleep", lambda _: None)
+    chat._SlackRateLimit(tmp_path).observe(
+        httpx.Response(200, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "90"})
+    )
+    program = """
+import sys
+from pathlib import Path
+from cortana.connectors import chat
+chat.time.time = lambda: 1060.0
+chat.time.monotonic = lambda: 1060.0
+try:
+    chat._SlackRateLimit(Path(sys.argv[1])).wait_before_request()
+except RuntimeError as error:
+    print(error)
+else:
+    raise SystemExit('deadline was lost')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert "wait at least 30 seconds" in result.stdout
+
+
+def test_new_reset_does_not_shorten_a_persisted_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(chat.time, "time", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    first = chat._SlackRateLimit(tmp_path)
+    second = chat._SlackRateLimit(tmp_path)
+    first.observe(
+        httpx.Response(200, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "90"})
+    )
+    second.observe(
+        httpx.Response(200, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "5"})
+    )
+    with pytest.raises(RuntimeError, match="wait at least 25 seconds"):
+        second.wait_before_request()
+
+
+@pytest.mark.parametrize("blocked_request", ["history", "replies"])
+def test_long_reset_stops_before_next_request_and_rolls_back_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, blocked_request: str
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    clock = [100.0]
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "time", lambda: clock[0])
+    sleeps: list[float] = []
+
+    def sleep(delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(chat.time, "sleep", sleep)
+    calls: list[str] = []
+    refreshing = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if not refreshing:
+            return httpx.Response(
+                200, json={"ok": True, "messages": [{"ts": "1.0", "text": "old"}]}
+            )
+        if request.url.path.endswith("/conversations.history"):
+            message = {"ts": "2.0", "text": "new", "reply_count": int(blocked_request == "replies")}
+            payload = {
+                "ok": True,
+                "messages": [message],
+                "response_metadata": {"next_cursor": "next"},
+            }
+            return httpx.Response(
+                200,
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "90"},
+                json=payload,
+            )
+        raise AssertionError("a second request must not be issued")
+
+    cache = tmp_path / "cache"
+    transport = httpx.MockTransport(handler)
+    list(chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport))
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        connection.execute("UPDATE slack_channels SET last_full='2000-01-01T00:00:00+00:00'")
+        channels = connection.execute("SELECT * FROM slack_channels").fetchall()
+        threads = connection.execute("SELECT * FROM slack_threads").fetchall()
+    refreshing = True
+    calls.clear()
+    with pytest.raises(RuntimeError, match="reset exceeds"):
+        list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )
+    assert len(calls) == 1
+    assert sleeps == [60.0]
+    with pytest.raises(RuntimeError, match="wait at least 30 seconds"):
+        list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
+            )
+        )
+    assert len(calls) == 1
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        assert connection.execute("SELECT * FROM slack_channels").fetchall() == channels
+        assert connection.execute("SELECT * FROM slack_threads").fetchall() == threads
+
+
+def test_short_reset_waits_before_next_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    clock = [100.0]
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    sleeps: list[float] = []
+
+    def sleep(delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(chat.time, "sleep", sleep)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "0.75"},
+                json={"ok": True, "messages": [], "response_metadata": {"next_cursor": "next"}},
+            )
+        assert sleeps == [0.75]
+        return httpx.Response(200, json={"ok": True, "messages": []})
+
+    assert (
+        list(
+            chat.fetch_slack(
+                ["C1"], "work", "SLACK_TEST_TOKEN", transport=httpx.MockTransport(handler)
+            )
+        )
+        == []
+    )
+    assert calls == 2
+
+
+def test_long_reset_during_replies_does_not_emit_partial_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "test")
+    clock = [100.0]
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/conversations.history"):
+            return httpx.Response(
+                200,
+                json={"ok": True, "messages": [{"ts": "1.0", "text": "parent", "reply_count": 1}]},
+            )
+        return httpx.Response(
+            200,
+            headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "90"},
+            json={
+                "ok": True,
+                "messages": [{"ts": "1.0", "text": "parent"}],
+                "response_metadata": {"next_cursor": "next"},
+            },
+        )
+
+    emitted = []
+    with pytest.raises(RuntimeError, match="wait at least 30 seconds"):
+        for document in chat.fetch_slack(
+            ["C1"], "work", "SLACK_TEST_TOKEN", transport=httpx.MockTransport(handler)
+        ):
+            emitted.append(document)
+    assert emitted == []
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("full", [True, False])
@@ -492,7 +877,7 @@ def test_corrupt_slack_cache_fails_then_rebuilds(
 
 
 @pytest.mark.parametrize(
-    "invalid", [-1, "-1", "-0", "+1", "1_0", " 1", "١", True, False, 0.5, 1.0, None, "1.5"]
+    "invalid", [-1, "-1", "-0", "+1", "1_0", " 1", "\u0661", True, False, 0.5, 1.0, None, "1.5"]
 )
 def test_invalid_reply_count_preserves_cached_thread_and_fails_bounded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, invalid: object
@@ -693,14 +1078,10 @@ def test_incomplete_prior_thread_rechecks_before_replacement(
 
     cache = tmp_path / "cache"
     transport = httpx.MockTransport(handler)
-    assert (
-        "reply"
-        in list(
-            chat.fetch_slack(
-                ["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport
-            )
-        )[0].content
+    documents = list(
+        chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache, transport=transport)
     )
+    assert "reply" in documents[0].content
     with sqlite3.connect(cache / "slack.sqlite3") as connection:
         body = json.loads(connection.execute("SELECT body FROM slack_threads").fetchone()[0])
         body["thread"] = body["thread"][:1]

@@ -212,6 +212,15 @@ history refresh to capture edits and deletions. Bounded
 validation disables the cache, and a bounded trial or initial sync never prunes cached threads it
 did not enumerate.
 
+When a cache directory is configured, Slack also stores rate-limit reset deadlines separately from
+the message cache, including valid Retry-After hints on HTTP 429 responses. This includes bounded
+runs, but does not advance their message cursor. A later
+fetch using the same directory honors an unexpired deadline even after a failed sync or process
+restart. The deadline applies conservatively to all Slack requests using that directory, regardless
+of token or method. Fetches without a cache directory retain only their current invocation's limit.
+Independent processes can still start requests concurrently before either receives a reset hint;
+this state is not a cross-process request scheduler. Deadlines use the system wall clock.
+
 GitHub code sources use an explicit repository allowlist and the GitHub REST API. Each selected
 `owner/repository` is resolved to its default branch, enumerated through the Git tree API, and
 limited to UTF-8 text/code files; generated trees, vendored dependencies, binary blobs, and files

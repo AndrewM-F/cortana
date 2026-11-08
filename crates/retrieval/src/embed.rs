@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as SyncMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::future::join_all;
+use httpdate::parse_http_date;
 use reqwest::{Client, StatusCode, header::RETRY_AFTER, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,7 @@ use crate::config::{EmbeddingConfig, validate_provider_base_url};
 use crate::store::Store;
 
 const MAX_EMBEDDING_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(30);
 
 #[async_trait]
 pub trait Embedder: Send + Sync {
@@ -412,7 +414,18 @@ impl Embedder for OpenAiEmbedder {
             }
             match request.send().await {
                 Ok(candidate) if is_retryable(candidate.status()) && attempt < 7 => {
-                    let delay = retry_delay(&candidate, attempt);
+                    let delay = match retry_decision(&candidate, attempt) {
+                        RetryDecision::Retry(delay) => delay,
+                        RetryDecision::ExceedsBudget => {
+                            tracing::warn!(
+                                status = %candidate.status(),
+                                attempt = attempt + 1,
+                                "embedding provider retry delay exceeds the per-retry budget"
+                            );
+                            response = Some(candidate);
+                            break;
+                        }
+                    };
                     tracing::warn!(
                         status = %candidate.status(),
                         attempt = attempt + 1,
@@ -516,15 +529,71 @@ fn is_retryable(status: StatusCode) -> bool {
         )
 }
 
-fn retry_delay(response: &reqwest::Response, attempt: usize) -> Duration {
-    response
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|seconds| seconds.is_finite())
-        .map(|seconds| Duration::from_secs_f64(seconds.clamp(0.0, 30.0)))
-        .unwrap_or_else(|| exponential_delay(attempt))
+#[derive(Debug, Eq, PartialEq)]
+enum RetryDecision {
+    Retry(Duration),
+    ExceedsBudget,
+}
+
+fn retry_decision(response: &reqwest::Response, attempt: usize) -> RetryDecision {
+    retry_decision_from_header(
+        response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        attempt,
+        SystemTime::now(),
+    )
+}
+
+fn retry_decision_from_header(
+    value: Option<&str>,
+    attempt: usize,
+    now: SystemTime,
+) -> RetryDecision {
+    let Some(value) = value else {
+        return RetryDecision::Retry(exponential_delay(attempt));
+    };
+
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return match value.parse::<u64>() {
+            Ok(seconds) if seconds <= MAX_RETRY_AFTER_DELAY.as_secs() => {
+                RetryDecision::Retry(Duration::from_secs(seconds))
+            }
+            Ok(_) | Err(_) => RetryDecision::ExceedsBudget,
+        };
+    }
+
+    if let Ok(seconds) = value.parse::<f64>() {
+        if seconds.is_infinite() {
+            if value.bytes().any(|byte| byte.is_ascii_digit()) {
+                return if seconds.is_sign_positive() {
+                    RetryDecision::ExceedsBudget
+                } else {
+                    RetryDecision::Retry(Duration::ZERO)
+                };
+            }
+            return RetryDecision::Retry(exponential_delay(attempt));
+        }
+        if seconds.is_nan() {
+            return RetryDecision::Retry(exponential_delay(attempt));
+        }
+        if seconds > MAX_RETRY_AFTER_DELAY.as_secs_f64() {
+            return RetryDecision::ExceedsBudget;
+        }
+        return RetryDecision::Retry(Duration::from_secs_f64(seconds.max(0.0)));
+    }
+
+    if let Ok(retry_at) = parse_http_date(value) {
+        let delay = retry_at.duration_since(now).unwrap_or_default();
+        return if delay > MAX_RETRY_AFTER_DELAY {
+            RetryDecision::ExceedsBudget
+        } else {
+            RetryDecision::Retry(delay)
+        };
+    }
+
+    RetryDecision::Retry(exponential_delay(attempt))
 }
 
 fn exponential_delay(attempt: usize) -> Duration {
@@ -1368,6 +1437,104 @@ mod tests {
         assert_eq!(exponential_delay(10), Duration::from_secs(32));
     }
 
+    #[test]
+    fn retry_after_numeric_values_are_bounded_by_the_retry_budget() {
+        let now = SystemTime::UNIX_EPOCH;
+
+        assert_eq!(
+            retry_decision_from_header(Some("1.25"), 2, now),
+            RetryDecision::Retry(Duration::from_millis(1_250))
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("30"), 2, now),
+            RetryDecision::Retry(Duration::from_secs(30))
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("30.5"), 2, now),
+            RetryDecision::ExceedsBudget
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("45"), 2, now),
+            RetryDecision::ExceedsBudget
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("1e999"), 2, now),
+            RetryDecision::ExceedsBudget
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("-1e999"), 2, now),
+            RetryDecision::Retry(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("-2"), 2, now),
+            RetryDecision::Retry(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn retry_after_huge_decimal_integers_exceed_the_budget_without_overflow() {
+        let now = SystemTime::UNIX_EPOCH;
+        let huge_value = "9".repeat(400);
+
+        assert_eq!(
+            retry_decision_from_header(Some(&huge_value), 2, now),
+            RetryDecision::ExceedsBudget
+        );
+    }
+
+    #[test]
+    fn retry_after_http_dates_handle_supported_formats_and_past_dates() {
+        let now = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").expect("fixed test time");
+        let valid_dates = [
+            "Sun, 06 Nov 1994 08:50:00 GMT",
+            "Sunday, 06-Nov-94 08:50:00 GMT",
+            "Sun Nov  6 08:50:00 1994",
+        ];
+
+        for value in valid_dates {
+            assert_eq!(
+                retry_decision_from_header(Some(value), 2, now),
+                RetryDecision::Retry(Duration::from_secs(23)),
+                "unexpected delay for {value:?}"
+            );
+        }
+        assert_eq!(
+            retry_decision_from_header(Some("Sun, 06 Nov 1994 08:50:07 GMT"), 2, now),
+            RetryDecision::Retry(Duration::from_secs(30)),
+            "a hint exactly at the budget remains retryable"
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("Sun, 06 Nov 1994 08:50:08 GMT"), 2, now),
+            RetryDecision::ExceedsBudget,
+            "a hint beyond the budget is rejected"
+        );
+        assert_eq!(
+            retry_decision_from_header(Some("Sun, 06 Nov 1994 08:49:36 GMT"), 2, now),
+            RetryDecision::Retry(Duration::ZERO),
+            "past HTTP dates request an immediate retry"
+        );
+    }
+
+    #[test]
+    fn malformed_retry_after_values_use_the_attempt_backoff_deterministically() {
+        let now = SystemTime::UNIX_EPOCH;
+
+        for value in [
+            Some("not a date"),
+            Some("NaN"),
+            Some("inf"),
+            Some("-inf"),
+            Some("Infinity"),
+            None,
+        ] {
+            assert_eq!(
+                retry_decision_from_header(value, 2, now),
+                RetryDecision::Retry(Duration::from_secs(4)),
+                "unexpected fallback for {value:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn oversized_embedding_responses_are_rejected_before_deserialization() {
         let app = Router::new().route(
@@ -1503,5 +1670,59 @@ mod tests {
 
         assert_eq!(vectors, vec![vec![0.5]]);
         assert!(attempts.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn over_budget_retry_after_returns_http_error_without_retrying() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move || {
+                let attempts = server_attempts.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(RETRY_AFTER, "31")
+                        .body(Body::empty())
+                        .expect("over-budget retry response")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind embedding retry server");
+        let address = listener.local_addr().expect("embedding retry address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve over-budget retry response");
+        });
+
+        let embedder = OpenAiEmbedder::new(
+            EmbeddingConfig {
+                base_url: format!("http://{address}/v1"),
+                dimension: 1,
+                ..EmbeddingConfig::default()
+            },
+            None,
+        )
+        .expect("embedding config");
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            embedder.embed(&["over-budget retry".into()]),
+        )
+        .await
+        .expect("over-budget hint should return without waiting")
+        .expect_err("429 response should remain an HTTP error");
+
+        assert_eq!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }
