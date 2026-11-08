@@ -708,6 +708,52 @@ async fn failure_matrix_degraded_is_flagged_never_hidden() {
     );
 }
 
+/// An embedding service that never answers, like the default loopback
+/// endpoint with nothing listening and the client retrying.
+struct HangingEmbedder;
+
+#[async_trait]
+impl Embedder for HangingEmbedder {
+    fn fingerprint(&self) -> String {
+        "hanging:16".into()
+    }
+
+    async fn embed(&self, _input: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn failure_matrix_unreachable_embedding_degrades_inside_a_short_deadline() {
+    let machine = machine().await;
+    let app = api::router(
+        AppState::new(machine.store.clone(), Arc::new(HangingEmbedder))
+            .with_auth_policy_for_listener(token_policy(), false)
+            .with_addon_root(&machine.data_root),
+    );
+    // The Pi host gives the lane about 1.5 seconds.
+    let mut request = context_request("workspace-a", "proj-a", "agent-a");
+    request["deadline"] = json!((Utc::now() + Duration::milliseconds(1500)).to_rfc3339());
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        LOCAL_CONTEXT_PATH,
+        Some(request.clone()),
+        AGENT_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bundle = control_plane_accepts(&body, &request).unwrap();
+    assert!(
+        bundle.degraded,
+        "lexical fallback must be reported as degraded"
+    );
+    assert!(
+        !bundle.evidence.is_empty(),
+        "lexical retrieval still finds evidence"
+    );
+}
+
 #[tokio::test]
 async fn failure_matrix_incompatible_over_budget_insufficient_and_timed_out() {
     let machine = machine().await;

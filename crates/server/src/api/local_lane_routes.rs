@@ -170,7 +170,16 @@ async fn local_context(
         .ok()
         .and_then(|delta| delta.to_std().ok())
         .unwrap_or(Duration::ZERO);
-    match tokio::time::timeout(remaining, build_lane_bundle(&state, &scope)).await {
+    // Give the query embedding at most half the remaining time. A missing or
+    // slow embedding service then degrades to lexical retrieval inside the
+    // deadline instead of turning every lane call into a timeout.
+    let embedding_budget = remaining / 2;
+    match tokio::time::timeout(
+        remaining,
+        build_lane_bundle(&state, &scope, embedding_budget),
+    )
+    .await
+    {
         Ok(Ok(bundle)) => (StatusCode::OK, Json(project_bundle(&bundle, &scope))).into_response(),
         Ok(Err(error)) => {
             tracing::warn!(%error, "local lane retrieval failed");
@@ -183,9 +192,13 @@ async fn local_context(
 /// Retrieval for the lane: scoped to the mapping's project and the agent
 /// principal's ACL. Retrieval is read-only; it never writes evidence, memory,
 /// or consumer state.
-async fn build_lane_bundle(state: &AppState, scope: &LaneScope) -> anyhow::Result<ContextBundle> {
+async fn build_lane_bundle(
+    state: &AppState,
+    scope: &LaneScope,
+    embedding_budget: Duration,
+) -> anyhow::Result<ContextBundle> {
     let (evidence, mode, warning) = if scope.include_evidence {
-        let retrieval = retrieval::retrieve_scoped_with_status_tuned(
+        let retrieval = retrieval::retrieve_scoped_within(
             &state.store,
             &state.embedder,
             &scope.query,
@@ -194,6 +207,7 @@ async fn build_lane_bundle(state: &AppState, scope: &LaneScope) -> anyhow::Resul
             LANE_EVIDENCE_LIMIT,
             &scope.acl,
             state.retrieval_tuning,
+            embedding_budget,
         )
         .await?;
         (
