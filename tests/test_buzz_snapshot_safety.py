@@ -343,19 +343,22 @@ def test_database_changing_during_copy_is_retried_then_rejected(
         with (agents / "retention.db").open("ab") as stream:
             stream.write(b"\0")
 
-    # The post-copy WAL probe is the second WAL open of every attempt.
-    real_open = os.open
+    # The post-copy WAL probe is the second WAL probe of every attempt. The
+    # probe is counted at the connector's open seam rather than ``os.open``:
+    # with no WAL present, path-mode directories (macOS) find it absent with
+    # ``lstat`` and never reach ``os.open``.
     wal_opens = 0
+    real_probe = buzz._open_database_file
 
-    def wrapper(path: Any, *args: Any, **kwargs: Any) -> int:
+    def probe(agents_dir: Any, name: str, path: Path) -> int | None:
         nonlocal wal_opens
-        if is_source_wal(path):
+        if name == "retention.db-wal":
             wal_opens += 1
             if wal_opens % 2 == 0:
                 touch()
-        return real_open(path, *args, **kwargs)
+        return real_probe(agents_dir, name, path)
 
-    monkeypatch.setattr(os, "open", wrapper)
+    monkeypatch.setattr(buzz, "_open_database_file", probe)
     with pytest.raises(RuntimeError, match="changed while it was being read"):
         list(buzz.fetch(root))
     assert wal_opens == 2 * buzz._DATABASE_ATTEMPTS
@@ -366,19 +369,20 @@ def test_database_changing_once_during_copy_succeeds_on_retry(
 ) -> None:
     root, agents, _logs = make_tree(tmp_path)
     persona_database(agents / "retention.db", "stable-persona")
-    real_open = os.open
+    # Counted at the connector's open seam; see the test above.
     wal_opens = 0
+    real_probe = buzz._open_database_file
 
-    def wrapper(path: Any, *args: Any, **kwargs: Any) -> int:
+    def probe(agents_dir: Any, name: str, path: Path) -> int | None:
         nonlocal wal_opens
-        if is_source_wal(path):
+        if name == "retention.db-wal":
             wal_opens += 1
             if wal_opens == 2:
                 with (agents / "retention.db").open("ab") as stream:
                     stream.write(b"\0")
-        return real_open(path, *args, **kwargs)
+        return real_probe(agents_dir, name, path)
 
-    monkeypatch.setattr(os, "open", wrapper)
+    monkeypatch.setattr(buzz, "_open_database_file", probe)
     documents = list(buzz.fetch(root))
     assert [d.content for d in documents if d.source_id.startswith("persona:")] == [
         "stable-persona"
