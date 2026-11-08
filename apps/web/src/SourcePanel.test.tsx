@@ -6,12 +6,18 @@ import type {
   BrainDocumentSummary,
   BrainStatus,
   DesktopSourceJob,
+  SourceKind,
   WorkspaceSettings,
 } from './types'
 import { demoStatus } from './demo'
 import { SourcePanel } from './components/SourcePanel'
 import { SourceIcon } from './components/sourceIcons'
-import { sourceBrandForKind, sourceIconForKind } from './components/sourceIconData'
+import {
+  sourceBrandForKind,
+  sourceDisplayName,
+  sourceIconForKind,
+  sourceKindMetadata,
+} from './components/sourceIconData'
 afterEach(cleanup)
 const workspace: WorkspaceSettings = {
   id: 'work',
@@ -436,6 +442,34 @@ test('source icons use the exact configured connector kind', () => {
   expect(sourceIconForKind('slack')).toBe(MessageCircle)
   expect(sourceIconForKind('buzz')).toBe(Bot)
   expect(sourceIconForKind('slack-archive')).toBe(Database)
+})
+test('source metadata covers every configured kind and keeps legacy fallbacks', () => {
+  const kinds = [
+    'filesystem',
+    'apple-notes',
+    'buzz',
+    'google-drive',
+    'gmail',
+    'google-calendar',
+    'github',
+    'slack',
+    'discord',
+    'external',
+  ] satisfies SourceKind[]
+
+  expect(Object.keys(sourceKindMetadata).toSorted()).toEqual([...kinds].toSorted())
+  for (const kind of kinds) {
+    const metadata = sourceKindMetadata[kind]
+    expect(sourceIconForKind(kind)).toBe(metadata.icon)
+    expect(sourceDisplayName(kind, 'fallback')).toBe(metadata.displayName)
+    expect(sourceBrandForKind(kind)).toBe(metadata.brand)
+  }
+  expect(sourceDisplayName('indexed', 'Indexed source')).toBe('Indexed source')
+  for (const unknown of ['unknown-kind', 'constructor', 'toString', '__proto__']) {
+    expect(sourceIconForKind(unknown)).toBe(Database)
+    expect(sourceBrandForKind(unknown)).toBeUndefined()
+    expect(sourceDisplayName(unknown, 'ignored')).toBe('External source')
+  }
 })
 test('source icons keep brand fidelity for Notes and Drive and fall back to lucide glyphs', () => {
   // Apple Notes must not render as the generic code/folder glyph, and Drive
