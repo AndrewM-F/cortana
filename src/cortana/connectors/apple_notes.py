@@ -304,6 +304,7 @@ def _run_export(args: list[str], timeout: int) -> subprocess.CompletedProcess[st
 
 def _wait_for_process_group_gone(process_group_id: int, deadline: float) -> bool:
     """Probe group existence without signaling a possibly reused PGID."""
+    next_state_probe = time.monotonic()
     while True:
         try:
             os.killpg(process_group_id, 0)
@@ -311,10 +312,59 @@ def _wait_for_process_group_gone(process_group_id: int, deadline: float) -> bool
             return True
         except OSError:
             return False
+        # macOS (and Linux) still count exited, unreaped members: orphaned
+        # descendants stay zombies until launchd/init reaps them. A zombie runs
+        # no code and keeps the PGID reserved, so an all-zombie group is gone.
+        if time.monotonic() >= next_state_probe:
+            if _process_group_only_zombies(process_group_id, deadline):
+                return True
+            next_state_probe = time.monotonic() + 0.05
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
         time.sleep(min(0.01, remaining))
+
+
+def _process_group_only_zombies(process_group_id: int, deadline: float) -> bool:
+    states = _process_group_states(process_group_id, deadline)
+    return states is not None and all(state.startswith("Z") for state in states)
+
+
+def _process_group_states(process_group_id: int, deadline: float) -> list[str] | None:
+    """Return the run state of every process in the group, or None if unknown."""
+    proc = "/proc"
+    if os.path.isdir(f"{proc}/self"):
+        states = []
+        for entry in os.listdir(proc):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"{proc}/{entry}/stat", "rb") as handle:
+                    fields = handle.read().rsplit(b")", 1)[1].split()
+            except (OSError, IndexError):
+                continue  # The process exited while the table was read.
+            if len(fields) > 2 and int(fields[2]) == process_group_id:
+                states.append(fields[0].decode("ascii", "replace"))
+        return states
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        listing = subprocess.run(  # noqa: S603
+            ["/bin/ps", "-axo", "pgid=,stat="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=remaining,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    states = []
+    for line in listing.stdout.decode("ascii", "replace").splitlines():
+        columns = line.split()
+        if len(columns) == 2 and columns[0].isdigit() and int(columns[0]) == process_group_id:
+            states.append(columns[1])
+    return states
 
 
 def fetch(

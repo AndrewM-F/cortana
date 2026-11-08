@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import os
 import sqlite3
 import subprocess
@@ -283,10 +284,13 @@ def test_rejected_wal_does_not_leak_descriptors(tmp_path: Path) -> None:
     root, agents, _logs = make_tree(tmp_path)
     symlink_or_skip(agents / "retention.db-wal", tmp_path)
     listing = Path("/proc/self/fd") if Path("/proc/self/fd").is_dir() else Path("/dev/fd")
+    # Close descriptors left unreferenced by earlier setup so only fetch() is measured.
+    gc.collect()
     before = len(list(listing.iterdir()))
     for _ in range(5):
         with pytest.raises(RuntimeError, match="retention database must be a regular"):
             list(buzz.fetch(root))
+    gc.collect()
     assert len(list(listing.iterdir())) == before
 
 

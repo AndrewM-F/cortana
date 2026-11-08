@@ -355,3 +355,41 @@ def test_watchdog_startup_failure_reaps_its_owned_child(
         _apple_notes_supervisor._start_watchdog(control_fd)
     assert len(children) == 1
     assert children[0].returncode is not None
+
+
+@pytest.mark.parametrize("states", [["Z"], ["Z+", "Z"], []])
+def test_group_of_only_exited_members_counts_as_gone(
+    states: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # macOS keeps killpg(pgid, 0) succeeding while orphaned members await
+    # launchd's reaping; those zombies run no code and pin the PGID.
+    monkeypatch.setattr(apple_notes.os, "killpg", lambda _pgid, _signal: None)
+    monkeypatch.setattr(apple_notes, "_process_group_states", lambda _pgid, _deadline: states)
+    assert apple_notes._wait_for_process_group_gone(4242, time.monotonic() + 1)
+
+
+@pytest.mark.parametrize("states", [["S"], ["Z", "R+"], None])
+def test_group_with_a_live_or_unknown_member_is_not_gone(
+    states: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(apple_notes.os, "killpg", lambda _pgid, _signal: None)
+    monkeypatch.setattr(apple_notes, "_process_group_states", lambda _pgid, _deadline: states)
+    assert not apple_notes._wait_for_process_group_gone(4242, time.monotonic() + 0.1)
+
+
+def test_process_group_states_reads_a_real_zombie_group() -> None:
+    child = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", "pass"], start_new_session=True
+    )
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        states = apple_notes._process_group_states(child.pid, deadline)
+        if states == ["Z"] or (states and states[0].startswith("Z")):
+            break
+        time.sleep(0.02)
+    try:
+        assert states and all(state.startswith("Z") for state in states)
+        assert apple_notes._wait_for_process_group_gone(child.pid, time.monotonic() + 1)
+    finally:
+        child.wait(timeout=5)
+    assert apple_notes._process_group_states(child.pid, time.monotonic() + 5) == []
