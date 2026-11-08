@@ -32,7 +32,7 @@
   },
   "devDependencies": {
     "@adea-ai/app-framework": "0.27.0",
-    "@adea-ai/ui": "0.150.0",
+    "@adea-ai/ui": "0.151.2",
     "@axe-core/playwright": "^4.13.0",
     "@babel/core": "^8.0.10",
     "@babel/parser": "^8.0.10",
@@ -42,7 +42,7 @@
     "@testing-library/dom": "^10.4.2",
     "@types/bun": "^1.4.4",
     "babel-preset-solid": "^1.9.16",
-    "code-foundry": "1.53.11",
+    "code-foundry": "1.54.0",
     "knip": "6.43.0",
     "oxfmt": "^0.75.0",
     "oxlint": "^1.86.0",

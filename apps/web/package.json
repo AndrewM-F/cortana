@@ -1,6 +1,6 @@
 {
   "name": "@cortana/web",
-  "version": "0.72.1",
+  "version": "0.72.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,8 +11,8 @@
   },
   "dependencies": {
     "@adea-ai/app-framework": "0.27.0",
-    "@adea-ai/themes": "0.11.6",
-    "@adea-ai/ui": "0.150.0",
+    "@adea-ai/themes": "0.11.7",
+    "@adea-ai/ui": "0.151.2",
     "lucide-solid": "^1.65.0",
     "simple-icons": "^16.33.0",
     "solid-js": "^1.9.18"

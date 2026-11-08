@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.72.2](https://github.com/adea-ai/cortana/compare/v0.72.1...v0.72.2) (2026-11-08)
+
+### Bug Fixes
+
+* **apple-notes:** treat EPERM from an empty exited process group as cleaned up
+* **apple-notes:** treat an all-zombie process group as cleaned up on macOS
+* respect connector rate-limit hints ([#2778](https://github.com/adea-ai/cortana/pull/2778))
+* **sync:** absorb verified signed replays and quarantine unproven or contradicting bundles ([#2779](https://github.com/adea-ai/cortana/pull/2779))
+* **buzz:** fence log and retention database replacement races ([#2762](https://github.com/adea-ai/cortana/pull/2762))
+* **sync:** preserve tombstone conflicts and fence restores with a journal incarnation ([#2776](https://github.com/adea-ai/cortana/pull/2776))
+* **sync:** validate incoming payload identities ([#2775](https://github.com/adea-ai/cortana/pull/2775))
+* consolidated connector, sync, migration, vault, backup and log safety fixes ([#2774](https://github.com/adea-ai/cortana/pull/2774))
+* **apple-notes:** bound and validate export snapshots ([#2763](https://github.com/adea-ai/cortana/pull/2763))
+* **web:** isolate tailwind cold-cache test ([#2773](https://github.com/adea-ai/cortana/pull/2773))
+* **certification:** align spool identity and fixture isolation ([#2760](https://github.com/adea-ai/cortana/pull/2760))
+* **slack:** preserve complete threads during refresh ([#2767](https://github.com/adea-ai/cortana/pull/2767))
+* **connectors:** exercise bounded RPC and document parsing ([#2772](https://github.com/adea-ai/cortana/pull/2772))
+* validate embedding cache dimensions ([#2771](https://github.com/adea-ai/cortana/pull/2771))
+* **retrieval:** release in-flight embedding waiters ([#2769](https://github.com/adea-ai/cortana/pull/2769))
+* **sync:** invalidate cached views after peer changes ([#2754](https://github.com/adea-ai/cortana/pull/2754))
+* **import:** repair mismatched pre-embedded chunks ([#2751](https://github.com/adea-ai/cortana/pull/2751))
+* **github:** reject duplicate tree paths ([#2761](https://github.com/adea-ai/cortana/pull/2761))
+* **eval:** align retrieval fixture with source ([#2756](https://github.com/adea-ai/cortana/pull/2756))
+* **buzz:** bound log reads after metadata check ([#2755](https://github.com/adea-ai/cortana/pull/2755))
+* **test:** use octal Unix permission mode ([#2752](https://github.com/adea-ai/cortana/pull/2752))
+* **sync:** scope tombstone deletion by object kind ([#2753](https://github.com/adea-ai/cortana/pull/2753))
+* **backup:** publish snapshots without replacing existing files ([#2729](https://github.com/adea-ai/cortana/pull/2729))
+* align local and CI toolchain pins ([#2736](https://github.com/adea-ai/cortana/pull/2736))
+* **gmail:** reject incomplete history deltas ([#2732](https://github.com/adea-ai/cortana/pull/2732))
+* **sync:** fail closed on unreadable filesystem documents ([#2731](https://github.com/adea-ai/cortana/pull/2731))
+* **import:** reject duplicate embedded document identities ([#2730](https://github.com/adea-ai/cortana/pull/2730))
+* **query:** report incomplete retrieval accurately ([#2725](https://github.com/adea-ai/cortana/pull/2725))
+* **apple-notes:** reject incomplete snapshots ([#2719](https://github.com/adea-ai/cortana/pull/2719))
+* **restore:** reject unrelated SQLite databases ([#2741](https://github.com/adea-ai/cortana/pull/2741))
+* **query:** avoid caching incomplete retrieval ([#2721](https://github.com/adea-ai/cortana/pull/2721))
+* **slack:** preserve complete paginated snapshots ([#2722](https://github.com/adea-ai/cortana/pull/2722))
+* **buzz:** preserve complete, read-only snapshots ([#2720](https://github.com/adea-ai/cortana/pull/2720))
+* **github:** preserve complete text snapshots ([#2718](https://github.com/adea-ai/cortana/pull/2718))
+
+### Dependencies
+
+* app-framework 0.27.0, @adea-ai/ui 0.151.2, @adea-ai/themes 0.11.7.
+
+### Maintenance
+
+* Move to Code Foundry 1.54.0.
+
 ## [0.72.1](https://github.com/adea-ai/cortana/compare/v0.72.0...v0.72.1) (2026-11-03)
 
 ### Bug Fixes
