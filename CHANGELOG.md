@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.72.4](https://github.com/adea-ai/cortana/compare/v0.72.3...v0.72.4) (2026-11-08)
+
+### Bug Fixes
+
+* **lane:** fall back to lexical retrieval inside the lane deadline ([#2784](https://github.com/adea-ai/cortana/issues/2784)) ([d96f8ed](https://github.com/adea-ai/cortana/commit/d96f8ed780db37e51899129ee190b17c8f684df1))
+
 ## [0.72.3](https://github.com/adea-ai/cortana/compare/v0.72.2...v0.72.3) (2026-11-08)
 
 ### Dependencies
