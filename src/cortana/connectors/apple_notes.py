@@ -310,6 +310,11 @@ def _wait_for_process_group_gone(process_group_id: int, deadline: float) -> bool
             os.killpg(process_group_id, 0)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            # macOS can report EPERM for a group whose members have all exited.
+            # Count it as gone only when no live member is visible; a live
+            # member of another user means the PGID may have been reused.
+            return _process_group_only_zombies(process_group_id, deadline)
         except OSError:
             return False
         # macOS (and Linux) still count exited, unreaped members: orphaned

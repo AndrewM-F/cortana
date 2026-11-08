@@ -393,3 +393,19 @@ def test_process_group_states_reads_a_real_zombie_group() -> None:
     finally:
         child.wait(timeout=5)
     assert apple_notes._process_group_states(child.pid, time.monotonic() + 5) == []
+
+
+@pytest.mark.parametrize(
+    ("states", "gone"), [([], True), (["Z"], True), (["S"], False), (None, False)]
+)
+def test_permission_denied_probe_checks_for_live_members(
+    states: list[str] | None, gone: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # macOS answered killpg(pgid, 0) with EPERM for an exited group that ps
+    # showed as empty; a visible live member (another user's reuse) still fails.
+    def deny(_pgid: int, _signal: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(apple_notes.os, "killpg", deny)
+    monkeypatch.setattr(apple_notes, "_process_group_states", lambda _pgid, _deadline: states)
+    assert apple_notes._wait_for_process_group_gone(4242, time.monotonic() + 1) is gone
