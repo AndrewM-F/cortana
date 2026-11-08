@@ -743,7 +743,7 @@ React, Tauri, Hugeicons, and Terax runtime state are not included. The donor
 contains no Tree ARIA or row-focus contract, so those semantics are supplied by
 this Solid component and are checked under the packed consumer.
 
-# @adea-ai/app-framework 0.27.0 published NOTICE
+# @adea-ai/app-framework 0.28.0 published NOTICE
 
 App framework
 

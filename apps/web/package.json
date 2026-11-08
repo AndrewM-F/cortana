@@ -1,6 +1,6 @@
 {
   "name": "@cortana/web",
-  "version": "0.72.2",
+  "version": "0.72.3",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "typecheck": "bun check --no-pretty && bun check --no-pretty -p tsconfig.node.json"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.27.0",
+    "@adea-ai/app-framework": "0.28.0",
     "@adea-ai/themes": "0.11.7",
     "@adea-ai/ui": "0.151.2",
     "lucide-solid": "^1.65.0",

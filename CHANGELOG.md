@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.72.3](https://github.com/adea-ai/cortana/compare/v0.72.2...v0.72.3) (2026-11-08)
+
+### Dependencies
+
+* move to @adea-ai/app-framework 0.28.0 (updater staging coordination, content-addressed desktop asset cache, installer process-group supervision) and pin its release workflows at v0.28.0
+
 ## [0.72.2](https://github.com/adea-ai/cortana/compare/v0.72.1...v0.72.2) (2026-11-08)
 
 ### Bug Fixes
