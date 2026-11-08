@@ -9,9 +9,9 @@ single-package flow. The following patch release reconciles the Release Please
 manifest, Rust crate, Python package, web application, and lockfile versions
 under the automated manifest flow.
 
-## Current release: v0.72.4 <!-- x-release-please-version -->
+## Current release: v0.72.5 <!-- x-release-please-version -->
 
-The current source version is `v0.72.4`. <!-- x-release-please-version --> It carries the
+The current source version is `v0.72.5`. <!-- x-release-please-version --> It carries the
 connector, sync, import, Buzz and Apple Notes safety fixes merged since v0.72.1, moves to
 app-framework 0.28.0 and @adea-ai/ui 0.151.2, and lets the App Library add-on lane fall back
 to lexical retrieval inside its deadline when no embedding service is running. The planned publication is a

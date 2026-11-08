@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.72.5](https://github.com/adea-ai/cortana/compare/v0.72.4...v0.72.5) (2026-11-08)
+
+### Bug Fixes
+
+* **release:** publish the App Library add-on with the daily build again (v0.72.3 and v0.72.4 shipped without it, so Adea could not install them)
+
 ## [0.72.4](https://github.com/adea-ai/cortana/compare/v0.72.3...v0.72.4) (2026-11-08)
 
 ### Bug Fixes
