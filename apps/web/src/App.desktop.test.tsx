@@ -3307,6 +3307,53 @@ test('leaving settings with edits asks in the shared dialog and cancel keeps the
   )
   expect(screen.queryByRole('heading', { level: 1, name: 'Settings' })).toBeNull()
 })
+const pressSearchShortcut = () => {
+  const modifier = shortcutLabel('MOD')
+  const event = new KeyboardEvent('keydown', {
+    key: 'k',
+    metaKey: modifier === '⌘',
+    ctrlKey: modifier === 'Ctrl',
+    bubbles: true,
+    cancelable: true,
+  })
+  window.dispatchEvent(event)
+  return event
+}
+
+test('search shortcut keeps dirty Settings on decline and focuses search on approval', async () => {
+  render(() => <App />)
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+  )
+  await openSidebarDestination('Settings')
+  await screen.findByRole('heading', { level: 1, name: 'Settings' })
+  fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+  fireEvent.input((await screen.findAllByLabelText('Display name'))[0], {
+    target: { value: 'Draft work' },
+  })
+
+  const declinedShortcut = pressSearchShortcut()
+  expect(declinedShortcut.defaultPrevented).toBe(true)
+  const decline = await screen.findByRole('alertdialog')
+  expect(within(decline).getByText('Discard unsaved Cortana settings changes?')).toBeTruthy()
+  fireEvent.click(within(decline).getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  expect(screen.getByRole('heading', { level: 1, name: 'Settings' })).toBeTruthy()
+  expect((await screen.findAllByLabelText('Display name'))[0]).toHaveProperty('value', 'Draft work')
+  expect(screen.queryByLabelText('Search your knowledge')).toBeNull()
+
+  const approvedShortcut = pressSearchShortcut()
+  expect(approvedShortcut.defaultPrevented).toBe(true)
+  const approval = await screen.findByRole('alertdialog')
+  fireEvent.click(within(approval).getByRole('button', { name: 'Continue' }))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+
+  const search = await screen.findByLabelText('Search your knowledge')
+  await waitFor(() => expect(document.activeElement).toBe(search))
+  expect(screen.queryByRole('heading', { level: 1, name: 'Settings' })).toBeNull()
+  const knowledgeButton = screen.getByRole('button', { name: 'Knowledge', hidden: true })
+  expect(knowledgeButton.hasAttribute('data-active')).toBe(true)
+})
 test('leaving settings proceeds when the draft was saved while the confirmation was open', async () => {
   render(() => <App />)
   await waitFor(() =>

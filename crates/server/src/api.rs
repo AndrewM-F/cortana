@@ -1357,7 +1357,7 @@ async fn graph(
     let started = Instant::now();
     let acl = principal.visible_acl();
     let corpus_revision = state.store.corpus_revision().map_err(internal_error)?;
-    let cursor_scope = graph_cursor_scope(&params, &acl);
+    let cursor_scope = graph_cursor_scope(&params, &acl, &state.graph_edge_kinds);
     let cursor = params
         .cursor
         .as_deref()
@@ -2203,7 +2203,11 @@ fn encode_document_cursor(document: &DocumentSummary) -> Result<String, ApiError
     .map_err(|error| ApiError::from(internal_error(error.into())))
 }
 
-fn graph_cursor_scope(params: &GraphParams, acl: &[String]) -> String {
+fn graph_cursor_scope(
+    params: &GraphParams,
+    acl: &[String],
+    enabled_edge_kinds: &BTreeSet<EdgeKind>,
+) -> String {
     let mut acl = acl.to_vec();
     acl.sort();
     acl.dedup();
@@ -2216,6 +2220,7 @@ fn graph_cursor_scope(params: &GraphParams, acl: &[String]) -> String {
         "min_confidence": params.min_confidence,
         "include_derived": params.include_derived,
         "acl": acl,
+        "enabled_edge_kinds": enabled_edge_kinds.iter().copied().collect::<Vec<_>>(),
     });
     let digest = Sha256::digest(payload.to_string().as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -7494,6 +7499,56 @@ mod tests {
             .as_str()
             .expect("graph cursor")
             .to_string();
+        let next_graph_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/graph?project=demo&limit=1&cursor={graph_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("next graph page request"),
+            )
+            .await
+            .expect("next graph page response");
+        assert_eq!(next_graph_page.status(), StatusCode::OK);
+        let next_graph_page_body = to_bytes(next_graph_page.into_body(), 1024 * 1024)
+            .await
+            .expect("next graph page body");
+        let next_graph_page_value: serde_json::Value =
+            serde_json::from_slice(&next_graph_page_body).expect("next graph page JSON");
+        let source_edge = |page: &serde_json::Value| {
+            page["edges"]
+                .as_array()
+                .and_then(|edges| {
+                    edges.iter().find(|edge| {
+                        edge["kind"] == "contains"
+                            && edge["source"] == "workspace:demo"
+                            && edge["origin"] == "explicit"
+                    })
+                })
+                .cloned()
+                .expect("workspace-to-source edge")
+        };
+        let first_source_edge = source_edge(&graph_page_value);
+        let next_source_edge = source_edge(&next_graph_page_value);
+        assert_eq!(first_source_edge["source"], next_source_edge["source"]);
+        assert_eq!(first_source_edge["target"], next_source_edge["target"]);
+        assert_eq!(first_source_edge["kind"], next_source_edge["kind"]);
+        assert_eq!(first_source_edge["origin"], next_source_edge["origin"]);
+        let first_support = first_source_edge["support"]["record_ids"]
+            .as_array()
+            .expect("first page support records");
+        let next_support = next_source_edge["support"]["record_ids"]
+            .as_array()
+            .expect("next page support records");
+        assert_eq!(first_support.len(), 1);
+        assert_eq!(next_support.len(), 1);
+        assert_ne!(first_support, next_support);
+        assert_ne!(
+            first_source_edge["support"]["invalidation_keys"],
+            next_source_edge["support"]["invalidation_keys"]
+        );
         state
             .store
             .upsert(
@@ -7535,6 +7590,163 @@ mod tests {
             .await
             .expect("invalid response");
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn graph_routes_page_filtered_overview_and_reject_scope_mismatch() {
+        let (_directory, state) = test_state();
+        let now = chrono::Utc::now();
+        for (index, (source_id, title)) in [
+            ("graph-contract-first", "Graph contract first"),
+            ("graph-contract-second", "Graph contract second"),
+            ("graph-contract-excluded", "Unrelated record"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state
+                .store
+                .upsert(
+                    &Document {
+                        source: "notes".into(),
+                        source_id: source_id.into(),
+                        title: title.into(),
+                        content: "filtered graph contract fixture".into(),
+                        uri: None,
+                        updated_at: now
+                            - chrono::Duration::seconds(i64::try_from(index).unwrap_or_default()),
+                        project: "demo".into(),
+                        acl: Vec::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                    &[("filtered graph contract fixture".into(), vec![1.0; 16])],
+                )
+                .expect("fixture document");
+        }
+
+        let app = router(state.clone());
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(
+                        "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=explicit&limit=1",
+                    )
+                    .body(Body::empty())
+                    .expect("filtered graph request"),
+            )
+            .await
+            .expect("filtered graph response");
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_body = to_bytes(first.into_body(), 1024 * 1024)
+            .await
+            .expect("filtered graph body");
+        let first_value: serde_json::Value =
+            serde_json::from_slice(&first_body).expect("filtered graph JSON");
+        let first_document = first_value["nodes"]
+            .as_array()
+            .expect("first page nodes")
+            .iter()
+            .find(|node| node["kind"] == "document")
+            .expect("first page document");
+        assert_eq!(first_document["label"], "Graph contract first");
+        assert_eq!(
+            first_value["edges"].as_array().map(Vec::len),
+            Some(2),
+            "contains/explicit selects workspace-source and source-document edges"
+        );
+        assert!(
+            first_value["edges"]
+                .as_array()
+                .expect("first page edges")
+                .iter()
+                .all(|edge| edge["kind"] == "contains" && edge["origin"] == "explicit")
+        );
+        let document_id = first_document["document_id"]
+            .as_str()
+            .expect("first page document id")
+            .to_string();
+        let cursor = first_value["next_cursor"]
+            .as_str()
+            .expect("filtered graph next cursor")
+            .to_string();
+
+        let mismatched_scope = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=inferred&limit=1&cursor={cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("mismatched graph scope request"),
+            )
+            .await
+            .expect("mismatched graph scope response");
+        assert_eq!(mismatched_scope.status(), StatusCode::CONFLICT);
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=explicit&limit=1&cursor={cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("second filtered graph request"),
+            )
+            .await
+            .expect("second filtered graph response");
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_body = to_bytes(second.into_body(), 1024 * 1024)
+            .await
+            .expect("second filtered graph body");
+        let second_value: serde_json::Value =
+            serde_json::from_slice(&second_body).expect("second filtered graph JSON");
+        let second_document = second_value["nodes"]
+            .as_array()
+            .expect("second page nodes")
+            .iter()
+            .find(|node| node["kind"] == "document")
+            .expect("second page document");
+        assert_eq!(second_document["label"], "Graph contract second");
+        assert_eq!(second_value["next_cursor"], serde_json::Value::Null);
+        assert!(
+            second_value["edges"]
+                .as_array()
+                .expect("second page edges")
+                .iter()
+                .all(|edge| edge["kind"] == "contains" && edge["origin"] == "explicit")
+        );
+
+        let mut changed_derivation = Config::default();
+        changed_derivation.knowledge_graph.enabled_edge_kinds = vec![EdgeKind::Contains];
+        let changed_config_app = router(state.with_config(&changed_derivation, false));
+        let stale_derivation_cursor = changed_config_app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=explicit&limit=1&cursor={cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("changed derivation cursor request"),
+            )
+            .await
+            .expect("changed derivation cursor response");
+        assert_eq!(stale_derivation_cursor.status(), StatusCode::CONFLICT);
+
+        let focused_query = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/graph?focus_document_id={document_id}&query=Graph%20contract"
+                    ))
+                    .body(Body::empty())
+                    .expect("focused query request"),
+            )
+            .await
+            .expect("focused query response");
+        assert_eq!(focused_query.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

@@ -23,7 +23,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-solid'
-import { createEffect, createSignal, onCleanup, For, Index, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, onCleanup, For, Index, Show } from 'solid-js'
 import { cn } from '@/lib/utils'
 import {
   Dialog,
@@ -353,9 +353,18 @@ export function SourcesSection(
   const sharedJobIds = new Set<string>()
   const cancelInFlight = new Set<string>()
   const foreground = useDesktopForeground()
-  const workspaceIds = () => new Set(props.settings.workspaces.map((workspace) => workspace.id))
-  const unassignedSourceCount = () =>
-    props.settings.sources.filter((source) => !workspaceIds().has(source.project)).length
+  const workspaceIdList = createMemo(
+    () => props.settings.workspaces.map((workspace) => workspace.id),
+    [],
+    {
+      equals: (previous, next) =>
+        previous.length === next.length && previous.every((id, index) => id === next[index]),
+    }
+  )
+  const workspaceIds = createMemo(() => new Set(workspaceIdList()))
+  const unassignedSourceCount = createMemo(
+    () => props.settings.sources.filter((source) => !workspaceIds().has(source.project)).length
+  )
   const sourceWorkspaceIsAssigned = () => workspaceIds().has(sourceWorkspace())
   const visibleSources = () =>
     props.settings.sources
