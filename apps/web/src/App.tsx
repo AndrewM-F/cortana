@@ -525,6 +525,7 @@ function CortanaApplication() {
   const [graphFocusHistoryIndex, setGraphFocusHistoryIndex] = createSignal(0)
   const pageVisible = useDesktopForeground()
   let searchRequestId = 0
+  let lastSearchRequest: { kind: 'answer' | 'reflection'; query: string } | undefined
   const [contextError, setContextError] = createSignal('')
   const [queryHistory, setQueryHistory] = createSignal<string[]>([])
   const [queryHistoryIndex, setQueryHistoryIndex] = createSignal(-1)
@@ -1260,6 +1261,7 @@ function CortanaApplication() {
       setQueryHistory(nextHistory)
       setQueryHistoryIndex(nextHistory.length - 1)
     }
+    lastSearchRequest = { kind: 'answer', query: value }
     const requestId = ++searchRequestId
     const requestedScope = searchScope(nextSource, nextWorkspace, value)
     setLoading(true)
@@ -1307,9 +1309,9 @@ function CortanaApplication() {
       }
     }
   }
-  async function runReflection() {
-    const value = query().trim()
+  async function runReflection(value = query().trim()) {
     if (!value || loading()) return
+    lastSearchRequest = { kind: 'reflection', query: value }
     const requestId = ++searchRequestId
     const requestedScope = searchScope(source(), effectiveWorkspace(), value)
     const controller = new AbortController()
@@ -1338,6 +1340,12 @@ function CortanaApplication() {
     } finally {
       if (searchRequestId === requestId && !controller.signal.aborted) setLoading(false)
     }
+  }
+  function retrySearch() {
+    const request = lastSearchRequest
+    if (!request) return
+    if (request.kind === 'reflection') void runReflection(request.query)
+    else void runSearch(request.query)
   }
   function submit(event: SubmitEvent) {
     event.preventDefault()
@@ -1740,6 +1748,7 @@ function CortanaApplication() {
     void fetchDocumentDetail(id).catch(() => {})
   }
   async function chooseDocument(id: string) {
+    setWorkspaceTab('document')
     const requestId = ++documentSelectRequestId
     const controller = new AbortController()
     documentSelectAbort?.abort()
@@ -2523,6 +2532,7 @@ function CortanaApplication() {
                 <Workspace
                   query={activeQuery()}
                   answer={answer()}
+                  selectResultOnChange={false}
                   reflection={reflection()}
                   evidence={evidence}
                   selected={selected()}
@@ -2530,6 +2540,7 @@ function CortanaApplication() {
                   error={error()}
                   document={activeDocument()}
                   documentLoading={documentLoading()}
+                  selectDocumentOnChange={false}
                   graph={graph()}
                   graphLoading={graphLoading()}
                   graphError={graphError()}
@@ -2553,7 +2564,7 @@ function CortanaApplication() {
                   onGraphOriginChange={setGraphOrigin}
                   graphMinConfidence={graphMinConfidence()}
                   onGraphMinConfidenceChange={setGraphMinConfidence}
-                  onRetry={() => void runSearch(query())}
+                  onRetry={retrySearch}
                 />
               </PixelPane>
               <PixelPane role="region" aria-label="Agent context" width={paneWidths().context}>

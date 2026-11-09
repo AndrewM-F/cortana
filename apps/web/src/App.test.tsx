@@ -1280,3 +1280,135 @@ test('system actions live in the header while the status bar contains readouts',
   expect(await screen.findByRole('heading', { name: 'Index', level: 1 })).toBeTruthy()
   await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'))
 })
+
+test('keeps the chosen answer tab through document revalidation and reopens a cached document', async () => {
+  const refresh = deferred<BrainDocument>()
+  let reads = 0
+  state.answer = () => Promise.resolve(answerResponse)
+  state.getDocument = (id) => {
+    reads += 1
+    return reads === 1 ? Promise.resolve({ ...canonicalDocument, id }) : refresh.promise
+  }
+  render(() => <App />)
+  const option = await screen.findByRole('option', { name: /Deployment playbook/ })
+  fireEvent.click(option)
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  )
+  fireEvent.click(option)
+  await waitFor(() => expect(reads).toBe(2))
+  submitSearch('release cadence')
+  await waitFor(() =>
+    expect(screen.getByRole('tab', { name: 'Answer' }).getAttribute('aria-selected')).toBe('true')
+  )
+  await act(async () => {
+    refresh.resolve({ ...canonicalDocument, title: 'Refreshed playbook' })
+    await refresh.promise
+  })
+  expect(screen.getByRole('tab', { name: 'Answer' }).getAttribute('aria-selected')).toBe('true')
+  fireEvent.click(option)
+  await waitFor(() =>
+    expect(screen.getByRole('tab', { name: /^Document/ }).getAttribute('aria-selected')).toBe(
+      'true'
+    )
+  )
+})
+
+test('keeps a newer tab choice when an uncached document finishes loading', async () => {
+  const pending = deferred<BrainDocument>()
+  state.answer = () => Promise.resolve(answerResponse)
+  state.getDocument = () => pending.promise
+  render(() => <App />)
+  await screen.findByRole('option', { name: /Deployment playbook/ })
+  submitSearch('release cadence')
+  await waitFor(() =>
+    expect(screen.getByRole('tab', { name: 'Answer' }).getAttribute('aria-selected')).toBe('true')
+  )
+  fireEvent.click(screen.getByRole('option', { name: /Deployment playbook/ }))
+  expect(screen.getByRole('tab', { name: /^Document/ }).getAttribute('aria-selected')).toBe('true')
+  const evidence = screen.getByRole('tab', { name: /^Evidence/ })
+  fireEvent.click(evidence)
+  await waitFor(() => expect(evidence.getAttribute('aria-selected')).toBe('true'))
+  expect(screen.queryByText('Opening document')).toBeNull()
+  await act(async () => {
+    pending.resolve(canonicalDocument)
+    await pending.promise
+  })
+  expect(screen.getByRole('tab', { name: /^Evidence/ }).getAttribute('aria-selected')).toBe('true')
+  fireEvent.click(screen.getByRole('tab', { name: /^Document/ }))
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  )
+})
+
+test('keeps a newer document choice when an older search finishes', async () => {
+  const answer = deferred<AnswerResponse>()
+  const document = deferred<BrainDocument>()
+  state.answer = () => answer.promise
+  state.getDocument = () => document.promise
+  render(() => <App />)
+  await screen.findByRole('option', { name: /Deployment playbook/ })
+  submitSearch('release cadence')
+  fireEvent.click(screen.getByRole('option', { name: /Deployment playbook/ }))
+  expect(screen.getByRole('tab', { name: /^Document/ }).getAttribute('aria-selected')).toBe('true')
+  await act(async () => {
+    answer.resolve(answerResponse)
+    await answer.promise
+  })
+  expect(screen.getByRole('tab', { name: /^Document/ }).getAttribute('aria-selected')).toBe('true')
+  await act(async () => {
+    document.resolve(canonicalDocument)
+    await document.promise
+  })
+  expect(screen.getByRole('tab', { name: /^Document/ }).getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+})
+
+test('shows a failed search without replacing the document the user chose', async () => {
+  const pending = deferred<AnswerResponse>()
+  state.answer = () => pending.promise
+  render(() => <App />)
+  const option = await screen.findByRole('option', { name: /Deployment playbook/ })
+  fireEvent.click(option)
+  await screen.findByRole('heading', { name: 'Deployment playbook', level: 1 })
+  submitSearch('release cadence')
+  fireEvent.click(option)
+  await act(async () => {
+    pending.reject(new Error('Search service unavailable'))
+    await pending.promise.catch(() => {})
+  })
+  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  expect(screen.getByRole('alert').textContent).toContain('Search service unavailable')
+  state.answer = () => Promise.resolve(answerResponse)
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'release cadence', level: 1 })).toBeTruthy()
+  )
+})
+
+test('retry repeats a failed reflection rather than starting a search', async () => {
+  state.reflection = () => Promise.reject(new Error('Reflection service unavailable'))
+  let answerCalls = 0
+  state.answer = () => {
+    answerCalls += 1
+    return Promise.resolve(answerResponse)
+  }
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  const input = searchField()
+  fireEvent.input(input, { target: { value: 'Review launch risk' } })
+  const reflectButton = screen.getByRole('button', { name: 'Reflect on this objective' })
+  await waitFor(() => expect(isActionDisabled(reflectButton)).toBe(false))
+  fireEvent.click(reflectButton)
+  await screen.findByText(/Reflection service unavailable/)
+  const edited = searchField()
+  fireEvent.input(edited, { target: { value: 'Another objective' } })
+  fireEvent.keyDown(edited, { key: 'Escape' })
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(state.reflectionCalls).toHaveLength(2))
+  expect(state.reflectionCalls.map((call) => call.objective)).toEqual([
+    'Review launch risk',
+    'Review launch risk',
+  ])
+  expect(answerCalls).toBe(0)
+})

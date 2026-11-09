@@ -13,6 +13,7 @@ import { BookOpen, FileText, History, Link2, Network, Star } from 'lucide-solid'
 import {
   createComputed,
   createEffect,
+  createMemo,
   createSignal,
   For,
   Match,
@@ -90,6 +91,8 @@ async function openSourceLink(href: string): Promise<boolean> {
 export function Workspace(props: {
   query: string
   answer: AnswerResponse | null
+  /** The host handles search-result navigation when false. */
+  selectResultOnChange?: boolean
   reflection: ReflectResponse | null
   evidence: Evidence[]
   selected: number
@@ -97,6 +100,8 @@ export function Workspace(props: {
   error: string
   document: BrainDocument | null
   documentLoading: boolean
+  /** The host handles document-selection navigation when false. */
+  selectDocumentOnChange?: boolean
   graph: BrainGraphPage | null
   graphLoading: boolean
   graphAppendLoading?: boolean
@@ -135,11 +140,13 @@ export function Workspace(props: {
     }
   }
 
+  // A refreshed object for the same document updates its contents without stealing the active tab.
+  const activeDocumentId = createMemo(() => props.document?.id)
   createEffect(
     on(
-      () => props.document,
-      (document) => {
-        if (document) props.onTabChange('document')
+      activeDocumentId,
+      (documentId) => {
+        if (documentId && props.selectDocumentOnChange !== false) props.onTabChange('document')
       },
       { defer: true }
     )
@@ -148,7 +155,7 @@ export function Workspace(props: {
     on(
       () => props.answer || props.reflection,
       (result) => {
-        if (result) props.onTabChange('answer')
+        if (result && props.selectResultOnChange !== false) props.onTabChange('answer')
       },
       { defer: true }
     )
@@ -197,8 +204,30 @@ export function Workspace(props: {
           </TabsList>
         </Tabs>
       </Show>
+      <Show
+        when={
+          props.error &&
+          (props.tab === 'graph' ||
+            (props.tab === 'document' && (props.document || props.documentLoading)))
+        }
+      >
+        <Alert variant="destructive" role="alert" class="m-3 w-auto">
+          <AlertDescription>
+            {props.error}
+            <WorkspaceButton
+              tooltip="Retry the failed request"
+              variant="outline"
+              size="sm"
+              type="button"
+              onClick={props.onRetry}
+            >
+              Try again
+            </WorkspaceButton>
+          </AlertDescription>
+        </Alert>
+      </Show>
       <Switch>
-        <Match when={props.documentLoading}>
+        <Match when={props.documentLoading && props.tab === 'document'}>
           <EmptyState
             class="self-stretch"
             title="Opening document"
