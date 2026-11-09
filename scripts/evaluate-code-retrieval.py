@@ -299,12 +299,19 @@ def evaluate(manifest: dict[str, Any]) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, default=Path("eval/code-retrieval-v1.json"))
-    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--output", type=Path, help="write a new report file; never replace an existing path"
+    )
     arguments = parser.parse_args()
     report = evaluate(json.loads(arguments.manifest.read_text(encoding="utf-8")))
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if arguments.output:
-        arguments.output.write_text(encoded, encoding="utf-8")
+        try:
+            output = arguments.output.open("x", encoding="utf-8")
+        except FileExistsError:
+            parser.exit(1, f"error: report output already exists: {arguments.output}\n")
+        with output:
+            output.write(encoded)
     else:
         print(encoded, end="")
     return 0

@@ -86,6 +86,9 @@ time, query latency, and peak memory. It compares lexical-symbol, the shared det
 representation, a separate code-token representation, and shared-text local fusion/reranking. The
 report records recall@3, MRR, span correctness, latency, index bytes, representation time, cache
 reuse, and peak memory; CI asserts the selection and resource gates.
+Reports go to stdout by default. `--output PATH` creates a new file and refuses to replace an
+existing path, including a symlink; select a fresh path for each report. An interrupted or failed
+write can leave a partial newly created file that requires inspection before reuse.
 The report resolves and records the actual Git `HEAD`, records working-tree cleanliness, and checks
 each declaration against a committed path, line, and signature fragment rather than deriving its
 expected span from an unrestricted search. Activation requires a clean committed revision.
