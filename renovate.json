@@ -1,5 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "minimumReleaseAge": "7 days",
   "extends": ["config:recommended", ":semanticCommits", ":semanticPrefixFixDepsChoreOthers"],
   "timezone": "America/New_York",
   "labels": ["dependencies"],
@@ -38,6 +39,7 @@
       "enabled": false
     },
     {
+      "minimumReleaseAge": null,
       "description": "The rust toolchain pin (mise) gates every lane at once under a compiler the repository has not shipped with; upgrades are their own reviewed change, not a grouped bump.",
       "matchManagers": ["mise"],
       "matchPackageNames": ["rust"],
@@ -54,6 +56,7 @@
       "minimumReleaseAge": null
     },
     {
+      "minimumReleaseAge": "7 days",
       "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: GitHub refuses to attach it to a draft PR, and every PR must open as a draft because the code-foundry gates only run on the ready-for-review transition.",
       "matchUpdateTypes": ["patch", "minor", "pin", "digest"],
       "groupName": "external non-major dependencies",
@@ -68,6 +71,7 @@
       "labels": ["dependencies", "supply-chain"]
     },
     {
+      "minimumReleaseAge": "7 days",
       "description": "Major external bumps share one draft PR per cycle instead of one per package — a grouped major PR reads as one upgrade decision.",
       "matchUpdateTypes": ["major"],
       "groupName": "external major dependencies",
@@ -75,11 +79,13 @@
       "matchPackageNames": ["!/^@adea-ai//"]
     },
     {
+      "minimumReleaseAge": null,
       "description": "The exact app-framework npm version, its bun.lock entry and the reusable-workflow commit pins must name one release, so a bot must not move any of them alone. Update all three with `bunx adea-update-app-framework [version]`, which takes only a version npm serves with a verified tarball and needs a frozen install to pass.",
       "matchPackageNames": ["@adea-ai/app-framework", "adea-ai/app-framework"],
       "enabled": false
     },
     {
+      "minimumReleaseAge": null,
       "description": "Code Foundry runtime pins are sync-managed (runtime_ref in code-foundry.yml) and must not be independently upgraded; a bump branched before a sync can resurrect legacy caller files when merged.",
       "matchPackageNames": ["/^0xPlayerOne\\/code-foundry/"],
       "enabled": false

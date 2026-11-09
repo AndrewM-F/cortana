@@ -1575,9 +1575,11 @@ def _fetch_calendar_cached(
                 if active_ids:
                     placeholders = ",".join("?" for _ in active_ids)
                     values = tuple(sorted(active_ids))
+                    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- sqlite3 cache: placeholders or fixed names only, no SQLAlchemy and values are bound
                     cache.execute(
                         f"DELETE FROM events WHERE calendar_id NOT IN ({placeholders})", values
                     )
+                    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- sqlite3 cache: placeholders or fixed names only, no SQLAlchemy and values are bound
                     cache.execute(
                         f"DELETE FROM sync_tokens WHERE calendar_id NOT IN ({placeholders})", values
                     )
@@ -1640,6 +1642,7 @@ def _drive_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
         ("item", "TEXT NOT NULL DEFAULT '{}'"),
     ):
         try:
+            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query,python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- column and definition come from a fixed in-code migration table; sqlite3 cache: placeholders or fixed names only, no SQLAlchemy and values are bound
             connection.execute(f"ALTER TABLE files ADD COLUMN {column} {definition}")
         except sqlite3.OperationalError as error:
             if "duplicate column name" not in str(error).lower():
