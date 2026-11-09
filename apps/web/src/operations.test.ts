@@ -65,6 +65,15 @@ describe('operational source visibility', () => {
     }
     expect(describeSyncRunProgress(run, Date.parse('2026-01-01T00:01:05Z'))).toBe('1m 5s / 15m')
   })
+  test('sync progress retains seconds after an hour', () => {
+    const run = {
+      ...demoStatus.sync_runs[0],
+      started_at: '2026-01-01T00:00:00Z',
+      completed_at: null,
+      budget_seconds: 3_600,
+    }
+    expect(describeSyncRunProgress(run, Date.parse('2026-01-01T01:01:05Z'))).toBe('1h 1m 5s / 1h')
+  })
   test('surfaces authorization readiness warnings in source health', () => {
     const status = structuredClone(demoStatus)
     const slack = status.ingestion.configured_sources.find(

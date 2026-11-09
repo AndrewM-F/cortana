@@ -268,6 +268,15 @@ test('source job progress reports native fixed budgets without claiming a percen
   expect(describeSourceJobProgress(initial, 1_065)).toBe('1m 5s / 30m')
   expect(describeSourceJobProgress(authorization, 1_065)).toBe('1m 5s / 5m')
 })
+test('source job progress formats hours and retains elapsed seconds', () => {
+  const job = jobOf('long-job', 'running', {
+    operation: 'initial-sync',
+    budget: 'large',
+    started_at_unix_seconds: 1_000,
+  })
+  expect(describeSourceJobProgress(job, 4_605)).toBe('1h 5s / 1h')
+  expect(describeSourceJobProgress(job, 4_665)).toBe('1h 1m 5s / 1h')
+})
 test('isMissingJobError matches only the native missing-job message', () => {
   expect(isMissingJobError(new Error('source job was not found'))).toBe(true)
   expect(isMissingJobError(new Error('backend offline'))).toBe(false)
