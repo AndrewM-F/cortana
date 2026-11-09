@@ -7,7 +7,7 @@ Cortana separates agent retrieval from human-facing answers.
 
 ## Current release boundary
 
-The current source version is `v0.72.5`. <!-- x-release-please-version --> Query-only retrieval, native
+The current source version is `v0.72.6`. <!-- x-release-please-version --> Query-only retrieval, native
 memory separation, ACL filtering, bounded context, citations, cache invalidation, and extractive
 fallback remain the safe defaults; provider-backed synthesis is still an explicit opt-in.
 

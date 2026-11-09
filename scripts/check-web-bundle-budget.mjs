@@ -62,7 +62,7 @@ export function verifyWebBundleBudget() {
     // @adea-ai/ui theme system measured 424,808 → 508,024 bytes: the catalogue
     // data ThemeProvider needs at startup (any of the 15 dark themes can be the
     // active one, so it cannot be lazy without an upstream catalogue split).
-    // The 0.72.5 → 0.77.0 component adoption measured 508,024 → 569,939 bytes
+    // The 0.72.6 → 0.77.0 component adoption measured 508,024 → 569,939 bytes
     // (four minors of shared-package growth, incl. the CommandDialog fix).
     // Moving the workspace theme onto the shared provider's lazy entry takes the
     // 34-theme catalogue out of the eager graph: it measured 566,831 → 508,307

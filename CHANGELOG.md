@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.72.6](https://github.com/adea-ai/cortana/compare/v0.72.5...v0.72.6) (2026-11-09)
+
+### Bug Fixes
+
+* **addon:** stop the add-on server when the Adea shell that started it is gone (`CORTANA_ADDON_PARENT_PID`)
+
 ## [0.72.5](https://github.com/adea-ai/cortana/compare/v0.72.4...v0.72.5) (2026-11-08)
 
 ### Bug Fixes
