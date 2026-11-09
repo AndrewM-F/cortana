@@ -1,0 +1,9 @@
+include:
+  - project: adea-ai/ci-templates
+    ref: 1.1.0
+    file:
+      - templates/base.yml
+      - templates/security.yml
+      - templates/bun.yml
+      - templates/rust.yml
+      - templates/python.yml
