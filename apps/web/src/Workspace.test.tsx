@@ -4,7 +4,7 @@ import { createSignal } from 'solid-js'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
 import { Workspace } from './components/Workspace'
 import { safeSourceLink } from './sourceLinks'
-import { canonicalDocument } from './test/fixtures'
+import { answerResponse, canonicalDocument } from './test/fixtures'
 import type { AnswerResponse, BrainDocument } from './types'
 afterEach(cleanup)
 const props = {
@@ -155,6 +155,52 @@ test('new answer and document data select their respective views after mount', a
   ))
   setSelectedDocument(canonicalDocument)
   await waitFor(() => expect(documentChanges).toEqual(['document']))
+})
+test('refreshing a document keeps the current tab while a different document opens', async () => {
+  const changes: string[] = []
+  const [document, setDocument] = createSignal<BrainDocument | null>(canonicalDocument)
+  render(() => (
+    <Workspace
+      {...props}
+      tab="answer"
+      answer={answerResponse}
+      document={document()}
+      onTabChange={(tab) => changes.push(tab)}
+    />
+  ))
+  setDocument({ ...canonicalDocument, content: 'Refreshed content' })
+  await Promise.resolve()
+  expect(changes).toEqual([])
+  setDocument({ ...canonicalDocument, id: 'another-document' })
+  await waitFor(() => expect(changes).toEqual(['document']))
+})
+test('shows a search error while opening a document without duplicating the alert', async () => {
+  const [loadingDocument, setLoadingDocument] = createSignal(true)
+  const [tab, setTab] = createSignal<'document' | 'graph'>('document')
+  let retries = 0
+  render(() => (
+    <Workspace
+      {...props}
+      document={null}
+      tab={tab()}
+      documentLoading={loadingDocument()}
+      error="Search unavailable"
+      onRetry={() => {
+        retries += 1
+      }}
+    />
+  ))
+  expect(screen.getByText('Opening document')).toBeTruthy()
+  expect(screen.getAllByRole('alert')).toHaveLength(1)
+  expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  expect(retries).toBe(1)
+  setLoadingDocument(false)
+  await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
+  expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
+  setTab('graph')
+  await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
+  expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
 })
 test('shadcn workspace names revoked, loading, and malformed-content states without widening scope', () => {
   let retries = 0
