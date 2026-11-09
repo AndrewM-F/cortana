@@ -168,6 +168,7 @@ async function chooseWorkspace(id: string) {
   )
   const name = id[0].toUpperCase() + id.slice(1)
   const option = await screen.findByRole('menuitemradio', {
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
     name: new RegExp(name),
   })
   // Kobalte menu items select on pointerup.

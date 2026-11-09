@@ -304,6 +304,7 @@ def _decode_blob(
     if len(raw) != expected_size:
         raise RuntimeError(f"GitHub blob size does not match tree: {repository}:{path}")
     header = f"blob {len(raw)}\0".encode("ascii")
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- Git's blob id is SHA-1 by format; checks integrity, not a security boundary
     if hashlib.sha1(header + raw, usedforsecurity=False).hexdigest() != expected_sha:
         raise RuntimeError(f"GitHub blob identity does not match tree: {repository}:{path}")
     if b"\x00" in raw:

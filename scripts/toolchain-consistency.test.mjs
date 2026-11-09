@@ -9,6 +9,7 @@ const mise = read('.mise.toml')
 const rustToolchain = read('rust-toolchain.toml')
 
 function tomlString(source, key) {
+  // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
   const match = new RegExp(`^${key}\\s*=\\s*"([^"]+)"$`, 'm').exec(source)
   assert.ok(match, `expected ${key} to be a quoted TOML value`)
   return match[1]
@@ -19,6 +20,7 @@ function workflowValues(key) {
   const values = []
   for (const filename of readdirSync(workflows).filter((name) => /\.ya?ml$/.test(name))) {
     const source = readFileSync(new URL(filename, workflows), 'utf8')
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
     const pattern = new RegExp(
       `^\\s*${key}:\\s*(?:"([^"]+)"|'([^']+)'|([^\\s#]+))\\s*(?:#.*)?$`,
       'gm'

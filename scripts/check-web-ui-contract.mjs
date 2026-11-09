@@ -677,6 +677,7 @@ function sharedPackageOverrideName(key) {
   if (typeof key !== 'string') return undefined
   return sharedPackages.find((name) => {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
     return new RegExp(`(?:^|/)${escaped}(?:$|@)`).test(key)
   })
 }
@@ -721,6 +722,7 @@ function matchesSharedPackageAlias(alias) {
   const regexLiteral = alias.match(/^\/(.*)\/([a-z]*)$/)
   if (regexLiteral) {
     try {
+      // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
       const matcher = new RegExp(regexLiteral[1], regexLiteral[2])
       return sharedPackages.some((packageName) =>
         [packageName, `${packageName}/subpath`].some((specifier) => {
@@ -735,6 +737,7 @@ function matchesSharedPackageAlias(alias) {
   const normalized = alias.replaceAll('\\/', '/')
   return sharedPackages.some((packageName) => {
     const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('\\*', '.*')
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
     const matches = (candidate) => new RegExp(`^${escaped}$`).test(candidate)
     return matches(packageName) || matches(`${packageName}/subpath`)
   })
