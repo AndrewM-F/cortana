@@ -84,7 +84,7 @@
       "id": "api",
       "path": "crates/server/src/api.rs",
       "symbol": "code_symbols",
-      "expected_line": 2695,
+      "expected_line": 2700,
       "expected_fragment": "async fn code_symbols"
     }
   ],

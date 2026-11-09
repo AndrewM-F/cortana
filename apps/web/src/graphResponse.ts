@@ -1,4 +1,5 @@
 import type { BrainGraphPage } from './types'
+import { isGraphEdgeKind, isGraphEdgeKindList, isGraphEdgeOrigin } from './graphEdgeKinds'
 
 const graphNodeKinds = new Set<BrainGraphPage['nodes'][number]['kind']>([
   'workspace',
@@ -14,50 +15,12 @@ const graphNodeKinds = new Set<BrainGraphPage['nodes'][number]['kind']>([
   'symbol',
 ])
 
-const graphEdgeKinds = new Set<BrainGraphPage['edges'][number]['kind']>([
-  'contains',
-  'references',
-  'backlink',
-  'nearby',
-  'same-thread',
-  'authored-by',
-  'mentions',
-  'temporal',
-  'semantically-related',
-  'supports',
-  'contradicts',
-  'reinforces',
-  'supersedes',
-  'observes',
-  'derives',
-  'depends-on',
-  'defines',
-  'calls',
-  'imports',
-])
-
-const graphEdgeOrigins = new Set<NonNullable<BrainGraphPage['edges'][number]['origin']>>([
-  'explicit',
-  'derived',
-  'inferred',
-])
-
 function isBoundedStringList(value: unknown, maxItems: number): value is string[] {
   return (
     Array.isArray(value) &&
     value.length <= maxItems &&
     value.every((item) => typeof item === 'string' && item.length > 0 && item.length <= 2_048)
   )
-}
-
-export function isGraphEdgeKind(value: string): value is BrainGraphPage['edges'][number]['kind'] {
-  return graphEdgeKinds.has(value as BrainGraphPage['edges'][number]['kind'])
-}
-
-export function isGraphEdgeOrigin(
-  value: string
-): value is NonNullable<BrainGraphPage['edges'][number]['origin']> {
-  return graphEdgeOrigins.has(value as NonNullable<BrainGraphPage['edges'][number]['origin']>)
 }
 
 export function parseBrainGraphPage(value: unknown): BrainGraphPage {
@@ -73,6 +36,17 @@ export function parseBrainGraphPage(value: unknown): BrainGraphPage {
     !(page['next_cursor'] === null || typeof page['next_cursor'] === 'string')
   ) {
     throw new Error('Graph response was malformed')
+  }
+  if (page['derivation'] !== undefined) {
+    const derivation = page['derivation']
+    if (
+      !derivation ||
+      typeof derivation !== 'object' ||
+      Array.isArray(derivation) ||
+      !isGraphEdgeKindList((derivation as Record<string, unknown>)['enabled_edge_kinds'])
+    ) {
+      throw new Error('Graph response was malformed')
+    }
   }
   const nodeIds = new Set<string>()
   for (const candidate of page['nodes']) {
@@ -110,11 +84,9 @@ export function parseBrainGraphPage(value: unknown): BrainGraphPage {
       typeof edge['target'] !== 'string' ||
       !nodeIds.has(edge['source']) ||
       !nodeIds.has(edge['target']) ||
-      !graphEdgeKinds.has(edge['kind'] as BrainGraphPage['edges'][number]['kind']) ||
-      !(
-        origin === undefined ||
-        graphEdgeOrigins.has(origin as NonNullable<BrainGraphPage['edges'][number]['origin']>)
-      ) ||
+      typeof edge['kind'] !== 'string' ||
+      !isGraphEdgeKind(edge['kind']) ||
+      !(origin === undefined || (typeof origin === 'string' && isGraphEdgeOrigin(origin))) ||
       !(
         confidence === undefined ||
         confidence === null ||

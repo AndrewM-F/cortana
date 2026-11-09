@@ -56,6 +56,7 @@ const bunArgs = [
   ...(!streamTestProgress ? ['--reporter', 'dots'] : []),
 ]
 const isolatedNames = new Set([
+  'api.desktop.test.ts',
   'App.desktop.test.tsx',
   'App.test.tsx',
   'App.utility.test.tsx',

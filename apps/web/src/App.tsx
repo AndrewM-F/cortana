@@ -3,6 +3,7 @@ import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { FileText } from 'lucide-solid'
 import {
+  batch,
   lazy,
   Suspense,
   Show,
@@ -43,7 +44,8 @@ import {
   openDesktopUrl,
   startDesktopSourceAuthorization,
 } from './api'
-import { isGraphEdgeKind, isGraphEdgeOrigin } from './graphResponse'
+import { isGraphEdgeKind, isGraphEdgeKindList, isGraphEdgeOrigin } from './graphEdgeKinds'
+import { mergeGraphPages } from './graphPages'
 
 function edgeKindFilter(
   value: BrainGraphPage['edges'][number]['kind'] | 'all'
@@ -55,6 +57,18 @@ function edgeOriginFilter(
   value: NonNullable<BrainGraphPage['edges'][number]['origin']> | 'all'
 ): NonNullable<BrainGraphPage['edges'][number]['origin']> | undefined {
   return isGraphEdgeOrigin(value) ? value : undefined
+}
+
+type GraphRequestOptions = {
+  focusDocumentId?: string
+  edgeKind?: BrainGraphPage['edges'][number]['kind']
+  origin?: NonNullable<BrainGraphPage['edges'][number]['origin']>
+  minConfidence?: number
+}
+
+type GraphCacheEntry = {
+  page: BrainGraphPage
+  pageCount: number
 }
 
 function utilityKindOf(value: AppView): UtilityKind {
@@ -511,6 +525,7 @@ function CortanaApplication() {
   const [graph, setGraph] = createSignal<BrainGraphPage | null>(null)
   const [graphLoading, setGraphLoading] = createSignal(false)
   const [graphAppendLoading, setGraphAppendLoading] = createSignal(false)
+  const [graphPaginationReady, setGraphPaginationReady] = createSignal(false)
   const [graphError, setGraphError] = createSignal('')
   const [graphRetryNonce, setGraphRetryNonce] = createSignal(0)
   const [graphFocusDocumentId, setGraphFocusDocumentId] = createSignal<string | null>(null)
@@ -589,7 +604,7 @@ function CortanaApplication() {
   >(24)
   const documentDetailCache = createBoundedCache<string, BrainDocument>(64)
   const documentDetailRequests = new Map<string, Promise<BrainDocument>>()
-  const graphCache = createBoundedCache<string, BrainGraphPage>(12)
+  const graphCache = createBoundedCache<string, GraphCacheEntry>(12)
   let searchAbort: AbortController | null = null
   let searchScopeToken = ''
   let contextAbort: AbortController | null = null
@@ -852,16 +867,23 @@ function CortanaApplication() {
       })
     return onCleanup(() => controller.abort())
   })
-  const graphScope = () =>
+  const graphRequestQuery = () => (graphFocusDocumentId() === null ? debouncedDocumentQuery() : '')
+  const graphScope = (edgeKind = graphEdgeKind()) =>
     JSON.stringify([
       source(),
       effectiveWorkspace(),
-      debouncedDocumentQuery(),
+      graphRequestQuery(),
       graphFocusDocumentId(),
-      graphEdgeKind(),
+      edgeKind,
       graphOrigin(),
       graphMinConfidence(),
     ])
+  const graphRequestOptions = (): GraphRequestOptions => ({
+    focusDocumentId: graphFocusDocumentId() || undefined,
+    edgeKind: edgeKindFilter(graphEdgeKind()),
+    origin: edgeOriginFilter(graphOrigin()),
+    minConfidence: graphMinConfidence() ?? undefined,
+  })
   createEffect(() => {
     const scope = graphScope()
     const active = view() === 'knowledge' && workspaceTab() === 'graph' && documentFetchReady()
@@ -874,36 +896,77 @@ function CortanaApplication() {
     if (!active) {
       setGraphLoading(false)
       setGraphAppendLoading(false)
+      setGraphPaginationReady(false)
       return
     }
     setGraphError('')
     setGraphAppendLoading(false)
+    setGraphPaginationReady(false)
     const cached = graphCache.get(scope)
-    setGraph(cached ?? null)
+    setGraph(cached?.page ?? null)
     // A remembered snapshot paints instantly and revalidates silently; a cold
     // scope keeps the loading surface.
     setGraphLoading(!cached)
     const controller = new AbortController()
     graphAbort = controller
-    void getGraph(
-      effectiveWorkspace() || undefined,
-      source() || undefined,
-      debouncedDocumentQuery() || undefined,
-      undefined,
-      controller.signal,
-      {
-        focusDocumentId: graphFocusDocumentId() || undefined,
-        edgeKind: edgeKindFilter(graphEdgeKind()),
-        origin: edgeOriginFilter(graphOrigin()),
-        minConfidence: graphMinConfidence() ?? undefined,
+    const requestOptions = graphRequestOptions()
+    const appendRequestId = graphAppendRequestId
+    // Refresh only the pages already in the user's window. The API cursor is
+    // revision-bound, so later pages must follow the fresh cursor chain; do
+    // not chase pages beyond the previously loaded count.
+    const pagesToRefresh = cached?.pageCount ?? 1
+    const project = effectiveWorkspace() || undefined
+    const selectedSource = source() || undefined
+    const graphQuery = graphRequestQuery() || undefined
+    const requestedEdgeKind = graphEdgeKind()
+    void (async () => {
+      const pages: BrainGraphPage[] = []
+      let cursor: string | undefined
+      for (let pageIndex = 0; pageIndex < pagesToRefresh; pageIndex += 1) {
+        const page = await getGraph(
+          project,
+          selectedSource,
+          graphQuery,
+          cursor,
+          controller.signal,
+          requestOptions
+        )
+        if (
+          graphRequestId !== requestId ||
+          controller.signal.aborted ||
+          graphAppendRequestId !== appendRequestId
+        ) {
+          return
+        }
+        pages.push(page)
+        cursor = page.next_cursor ?? undefined
+        if (!cursor) break
       }
-    )
-      .then((result) => {
-        if (graphRequestId !== requestId || controller.signal.aborted) return null
-        graphCache.set(scope, result)
-        setGraph(result)
-        return null
+      if (
+        graphRequestId !== requestId ||
+        controller.signal.aborted ||
+        graphAppendRequestId !== appendRequestId
+      ) {
+        return
+      }
+      const refreshed = mergeGraphPages(pages)
+      graphCache.set(scope, { page: refreshed, pageCount: pages.length })
+      const enabledEdgeKinds = refreshed.derivation?.enabled_edge_kinds
+      const shouldClearDisabledFilter =
+        requestedEdgeKind !== 'all' &&
+        graphScope() === scope &&
+        graphEdgeKind() === requestedEdgeKind &&
+        isGraphEdgeKindList(enabledEdgeKinds) &&
+        !enabledEdgeKinds.includes(requestedEdgeKind)
+      batch(() => {
+        setGraph(refreshed)
+        setGraphPaginationReady(true)
+        if (shouldClearDisabledFilter) {
+          graphCache.delete(graphScope('all'))
+          setGraphEdgeKind('all')
+        }
       })
+    })()
       .catch((caught: unknown) => {
         if (isAbort(caught) || controller.signal.aborted) return
         if (graphRequestId !== requestId) return
@@ -919,45 +982,40 @@ function CortanaApplication() {
   function loadMoreGraph() {
     const current = graph()
     const cursor = current?.next_cursor
-    if (!cursor || graphLoading() || graphAppendLoading()) return
+    if (!cursor || graphLoading() || graphAppendLoading() || !graphPaginationReady()) return
     const scope = graphScope()
+    const cachedPageCount = graphCache.get(scope)?.pageCount ?? 1
     const requestId = ++graphAppendRequestId
     setGraphAppendLoading(true)
     void getGraph(
       effectiveWorkspace() || undefined,
       source() || undefined,
-      debouncedDocumentQuery() || undefined,
-      cursor
+      graphRequestQuery() || undefined,
+      cursor,
+      undefined,
+      graphRequestOptions()
     )
       .then((result) => {
         if (graphAppendRequestId !== requestId) return null
         setGraph((previous) => {
-          if (!previous) return result
-          const nodes = [...previous.nodes]
-          const nodeIds = new Set(nodes.map((node) => node.id))
-          for (const node of result.nodes) {
-            if (!nodeIds.has(node.id)) nodes.push(node)
-          }
-          const edges = [...previous.edges]
-          const edgeIds = new Set(edges.map((edge) => `${edge.source}:${edge.target}:${edge.kind}`))
-          for (const edge of result.edges) {
-            const edgeId = `${edge.source}:${edge.target}:${edge.kind}`
-            if (!edgeIds.has(edgeId)) edges.push(edge)
-          }
-          const merged = {
-            nodes,
-            edges,
-            next_cursor: result.next_cursor,
-          }
+          const merged = previous ? mergeGraphPages([previous, result]) : result
           // Keep the accumulated page in the scope cache so leaving and
           // reopening the graph restores the full loaded window.
-          graphCache.set(scope, merged)
+          graphCache.set(scope, {
+            page: merged,
+            pageCount: previous ? cachedPageCount + 1 : 1,
+          })
           return merged
         })
         return null
       })
       .catch((caught: unknown) => {
         if (graphAppendRequestId === requestId) {
+          // Revision-bound cursors can expire after a successful refresh but
+          // before this request reaches the server. Keep the cached pages
+          // visible, block reuse of the stale cursor, and let Retry graph
+          // rebuild the loaded window from a fresh first-page cursor.
+          setGraphPaginationReady(false)
           setGraphError(caught instanceof Error ? caught.message : 'Graph data unavailable')
         }
       })
@@ -984,14 +1042,10 @@ function CortanaApplication() {
         setRightOpen(false)
         return
       }
-      // Keep command/filter shortcuts out of text fields. Cmd/Ctrl+K remains
-      // intentionally global because it is the app's primary search action.
-      if (editing && !(modifier && key === 'k')) return
-      if (modifier && key === 'k') {
-        event.preventDefault()
-        setSearchOpen(true)
-        focusWhenReady(() => searchRef.current, true)
-      } else if (modifier && key === 'p') {
+      // The shared shell owns the global search shortcut; these app-specific
+      // command and filter shortcuts stay out of text fields.
+      if (editing) return
+      if (modifier && key === 'p') {
         event.preventDefault()
         if (commandPaletteOpen()) {
           setCommandPaletteOpen(false)
@@ -1240,6 +1294,7 @@ function CortanaApplication() {
     setGraph(null)
     setGraphError('')
     setGraphLoading(false)
+    setGraphPaginationReady(false)
     setGraphFocusDocumentId(null)
     setGraphFocusHistory([null])
     setGraphFocusHistoryIndex(0)
@@ -1865,6 +1920,7 @@ function CortanaApplication() {
   }
   function focusSearch() {
     leaveSettings(() => {
+      setHelpOpen(false)
       setView('knowledge')
       setSearchOpen(true)
       focusWhenReady(() => searchRef.current, true)
@@ -2545,6 +2601,7 @@ function CortanaApplication() {
                   graphLoading={graphLoading()}
                   graphError={graphError()}
                   graphAppendLoading={graphAppendLoading()}
+                  graphPaginationReady={graphPaginationReady()}
                   onLoadMoreGraph={loadMoreGraph}
                   onRetryGraph={retryGraph}
                   tab={workspaceTab()}

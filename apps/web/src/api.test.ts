@@ -55,6 +55,90 @@ describe('graph transport', () => {
     ) as unknown as typeof fetch
     await expect(getGraph('work')).resolves.toEqual(validGraph)
   })
+  test('sends the page cursor and every active graph filter over HTTP', async () => {
+    const requestInputs: Array<RequestInfo | URL> = []
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      requestInputs.push(input)
+      const nextCursor =
+        requestInputs.length === 1
+          ? null
+          : requestInputs.length === 2
+            ? 'cursor-page-2'
+            : 'cursor-page-3'
+      return Promise.resolve(Response.json({ ...validGraph, next_cursor: nextCursor }))
+    }) as unknown as typeof fetch
+
+    await expect(
+      getGraph('work', 'work-code', undefined, undefined, undefined, {
+        focusDocumentId: 'release-doc',
+        edgeKind: 'references',
+        origin: 'inferred',
+        minConfidence: 0.75,
+      })
+    ).resolves.toMatchObject({ next_cursor: null })
+    await expect(
+      getGraph('work', 'work-code', 'release notes', undefined, undefined, {
+        edgeKind: 'references',
+        origin: 'inferred',
+        minConfidence: 0.75,
+      })
+    ).resolves.toMatchObject({ next_cursor: 'cursor-page-2' })
+    await expect(
+      getGraph('work', 'work-code', 'release notes', 'cursor-page-2', undefined, {
+        edgeKind: 'references',
+        origin: 'inferred',
+        minConfidence: 0.75,
+      })
+    ).resolves.toMatchObject({ next_cursor: 'cursor-page-3' })
+
+    const [focusedPageUrl, queryPageUrl, continuationUrl] = requestInputs.map(
+      (input) => new URL(String(input), 'http://cortana.test')
+    )
+    expect(focusedPageUrl?.pathname).toBe('/v1/graph')
+    expect(Object.fromEntries(focusedPageUrl!.searchParams)).toEqual({
+      limit: '100',
+      project: 'work',
+      source: 'work-code',
+      focus_document_id: 'release-doc',
+      edge_kind: 'references',
+      origin: 'inferred',
+      min_confidence: '0.75',
+    })
+    expect(queryPageUrl?.pathname).toBe('/v1/graph')
+    expect(Object.fromEntries(queryPageUrl!.searchParams)).toEqual({
+      limit: '100',
+      project: 'work',
+      source: 'work-code',
+      query: 'release notes',
+      edge_kind: 'references',
+      origin: 'inferred',
+      min_confidence: '0.75',
+    })
+    expect(continuationUrl?.pathname).toBe('/v1/graph')
+    expect(Object.fromEntries(continuationUrl!.searchParams)).toEqual({
+      limit: '100',
+      project: 'work',
+      source: 'work-code',
+      query: 'release notes',
+      cursor: 'cursor-page-2',
+      edge_kind: 'references',
+      origin: 'inferred',
+      min_confidence: '0.75',
+    })
+  })
+  test('surfaces a stale-cursor conflict from the graph endpoint', async () => {
+    let requestInput: RequestInfo | URL | undefined
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      requestInput = input
+      return Promise.resolve(new Response('stale graph cursor', { status: 409 }))
+    }) as unknown as typeof fetch
+
+    await expect(getGraph('work', undefined, undefined, 'expired-cursor')).rejects.toThrow(
+      'Graph data failed (409)'
+    )
+    const url = new URL(String(requestInput), 'http://cortana.test')
+    expect(url.searchParams.get('cursor')).toBe('expired-cursor')
+  })
   test('rejects malformed, dangling, or unsafe graph records before rendering', async () => {
     globalThis.fetch = mock(() =>
       Promise.resolve(

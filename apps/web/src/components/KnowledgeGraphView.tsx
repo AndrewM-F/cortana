@@ -30,9 +30,8 @@ import { createMediaQuery } from '../lib/mediaQuery'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
 import { NativeSelect } from '@adea-ai/ui/components/ui/native-select'
 import { ToggleGroup, ToggleGroupItem } from '@adea-ai/ui/components/ui/toggle-group'
+import { graphEdgeKindOptions } from '../graphEdgeKinds'
 import type { BrainGraphNode, BrainGraphPage, Evidence } from '../types'
-
-const EMPTY_GRAPH_NODES: BrainGraphNode[] = []
 
 type GraphNodeLike =
   | BrainGraphNode
@@ -49,6 +48,7 @@ export default function KnowledgeGraphView(props: {
   graph: BrainGraphPage | null
   graphLoading: boolean
   graphAppendLoading: boolean
+  graphPaginationReady?: boolean
   graphError: string
   onRetry?: () => void
   onLoadMore?: () => void
@@ -75,36 +75,65 @@ export default function KnowledgeGraphView(props: {
   // The select wrapper is owned by NativeSelect, so the toolbar cell sizes it:
   // a grid cell stretches the wrapper and the select fills it.
   const selectCell = () => (compactGraph() ? 'grid min-w-35 flex-1' : 'grid max-w-42.5 min-w-0')
+  const edgeKindOptions = () => graphEdgeKindOptions(props.graph?.derivation?.enabled_edge_kinds)
   const [visibleCount, setVisibleCount] = createSignal(12)
   const [filter, setFilter] = createSignal('')
   const [kindFilter, setKindFilter] = createSignal<BrainGraphNode['kind'] | 'all'>('all')
   const [selectedNodeId, setSelectedNodeId] = createSignal<string | null>(null)
   const [pinnedNodeIds, setPinnedNodeIds] = createSignal<Set<string>>(new Set())
-  const graphNodes = createMemo(() => props.graph?.nodes ?? EMPTY_GRAPH_NODES)
   const usingEvidenceFallback = () => props.graph === null
-  const normalizedFilter = () => filter().trim().toLocaleLowerCase()
+  const graphNodes = createMemo<BrainGraphNode[]>(
+    () =>
+      props.graph?.nodes ??
+      props.evidence.slice(0, 8).map((item) => ({
+        id: item.chunk_id,
+        kind: 'document' as const,
+        label: item.title,
+        project: '',
+        source: item.source,
+        document_id: null,
+      }))
+  )
+  const normalizedFilter = createMemo(() => filter().trim().toLocaleLowerCase())
+  const searching = createMemo(() => normalizedFilter() !== '')
+  // Capture fields once per graph revision while a text filter is active.
+  // Normalize each field only if a query reaches it, and keep fields separate
+  // so a query cannot match across field boundaries.
+  const searchableNodes = createMemo(() =>
+    searching()
+      ? graphNodes().map((node) => ({
+          node,
+          fields: [node.label, node.project, node.source ?? '', node.kind],
+          normalized: [] as (string | undefined)[],
+        }))
+      : []
+  )
   const filtered = () => normalizedFilter() !== '' || kindFilter() !== 'all'
   const clearFilters = () => {
     setFilter('')
     setKindFilter('all')
   }
-  const filteredNodes = createMemo(() =>
-    normalizedFilter()
-      ? graphNodes().filter(
-          (node) =>
-            (kindFilter() === 'all' || node.kind === kindFilter()) &&
-            [node.label, node.project, node.source ?? '', node.kind].some((value) =>
-              value.toLocaleLowerCase().includes(normalizedFilter())
-            )
-        )
-      : graphNodes().filter((node) => kindFilter() === 'all' || node.kind === kindFilter())
-  )
+  const filteredNodes = createMemo(() => {
+    const query = normalizedFilter()
+    const kind = kindFilter()
+    if (!query) return graphNodes().filter((node) => kind === 'all' || node.kind === kind)
+    const matches: BrainGraphNode[] = []
+    for (const { node, fields, normalized } of searchableNodes()) {
+      if (kind !== 'all' && node.kind !== kind) continue
+      for (let index = 0; index < fields.length; index++) {
+        const value = (normalized[index] ??= fields[index]!.toLocaleLowerCase())
+        if (!value.includes(query)) continue
+        matches.push(node)
+        break
+      }
+    }
+    return matches
+  })
   // `nodes()` follows `filteredNodes()` through an effect, so it still holds the
   // previous list for a tick after a filter edit. The empty states read the
   // synchronous source instead, otherwise clearing the last character would
   // briefly swap the graph (and the focused filter field) for "No graph data".
-  const nothingToShow = () =>
-    filteredNodes().length === 0 && (!usingEvidenceFallback() || props.evidence.length === 0)
+  const nothingToShow = () => filteredNodes().length === 0
   // Revalidation can reorder nodes even when the set is unchanged; keying the
   // reset on nodes[0] cleared an active selection mid-interaction. Only drop
   // the selection when the selected node actually leaves the filtered set.
@@ -115,7 +144,10 @@ export default function KnowledgeGraphView(props: {
   })
   createComputed(() => {
     const selected = selectedNodeId()
-    if (selected && !filteredNodes().some((node) => node.id === selected)) {
+    if (
+      selected &&
+      (usingEvidenceFallback() || !filteredNodes().some((node) => node.id === selected))
+    ) {
       setSelectedNodeId(null)
     }
   })
@@ -125,23 +157,7 @@ export default function KnowledgeGraphView(props: {
   // lose the pending keyboard activation.
   const [stableNodes, setStableNodes] = createStore<GraphNodeLike[]>([])
   createEffect(() => {
-    setStableNodes(
-      reconcile(
-        filteredNodes().length
-          ? filteredNodes()
-          : usingEvidenceFallback()
-            ? props.evidence.slice(0, 8).map((item) => ({
-                id: item.chunk_id,
-                kind: 'document' as const,
-                label: item.title,
-                project: '',
-                source: item.source,
-                document_id: null,
-              }))
-            : [],
-        { key: 'id' }
-      )
-    )
+    setStableNodes(reconcile(filteredNodes(), { key: 'id' }))
   })
   const nodes = createMemo((): GraphNodeLike[] => stableNodes.slice(0, visibleCount()))
   const visibleNodeIds = createMemo(() => new Set(nodes().map((node) => node.id)))
@@ -150,11 +166,15 @@ export default function KnowledgeGraphView(props: {
     const ids = visibleNodeIds()
     return props.graph.edges.filter((edge) => ids.has(edge.target) || ids.has(edge.source))
   })
+  const visibleEdgeTargets = createMemo(() => new Set(visibleEdges().map((edge) => edge.target)))
   // Search the full filtered set rather than the visible slice: a revalidation
   // reorder can push the selected node past the window without removing it.
-  const activeGraphNode = createMemo(
-    () => filteredNodes().find((node) => node.id === selectedNodeId()) ?? null
-  )
+  const activeGraphNode = createMemo(() => {
+    const selected = selectedNodeId()
+    return selected === null || usingEvidenceFallback()
+      ? null
+      : (filteredNodes().find((node) => node.id === selected) ?? null)
+  })
   const selectedEdges = createMemo(() => {
     const active = activeGraphNode()
     return active
@@ -166,7 +186,7 @@ export default function KnowledgeGraphView(props: {
     <>
       <h1 class="sr-only">Graph</h1>
       <Switch>
-        <Match when={props.graphLoading && nodes().length === 0}>
+        <Match when={props.graphLoading && nodes().length === 0 && !filtered()}>
           <EmptyState
             class="m-4 min-h-64 self-stretch"
             headingLevel={2}
@@ -177,7 +197,7 @@ export default function KnowledgeGraphView(props: {
             announceAs="status"
           />
         </Match>
-        <Match when={props.graphError && nodes().length === 0}>
+        <Match when={props.graphError && nodes().length === 0 && !filtered()}>
           <EmptyState
             class="m-4 min-h-64 self-stretch"
             headingLevel={2}
@@ -206,19 +226,21 @@ export default function KnowledgeGraphView(props: {
             <Show when={!compactGraph() && visibleEdges().length > 0}>
               <svg class="graph-links" viewBox="0 0 100 100" aria-hidden="true">
                 <For each={nodes()}>
-                  {(node, index) => {
-                    if (!visibleEdges().some((edge) => edge.target === node.id)) return null
-                    const angle = (index() / Math.max(nodes().length, 1)) * Math.PI * 2
-                    return (
+                  {(node, index) => (
+                    <Show when={visibleEdgeTargets().has(node.id)}>
                       <line
                         class="graph-link"
                         x1="50"
                         y1="50"
-                        x2={50 + 31 * Math.cos(angle)}
-                        y2={50 + 31 * Math.sin(angle)}
+                        x2={
+                          50 + 31 * Math.cos((index() / Math.max(nodes().length, 1)) * Math.PI * 2)
+                        }
+                        y2={
+                          50 + 31 * Math.sin((index() / Math.max(nodes().length, 1)) * Math.PI * 2)
+                        }
                       />
-                    )
-                  }}
+                    </Show>
+                  )}
                 </For>
               </svg>
             </Show>
@@ -267,21 +289,7 @@ export default function KnowledgeGraphView(props: {
                         }
                         options={[
                           { value: 'all', label: 'All relationships' },
-                          ...(
-                            [
-                              'contains',
-                              'references',
-                              'backlink',
-                              'nearby',
-                              'same-thread',
-                              'authored-by',
-                              'mentions',
-                              'temporal',
-                              'supports',
-                              'contradicts',
-                              'derives',
-                            ] as const
-                          ).map((kind) => ({ value: kind, label: kind })),
+                          ...edgeKindOptions().map((kind) => ({ value: kind, label: kind })),
                         ]}
                       />
                     </div>
@@ -438,15 +446,29 @@ export default function KnowledgeGraphView(props: {
                 <CardContent>
                   <div class="flex flex-wrap items-center gap-2">
                     <WorkspaceButton
-                      tooltip={'Load the next page of nodes in this graph.'}
+                      tooltip={
+                        props.graphPaginationReady === false
+                          ? 'Refresh the graph before loading more nodes.'
+                          : 'Load the next page of nodes in this graph.'
+                      }
                       variant="secondary"
                       size="sm"
                       onClick={props.onLoadMore}
-                      disabled={props.graphAppendLoading}
+                      disabled={props.graphAppendLoading || props.graphPaginationReady === false}
                     >
-                      {props.graphAppendLoading ? 'Loading more nodes…' : 'Load more nodes'}
+                      {props.graphAppendLoading
+                        ? 'Loading more nodes…'
+                        : props.graphPaginationReady === false
+                          ? 'Refresh graph to continue'
+                          : 'Load more nodes'}
                     </WorkspaceButton>
-                    <span>More nodes remain outside this bounded view.</span>
+                    <span>
+                      {props.graphPaginationReady === false
+                        ? props.graphError
+                          ? 'Retry the graph to refresh page tokens before loading more.'
+                          : 'Refreshing graph pages before loading more.'
+                        : 'More nodes remain outside this bounded view.'}
+                    </span>
                   </div>
                 </CardContent>
               </Card>

@@ -105,6 +105,7 @@ export function Workspace(props: {
   graph: BrainGraphPage | null
   graphLoading: boolean
   graphAppendLoading?: boolean
+  graphPaginationReady?: boolean
   graphError: string
   onLoadMoreGraph?: () => void
   onRetryGraph?: () => void
@@ -255,6 +256,7 @@ export function Workspace(props: {
               graph={props.graph}
               graphLoading={props.graphLoading}
               graphAppendLoading={props.graphAppendLoading ?? false}
+              graphPaginationReady={props.graphPaginationReady ?? true}
               graphError={props.graphError}
               onLoadMore={props.onLoadMoreGraph}
               onRetry={props.onRetryGraph}
