@@ -60,6 +60,11 @@ the supervisor has stopped the process; a corrupt record never blocks removal). 
 `addons/cortana` and an empty `addons/` parent, and reports any residue; a non-empty residue list is
 a certification failure.
 
+The host may name its own pid in `CORTANA_ADDON_PARENT_PID` (a plain pid above 1; anything else
+is ignored). `serve --addon-root` then stops itself once it is no longer that process's child: it
+sends itself SIGTERM for the graceful shutdown and exits after 5 s if that has not finished. A
+host that dies without stopping the add-on therefore never leaves it serving (Unix only).
+
 Availability seen by consumers: `not_installed`, `installed`, `active`, `disabled`, `corrupt`.
 Only `active` serves requests; every other state is the no-provider baseline.
 

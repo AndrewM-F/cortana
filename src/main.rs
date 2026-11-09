@@ -1878,6 +1878,12 @@ async fn main() -> Result<()> {
                     "add-on data_dir must live under {} so removal leaves no residue",
                     host.addon_root().display()
                 );
+                #[cfg(unix)]
+                if let Some(parent) =
+                    addon_parent_pid(std::env::var("CORTANA_ADDON_PARENT_PID").ok().as_deref())
+                {
+                    spawn_addon_parent_guard(parent);
+                }
             }
             let auth = cortana::auth::AuthPolicy::from_config_file_preferred(&config)?;
             anyhow::ensure!(
@@ -2427,6 +2433,39 @@ impl Cancellation {
     fn stop(self) {
         self.listener.abort();
     }
+}
+
+/// The App Library host (Adea's desktop shell) names its own pid in `CORTANA_ADDON_PARENT_PID`.
+/// Only a plain pid above 1 counts; anything else turns the guard off.
+fn addon_parent_pid(value: Option<&str>) -> Option<i32> {
+    let value = value?;
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<i32>().ok().filter(|pid| *pid > 1)
+}
+
+/// Once this add-on is no longer the host's child (the shell died without stopping it: SIGKILL, a
+/// crash, a signal its exit path missed), it stops itself rather than keep serving on its port: a
+/// SIGTERM to itself for the graceful path, then a hard exit if that has not finished in 5 s.
+#[cfg(unix)]
+fn spawn_addon_parent_guard(parent: i32) {
+    std::thread::spawn(move || {
+        loop {
+            // SAFETY: getppid has no preconditions and cannot fail.
+            if unsafe { libc::getppid() } != parent {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        tracing::warn!(parent, "the App Library host is gone; stopping the add-on");
+        // SAFETY: signalling this process with SIGTERM runs the server's own shutdown handler.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGTERM);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::process::exit(0);
+    });
 }
 
 async fn wait_for_shutdown_signal() {
@@ -8487,5 +8526,22 @@ mod tests {
         assert_eq!(audit[2].action, "local-cli/memory/remember");
         assert_eq!(audit[2].project.as_deref(), Some("work"));
         assert_eq!(audit[2].source.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn addon_parent_guard_takes_only_a_plain_pid_above_one() {
+        assert_eq!(super::addon_parent_pid(Some("4242")), Some(4242));
+        for refused in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("0"),
+            Some("-5"),
+            Some(" 42"),
+            Some("4x"),
+        ] {
+            assert_eq!(super::addon_parent_pid(refused), None, "{refused:?}");
+        }
+        assert_eq!(super::addon_parent_pid(Some("99999999999")), None);
     }
 }
