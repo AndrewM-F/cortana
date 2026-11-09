@@ -1,3 +1,4 @@
+import { formatDuration } from './lib/formatDuration'
 import type { BrainStatus, ConfiguredSourceSummary, SourceSyncSummary } from './types'
 
 export function isLoopbackUrl(value: string): boolean {
@@ -23,16 +24,6 @@ export function embeddingLabel(fingerprint: string | null | undefined): string {
   }
   const model = fingerprint.slice(modelSeparator + 1, dimensionSeparator)
   return model ? `${model} · ${dimension}d` : fingerprint
-}
-
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  const remainder = seconds % 60
-  if (minutes < 60) return remainder === 0 ? `${minutes}m` : `${minutes}m ${remainder}s`
-  const hours = Math.floor(minutes / 60)
-  const remainingMinutes = minutes % 60
-  return remainingMinutes === 0 ? `${hours}h` : `${hours}h ${remainingMinutes}m`
 }
 
 /**

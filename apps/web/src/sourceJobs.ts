@@ -2,6 +2,7 @@ import { createEffect, createSignal, onCleanup } from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
 
 import { getDesktopSourceJobs, getDesktopSourceValidation, isDesktopApp } from './api'
+import { formatDuration } from './lib/formatDuration'
 import { useDesktopForeground } from './lib/foreground'
 import type { DesktopSourceJob } from './types'
 
@@ -143,13 +144,6 @@ export function sourceJobElapsedSeconds(
 ): number {
   const end = job.completed_at_unix_seconds ?? nowSeconds
   return Math.max(0, end - job.started_at_unix_seconds)
-}
-
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  const remainder = seconds % 60
-  return remainder === 0 ? `${minutes}m` : `${minutes}m ${remainder}s`
 }
 
 /** Human-readable elapsed/budget telemetry for active-job surfaces. */
