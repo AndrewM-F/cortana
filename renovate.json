@@ -1,23 +1,10 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["local>adea-ai/misc/renovate-config"],
   "minimumReleaseAge": "7 days",
-  "extends": ["config:recommended", ":semanticCommits", ":semanticPrefixFixDepsChoreOthers"],
-  "timezone": "America/New_York",
-  "labels": ["dependencies"],
-  "rebaseWhen": "behind-base-branch",
-  "pruneStaleBranches": true,
-  "draftPR": true,
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 10am on monday"]
-  },
-  "vulnerabilityAlerts": {
-    "description": "Security fixes skip the line: their own branch outside every group (so a fix is never held behind a batch), no schedule window and no release-age wait, still opened as a draft so the gates run on draft to ready. A packageRules entry with enabled=false still suppresses fixes for what it matches.",
-    "labels": ["security"],
-    "schedule": ["at any time"],
-    "minimumReleaseAge": null,
-    "groupName": null,
-    "draftPR": true
   },
   "packageRules": [
     {
@@ -46,7 +33,7 @@
       "enabled": false
     },
     {
-      "description": "Every @adea-ai/* package rides one branch: the shared design system moves as a unit and the version pins are updated in place. The full validation suite — including the M7 capture-and-audit lane — runs when a human marks the draft ready; a held PR is a finding for the theme migration, not a chore.",
+      "description": "Every @adea-ai/* package rides one branch: the shared design system moves as a unit and the version pins are updated in place. A held merge request is a finding for the theme migration, not a chore.",
       "groupName": "adea-ai design system",
       "separateMajorMinor": true,
       "schedule": ["at any time"],
@@ -57,18 +44,11 @@
     },
     {
       "minimumReleaseAge": "7 days",
-      "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: GitHub refuses to attach it to a draft PR, and every PR must open as a draft because the code-foundry gates only run on the ready-for-review transition.",
+      "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: a human marks each batch ready and merges it once the gates pass.",
       "matchUpdateTypes": ["patch", "minor", "pin", "digest"],
       "groupName": "external non-major dependencies",
       "schedule": ["after 8am and before 8pm every weekday"],
       "matchPackageNames": ["!/^@adea-ai//"]
-    },
-    {
-      "description": "Pinned GitHub action SHAs are audited supply-chain controls (scripts/desktop-cache.test.mjs enforces the install-action pin in .github/actions/desktop-sccache); a digest bump is its own reviewed change, so it must not ride the external non-major group. Placed after the group rule so the null groupName clears it. This only reaches composite actions outside .github/workflows/**: workflow-file pins are disabled by the last rule and move with adea-update-app-framework, Code Foundry sync or a reviewed PR.",
-      "matchManagers": ["github-actions"],
-      "matchUpdateTypes": ["digest", "pin"],
-      "groupName": null,
-      "labels": ["dependencies", "supply-chain"]
     },
     {
       "minimumReleaseAge": "7 days",
@@ -82,17 +62,6 @@
       "minimumReleaseAge": null,
       "description": "The exact app-framework npm version, its bun.lock entry and the reusable-workflow commit pins must name one release, so a bot must not move any of them alone. Update all three with `bunx adea-update-app-framework [version]`, which takes only a version npm serves with a verified tarball and needs a frozen install to pass.",
       "matchPackageNames": ["@adea-ai/app-framework", "adea-ai/app-framework"],
-      "enabled": false
-    },
-    {
-      "minimumReleaseAge": null,
-      "description": "Code Foundry runtime pins are sync-managed (runtime_ref in code-foundry.yml) and must not be independently upgraded; a bump branched before a sync can resurrect legacy caller files when merged.",
-      "matchPackageNames": ["/^0xPlayerOne\\/code-foundry/"],
-      "enabled": false
-    },
-    {
-      "description": "Renovate never updates workflow files: the runner's token cannot push .github/workflows/** changes, so GitHub rejects the ref and every update riding the branch is lost. Workflow pins are updated by adea-update-app-framework (framework), Code Foundry sync (Code Foundry runtime) or a reviewed PR. Kept last so no later rule re-enables them; this also suppresses vulnerability-fix PRs for workflow files.",
-      "matchFileNames": [".github/workflows/**"],
       "enabled": false
     }
   ]

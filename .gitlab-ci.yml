@@ -1,5 +1,5 @@
 include:
-  - project: adea-ai/ci-templates
+  - project: adea-ai/misc/ci-templates
     ref: 1.1.0
     file:
       - templates/base.yml

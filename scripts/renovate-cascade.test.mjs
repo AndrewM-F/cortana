@@ -11,7 +11,7 @@ test('first-party cascades bump supported ranges even within an existing caret r
   assert.equal(rule.minimumReleaseAge, null)
   assert.deepEqual(rule.schedule, ['at any time'])
   assert.ok(rule.matchPackageNames.includes('!@adea-ai/app-framework'))
-  assert.equal(config.draftPR, true)
+  assert.deepEqual(config.extends, ['local>adea-ai/misc/renovate-config'])
   assert.notEqual(config.automerge, true)
 })
 
@@ -22,6 +22,4 @@ test('the framework package and reusable workflow pins remain one coordinated up
   assert.ok(rule)
   assert.equal(rule.enabled, false)
   assert.ok(rule.matchPackageNames.includes('adea-ai/app-framework'))
-  assert.deepEqual(config.packageRules.at(-1).matchFileNames, ['.github/workflows/**'])
-  assert.equal(config.packageRules.at(-1).enabled, false)
 })
