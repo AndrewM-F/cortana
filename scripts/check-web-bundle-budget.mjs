@@ -68,6 +68,8 @@ export function verifyWebBundleBudget() {
     // 34-theme catalogue out of the eager graph: it measured 566,831 → 508,307
     // (2026-10-13) and loads, in a chunk of its own, the first time a stored or
     // chosen theme is not the default.
+    // Loading the Workspace answer, reflection and timeline views on demand (they only
+    // render once a search returns) measured 520,189 → 511,876 (2026-11-10).
     ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 525_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it — the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
