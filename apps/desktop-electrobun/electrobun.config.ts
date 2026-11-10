@@ -26,6 +26,8 @@ export default {
       'build/client': 'client',
       'build/sidecars': 'sidecars',
       'build/cortana-connectors': 'cortana-connectors',
+      // The packaged updater's startup checks read the bundled release trust.
+      'release-config.json': 'release-config.json',
     },
     ...profile.build,
     // Electrobun signs the finalized stable payload only when an identity is configured; the

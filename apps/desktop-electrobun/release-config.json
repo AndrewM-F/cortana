@@ -1,6 +1,7 @@
 {
   "appName": "Cortana",
   "appId": "ai.cortana.desktop.electrobun",
+  "repository": "adea-ai/cortana",
   "soakHours": 96,
   "versionSource": {
     "kind": "source-manifest",
