@@ -41,18 +41,20 @@ function renderAnswer(retrievalMode: 'incomplete' | 'lexical-fallback') {
   ))
 }
 
-test('incomplete retrieval does not claim lexical search was used', () => {
+test('incomplete retrieval does not claim lexical search was used', async () => {
   renderAnswer('incomplete')
-  expect(screen.getByText('incomplete retrieval')).toBeTruthy()
+  // The answer view loads on demand, so wait for it.
+  expect(await screen.findByText('incomplete retrieval')).toBeTruthy()
   expect(
     screen.getByText('Some retrieval did not complete; the evidence may be incomplete.')
   ).toBeTruthy()
   expect(screen.queryByText('lexical fallback')).toBeNull()
 })
 
-test('lexical fallback still describes exact-term evidence', () => {
+test('lexical fallback still describes exact-term evidence', async () => {
   renderAnswer('lexical-fallback')
-  expect(screen.getByText('lexical fallback')).toBeTruthy()
+  // The answer view loads on demand, so wait for it.
+  expect(await screen.findByText('lexical fallback')).toBeTruthy()
   expect(
     screen.getByText(
       'Embedding retrieval is temporarily unavailable; these citations came from exact-term search.'

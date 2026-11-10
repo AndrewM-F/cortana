@@ -1050,7 +1050,7 @@ test('answer notes use the shared Callout and keep the memory block a labelled r
   expect(callouts[2]?.textContent).toContain('Extractive mode keeps citations stable')
   expect(document.querySelector('.answer-copy, .answer-memory, .answer-note')).toBeNull()
 })
-test('a reflection keeps its chronology and proposed memories as labelled Callout regions', () => {
+test('a reflection keeps its chronology and proposed memories as labelled Callout regions', async () => {
   render(() => (
     <Workspace
       {...props}
@@ -1101,7 +1101,8 @@ test('a reflection keeps its chronology and proposed memories as labelled Callou
     />
   ))
   for (const name of ['Reflection chronology', 'Review-only proposed memories']) {
-    const region = screen.getByRole('region', { name })
+    // The reflection view loads on demand, so wait for it.
+    const region = await screen.findByRole('region', { name })
     expect(region.getAttribute('data-slot')).toBe('callout')
   }
   expect(screen.getByText('Releases are weekly.').closest('[data-slot="callout"]')).toBeTruthy()
