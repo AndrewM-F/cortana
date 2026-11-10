@@ -39,7 +39,12 @@ const lanes = [
 ]
 
 const filter = process.argv[2]
-const selected = filter ? lanes.filter(([name]) => name === filter) : lanes
+// CI sets UNIT_LANE_SKIP to the lanes another job already runs (eval: rust-test; web: build).
+const skip = new Set((process.env.UNIT_LANE_SKIP ?? '').split(/[\s,]+/).filter(Boolean))
+const selected = (filter ? lanes.filter(([name]) => name === filter) : lanes).filter(
+  ([name]) => name === filter || !skip.has(name)
+)
+for (const name of skip) if (!filter) console.log(`[unit-lane] ${name}: skipped (UNIT_LANE_SKIP)`)
 if (selected.length === 0) {
   console.error(`Unknown unit lane: ${filter}. Expected one of ${lanes.map(([n]) => n).join(', ')}`)
   process.exit(1)

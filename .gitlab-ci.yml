@@ -7,3 +7,25 @@ include:
       - templates/bun.yml
       - templates/rust.yml
       - templates/python.yml
+
+# The unit job's eval lane (cargo test --test evaluation) is part of rust-test, and its web lane
+# (apps/web build) is the build job, so CI skips both here and runs each once.
+unit:
+  variables:
+    UNIT_LANE_SKIP: eval web
+
+# The desktop bridge is its own Cargo workspace (excluded from the root one), so rust-test never ran
+# its tests.
+desktop-core-test:
+  extends: .adea-rust-test-lane
+  stage: test
+  rules:
+    - !reference [.adea-rules, skip-main-push]
+    - exists: [apps/desktop/core/Cargo.toml]
+  before_script:
+    - !reference [.adea-linux-tmp, script]
+    - mise install --yes
+    - eval "$(mise env -s bash)"
+    - !reference [.adea-cargo-cache, script]
+  script:
+    - cargo test --manifest-path apps/desktop/core/Cargo.toml --locked
