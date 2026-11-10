@@ -170,10 +170,36 @@ export function useSourceJobs() {
   const foreground = useDesktopForeground()
   const [retryNonce, setRetryNonce] = createSignal(0)
   let pollEpoch = 0
+  let revision = 0
+  const revisions = new Map<string, number>()
+
+  const record = (job: DesktopSourceJob) => {
+    const next = upsertJob(jobs, job)
+    if (next === jobs) return false
+    revisions.set(job.id, ++revision)
+    setJobs(reconcile(next))
+    const retained = new Set(next.map((item) => item.id))
+    for (const id of revisions.keys()) if (!retained.has(id)) revisions.delete(id)
+    return true
+  }
 
   const remember = (job: DesktopSourceJob) => {
     setError('')
-    setJobs(reconcile(upsertJob(jobs, job)))
+    const existing = jobs.find((item) => item.id === job.id)
+    // reconcile mutates store objects in place, so capture the old snapshot first.
+    const previous = existing && { ...existing, acl: [...existing.acl] }
+    if (!record(job)) return () => {}
+    const recordedRevision = revisions.get(job.id)
+    return () => {
+      if (
+        job.status !== 'cancelling' ||
+        previous?.status !== 'running' ||
+        revisions.get(job.id) !== recordedRevision
+      )
+        return
+      revisions.set(job.id, ++revision)
+      setJobs(reconcile(jobs.map((item) => (item.id === job.id ? previous : item))))
+    }
   }
 
   createEffect(() => {
@@ -190,6 +216,11 @@ export function useSourceJobs() {
     void getDesktopSourceJobs()
       .then((next) => {
         if (disposed || epoch !== pollEpoch || !foreground()) return null
+        for (const candidate of next) {
+          const existing = jobs.find((job) => job.id === candidate.id)
+          if (!existing || !snapshotRegresses(existing, candidate))
+            revisions.set(candidate.id, ++revision)
+        }
         setJobs(reconcile(mergeJobSnapshots(jobs, next)))
         setError('')
         return null
@@ -213,8 +244,9 @@ export function useSourceJobs() {
           let nextError: string | null = null
           results.forEach((result, index) => {
             if (result.status === 'fulfilled') {
-              setJobs(reconcile(upsertJob(jobs, result.value)))
+              record(result.value)
             } else if (isMissingJobError(result.reason)) {
+              revisions.delete(ids[index])
               setJobs(reconcile(dropJob(jobs, ids[index])))
             } else if (result.reason instanceof Error) {
               nextError = result.reason.message || 'Source job status unavailable'

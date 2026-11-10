@@ -1,6 +1,6 @@
 import { act } from './test/act'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, renderHook } from 'solid-testing-library'
+import { cleanup, fireEvent, renderHook, waitFor } from 'solid-testing-library'
 import type { DesktopSourceJob } from './types'
 afterEach(cleanup)
 function jobOf(
@@ -286,6 +286,69 @@ test('isMissingJobError matches only the native missing-job message', () => {
 test('describeSourceJob includes the source operation and current state', () => {
   expect(describeSourceJob(jobOf('job-1', 'running'))).toBe('work-code · validation · running')
 })
+test('failed cancellation can restore a running job for retry', () => {
+  const running = jobOf('retry-cancellation', 'running')
+  const { result } = renderHook(() => useSourceJobs())
+  act(() => {
+    result.remember({ ...running, acl: [...running.acl] })
+    const rollback = result.remember({ ...running, status: 'cancelling', summary: 'Cancelling…' })
+    // An older running poll must not cancel the optimistic transition.
+    result.remember(running)
+    expect(result.jobs[0]?.status).toBe('cancelling')
+    rollback()
+  })
+  expect(result.jobs[0]?.status).toBe('running')
+  expect(result.jobs[0]?.summary).toBe(running.summary)
+})
+
+test('failed cancellation does not replace a newer terminal snapshot', () => {
+  const running = jobOf('completed-during-cancel', 'running')
+  const completed = jobOf(running.id, 'succeeded')
+  const { result } = renderHook(() => useSourceJobs())
+  act(() => {
+    result.remember(running)
+    const rollback = result.remember({ ...running, status: 'cancelling' })
+    result.remember(completed)
+    rollback()
+  })
+  expect(result.jobs[0]).toEqual(completed)
+})
+
+test('failed cancellation does not undo a newer native cancelling snapshot', () => {
+  const running = jobOf('native-cancelling', 'running')
+  const { result } = renderHook(() => useSourceJobs())
+  act(() => {
+    result.remember(running)
+    const rollback = result.remember({ ...running, status: 'cancelling', summary: 'Pending' })
+    result.remember({ ...running, status: 'cancelling', summary: 'Native accepted' })
+    rollback()
+  })
+  expect(result.jobs[0]?.summary).toBe('Native accepted')
+})
+
+test('a terminal poll arriving during cancellation prevents rollback', async () => {
+  const running = jobOf('poll-during-cancel', 'running')
+  const completed = jobOf(running.id, 'succeeded')
+  let resolvePoll!: (job: DesktopSourceJob) => void
+  state.pending = new Promise((resolve) => {
+    resolvePoll = resolve
+  })
+  const { result } = renderHook(() => useSourceJobs())
+  let rollback!: () => void
+  act(() => {
+    result.remember({ ...running, acl: [...running.acl] })
+    rollback = result.remember({ ...running, status: 'cancelling' })
+  })
+  await waitFor(() => expect(state.statusCalls).toContain(running.id), { timeout: 2_000 })
+  await act(async () => {
+    resolvePoll(completed)
+    await Promise.resolve()
+  })
+  await waitFor(() => expect(result.jobs[0]?.status).toBe('succeeded'))
+  act(rollback)
+  expect(result.jobs[0]?.status).toBe('succeeded')
+})
+
 test('the hook polls only active ids and keeps the latest snapshot', async () => {
   const running = jobOf('job-1', 'running')
   state.polled.set('job-1', running)
