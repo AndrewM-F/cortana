@@ -17,7 +17,16 @@ const lanes = [
   ['js', ['bun', 'scripts/run-js-tests.mjs']],
   // Fails fast when Cargo.lock member versions drift from the manifests —
   // release branches would otherwise hit this only in a later --locked build.
-  ['lockfile', ['sh', '-c', 'cargo metadata --format-version 1 --locked --offline >/dev/null']],
+  // `cargo fetch --locked` first fills a cold registry (CI containers start with an
+  // empty one), so the --offline check tests the lockfile, not the cache.
+  [
+    'lockfile',
+    [
+      'sh',
+      '-c',
+      'cargo fetch --locked --quiet && cargo metadata --format-version 1 --locked --offline >/dev/null',
+    ],
+  ],
   ['pytest', ['uv', 'run', 'pytest', '-m', 'not integration and not smoke']],
   ['docs', ['uv', 'run', 'python', 'scripts/check-docs-consistency.py']],
   [
