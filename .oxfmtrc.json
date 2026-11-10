@@ -19,6 +19,7 @@
     "design/b1-canvas/harness/assets/",
     "design/b1-canvas/project/Confirm*.dc.html",
     "design/b1-canvas/project/Update*.dc.html",
-    ".code-foundry"
+    ".code-foundry",
+    ".agents"
   ]
 }

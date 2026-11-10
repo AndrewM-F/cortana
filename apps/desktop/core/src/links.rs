@@ -1,5 +1,5 @@
-//! Commands that open links and files outside Cortana: the project page, the
-//! owner-only secret file, and validated external or local source links.
+//! Commands that open links and files outside Cortana: the owner-only secret
+//! file, and validated external or local source links.
 
 use std::{
     fs,
@@ -9,12 +9,6 @@ use std::{
 use url::Url;
 
 use crate::settings;
-
-const PROJECT_URL: &str = "https://github.com/adea-ai/cortana";
-
-pub fn open_project() -> Result<(), String> {
-    open::that(PROJECT_URL).map_err(|error| format!("open Cortana project page: {error}"))
-}
 
 /// Open the configured secret file in the user's editor and record the open
 /// (never the contents) in the desktop audit log.

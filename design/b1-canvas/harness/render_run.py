@@ -141,7 +141,9 @@ def main():
         ]
     if len(set(declared)) != len(declared):
         raise SystemExit("render_run: canvas.json order has duplicate boards")
-    run_id = f"{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    run_id = (
+        f"{datetime.datetime.now(datetime.UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    )
     with open(os.path.join(out, "_RUN"), "w", encoding="utf-8") as f:
         f.write(run_id + "\n")
 
@@ -171,7 +173,8 @@ def main():
     procs = []
     if not failures:
         for part in range(args.parts):
-            argv = renderer_argv() + [
+            argv = [
+                *renderer_argv(),
                 "--project",
                 snapshot,
                 "--out",
@@ -306,7 +309,7 @@ def main():
     manifest = {
         "tool": TOOL,
         "runId": run_id,
-        "createdUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "createdUtc": datetime.datetime.now(datetime.UTC).isoformat(),
         "source": identity,
         "snapshot": SNAPSHOT,
         "declaredCount": len(declared),

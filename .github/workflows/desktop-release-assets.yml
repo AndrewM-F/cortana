@@ -28,7 +28,7 @@ jobs:
       bun-version: 1.4.4
       # The build compiles the Rust sidecars (cortana-desktop-bridge and the cortana CLI)
       # with the toolchain pinned in rust-toolchain.toml and prepares resources with Node.
-      node-version: 24.21.0
+      node-version: 24.22.2
       prepare-command: rustup toolchain install
       build-timeout-minutes: 90
       release-signing-key-id: cortana-desktop-2026b

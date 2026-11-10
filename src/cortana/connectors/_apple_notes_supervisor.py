@@ -162,7 +162,7 @@ def main() -> None:
     else:
         assert watchdog is not None
         try:
-            exporter = subprocess.Popen(args)  # noqa: S603
+            exporter = subprocess.Popen(args)
         except OSError as error:
             message = {"error": _oserror_details(error)}
         else:

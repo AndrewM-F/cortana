@@ -25,7 +25,6 @@ export const BRIDGE_COMMANDS = [
   'brain_graph',
   'brain_audit',
   'desktop_audit',
-  'desktop_project_open',
   'desktop_secret_file_open',
   'desktop_url_open',
   'desktop_schedule_get',

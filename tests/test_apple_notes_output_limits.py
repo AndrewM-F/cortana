@@ -378,9 +378,7 @@ def test_group_with_a_live_or_unknown_member_is_not_gone(
 
 
 def test_process_group_states_reads_a_real_zombie_group() -> None:
-    child = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", "pass"], start_new_session=True
-    )
+    child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         states = apple_notes._process_group_states(child.pid, deadline)

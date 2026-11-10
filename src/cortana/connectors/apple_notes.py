@@ -135,7 +135,7 @@ def _run_export(args: list[str], timeout: int) -> subprocess.CompletedProcess[st
     parent_supervisor_control, supervisor_control = socket.socketpair()
     parent_watchdog_control, watchdog_control = socket.socketpair()
     try:
-        process = subprocess.Popen(  # noqa: S603
+        process = subprocess.Popen(
             [
                 PYTHON,
                 "-m",
@@ -355,7 +355,7 @@ def _process_group_states(process_group_id: int, deadline: float) -> list[str] |
     if remaining <= 0:
         return None
     try:
-        listing = subprocess.run(  # noqa: S603
+        listing = subprocess.run(
             ["/bin/ps", "-axo", "pgid=,stat="],
             stdin=subprocess.DEVNULL,
             capture_output=True,

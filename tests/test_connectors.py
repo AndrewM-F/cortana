@@ -13,7 +13,7 @@ import time
 import types
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import pytest
@@ -512,7 +512,7 @@ class FakeSlackClient:
 
 
 class FakeDiscordRpc:
-    messages = [
+    messages: ClassVar[list[dict[str, Any]]] = [
         {
             "id": "99",
             "content": "Status",
@@ -913,7 +913,7 @@ def test_discord_cross_channel_id_collision_preserves_cached_messages(tmp_path: 
     }
 
     class Channels(FakeDiscordRpc):
-        pages: dict[str, list[dict[str, Any]]] = {}
+        pages: ClassVar[dict[str, list[dict[str, Any]]]] = {}
 
         def get_channel(self, channel_id: str) -> dict[str, Any]:
             return {"messages": self.pages[channel_id]}
@@ -4199,7 +4199,7 @@ def test_calendar_full_listing_reuses_cutoff_across_pages(monkeypatch: pytest.Mo
             return real_datetime(2026, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=calls)
 
     class Session:
-        requests: list[dict[str, Any]] = []
+        requests: ClassVar[list[dict[str, Any]]] = []
 
         def request(self, *_args: Any, **kwargs: Any) -> httpx.Response:
             params = kwargs["params"].copy()
@@ -5136,7 +5136,7 @@ def test_gmail_history_bad_detail_keeps_cache_and_cursor_and_retries(tmp_path: P
         "old"
     )
     phase = "invalid"
-    with pytest.raises(RuntimeError, match="Gmail .*conversion failed"):
+    with pytest.raises(RuntimeError, match=r"Gmail .*conversion failed"):
         list(fetch_gmail(token, "work", client=client, cache_dir=cache))
     with sqlite3.connect(cache / "gmail.sqlite3") as db:
         assert db.execute("SELECT history_id FROM sync_state").fetchone() == ("100",)

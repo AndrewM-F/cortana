@@ -301,6 +301,15 @@ export async function openDesktopUrl(url: string): Promise<void> {
   if (!isDesktopApp) throw new Error('Desktop URL opens are available in Cortana Desktop')
   const safe = safeSourceLink(url, { allowLocalFile: true })
   if (!safe) throw new Error('Unsupported or unsafe source link')
+  // Web links go to the framework's system-browser service; the bridge keeps the schemes only
+  // it validates (file:, mailto:, slack:, notes:, buzz:).
+  if (/^https?:/i.test(safe)) {
+    const { opened } = await invokeDesktop<{ opened: boolean }>('shell.open-external', {
+      url: safe,
+    })
+    if (!opened) throw new Error('The system browser did not open the link')
+    return
+  }
   return invokeDesktop<void>('desktop_url_open', { url: safe })
 }
 

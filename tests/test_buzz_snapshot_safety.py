@@ -133,7 +133,7 @@ def test_log_symlink_replacement_is_rejected_without_descriptor_relative_open(
 
     fired = inject_before_open(monkeypatch, "agent.log", replace)
     documents: list[Document] = []
-    with pytest.raises(RuntimeError, match="Buzz log changed while it was being opened|symlink"):
+    with pytest.raises(RuntimeError, match=r"Buzz log changed while it was being opened|symlink"):
         documents = list(buzz.fetch(root, max_documents=10))
     assert fired
     assert all(document.content != "synthetic-outside-fixture" for document in documents)
@@ -466,7 +466,7 @@ def test_full_snapshot_rejects_unavailable_component(tmp_path: Path, missing: st
         empty_persona_database(agents / "retention.db")
     if missing != "logs":
         (agents / "logs").mkdir()
-    with pytest.raises(RuntimeError, match="Buzz.*(database|logs)"):
+    with pytest.raises(RuntimeError, match=r"Buzz.*(database|logs)"):
         list(buzz.fetch(tmp_path))
     assert list(buzz.fetch(tmp_path, max_documents=1)) == []
 

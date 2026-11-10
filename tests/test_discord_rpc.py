@@ -121,7 +121,7 @@ def test_discord_rpc_connect_reports_last_handshake_failure_and_closes_socket(
     monkeypatch.setattr(chat, "_discord_socket_paths", lambda: ["/bad-handshake"])
     monkeypatch.setattr(chat.socket, "socket", lambda *_args: socket)
 
-    with pytest.raises(RuntimeError, match="Discord Desktop RPC is unavailable.*handshake failed"):
+    with pytest.raises(RuntimeError, match=r"Discord Desktop RPC is unavailable.*handshake failed"):
         chat._DiscordRpc.connect("fixture-client", "fixture-token")
 
     assert socket.closed

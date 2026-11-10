@@ -34,9 +34,18 @@ packages = ["src/cortana"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# Vendored agent skills keep their upstream text.
+extend-exclude = [".agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# The formatter owns line length; long strings and URLs stay unwrapped.
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests take `list(generator)[0]` on purpose: draining the generator runs its side effects.
+"tests/**" = ["RUF015"]
+"design/**/tests/**" = ["RUF015"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-config --strict-markers"

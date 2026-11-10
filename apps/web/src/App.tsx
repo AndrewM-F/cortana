@@ -136,6 +136,7 @@ import type {
 } from './types'
 import { useDesktopForeground } from './lib/foreground'
 import { createBoundedCache } from './lib/boundedCache'
+import { PROJECT_URL } from './lib/project'
 import './shadcn.css'
 const loadSettingsView = () => import('./components/SettingsView')
 const M7ActivityInbox = lazy(() =>
@@ -236,7 +237,7 @@ function cortanaFeedbackUrl(version: string | undefined, platform: 'desktop' | '
     template: 'feedback.yml',
     context: `App: Cortana\nVersion: ${version || 'unavailable'}\nPlatform: ${platform}`,
   })
-  return `https://github.com/adea-ai/cortana/issues/new?${params.toString()}`
+  return `${PROJECT_URL}/issues/new?${params.toString()}`
 }
 const paneWidthsStorageKey = 'cortana.pane-widths'
 const sidebarOpenStorageKey = 'cortana.sidebar'
@@ -2733,7 +2734,7 @@ function CortanaApplication() {
                   version: desktopInfo()?.desktop_version,
                   platform: isDesktopApp ? 'desktop' : 'web',
                   copyright: 'Copyright © 2026 Cortana contributors',
-                  sourceUrl: 'https://github.com/adea-ai/cortana',
+                  sourceUrl: PROJECT_URL,
                 }}
                 openExternal={openExternal}
                 restoreFocusRef={() => aboutOpenerRef.current}

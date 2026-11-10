@@ -18,7 +18,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -398,7 +398,7 @@ def _corpus_metadata(value: Any) -> dict[str, str]:
         raise ManifestError(
             "corpus approval timestamps must be RFC3339 with a valid window"
         ) from error
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if approved_time > now or (expires_time is not None and expires_time <= now):
         raise ManifestError("corpus approval window is not active")
 

@@ -138,7 +138,7 @@ def test_docx_missing_document_xml_is_rejected(tmp_path: Path) -> None:
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("word/styles.xml", "<styles />")
 
-    with pytest.raises(RuntimeError, match="missing word/document.xml"):
+    with pytest.raises(RuntimeError, match=r"missing word/document\.xml"):
         google._extract_docx_text(str(path))
 
 

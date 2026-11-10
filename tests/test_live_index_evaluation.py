@@ -262,7 +262,7 @@ def test_live_manifest_preflight_is_sanitized_and_does_not_contact_an_index(tmp_
 def test_manifest_rejects_unsafe_or_expired_corpus_metadata() -> None:
     invalid = manifest()
     invalid["corpus"]["digest"] = "sha256:not-a-digest"
-    with pytest.raises(live.ManifestError, match="corpus.digest"):
+    with pytest.raises(live.ManifestError, match=r"corpus\.digest"):
         live.validate_manifest(invalid)
 
     invalid = manifest()
@@ -303,7 +303,7 @@ def test_manifest_rejects_private_paths_and_unsafe_lifecycle() -> None:
 
     invalid = manifest()
     invalid["governance"]["lifecycle"]["deletion"] = "automatic"
-    with pytest.raises(live.ManifestError, match="lifecycle.deletion"):
+    with pytest.raises(live.ManifestError, match=r"lifecycle\.deletion"):
         live.validate_manifest(invalid)
 
     invalid = manifest()
@@ -330,7 +330,7 @@ def test_manifest_requires_corpus_provenance_and_reviewer_approval() -> None:
 
     invalid = manifest()
     invalid["corpus"].pop("reviewer")
-    with pytest.raises(live.ManifestError, match="corpus.reviewer"):
+    with pytest.raises(live.ManifestError, match=r"corpus\.reviewer"):
         live.validate_manifest(invalid)
 
     invalid = manifest()

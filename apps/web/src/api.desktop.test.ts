@@ -18,8 +18,10 @@ const graphPage: BrainGraphPage = {
 }
 const calls: Array<[string, unknown]> = []
 let cursorConflict = false
+let reply: ServiceResult | undefined
 const invokeService = mock(async (name: string, input: unknown): Promise<ServiceResult> => {
   calls.push([name, input])
+  if (reply) return reply
   if (cursorConflict) {
     return {
       ok: false,
@@ -46,11 +48,12 @@ const bootstrapKey = '__frameworkAcquireBootstrap'
 const hadBootstrap = Reflect.has(globalThis, bootstrapKey)
 const previousBootstrap = Reflect.get(globalThis, bootstrapKey)
 Reflect.set(globalThis, bootstrapKey, () => {})
-const { getGraph, isDesktopApp } = await import('./api')
+const { getGraph, isDesktopApp, openDesktopUrl } = await import('./api')
 
 afterEach(() => {
   calls.length = 0
   cursorConflict = false
+  reply = undefined
   if (hadBootstrap) Reflect.set(globalThis, bootstrapKey, previousBootstrap)
   else Reflect.deleteProperty(globalThis, bootstrapKey)
 })
@@ -155,4 +158,19 @@ test('dispatches focused graph and paginated graph requests through Desktop serv
       limit: 100,
     },
   })
+})
+
+test('web links open through the framework browser service and other schemes through the bridge', async () => {
+  reply = { ok: true, value: { opened: true } }
+  await openDesktopUrl('https://example.com/doc')
+  reply = { ok: true, value: null }
+  await openDesktopUrl('mailto:owner@example.com')
+  expect(calls).toEqual([
+    ['shell.open-external', { url: 'https://example.com/doc' }],
+    ['desktop_url_open', { url: 'mailto:owner@example.com' }],
+  ])
+  reply = { ok: true, value: { opened: false } }
+  await expect(openDesktopUrl('https://example.com/doc')).rejects.toThrow(
+    'The system browser did not open the link'
+  )
 })

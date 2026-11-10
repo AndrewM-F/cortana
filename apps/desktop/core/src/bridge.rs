@@ -79,7 +79,6 @@ pub const COMMANDS: &[&str] = &[
     "brain_graph",
     "brain_audit",
     "desktop_audit",
-    "desktop_project_open",
     "desktop_secret_file_open",
     "desktop_url_open",
     "desktop_schedule_get",
@@ -549,10 +548,6 @@ fn dispatch_blocking(
                 &context.config_path,
                 limit,
             )?)
-        }
-        "desktop_project_open" => {
-            let NoArgs {} = parse_args(command, args)?;
-            to_value(links::open_project()?)
         }
         "desktop_secret_file_open" => {
             let NoArgs {} = parse_args(command, args)?;

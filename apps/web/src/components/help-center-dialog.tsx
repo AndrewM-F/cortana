@@ -1,6 +1,7 @@
 import { ApplicationHelp, type HelpLink, type HelpShortcut } from '@adea-ai/app-framework/app-help'
 import { createMemo } from 'solid-js'
 
+import { PROJECT_URL } from '../lib/project'
 import { shortcutLabel } from '../shortcuts'
 
 export type HelpCenterDialogProps = {
@@ -25,17 +26,17 @@ const PROJECT_LINKS: readonly HelpLink[] = [
   {
     label: 'GitHub project',
     description: 'Source, releases, and issues.',
-    url: 'https://github.com/adea-ai/cortana',
+    url: PROJECT_URL,
   },
   {
     label: 'Documentation',
     description: 'Architecture, ingestion, query, and operations guides.',
-    url: 'https://github.com/adea-ai/cortana/tree/main/docs',
+    url: `${PROJECT_URL}/tree/main/docs`,
   },
   {
     label: 'Release notes',
     description: 'What changed in every shipped version.',
-    url: 'https://github.com/adea-ai/cortana/releases',
+    url: `${PROJECT_URL}/releases`,
   },
 ]
 

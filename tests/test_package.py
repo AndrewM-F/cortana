@@ -1,8 +1,7 @@
 import json
+import tomllib
 from importlib.metadata import version
 from pathlib import Path
-
-import tomllib
 
 from cortana import __version__
 

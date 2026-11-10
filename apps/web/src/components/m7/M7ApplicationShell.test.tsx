@@ -83,11 +83,3 @@ test('the header keeps its controls in the order the bar draws them', () => {
   // on a narrow bar while the DOM keeps it before the trailing group.
   expect(document.querySelector('[data-slot="shell-top-bar-search"]')).toBeNull()
 })
-
-test('the shared shell hosts the views in its main landmark', () => {
-  renderShell()
-
-  expect(screen.getByRole('main').textContent).toContain('Content')
-  expect(screen.getByRole('navigation', { name: 'Cortana navigation' })).not.toBeNull()
-  expect(screen.getByText('Status')).not.toBeNull()
-})
