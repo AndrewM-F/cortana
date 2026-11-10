@@ -1,0 +1,40 @@
+# Release only. GitLab CI tests and validates merge requests before they reach main, so nothing here
+# re-runs tests. Runs on pushes to main.
+#
+# release: release-please against GitLab (shared script from adea-ai/misc/ci-templates). On an
+#   ordinary commit it opens or updates the release merge request and sets it to auto-merge once its
+#   pipeline exists. Once a release merge request has merged, it checks that the release merge
+#   request's own GitLab pipeline passed, then creates the GitLab release and its v<x.y.z> tag. The
+#   tag's GitLab pipeline builds, signs and publishes the desktop app (.gitlab-ci.yml).
+version: 2.1
+
+parameters:
+  release_tooling_ref:
+    type: string
+    default: v1
+
+jobs:
+  release:
+    docker:
+      - image: cimg/node:24.22.2
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Fetch tags and the shared release tooling
+          command: |
+            git fetch -q --tags origin
+            npm install --silent --prefix "$HOME/rp" --no-audit --no-fund release-please@17.11.2
+            curl -fsS -H "PRIVATE-TOKEN: $GITLAB_RELEASE_TOKEN" -o "$HOME/release-please-gitlab.mjs" \
+              "https://gitlab.com/api/v4/projects/adea-ai%2Fmisc%2Fci-templates/repository/files/circleci%2Frelease-please-gitlab.mjs/raw?ref=<< pipeline.parameters.release_tooling_ref >>"
+      - run:
+          name: release-please
+          command: NODE_PATH="$HOME/rp/node_modules" node "$HOME/release-please-gitlab.mjs"
+
+workflows:
+  release:
+    when:
+      equal: [main, << pipeline.git.branch >>]
+    jobs:
+      - release:
+          context: release-please
