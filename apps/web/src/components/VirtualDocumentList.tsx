@@ -6,12 +6,14 @@ import {
   createMemo,
   createSignal,
   For,
+  on,
   onCleanup,
   onMount,
 } from 'solid-js'
 
 import type { BrainDocumentSummary } from '../types'
 import { virtualRange } from '../virtualization'
+import { createMeasuredRows } from '../lib/measuredRows'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { ScrollArea } from '@adea-ai/ui/components/ui/scroll-area'
 
@@ -27,46 +29,45 @@ export function VirtualDocumentList(props: {
   onLoadMore: () => void
 }) {
   let viewportRef: HTMLDivElement | undefined
-  let rowRef: HTMLButtonElement | undefined
-  let rowObserver: ResizeObserver | undefined
   const [rowHeight, setRowHeight] = createSignal(DEFAULT_ROW_HEIGHT)
+  const rows = createMeasuredRows<HTMLButtonElement>(setRowHeight)
   let loadRequested = false
   let pendingScrollTop = 0
   let scrollFrame: number | null = null
   let prefetchTimer: number | null = null
   const [scrollTop, setScrollTop] = createSignal(0)
   const [viewportHeight, setViewportHeight] = createSignal(240)
-  const selectedIndex = () =>
+  const selectedIndex = createMemo(() =>
     Math.max(
       0,
       props.documents.findIndex((document) => document.id === props.selectedDocument)
     )
+  )
   const [keyboardFocused, setKeyboardFocused] = createSignal(false)
   const [activeIndex, setActiveIndex] = createSignal(0)
 
   const range = createMemo(() =>
     virtualRange(props.documents.length, scrollTop(), viewportHeight(), rowHeight())
   )
+  const activeDocument = createMemo(() => {
+    const index = activeIndex()
+    const visible = range()
+    return index >= visible.start && index < visible.end ? props.documents[index] : undefined
+  })
 
   // Keep the keyboard cursor aligned with the external selection.
-  createComputed(() => setActiveIndex(selectedIndex()))
-
-  function measureRow() {
-    const height = rowRef?.getBoundingClientRect().height
-    if (height && height > 0) setRowHeight(height)
-  }
+  createComputed(
+    on([() => props.selectedDocument, selectedIndex], ([, index]) => {
+      setActiveIndex(index)
+      if (keyboardFocused()) scrollIndexIntoView(index)
+    })
+  )
 
   onMount(() => {
     const observer = new ResizeObserver(([entry]) => setViewportHeight(entry.contentRect.height))
     observer.observe(viewportRef!)
-    rowObserver = new ResizeObserver(measureRow)
-    if (rowRef) rowObserver.observe(rowRef)
-    measureRow()
     onCleanup(() => {
       observer.disconnect()
-      rowObserver?.disconnect()
-      rowRef = undefined
-      rowObserver = undefined
       if (scrollFrame !== null) window.cancelAnimationFrame(scrollFrame)
       if (prefetchTimer !== null) window.clearTimeout(prefetchTimer)
     })
@@ -94,18 +95,38 @@ export function VirtualDocumentList(props: {
     // Keyboard focus is a strong open intent — warm the detail cache so the
     // Enter press paints immediately.
     props.onPrefetch?.(props.documents[next].id)
+    scrollIndexIntoView(next)
+  }
+
+  function scrollIndexIntoView(next: number) {
     const viewport = viewportRef!
     if (!viewport) return
     const top = next * rowHeight()
+    const height = viewport.clientHeight || viewportHeight()
     if (top < viewport.scrollTop) viewport.scrollTop = top
-    else if (top + rowHeight() > viewport.scrollTop + viewport.clientHeight) {
-      viewport.scrollTop = top + rowHeight() - viewport.clientHeight
+    else if (top + rowHeight() > viewport.scrollTop + height) {
+      viewport.scrollTop = top + rowHeight() - height
     }
     // Keyboard navigation must mount the active option in the same update;
     // waiting for a scroll event leaves aria-activedescendant pointing away
     // from the rendered window until the next animation frame.
     setScrollTop(viewport.scrollTop)
   }
+
+  function keepActiveInViewport(top: number) {
+    if (!props.documents.length) return
+    const height = viewportRef?.clientHeight || viewportHeight()
+    const first = Math.min(props.documents.length - 1, Math.floor(Math.max(0, top) / rowHeight()))
+    const last = Math.min(
+      props.documents.length - 1,
+      Math.max(first, Math.ceil((Math.max(0, top) + height) / rowHeight()) - 1)
+    )
+    setActiveIndex((current) => Math.max(first, Math.min(last, current)))
+  }
+
+  createEffect(() => {
+    if (keyboardFocused()) keepActiveInViewport(scrollTop())
+  })
 
   function handleKeyDown(event: KeyboardEvent) {
     if (!props.documents.length) return
@@ -127,13 +148,14 @@ export function VirtualDocumentList(props: {
       aria-label="Documents"
       aria-busy={props.loading}
       aria-activedescendant={
-        props.documents[activeIndex()]
-          ? `document-option-${props.documents[activeIndex()].id}`
-          : undefined
+        activeDocument() ? `document-option-${activeDocument()!.id}` : undefined
       }
       tabIndex={0}
       onKeyDown={handleKeyDown}
-      onFocus={() => setKeyboardFocused(true)}
+      onFocus={() => {
+        setKeyboardFocused(true)
+        keepActiveInViewport(viewportRef?.scrollTop ?? 0)
+      }}
       onBlur={() => setKeyboardFocused(false)}
       onScroll={(event) => {
         const viewport = event.currentTarget
@@ -144,6 +166,7 @@ export function VirtualDocumentList(props: {
           scrollFrame = window.requestAnimationFrame(() => {
             scrollFrame = null
             setScrollTop(pendingScrollTop)
+            if (keyboardFocused()) keepActiveInViewport(pendingScrollTop)
           })
         }
         if (
@@ -161,16 +184,18 @@ export function VirtualDocumentList(props: {
         <For each={props.documents.slice(range().start, range().end)}>
           {(document, offset) => {
             const index = () => range().start + offset()
+            let rowRef: HTMLButtonElement | undefined
+            onCleanup(() => {
+              if (!rowRef) return
+              rows.unregister(rowRef)
+            })
             return (
               <ListRow
                 as="button"
                 type="button"
                 ref={(el: HTMLButtonElement) => {
                   rowRef = el
-                  rowObserver?.disconnect()
-                  rowObserver?.observe(el)
-                  // Refs run before the row is attached and attributes are applied.
-                  queueMicrotask(measureRow)
+                  rows.register(el)
                 }}
                 id={`document-option-${document.id}`}
                 role="option"

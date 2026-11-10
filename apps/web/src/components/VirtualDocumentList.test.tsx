@@ -1,4 +1,4 @@
-import { createSignal } from 'solid-js'
+import { batch, createSignal } from 'solid-js'
 import { afterEach, expect, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
 import { VirtualDocumentList } from './VirtualDocumentList'
@@ -84,6 +84,214 @@ test('rows loaded after mount are measured and observed before virtualizing thei
     HTMLElement.prototype.getBoundingClientRect = originalBounds
     ResizeObserver.prototype.observe = originalObserve
   }
+})
+
+test('keeps measuring mounted rows after the observed row is filtered out', async () => {
+  const originalBounds = HTMLElement.prototype.getBoundingClientRect
+  const originalResizeObserver = globalThis.ResizeObserver
+  let rowHeight = 48
+  const observers: ControlledObserver[] = []
+  class ControlledObserver {
+    targets = new Set<Element>()
+    constructor(private callback: ResizeObserverCallback) {
+      observers.push(this)
+    }
+    observe(target: Element) {
+      this.targets.add(target)
+    }
+    unobserve(target: Element) {
+      this.targets.delete(target)
+    }
+    disconnect() {
+      this.targets.clear()
+    }
+    notify() {
+      this.callback([], this as unknown as ResizeObserver)
+    }
+  }
+  globalThis.ResizeObserver = ControlledObserver as unknown as typeof ResizeObserver
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    return this.hasAttribute('data-m7-document-row')
+      ? new DOMRect(0, 0, 200, rowHeight)
+      : originalBounds.call(this)
+  }
+  try {
+    const all = Array.from({ length: 100 }, (_, index) => ({
+      ...firstDocumentsPage.documents[0],
+      id: `measured-${index}`,
+    }))
+    const [documents, setDocuments] = createSignal(all)
+    render(() => (
+      <VirtualDocumentList
+        documents={documents()}
+        selectedDocument=""
+        loading={false}
+        hasMore={false}
+        onSelect={() => {}}
+        onLoadMore={() => {}}
+      />
+    ))
+    const space = document.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')!
+    await waitFor(() => expect(space.style.height).toBe('4800px'))
+    const rowObserver = observers.find((observer) =>
+      [...observer.targets].some((target) => target.hasAttribute('data-m7-document-row'))
+    )!
+    const list = screen.getByRole('listbox', { name: 'Documents' })
+    list.focus()
+    list.scrollTop = 2_400
+    fireEvent.scroll(list)
+    await waitFor(() =>
+      expect(list.getAttribute('aria-activedescendant')).toBe('document-option-measured-50')
+    )
+    rowHeight = 96
+    rowObserver.notify()
+    await waitFor(() =>
+      expect(list.getAttribute('aria-activedescendant')).toBe('document-option-measured-27')
+    )
+    expect(document.getElementById('document-option-measured-27')).toBeTruthy()
+    list.scrollTop = 0
+    fireEvent.scroll(list)
+    rowHeight = 48
+    rowObserver.notify()
+    await waitFor(() =>
+      expect(list.getAttribute('aria-activedescendant')).toBe('document-option-measured-4')
+    )
+    setDocuments(all.slice(0, 4))
+    expect([...rowObserver.targets].every((target) => target.isConnected)).toBe(true)
+    expect(rowObserver.targets.size).toBe(4)
+    rowHeight = 60
+    rowObserver.notify()
+    expect(space.style.height).toBe('240px')
+    cleanup()
+    expect(rowObserver.targets.size).toBe(0)
+  } finally {
+    cleanup()
+    globalThis.ResizeObserver = originalResizeObserver
+    HTMLElement.prototype.getBoundingClientRect = originalBounds
+  }
+})
+
+test('manual scrolling keeps the focused listbox active descendant mounted', async () => {
+  const documents = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `scroll-${index}`,
+  }))
+  let selected = ''
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument={documents[0].id}
+      loading={false}
+      hasMore={false}
+      onSelect={(id) => (selected = id)}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.focus()
+  list.scrollTop = 1_400
+  fireEvent.scroll(list)
+  await waitFor(() => expect(document.getElementById('document-option-scroll-50')).toBeTruthy())
+  const activeId = list.getAttribute('aria-activedescendant')
+  expect(activeId).toBe('document-option-scroll-50')
+  expect(document.getElementById(activeId!)).toBeTruthy()
+  expect(selected).toBe('')
+  fireEvent.keyDown(list, { key: 'ArrowDown' })
+  fireEvent.keyDown(list, { key: 'Enter' })
+  expect(selected).toBe('scroll-51')
+})
+
+test('focusing a previously scrolled list activates a mounted option', async () => {
+  const documents = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `refocus-${index}`,
+  }))
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument={documents[0].id}
+      loading={false}
+      hasMore={false}
+      onSelect={() => {}}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.scrollTop = 1_400
+  fireEvent.scroll(list)
+  await waitFor(() => expect(document.getElementById('document-option-refocus-50')).toBeTruthy())
+  expect(list.getAttribute('aria-activedescendant')).toBeNull()
+  list.focus()
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refocus-50')
+})
+
+test('external selection keeps the focused active option mounted', () => {
+  const documents = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `external-${index}`,
+  }))
+  const [selected, setSelected] = createSignal(documents[0].id)
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument={selected()}
+      loading={false}
+      hasMore={false}
+      onSelect={setSelected}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.focus()
+  setSelected('external-80')
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-external-80')
+  expect(
+    document.getElementById('document-option-external-80')?.getAttribute('aria-selected')
+  ).toBe('true')
+})
+
+test('refreshing an unchanged selection does not pull a scrolled list back', async () => {
+  const initial = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `refresh-${index}`,
+  }))
+  const [documents, setDocuments] = createSignal(initial)
+  const [selected, setSelected] = createSignal(initial[0].id)
+  render(() => (
+    <VirtualDocumentList
+      documents={documents()}
+      selectedDocument={selected()}
+      loading={false}
+      hasMore={false}
+      onSelect={() => {}}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.focus()
+  list.scrollTop = 1_400
+  fireEvent.scroll(list)
+  await waitFor(() =>
+    expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-50')
+  )
+  setDocuments([...initial])
+  expect(list.scrollTop).toBe(1_400)
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-50')
+  setDocuments([...initial.slice(1, 81), initial[0], ...initial.slice(81)])
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-0')
+  expect(document.getElementById('document-option-refresh-0')).toBeTruthy()
+  list.scrollTop = 1_400
+  fireEvent.scroll(list)
+  await waitFor(() =>
+    expect(list.getAttribute('aria-activedescendant')).not.toBe('document-option-refresh-0')
+  )
+  const replacement = { ...initial[0], id: 'refresh-replacement' }
+  batch(() => {
+    setDocuments([...initial.slice(1, 81), replacement, ...initial.slice(81)])
+    setSelected(replacement.id)
+  })
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-replacement')
+  expect(document.getElementById('document-option-refresh-replacement')).toBeTruthy()
 })
 
 test('End and Home keep the active option mounted in a large virtualized list', () => {
