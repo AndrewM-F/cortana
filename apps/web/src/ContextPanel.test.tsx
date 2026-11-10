@@ -1,5 +1,6 @@
 import { act } from './test/act'
 import { afterEach, expect, test } from 'bun:test'
+import { createSignal } from 'solid-js'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
 import type { AnswerResponse, ContextBundle, Evidence } from './types'
 import { ContextPanel } from './components/ContextPanel'
@@ -127,6 +128,81 @@ test('Context panel copy action confirms successful copy', async () => {
     value: originalClipboard,
     configurable: true,
   })
+})
+test('Context panel displays the outcome of the latest copy attempt', async () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const requests: { resolve(): void; reject(error: Error): void }[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    value: {
+      writeText: () => new Promise<void>((resolve, reject) => requests.push({ resolve, reject })),
+    },
+    configurable: true,
+  })
+  try {
+    renderPanel()
+    const button = screen.getByRole('button', { name: 'Copy agent context' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    await act(() => requests[1]!.resolve())
+    await waitFor(() => expect(screen.getByText('Context copied')).toBeTruthy())
+    await act(() => requests[0]!.reject(new Error('old copy failed')))
+    expect(screen.queryByText('old copy failed')).toBeNull()
+    expect(screen.getByText('Context copied')).toBeTruthy()
+
+    fireEvent.click(button)
+    fireEvent.click(button)
+    await act(() => requests[3]!.reject(new Error('latest copy failed')))
+    await waitFor(() => expect(screen.getByText('latest copy failed')).toBeTruthy())
+    await act(() => requests[2]!.resolve())
+    expect(screen.getByText('latest copy failed')).toBeTruthy()
+    expect(screen.queryByText('Context copied')).toBeNull()
+  } finally {
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+})
+test('Context copy feedback is cleared when the context changes', async () => {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const requests: { resolve(): void; reject(error: Error): void }[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: () => new Promise<void>((resolve, reject) => requests.push({ resolve, reject })),
+    },
+  })
+  try {
+    const [context, setContext] = createSignal('first context')
+    render(() => (
+      <ContextPanel
+        query="query"
+        evidence={baseEvidence}
+        answer={baseAnswer}
+        selected={0}
+        status={null}
+        context={context()}
+        contextTokens={1}
+        serverContext={null}
+        contextLoading={false}
+        contextError=""
+        onRetrieveContext={() => {}}
+        onSelect={() => {}}
+        onClose={() => {}}
+      />
+    ))
+    const button = screen.getByRole('button', { name: 'Copy agent context' })
+    fireEvent.click(button)
+    setContext('second context')
+    await act(() => requests[0]!.resolve())
+    expect(screen.queryByText('Context copied')).toBeNull()
+    fireEvent.click(button)
+    await act(() => requests[1]!.resolve())
+    expect(screen.getByText('Context copied')).toBeTruthy()
+    setContext('third context')
+    expect(screen.queryByText('Context copied')).toBeNull()
+  } finally {
+    if (original) Object.defineProperty(navigator, 'clipboard', original)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
 })
 test('Context panel copy falls back when the async clipboard API is unavailable', async () => {
   const originalClipboard = navigator.clipboard
