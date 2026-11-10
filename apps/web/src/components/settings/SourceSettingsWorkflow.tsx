@@ -202,7 +202,7 @@ export function SourcesSection(
     onSecret: (values: Record<string, string>) => void
     clearedSecrets: Set<string>
     onClearSecret: (name: string) => void
-    onJob?: (job: DesktopSourceJob) => void
+    onJob?: (job: DesktopSourceJob) => void | (() => void)
     sourceJobs?: DesktopSourceJob[]
     onPersistSources?: (sources: SourceSettings[]) => Promise<DesktopSettings>
   }
@@ -212,7 +212,7 @@ export function SourcesSection(
   const [job, setJob] = createSignal<DesktopSourceJob | null>(null)
   const applyJob = (next: DesktopSourceJob) => {
     setJob(next)
-    props.onJob?.(next)
+    return props.onJob?.(next)
   }
   const [error, setError] = createSignal('')
   // Per-source actions (setup, authorize, test, sync) all have to run against
@@ -972,17 +972,22 @@ export function SourcesSection(
     const current = observedJob()
     if (!current || current.status !== 'running' || cancelInFlight.has(current.id)) return
     cancelInFlight.add(current.id)
-    const previous = current
-    applyJob({
+    const previous = { ...current, acl: [...current.acl] }
+    const optimistic = {
       ...current,
-      status: 'cancelling',
+      status: 'cancelling' as const,
       summary: `Cancelling source ${current.operation}…`,
-    })
+    }
+    const rollback = applyJob(optimistic)
     setError('')
     try {
       applyJob(await cancelDesktopSourceValidation(current.id))
     } catch (caught) {
-      applyJob(previous)
+      if (typeof rollback === 'function') rollback()
+      if (job() === optimistic) {
+        setJob(previous)
+        if (typeof rollback !== 'function') props.onJob?.(previous)
+      }
       setError(caught instanceof Error ? caught.message : 'Source job cancellation failed')
     } finally {
       cancelInFlight.delete(current.id)

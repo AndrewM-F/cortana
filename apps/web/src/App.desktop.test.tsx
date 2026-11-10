@@ -189,6 +189,7 @@ const buildImportedSettings = (dataDir: string): DesktopPortableSettings => ({
 const state = {
   settings: desktopSettings as DesktopSettings,
   sourceJob: null as DesktopSourceJob | null,
+  sourceCancelError: null as Error | null,
   authorizationCalls: [] as string[],
   connectionCheckCalls: [] as string[],
   embeddingMigrationCalls: [] as string[],
@@ -743,6 +744,7 @@ mock.module('./api', () => ({
     return Promise.resolve(state.sourceJob)
   },
   cancelDesktopSourceValidation: (id: string) => {
+    if (state.sourceCancelError) return Promise.reject(state.sourceCancelError)
     if (!state.sourceJob || state.sourceJob.id !== id) {
       return Promise.reject(new Error('source job was not found'))
     }
@@ -7283,6 +7285,65 @@ test('source limits reject fractional, over-range and incomplete drafts and keep
     state.lastSettingsUpdate = null
   }
 })
+test('a failed source cancellation returns the operation to running so it can be retried', async () => {
+  const originalSettings = state.settings
+  const originalConfirm = window.confirm
+  window.confirm = () => true
+  state.settings = { ...desktopSettings, sources: [{ ...workSource, max_documents: 7 }] }
+  state.sourceCancelError = new Error('Cancellation unavailable')
+  try {
+    await openAdvancedSourceLimits()
+    fireEvent.click(await screen.findByRole('button', { name: 'Test connection' }))
+    const running = await screen.findByText(/Connection check · running/)
+    const card = running.closest('.source-validation-job') as HTMLElement
+    const cancel = within(card).getByRole('button', { name: 'Cancel', exact: true })
+    fireEvent.click(cancel)
+    expect(await screen.findByText('Cancellation unavailable')).toBeTruthy()
+    await waitFor(() => expect(isActionDisabled(cancel)).toBe(false))
+    expect(screen.getByText(/Connection check · running/)).toBeTruthy()
+    state.sourceCancelError = null
+    fireEvent.click(cancel)
+    await waitFor(() => expect(state.sourceJob?.status).toBe('cancelling'))
+  } finally {
+    state.settings = originalSettings
+    window.confirm = originalConfirm
+    state.sourceJob = null
+    state.sourceCancelError = null
+  }
+})
+
+test('a failed cancellation in the Inbox keeps the source job retryable', async () => {
+  const originalSettings = state.settings
+  const originalConfirm = window.confirm
+  window.confirm = () => true
+  state.settings = { ...desktopSettings, sources: [workSource] }
+  state.sourceCancelError = new Error('Cancellation unavailable')
+  try {
+    await openAdvancedSourceLimits()
+    fireEvent.click(await screen.findByRole('button', { name: 'Test connection' }))
+    await screen.findByText('Connection check · running')
+    fireEvent.click(await screen.findByRole('button', { name: 'Knowledge' }))
+    await screen.findByRole('button', { name: 'Search and reflect' })
+    openSystemStatus()
+    fireEvent.click(await findSystemAction({ name: 'Open active source jobs' }))
+    await screen.findByRole('heading', { name: 'Inbox' })
+    const cancel = await screen.findByRole('button', {
+      name: 'Cancel work work-code connection-check',
+    })
+    fireEvent.click(cancel)
+    expect(await screen.findByText('Cancellation unavailable')).toBeTruthy()
+    await waitFor(() => expect(isActionDisabled(cancel)).toBe(false))
+    state.sourceCancelError = null
+    fireEvent.click(cancel)
+    await waitFor(() => expect(state.sourceJob?.status).toBe('cancelling'))
+  } finally {
+    state.settings = originalSettings
+    state.sourceJob = null
+    state.sourceCancelError = null
+    window.confirm = originalConfirm
+  }
+})
+
 test('source limits lock while a source job runs and unlock when it finishes', async () => {
   const originalConfirm = window.confirm
   window.confirm = () => true

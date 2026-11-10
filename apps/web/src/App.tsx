@@ -1958,7 +1958,7 @@ function CortanaApplication() {
     const current = sourceJobs.jobs.find((job) => job.id === id)
     if (!current || current.status !== 'running') return
     sourceCancelInFlight.add(id)
-    sourceJobs.remember({
+    const rollback = sourceJobs.remember({
       ...current,
       status: 'cancelling',
       summary: `Cancelling source ${current.operation}…`,
@@ -1970,7 +1970,7 @@ function CortanaApplication() {
       .catch((caught: unknown) => {
         // If native cancellation failed before it could change the job,
         // restore the last known running snapshot so the operator can retry.
-        sourceJobs.remember(current)
+        rollback()
         setSourceJobError(
           caught instanceof Error ? caught.message : 'Source job cancellation failed'
         )

@@ -177,7 +177,7 @@ function SettingsViewContent(incoming: {
   onSaved: (settings: DesktopSettings) => void
   onDirtyChange?: (dirty: boolean) => void
   initialSection?: Section
-  onJob?: (job: DesktopSourceJob) => void
+  onJob?: (job: DesktopSourceJob) => void | (() => void)
   /**
    * Shared snapshots from the shell-level source-job poller. Standalone
    * renders (for example the web fallback and focused tests) omit this prop

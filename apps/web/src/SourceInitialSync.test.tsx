@@ -140,6 +140,7 @@ const state = {
   runningJob: null as DesktopSourceJob | null,
   cancelCalls: [] as string[],
   cancelDeferred: null as Deferred<DesktopSourceJob> | null,
+  cancelError: null as Error | null,
   pollCount: 0,
   servicesCalls: 0,
   serviceRefreshAfterAction: null as Deferred<DesktopServiceReport> | null,
@@ -158,6 +159,7 @@ beforeEach(() => {
   state.runningJob = null
   state.cancelCalls = []
   state.cancelDeferred = null
+  state.cancelError = null
   state.pollCount = 0
   state.servicesCalls = 0
   state.serviceRefreshAfterAction = null
@@ -262,6 +264,7 @@ mock.module('./api', () => ({
   },
   cancelDesktopSourceValidation: (id: string) => {
     state.cancelCalls.push(id)
+    if (state.cancelError) return Promise.reject(state.cancelError)
     return state.cancelDeferred?.promise ?? Promise.resolve(jobFor('small', 'cancelled'))
   },
 }))
@@ -931,6 +934,29 @@ test('cancelling a running initial sync keeps the native cancelled summary', asy
     window.confirm = originalConfirm
   }
 })
+test('standalone settings allows retry after source cancellation fails', async () => {
+  const originalConfirm = window.confirm
+  window.confirm = () => true
+  state.runningJob = jobFor('small', 'running')
+  state.cancelError = new Error('Cancellation unavailable')
+  try {
+    openSources()
+    fireEvent.click(await screen.findByRole('button', { name: 'Initial sync' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Start initial sync' }))
+    await screen.findByText('Initial sync · running')
+    const cancel = screen.getByRole('button', { name: /Cancel/ }) as HTMLButtonElement
+    fireEvent.click(cancel)
+    expect(await screen.findByText('Cancellation unavailable')).toBeTruthy()
+    await waitFor(() => expect(isActionDisabled(cancel)).toBe(false))
+    state.cancelError = null
+    fireEvent.click(cancel)
+    await screen.findByText('Initial sync · cancelled')
+    expect(state.cancelCalls).toHaveLength(2)
+  } finally {
+    window.confirm = originalConfirm
+  }
+})
+
 test('source-job cancellation disables duplicate clicks while native cancellation is pending', async () => {
   const originalConfirm = window.confirm
   window.confirm = () => true
