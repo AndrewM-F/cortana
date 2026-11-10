@@ -8,7 +8,7 @@ import {
   AccordionContent,
 } from '@adea-ai/ui/components/ui/accordion'
 import { Pause, Play, RefreshCw, Search, ShieldCheck } from 'lucide-solid'
-import { createComputed, createEffect, createSignal, For, onCleanup, Show } from 'solid-js'
+import { createComputed, createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
 
 import {
   actOnMemoryCandidate,
@@ -29,6 +29,7 @@ import type {
   MemoryReviewPolicy,
 } from '../types'
 import { virtualRange } from '../virtualization'
+import { createMeasuredRows } from '../lib/measuredRows'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { StatusChip, type StatusTone } from '@adea-ai/ui/components/ui/status-chip'
 import { ActionButton as MemoryButton } from '@adea-ai/ui/components/composites/action-button'
@@ -129,21 +130,38 @@ const formatDateTime = (value: string) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-type CandidateRange = ReturnType<typeof virtualRange>
-
 function CandidateQueue(props: {
   filtered: MemoryCandidate[]
-  range: CandidateRange
   selectedId: string
   selectedIds: Set<string>
   loading: boolean
   error: string
   busy: boolean
-  onScroll: (top: number) => void
   onSelect: (id: string) => void
   onCheck: (ids: Set<string>) => void
   onBulk: (action: MemoryCandidateAction, ids: string[]) => void
 }) {
+  let viewportRef: HTMLDivElement | undefined
+  const [scrollTop, setScrollTop] = createSignal(0)
+  const [viewportHeight, setViewportHeight] = createSignal(360)
+  const [rowHeight, setRowHeight] = createSignal(ROW_HEIGHT)
+  const rows = createMeasuredRows<HTMLDivElement>(setRowHeight)
+  const range = () =>
+    virtualRange(props.filtered.length, scrollTop(), viewportHeight(), rowHeight())
+  createEffect(() => {
+    if (props.filtered.length !== 0) return
+    setScrollTop(0)
+    if (viewportRef) viewportRef.scrollTop = 0
+  })
+  onMount(() => {
+    const viewportObserver = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.height > 0) setViewportHeight(entry.contentRect.height)
+    })
+    if (viewportRef) viewportObserver.observe(viewportRef)
+    onCleanup(() => {
+      viewportObserver.disconnect()
+    })
+  })
   const updateSelection = (candidate: MemoryCandidate, checked: boolean) => {
     const next = new Set(props.selectedIds)
     if (checked && next.size < MAX_BULK_ACTIONS) next.add(candidate.id)
@@ -155,42 +173,57 @@ function CandidateQueue(props: {
     <div class="flex min-w-0 flex-col gap-2">
       <Card size="flush" class="overflow-hidden">
         <ScrollArea
+          ref={(element) => (viewportRef = element)}
           class="h-90"
           tabIndex={-1}
           role="list"
           aria-label="Memory candidate queue"
           aria-busy={props.loading}
-          onScroll={(event) => props.onScroll(event.currentTarget.scrollTop)}
+          onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         >
-          <VirtualWindow totalSize={props.range.totalHeight} offset={props.range.offsetTop}>
-            <For each={props.filtered.slice(props.range.start, props.range.end)}>
-              {(candidate) => (
-                <div role="listitem" class="flex h-18 items-center gap-2 px-2.5">
-                  <Checkbox
-                    aria-label={`Select ${candidate.title}`}
-                    checked={props.selectedIds.has(candidate.id)}
-                    onChange={(checked: boolean) => updateSelection(candidate, checked)}
-                  />
-                  <ListRow
-                    as="button"
-                    type="button"
-                    tooltip={`${candidate.title}, ${queueStatus(candidate)}`}
-                    selected={props.selectedId === candidate.id}
-                    aria-label={`${candidate.title}, ${queueStatus(candidate)}`}
-                    onClick={() => props.onSelect(candidate.id)}
-                    description={candidate.content}
-                    truncateDescription
-                    class="min-w-0 flex-1 text-left"
+          <VirtualWindow totalSize={range().totalHeight} offset={range().offsetTop}>
+            <For each={props.filtered.slice(range().start, range().end)}>
+              {(candidate) => {
+                let rowRef: HTMLDivElement | undefined
+                onCleanup(() => {
+                  if (!rowRef) return
+                  rows.unregister(rowRef)
+                })
+                return (
+                  <div
+                    ref={(element) => {
+                      rowRef = element
+                      rows.register(element)
+                    }}
+                    role="listitem"
+                    class="flex h-18 items-center gap-2 px-2.5"
                   >
-                    {candidate.title}
-                  </ListRow>
-                  <StatusChip
-                    tone={QUEUE_TONES[queueStatus(candidate)]}
-                    label={queueStatus(candidate)}
-                    role="status"
-                  />
-                </div>
-              )}
+                    <Checkbox
+                      aria-label={`Select ${candidate.title}`}
+                      checked={props.selectedIds.has(candidate.id)}
+                      onChange={(checked: boolean) => updateSelection(candidate, checked)}
+                    />
+                    <ListRow
+                      as="button"
+                      type="button"
+                      tooltip={`${candidate.title}, ${queueStatus(candidate)}`}
+                      selected={props.selectedId === candidate.id}
+                      aria-label={`${candidate.title}, ${queueStatus(candidate)}`}
+                      onClick={() => props.onSelect(candidate.id)}
+                      description={candidate.content}
+                      truncateDescription
+                      class="min-w-0 flex-1 text-left"
+                    >
+                      {candidate.title}
+                    </ListRow>
+                    <StatusChip
+                      tone={QUEUE_TONES[queueStatus(candidate)]}
+                      label={queueStatus(candidate)}
+                      role="status"
+                    />
+                  </div>
+                )
+              }}
             </For>
           </VirtualWindow>
           <Show when={!props.loading && !props.error && props.filtered.length === 0}>
@@ -288,7 +321,6 @@ export function MemoryReview(props: {
   const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set())
   const [view, setView] = createSignal<QueueView>('all')
   const [query, setQuery] = createSignal('')
-  const [scrollTop, setScrollTop] = createSignal(0)
   const [loading, setLoading] = createSignal(true)
   const [busy, setBusy] = createSignal(false)
   const [paused, setPaused] = createSignal(false)
@@ -303,6 +335,10 @@ export function MemoryReview(props: {
   const [editTitle, setEditTitle] = createSignal('')
   const [editContent, setEditContent] = createSignal('')
   let refreshVersion = 0
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
 
   const refresh = async () => {
     const version = ++refreshVersion
@@ -344,8 +380,28 @@ export function MemoryReview(props: {
     void props.project
     query()
     view()
+    ++refreshVersion
+    setLoading(true)
+    setError('')
+    setNotice('')
+    setCandidates([])
+    setSelectedId('')
+    setSelectedIds(new Set<string>())
+    setEditing(false)
     const timer = window.setTimeout(() => void refresh(), 200)
-    onCleanup(() => window.clearTimeout(timer))
+    onCleanup(() => {
+      ++refreshVersion
+      window.clearTimeout(timer)
+    })
+  })
+
+  createEffect(() => {
+    client()
+    void props.project
+    setCanonical([])
+    setDerived(null)
+    setPaused(false)
+    setCanControl(false)
   })
 
   createComputed(() => {
@@ -377,13 +433,14 @@ export function MemoryReview(props: {
   })
 
   const filtered = candidates
-  const range = () => virtualRange(filtered().length, scrollTop(), 360, ROW_HEIGHT)
 
   async function runAction(
     action: MemoryCandidateAction,
     ids = selected() ? [selected()!.id] : [],
     edit?: { title: string; content: string }
   ) {
+    if (busy() || loading()) return
+    const actionVersion = refreshVersion
     const boundedIds = ids.slice(0, MAX_BULK_ACTIONS)
     if (!boundedIds.length) return
     const canonicalWrite = ['approve', 'edit-approve', 'working', 'supersede', 'retry'].includes(
@@ -398,12 +455,16 @@ export function MemoryReview(props: {
     ) {
       return
     }
+    if (actionVersion !== refreshVersion || loading()) return
     setBusy(true)
     setError('')
     setNotice('')
     try {
       const results: MemoryCandidateActionResult[] = []
-      for (const id of boundedIds) results.push(await client().act(id, action, policy(), edit))
+      for (const id of boundedIds) {
+        results.push(await client().act(id, action, policy(), edit))
+        if (disposed || actionVersion !== refreshVersion) return
+      }
       const reviews = results.filter(
         (result) => result.status === 'review' || result.decision?.decision === 'review'
       ).length
@@ -421,9 +482,10 @@ export function MemoryReview(props: {
       setSelectedIds(new Set<string>())
       await refresh()
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : `Memory candidate ${action} failed`)
+      if (!disposed && actionVersion === refreshVersion)
+        setError(caught instanceof Error ? caught.message : `Memory candidate ${action} failed`)
     } finally {
-      setBusy(false)
+      if (!disposed) setBusy(false)
     }
   }
 
@@ -484,14 +546,14 @@ export function MemoryReview(props: {
           </MemoryButton>
           <MemoryButton
             tooltip={
-              loading()
-                ? 'Wait for the current memory refresh to finish.'
+              loading() || busy()
+                ? 'Wait for the current memory operation to finish.'
                 : 'Reload memory candidates and retention state.'
             }
             type="button"
             variant="secondary"
             size="sm"
-            disabled={loading()}
+            disabled={loading() || busy()}
             onClick={() => void refresh()}
           >
             {loading() ? (
@@ -561,13 +623,11 @@ export function MemoryReview(props: {
       <div class="memory-review-layout">
         <CandidateQueue
           filtered={filtered()}
-          range={range()}
           selectedId={selectedId()}
           selectedIds={selectedIds()}
           loading={loading()}
           error={error()}
-          busy={busy()}
-          onScroll={setScrollTop}
+          busy={busy() || loading()}
           onSelect={setSelectedId}
           onCheck={setSelectedIds}
           onBulk={(action, ids) => void runAction(action, ids)}
@@ -575,7 +635,7 @@ export function MemoryReview(props: {
         <CandidateDetail
           selected={selected()}
           classification={classification()}
-          busy={busy()}
+          busy={busy() || loading()}
           editing={editing()}
           editTitle={editTitle()}
           editContent={editContent()}
@@ -797,6 +857,7 @@ function CandidateActions(props: {
             type="button"
             variant="secondary"
             size="sm"
+            disabled={props.busy}
             onClick={() => props.onEditing(true)}
           >
             Edit and approve

@@ -1,7 +1,9 @@
 import { isActionDisabled } from '../test/actionState'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { createSignal } from 'solid-js'
 import { MemoryReview, type MemoryReviewClient } from './MemoryReview'
+import { SettingsConfirmProvider } from './settings/SettingsConfirm'
 afterEach(cleanup)
 const candidate = {
   id: 'candidate-1',
@@ -131,6 +133,103 @@ test('shadcn renderer composes memory review controls from shared primitives', a
       .getAttribute('type')
   ).toBe('checkbox')
 })
+test('virtualizes the memory queue using measured row and viewport sizes', async () => {
+  const originalBounds = HTMLElement.prototype.getBoundingClientRect
+  const originalResizeObserver = globalThis.ResizeObserver
+  let rowHeight = 90
+  const observers: ControlledObserver[] = []
+  class ControlledObserver {
+    targets = new Set<Element>()
+    constructor(private callback: ResizeObserverCallback) {
+      observers.push(this)
+    }
+    observe(target: Element) {
+      this.targets.add(target)
+    }
+    unobserve(target: Element) {
+      this.targets.delete(target)
+    }
+    disconnect() {
+      this.targets.clear()
+    }
+    notify(height: number) {
+      this.callback(
+        [
+          {
+            target: this.targets.values().next().value!,
+            contentRect: new DOMRect(0, 0, 200, height),
+          } as ResizeObserverEntry,
+        ],
+        this as unknown as ResizeObserver
+      )
+    }
+  }
+  globalThis.ResizeObserver = ControlledObserver as unknown as typeof ResizeObserver
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    return this.getAttribute('role') === 'listitem'
+      ? new DOMRect(0, 0, 200, rowHeight)
+      : originalBounds.call(this)
+  }
+  try {
+    const api = client()
+    const candidates = Array.from({ length: 100 }, (_, index) => ({
+      ...candidate,
+      id: `candidate-${index}`,
+      title: `Candidate ${index}`,
+    }))
+    api.listCandidates = (_project, query) =>
+      Promise.resolve(query ? candidates.slice(0, 4) : candidates)
+    render(() => <MemoryReview client={api} />)
+    const list = await screen.findByRole('list', { name: 'Memory candidate queue' })
+    await waitFor(() =>
+      expect(
+        list.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')?.style.height
+      ).toBe('9000px')
+    )
+    observers.find((observer) => observer.targets.has(list))!.notify(450)
+    expect(list.querySelectorAll('[role="listitem"]')).toHaveLength(9)
+    rowHeight = 108
+    observers
+      .find((observer) =>
+        [...observer.targets].some((target) => target.getAttribute('role') === 'listitem')
+      )!
+      .notify(108)
+    observers.find((observer) => observer.targets.has(list))!.notify(540)
+    await waitFor(() =>
+      expect(
+        list.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')?.style.height
+      ).toBe('10800px')
+    )
+    list.scrollTop = 5_400
+    fireEvent.scroll(list)
+    expect(list.textContent).toContain('Candidate 50')
+    const rowObserver = observers.find((observer) =>
+      [...observer.targets].some((target) => target.getAttribute('role') === 'listitem')
+    )!
+    fireEvent.input(screen.getByRole('searchbox', { name: 'Search memory candidates' }), {
+      target: { value: 'few' },
+    })
+    expect(list.scrollTop).toBe(0)
+    await waitFor(() =>
+      expect(
+        list.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')?.style.height
+      ).toBe('432px')
+    )
+    expect(rowObserver.targets.size).toBe(4)
+    expect([...rowObserver.targets].every((target) => target.isConnected)).toBe(true)
+    rowHeight = 120
+    rowObserver.notify(120)
+    expect(
+      list.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')?.style.height
+    ).toBe('480px')
+    cleanup()
+    expect(rowObserver.targets.size).toBe(0)
+  } finally {
+    cleanup()
+    globalThis.ResizeObserver = originalResizeObserver
+    HTMLElement.prototype.getBoundingClientRect = originalBounds
+  }
+})
 test('renders a bounded searchable queue with inspectable policy and provenance', async () => {
   const api = client()
   render(() => <MemoryReview client={api} />)
@@ -170,6 +269,79 @@ test('renders a bounded searchable queue with inspectable policy and provenance'
   )
   // FeedbackState splits the message across title and description elements.
   expect(await screen.findByText('No candidates match this view')).toBeTruthy()
+})
+test('a filter change invalidates the visible queue and an older in-flight refresh', async () => {
+  const api = client()
+  const pending: ((value: (typeof candidate)[]) => void)[] = []
+  let calls = 0
+  api.listCandidates = () => {
+    calls++
+    if (calls === 1) return Promise.resolve([candidate])
+    return new Promise((resolve) => pending.push(resolve))
+  }
+  render(() => <MemoryReview client={api} />)
+  expect(await screen.findByRole('button', { name: 'Reject' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  await waitFor(() => expect(pending).toHaveLength(1))
+  expect(isActionDisabled(screen.getByRole('button', { name: 'Reject' }))).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Rejected' }))
+  expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+  pending[0]!([candidate])
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+  await waitFor(() => expect(pending).toHaveLength(2))
+  pending[1]!([])
+  expect(await screen.findByText('No candidates match this view')).toBeTruthy()
+})
+test('changing project immediately clears the previous memory layers', async () => {
+  const api = client()
+  let resolveNext!: (value: (typeof candidate)[]) => void
+  api.listCandidates = (project) =>
+    project === 'next'
+      ? new Promise((resolve) => (resolveNext = resolve))
+      : Promise.resolve([candidate])
+  const [project, setProject] = createSignal('work')
+  render(() => <MemoryReview client={api} project={project()} />)
+  expect(await screen.findByText(/Concise notes are preferred/)).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
+  setProject('next')
+  expect(screen.queryByText(/Concise notes are preferred/)).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+  await waitFor(() => expect(resolveNext).toBeDefined())
+  resolveNext([])
+  expect(await screen.findByText('No candidates match this view')).toBeTruthy()
+})
+test('a confirmation cannot act on a candidate after its project changes', async () => {
+  const api = client()
+  const [project, setProject] = createSignal('work')
+  render(() => (
+    <SettingsConfirmProvider>
+      <MemoryReview client={api} project={project()} />
+    </SettingsConfirmProvider>
+  ))
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve canonical memory' }))
+  const confirm = await screen.findByRole('button', { name: 'Continue' })
+  setProject('next')
+  fireEvent.click(confirm)
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  expect(api.actions).toEqual([])
+})
+test('an action completing after unmount does not refresh memory', async () => {
+  const api = client()
+  const list = spyOn(api, 'listCandidates')
+  let finish!: (value: { status: 'complete'; memory_id: string }) => void
+  api.act = () => new Promise((resolve) => (finish = resolve))
+  const app = render(() => <MemoryReview client={api} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
+  await waitFor(() => expect(finish).toBeDefined())
+  expect(isActionDisabled(screen.getByRole('button', { name: 'Refresh' }))).toBe(true)
+  const calls = list.mock.calls.length
+  app.unmount()
+  finish({ status: 'complete', memory_id: 'memory-1' })
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(list.mock.calls).toHaveLength(calls)
 })
 test('requires confirmation for canonical approval and keeps queue controls explicit', async () => {
   const api = client()
