@@ -403,3 +403,15 @@ Commit subjects; this repository uses Code Foundry's direct, squash workflow.
 Proceed with ordinary authorized edits, checks, commits and draft pushes. Resolve
 routine implementation choices from repository sources. Ask only when a genuinely
 missing consequential decision or authority prevents the work.
+
+## Design canvas sync
+
+This repository's Claude design canvas is the Cortana App canvas
+(`https://claude.ai/artifact/8taxEWNmorL69bc58MpS79`). It must match what is on
+`main`: any drift between the canvas and the shipped code is a design bug.
+
+When an MR changes anything a user can see (screens, states, layout and copy),
+fill in the **Design canvas** section of the MR template: list each changed view
+with its verbatim copy and the source files. After the MR merges, the canvas is
+republished from `main`. MRs with no user-visible change tick the "No
+user-visible change" box instead.

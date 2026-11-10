@@ -20,6 +20,13 @@
 
 <!-- Add the relevant details here. -->
 
+## Design canvas
+
+<!-- The Cortana App canvas must match `main`. See "Design canvas sync" in AGENTS.md. -->
+
+- [ ] No user-visible change
+- [ ] User-visible change: changed views, verbatim copy and source files are listed below, so the canvas can be republished after merge
+
 ## Review notes
 
 <!-- Call out tradeoffs, known limitations, generated files, dependency changes, or areas that need focused review. -->
