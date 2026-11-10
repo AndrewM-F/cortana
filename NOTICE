@@ -8,7 +8,7 @@ The web application incorporates the shared UI and theme packages listed below,
 each distributed under the Apache License, Version 2.0. The full published
 notices record their design, component, and palette provenance.
 
-# @adea-ai/themes 0.11.7 published NOTICE
+# @adea-ai/themes 0.11.15 published NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -168,7 +168,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.151.2 published dist/NOTICE
+# @adea-ai/ui 0.151.13 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -289,7 +289,8 @@ goal flow or Adea runtime-session Chat has been ported or integrated.
 ## Plain transcript follow translated from KiroCrew
 
 `packages/ui/src/components/conversation/scroll-follow-core.ts`,
-`scroll-follow.ts` and ConversationSurface substantially translate the plain
+`scroll-follow.ts`, `packages/ui/src/lib/scroll-geometry.ts` and
+ConversationSurface substantially translate the plain
 scroller lifecycle in `website/src/app-sdk/useChatScrollFollow.ts` and its pure
 `website/src/hooks/virtualizer/FollowController.ts` decisions, pinned at
 `283e136c0f902e965a535a7c9548c57c7504fed0`.
@@ -474,7 +475,7 @@ SOFTWARE.
 
 ## Theme resolution fallback translated from Zeron
 
-`resolveVariant` in `packages/ui/src/lib/themes.ts` translates the fallback order
+`resolveVariant` in `packages/ui/src/lib/theme-defaults.ts` translates the fallback order
 of Zeron's `ThemeRegistry::resolve` (https://github.com/zeronsh/zeron), as Adea's
 accepted port of it in `packages/ui/src/components/appearance.ts` expresses it:
 an id the registry does not hold resolves to the default variant of the same

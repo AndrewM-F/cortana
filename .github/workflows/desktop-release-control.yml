@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@9ced256448ba7f6b0d77d359dc5a68157dc34dd7 # v0.28.1
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@8584e127ca89c019a50661b52da2a052dafba921 # v0.35.0
     permissions:
       contents: write
       actions: write

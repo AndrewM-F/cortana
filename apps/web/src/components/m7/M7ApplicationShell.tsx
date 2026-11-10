@@ -2,7 +2,7 @@ import { Kbd } from '@adea-ai/ui/components/ui/kbd'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { createContext, createSignal, For, onCleanup, Show, useContext, type JSX } from 'solid-js'
 
-import { createMediaQuery } from '@/lib/mediaQuery'
+import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
 import {
   ArrowLeft,
   ArrowRight,
@@ -236,7 +236,9 @@ function headerSlots(props: M7HeaderProps) {
         >
           <PopoverTrigger
             as={Button}
-            ref={(el: HTMLButtonElement) => (props.searchTriggerRef.current = el)}
+            ref={(el: HTMLElement) => {
+              props.searchTriggerRef.current = el
+            }}
             variant="ghost"
             size="icon-sm"
             aria-label="Search and reflect"
@@ -689,7 +691,7 @@ export function M7ShellProvider(props: {
   sidebarOpen: () => boolean
   onSidebarOpenChange: (open: boolean) => void
 }) {
-  const isMobile = createMediaQuery(() => '(max-width: 799px)')
+  const isMobile = createMediaQuery(DEFAULT_NARROW_QUERY)
   return (
     <CortanaNavigationContext.Provider
       value={{

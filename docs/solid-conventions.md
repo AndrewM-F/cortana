@@ -66,8 +66,8 @@ fine-grained reactivity instead of carrying React-era assumptions forward.
 
 ## Shared primitives
 
-- `createMediaQuery` (`src/lib/mediaQuery.ts`): one shared `matchMedia` subscription per query
-  text; do not register per-component media listeners.
+- `createMediaQuery` (`@adea-ai/app-framework/app-utilities`): one shared `matchMedia`
+  subscription per query text; do not register per-component media listeners.
 - `useDesktopForeground` (`src/lib/foreground.ts`): shared visibility/focus signal; never create
   a second `visibilitychange` listener.
 - `createBoundedCache` (`src/lib/boundedCache.ts`): insertion-ordered LRU for SWR snapshots.

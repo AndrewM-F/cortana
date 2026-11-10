@@ -1,3 +1,5 @@
+import type { DesktopUpdateStatus } from '@adea-ai/app-framework/update-adapter'
+
 export type Evidence = {
   chunk_id: string
   source: string
@@ -714,30 +716,8 @@ export type DesktopInstallJob = {
   retryable: boolean
 }
 
-export type DesktopUpdate = {
-  current_version: string
-  available_version: string | null
-  release_date: string | null
-  release_notes: string | null
-  changelog: string
-  github_url: string
-  phase:
-    | 'idle'
-    | 'checking'
-    | 'current'
-    | 'unavailable'
-    | 'available'
-    | 'downloading'
-    | 'installing'
-    | 'cancelling'
-    | 'cancelled'
-    | 'installed'
-    | 'failed'
-  downloaded_bytes: number
-  total_bytes: number | null
-  error: string | null
-  restart_required: boolean
-}
+/** A `desktop_update_*` snapshot, as the framework updater answers it. */
+export type DesktopUpdate = DesktopUpdateStatus
 
 export type AuditEvent = Record<string, unknown>
 

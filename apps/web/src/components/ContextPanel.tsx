@@ -6,7 +6,7 @@ import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { Check, Copy, RefreshCw, X } from 'lucide-solid'
 import { For, Show } from 'solid-js'
 
-import { createMediaQuery } from '@/lib/mediaQuery'
+import { createMediaQuery } from '@adea-ai/app-framework/app-utilities'
 
 import type { AnswerResponse, BrainStatus, ContextBundle, Evidence } from '../types'
 import { codeRevisionLabel } from '../codeEvidence'
@@ -43,7 +43,7 @@ export function ContextPanel(props: {
   onSelect: (index: number) => void
   onClose: () => void
 }) {
-  const compact = createMediaQuery(() => '(max-width: 1280px)')
+  const compact = createMediaQuery('(max-width: 1280px)')
   const { copied, copyError, copy } = useClipboardCopy(
     () => props.serverContext?.context ?? props.context
   )

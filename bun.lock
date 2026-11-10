@@ -5,8 +5,8 @@
     "": {
       "name": "cortana-workspace",
       "devDependencies": {
-        "@adea-ai/app-framework": "0.28.1",
-        "@adea-ai/ui": "0.151.2",
+        "@adea-ai/app-framework": "0.35.0",
+        "@adea-ai/ui": "0.151.13",
         "@axe-core/playwright": "^4.13.0",
         "@babel/core": "^8.0.10",
         "@babel/parser": "^8.0.10",
@@ -32,7 +32,7 @@
       "name": "@cortana/desktop-electrobun",
       "version": "0.0.0",
       "dependencies": {
-        "@adea-ai/app-framework": "0.28.1",
+        "@adea-ai/app-framework": "0.35.0",
       },
       "devDependencies": {
         "electrobun": "2.0.5",
@@ -42,9 +42,9 @@
       "name": "@cortana/web",
       "version": "0.72.6", // x-release-please-version
       "dependencies": {
-        "@adea-ai/app-framework": "0.28.1",
-        "@adea-ai/themes": "0.11.7",
-        "@adea-ai/ui": "0.151.2",
+        "@adea-ai/app-framework": "0.35.0",
+        "@adea-ai/themes": "0.11.15",
+        "@adea-ai/ui": "0.151.13",
         "lucide-solid": "^1.65.0",
         "simple-icons": "^16.33.0",
         "solid-js": "^1.9.18",
@@ -64,11 +64,11 @@
     "seroval": "1.7.6",
   },
   "packages": {
-    "@adea-ai/app-framework": ["@adea-ai/app-framework@0.28.1", "", { "dependencies": { "tar": "^7.5.22" }, "peerDependencies": { "@adea-ai/ui": "^0.146.10 || ^0.147.0 || ^0.148.0 || ^0.149.0 || ^0.150.0 || ^0.151.0", "lucide-solid": "^1.51.0", "solid-js": "^1.9.15" }, "bin": { "adea-cef-helper": "dist/cli/cef-helper-cli.js", "create-adea-app": "dist/cli/create-application-cli.js", "adea-cut-release": "dist/cli/release-cut-cli.js", "adea-release-step": "dist/cli/release-step-cli.js", "adea-sign-release": "dist/cli/release-sign-cli.js", "adea-promote-release": "dist/cli/release-promote-cli.js", "adea-publish-release": "dist/cli/release-publish-cli.js", "adea-finalize-release": "dist/cli/release-finalize-cli.js", "adea-toolchain-identity": "dist/cli/toolchain-identity-cli.js", "adea-plan-release-assets": "dist/cli/release-assets-plan-cli.js", "adea-update-app-framework": "dist/cli/framework-update-cli.js", "adea-verify-macos-signing": "dist/cli/macos-signing-cli.js", "adea-patch-windows-runtime": "dist/cli/windows-runtime-patch-cli.js", "adea-sign-release-descriptors": "dist/cli/release-descriptor-staging-cli.js", "adea-patch-electrobun-shortcuts": "dist/cli/electrobun-shortcut-patch-cli.js" } }, "sha512-9IZHAPj/7JlNVSx37r33AMezr/s5g+wzpMqiVy5EM+9bqizUkNh78gt3RR73zXOEfojnqPUzjZ/r0rMMYfoiMg=="],
+    "@adea-ai/app-framework": ["@adea-ai/app-framework@0.35.0", "", { "dependencies": { "tar": "^7.5.22" }, "peerDependencies": { "@adea-ai/ui": "^0.151.12", "lucide-solid": "^1.51.0", "solid-js": "^1.9.15" }, "bin": { "adea-cef-helper": "dist/cli/cef-helper-cli.js", "create-adea-app": "dist/cli/create-application-cli.js", "adea-cut-release": "dist/cli/release-cut-cli.js", "adea-release-step": "dist/cli/release-step-cli.js", "adea-sign-release": "dist/cli/release-sign-cli.js", "adea-desktop-release": "ci/desktop-release.sh", "adea-promote-release": "dist/cli/release-promote-cli.js", "adea-publish-release": "dist/cli/release-publish-cli.js", "adea-finalize-release": "dist/cli/release-finalize-cli.js", "adea-toolchain-identity": "dist/cli/toolchain-identity-cli.js", "adea-plan-release-assets": "dist/cli/release-assets-plan-cli.js", "adea-update-app-framework": "dist/cli/framework-update-cli.js", "adea-verify-macos-signing": "dist/cli/macos-signing-cli.js", "adea-patch-windows-runtime": "dist/cli/windows-runtime-patch-cli.js", "adea-sign-release-descriptors": "dist/cli/release-descriptor-staging-cli.js", "adea-patch-electrobun-shortcuts": "dist/cli/electrobun-shortcut-patch-cli.js" } }, "sha512-EU8M8sz2cRFRA65HX7BXBLEjPGTX2fRjiSTjkTCnSeVPsixKm2KMbZU17jpV8fCopQo0fsF9aiYF9oaQR7sspg=="],
 
-    "@adea-ai/themes": ["@adea-ai/themes@0.11.7", "", {}, "sha512-jZFTVFEYdVTnr5AhYF1B+qrhJhVxqTBiHKkNZBeTrXsGVdJCU/33GmXd2MGDtp3kPH53se9KPxDXAFyNq2KzyQ=="],
+    "@adea-ai/themes": ["@adea-ai/themes@0.11.15", "", {}, "sha512-rTYnO/FLPE2xnWXw8h5+NSxsreKhD2+vRABOzJ4NVud7nSOoceDFIwY6vBHl9vBkqtqhdzVCwFOGB/pF5m6K8w=="],
 
-    "@adea-ai/ui": ["@adea-ai/ui@0.151.2", "", { "dependencies": { "@adea-ai/themes": "^0.11.7", "@corvu/calendar": "^0.1.2", "@corvu/drawer": "^0.2.4", "@corvu/otp-field": "^0.1.4", "@corvu/resizable": "^0.2.5", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@kobalte/core": "^0.13.14", "class-variance-authority": "^0.7.1", "cmdk-solid": "^1.2.0", "cn": "^0.5.1", "lucide-solid": "^1.65.0", "solid-motionone": "^1.0.4", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.0.10", "@babel/parser": "^8.0.10", "@babel/preset-typescript": "^8.0.7", "babel-preset-solid": "^1.9.16", "chart.js": "^4.6.1", "embla-carousel": "^8.6.0", "embla-carousel-solid": "^8.6.0", "solid-chartjs": "^1.3.11", "solid-js": "^1.9.18", "vite": "^8.3.5" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "babel-preset-solid", "chart.js", "embla-carousel", "embla-carousel-solid", "solid-chartjs", "vite"] }, "sha512-Uc6kCIETDAC+DRu3gH34+zAG0+k7kYu6deohKOheQoJEHlrscdR9/mAZZgF4IuNI2KF4JMmS3GTUL1NTQ2KdSw=="],
+    "@adea-ai/ui": ["@adea-ai/ui@0.151.13", "", { "dependencies": { "@adea-ai/themes": ">0.11.7 <0.12.0", "@corvu/calendar": "^0.1.2", "@corvu/drawer": "^0.2.4", "@corvu/otp-field": "^0.1.4", "@corvu/resizable": "^0.2.5", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@kobalte/core": "^0.13.14", "class-variance-authority": "^0.7.1", "cmdk-solid": "^1.2.0", "cn": "^0.5.1", "lucide-solid": "^1.65.0", "solid-motionone": "^1.0.4", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.0.10", "@babel/parser": "^8.0.10", "@babel/preset-typescript": "^8.0.7", "babel-preset-solid": "^1.9.16", "chart.js": "^4.6.1", "embla-carousel": "^8.6.0", "embla-carousel-solid": "^8.6.0", "solid-chartjs": "^1.3.11", "solid-js": "^1.9.18", "vite": "^8.3.5" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "babel-preset-solid", "chart.js", "embla-carousel", "embla-carousel-solid", "solid-chartjs", "vite"] }, "sha512-FhhbSd6JPDRiGjhwkOAhV+RoB2E+6jtkgsbcuCqudT3YECHpaqWvLz0hGmlEnmnDHMp+8VKMZ14KnibcLEn6ZQ=="],
 
     "@axe-core/playwright": ["@axe-core/playwright@4.13.0", "", { "dependencies": { "axe-core": "~4.13.0" }, "peerDependencies": { "playwright-core": ">= 1.0.0" } }, "sha512-6YLx+kxXu5GJceG4ozFg+33a2EMTdjYwWGloJ3sb9Kta5pp+ZNS53uxGVog5JetIY8s++P5UrtX+cri+u0VAVg=="],
 

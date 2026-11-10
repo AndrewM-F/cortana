@@ -26,7 +26,7 @@ import {
 } from '@adea-ai/ui/components/ui/detail-panel'
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { OrbitItem, OrbitLayout } from '@adea-ai/ui/components/layout/orbit-layout'
-import { createMediaQuery } from '../lib/mediaQuery'
+import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
 import { NativeSelect } from '@adea-ai/ui/components/ui/native-select'
 import { ToggleGroup, ToggleGroupItem } from '@adea-ai/ui/components/ui/toggle-group'
@@ -71,7 +71,7 @@ export default function KnowledgeGraphView(props: {
   graphMinConfidence: number | null
   onGraphMinConfidenceChange?: (confidence: number | null) => void
 }) {
-  const compactGraph = createMediaQuery(() => '(max-width: 799px)')
+  const compactGraph = createMediaQuery(DEFAULT_NARROW_QUERY)
   // The select wrapper is owned by NativeSelect, so the toolbar cell sizes it:
   // a grid cell stretches the wrapper and the select fills it.
   const selectCell = () => (compactGraph() ? 'grid min-w-35 flex-1' : 'grid max-w-42.5 min-w-0')

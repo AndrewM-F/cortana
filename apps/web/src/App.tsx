@@ -1,4 +1,4 @@
-import { toUpdateState } from '@adea-ai/app-framework/update-state'
+import { desktopUpdateAdapter } from '@adea-ai/app-framework/update-adapter'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { FileText } from 'lucide-solid'
@@ -25,9 +25,7 @@ import {
   getDesktopServices,
   getDesktopSettings,
   getDesktopUpdate,
-  checkDesktopUpdate,
-  installDesktopUpdate,
-  cancelDesktopUpdate,
+  invokeDesktopUpdate,
   getDocument,
   getDocuments,
   getContext,
@@ -112,7 +110,7 @@ import { ThemeProvider, useTheme } from '@adea-ai/ui/components/theme/lazy'
 import { APPEARANCE_STORAGE_KEY } from './theme'
 import { PixelPane } from '@adea-ai/ui/components/layout/pixel-pane'
 import { PixelResizeHandle } from '@adea-ai/ui/components/layout/pixel-resize-handle'
-import { createMediaQuery } from './lib/mediaQuery'
+import { createMediaQuery } from '@adea-ai/app-framework/app-utilities'
 import { resolveWorkspaceTheme, WORKSPACE_THEME_EVENT } from './workspaceThemePreference'
 import type {
   AnswerResponse,
@@ -409,65 +407,18 @@ function CortanaApplication() {
   const [settingsDirty, setSettingsDirty] = createSignal(false)
   const [installerJob, setInstallerJob] = createSignal<DesktopInstallJob | null>(null)
   const [desktopUpdate, setDesktopUpdate] = createSignal<DesktopUpdate | null>(null)
-  const readUpdateState = async () => {
-    const update = await getDesktopUpdate()
-    setDesktopUpdate(update)
-    return toUpdateState(update)
-  }
-  const checkUpdateState = async () => {
-    const update = await checkDesktopUpdate()
-    setDesktopUpdate(update)
-    return toUpdateState(update)
-  }
-  const updateAdapter: UpdateAdapter = {
-    getStatus: readUpdateState,
-    check: checkUpdateState,
-    install: async (expectedVersion) => {
-      const currentState = () =>
-        desktopUpdate() ? toUpdateState(desktopUpdate()!) : readUpdateState()
-      if (
-        !(await confirm(
-          `Install signed Cortana ${expectedVersion} and restart the Desktop app?\n\nThe native updater will verify the release signature before installation.`
-        ))
-      ) {
-        return currentState()
-      }
-      // The dialog polls the updater while the question is open, so the offer
-      // can change before the answer arrives. Install only what is still being
-      // offered; otherwise report the updater's current state and let the
-      // operator decide again.
-      const offered = desktopUpdate()
-      if (
-        !isDesktopApp ||
-        offered?.available_version !== expectedVersion ||
-        !['available', 'failed', 'cancelled'].includes(offered.phase)
-      ) {
-        return currentState()
-      }
-      let update: DesktopUpdate
-      try {
-        update = await installDesktopUpdate(expectedVersion, true)
-      } catch (installError) {
-        // A rejected install can drop the offer natively. Polling stops once
-        // the install leaves downloading or installing, so read the native
-        // snapshot now rather than keep offering what the updater dropped.
-        await getDesktopUpdate()
-          .then(setDesktopUpdate)
-          .catch(() => {})
-        throw installError
-      }
-      setDesktopUpdate(update)
-      return toUpdateState(update)
-    },
-    cancel: async () => {
-      const update = await cancelDesktopUpdate()
-      setDesktopUpdate(update)
-      return toUpdateState(update)
-    },
+  // The framework adapter installs only a version the updater still offers once the
+  // confirmation is answered, since the dialog keeps polling while it is open. Every
+  // snapshot it reads also updates the footer's update badge.
+  const updateAdapter: UpdateAdapter = desktopUpdateAdapter(invokeDesktopUpdate, {
+    confirmInstall: (expectedVersion) =>
+      confirm(
+        `Install signed Cortana ${expectedVersion} and restart the Desktop app?\n\nThe native updater will verify the release signature before installation.`
+      ),
     openExternal: (url: string) => openExternal(url),
+    onStatus: setDesktopUpdate,
     isDesktopRuntime: () => isDesktopApp,
-    pollIntervalMs: 500,
-  }
+  })
   const [desktopReadiness, setDesktopReadiness] = createSignal<DesktopReadiness | null>(null)
   const [readinessActivity, setReadinessActivity] = createSignal<DesktopReadinessActivity | null>(
     null
@@ -497,7 +448,7 @@ function CortanaApplication() {
   const initialPaneWidths = readPaneWidths()
   const [sourceWidth, setSourceWidth] = createSignal(initialPaneWidths.source)
   const [contextWidth, setContextWidth] = createSignal(initialPaneWidths.context)
-  const sourcePaneVisible = createMediaQuery(() => '(min-width: 800px)')
+  const sourcePaneVisible = createMediaQuery('(min-width: 800px)')
   // The top bar's toggle opens and closes the Sources sidebar at wide widths;
   // the rail is always the icon column. Narrow windows keep the drawer.
   const [sidebarOpen, setSidebarOpenState] = createSignal(readSidebarOpen())
@@ -509,7 +460,7 @@ function CortanaApplication() {
       // The sidebar still toggles when browser storage is disabled.
     }
   }
-  const contextPaneVisible = createMediaQuery(() => '(min-width: 1281px)')
+  const contextPaneVisible = createMediaQuery('(min-width: 1281px)')
   const [paneGroupElement, setPaneGroupElement] = createSignal<HTMLDivElement>()
   const [paneGroupWidth, setPaneGroupWidth] = createSignal(0)
   createEffect(() => {

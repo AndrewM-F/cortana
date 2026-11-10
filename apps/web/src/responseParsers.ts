@@ -16,7 +16,6 @@ import type {
   BrainStatus,
   DerivedMemoryResponse,
   DesktopInstallJob,
-  DesktopUpdate,
   DesktopVaultExport,
   AuditEvent,
   MemoryCandidateActionResult,
@@ -32,27 +31,12 @@ import {
   assertArray,
   assertRecord,
   ResponseShapeError,
-  optionalNumber,
   optionalString,
   requireBoolean,
   requireLiteral,
   requireNumber,
   requireString,
 } from './responseValidation'
-
-const UPDATE_PHASES = [
-  'idle',
-  'checking',
-  'current',
-  'unavailable',
-  'available',
-  'downloading',
-  'installing',
-  'cancelling',
-  'cancelled',
-  'installed',
-  'failed',
-] as const
 
 function parseDocumentSummary(value: unknown, label: string): BrainDocumentSummary {
   const record = assertRecord(value, label)
@@ -295,16 +279,4 @@ export function parseDesktopInstallJob(value: unknown): DesktopInstallJob {
   requireString(record, 'summary', 'Installer job')
   requireNumber(record, 'started_at_unix_seconds', 'Installer job')
   return value as DesktopInstallJob
-}
-
-export function parseDesktopUpdate(value: unknown): DesktopUpdate {
-  const record = assertRecord(value, 'Update status')
-  requireString(record, 'current_version', 'Update status')
-  optionalString(record, 'available_version', 'Update status')
-  requireLiteral(record, 'phase', UPDATE_PHASES, 'Update status')
-  requireNumber(record, 'downloaded_bytes', 'Update status')
-  optionalNumber(record, 'total_bytes', 'Update status')
-  optionalString(record, 'error', 'Update status')
-  requireBoolean(record, 'restart_required', 'Update status')
-  return value as DesktopUpdate
 }

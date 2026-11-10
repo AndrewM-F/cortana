@@ -59,19 +59,6 @@ export function requireNumber(record: Record<string, unknown>, key: string, labe
   return value
 }
 
-export function optionalNumber(
-  record: Record<string, unknown>,
-  key: string,
-  label: string
-): number | null {
-  const value = record[key]
-  if (value === null || value === undefined) return null
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new ResponseShapeError(label, `${key} must be a finite number when present`)
-  }
-  return value
-}
-
 export function requireBoolean(
   record: Record<string, unknown>,
   key: string,

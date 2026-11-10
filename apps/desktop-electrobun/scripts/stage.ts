@@ -18,6 +18,7 @@
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { sidecarFileName } from '@adea-ai/app-framework/app-bundle'
+import { stageUpdateHelper } from '@adea-ai/app-framework/desktop-build'
 import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
 
 const extra = process.argv.slice(2).filter((argument) => argument !== '--release')
@@ -75,11 +76,10 @@ const [binaries] = await Promise.all([
 const connectorDirectory = join(packageRoot, 'build/cortana-connectors')
 const clientDirectory = join(packageRoot, 'build/client')
 const sidecarDirectory = join(packageRoot, 'build/sidecars')
-const updateHelper = join(packageRoot, 'build/update-helper.js')
 rmSync(clientDirectory, { recursive: true, force: true })
 rmSync(sidecarDirectory, { recursive: true, force: true })
 cpSync(webDist, clientDirectory, { recursive: true })
-copyFileSync(Bun.resolveSync('@adea-ai/app-framework/update-helper.js', packageRoot), updateHelper)
+const updateHelper = stageUpdateHelper(join(packageRoot, 'build'))
 mkdirSync(sidecarDirectory, { recursive: true })
 for (const built of binaries) {
   const staged = join(sidecarDirectory, basename(built))

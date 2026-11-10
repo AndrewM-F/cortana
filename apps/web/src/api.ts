@@ -1,4 +1,9 @@
 import { buildAgentContext, estimateTokens } from './context'
+import {
+  desktopUpdateChannelService,
+  parseDesktopUpdateStatus,
+  type DesktopServiceInvoke,
+} from '@adea-ai/app-framework/update-adapter'
 import { createDesktopInvoker, detectDesktopShell } from './desktopTransport'
 import { safeSourceLink } from './sourceLinks'
 import {
@@ -18,7 +23,6 @@ import {
   parseDesktopSchedule,
   parseDesktopServiceReport,
   parseDesktopSettings,
-  parseDesktopUpdate,
   parseDerivedMemoryResponse,
   parseMemoryCandidateActionResult,
   parseMemoryCandidateClassification,
@@ -234,52 +238,32 @@ export async function restoreDesktopDatabase(): Promise<DesktopDatabaseActionRes
   })
 }
 
+/**
+ * The `desktop_update_*` services, for the framework's update adapter; outside Cortana
+ * Desktop every call is refused.
+ */
+export const invokeDesktopUpdate: DesktopServiceInvoke = async (command, args) => {
+  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
+  return invokeDesktop<unknown>(command, args)
+}
+
 export async function getDesktopUpdate(): Promise<DesktopUpdate> {
-  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
-  return parseDesktopUpdate(await invokeDesktop<DesktopUpdate>('desktop_update_status'))
-}
-
-export async function checkDesktopUpdate(): Promise<DesktopUpdate> {
-  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
-  return parseDesktopUpdate(await invokeDesktop<DesktopUpdate>('desktop_update_check'))
-}
-
-export async function installDesktopUpdate(
-  expectedVersion: string,
-  restart: boolean
-): Promise<DesktopUpdate> {
-  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
-  return invokeDesktop<DesktopUpdate>('desktop_update_install', {
-    expectedVersion,
-    approved: true,
-    restart,
-  })
-}
-
-export async function cancelDesktopUpdate(): Promise<DesktopUpdate> {
-  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
-  return parseDesktopUpdate(await invokeDesktop<DesktopUpdate>('desktop_update_cancel'))
+  return parseDesktopUpdateStatus(await invokeDesktopUpdate('desktop_update_status'))
 }
 
 export type DesktopUpdateChannel = 'stable' | 'pre-release' | 'dev'
 
+const desktopUpdateChannels = desktopUpdateChannelService(invokeDesktopUpdate)
+
 export async function getDesktopUpdateChannel(): Promise<DesktopUpdateChannel> {
   if (!isDesktopApp) return 'stable'
-  const channel = await invokeDesktop<string>('desktop_update_channel')
-  return isUpdateChannel(channel) ? channel : 'stable'
+  return desktopUpdateChannels.channel()
 }
 
 export async function saveDesktopUpdateChannel(
   channel: DesktopUpdateChannel
 ): Promise<DesktopUpdateChannel> {
-  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
-  const saved = await invokeDesktop<string>('desktop_update_channel_save', { channel })
-  if (!isUpdateChannel(saved)) throw new Error('unknown update channel')
-  return saved
-}
-
-function isUpdateChannel(value: unknown): value is DesktopUpdateChannel {
-  return value === 'stable' || value === 'pre-release' || value === 'dev'
+  return desktopUpdateChannels.setChannel(channel)
 }
 
 export async function getRuntimeAudit(limit = 100): Promise<AuditEvent[]> {

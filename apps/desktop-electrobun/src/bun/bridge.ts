@@ -1,4 +1,4 @@
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { packagedSidecarPath } from '@adea-ai/app-framework/app-bundle'
 import { createSidecar, type Sidecar } from '@adea-ai/app-framework/sidecar'
 
@@ -14,16 +14,6 @@ export const CLI_NAME = 'cortana'
 
 type Env = Record<string, string | undefined>
 
-function bundledExecutable(
-  entryDirectory: string,
-  name: string,
-  override: string | undefined,
-  platform: string
-): string {
-  if (override !== undefined && override !== '') return override
-  return packagedSidecarPath(entryDirectory, name, platform)
-}
-
 /**
  * Locate the bridge: `CORTANA_DESKTOP_BRIDGE` when set (for development
  * against a cargo build), otherwise the copy scripts/stage.ts places in the
@@ -34,7 +24,9 @@ export function bridgeExecutable(
   env: Env = Bun.env,
   platform: string = process.platform
 ): string {
-  return bundledExecutable(entryDirectory, BRIDGE_NAME, env.CORTANA_DESKTOP_BRIDGE, platform)
+  return packagedSidecarPath(entryDirectory, BRIDGE_NAME, platform, {
+    override: env.CORTANA_DESKTOP_BRIDGE,
+  })
 }
 
 /** Locate the `cortana` runtime the same way, overridden by `CORTANA_DESKTOP_CLI`. */
@@ -43,7 +35,9 @@ export function cliExecutable(
   env: Env = Bun.env,
   platform: string = process.platform
 ): string {
-  return bundledExecutable(entryDirectory, CLI_NAME, env.CORTANA_DESKTOP_CLI, platform)
+  return packagedSidecarPath(entryDirectory, CLI_NAME, platform, {
+    override: env.CORTANA_DESKTOP_CLI,
+  })
 }
 
 /**
@@ -52,17 +46,6 @@ export function cliExecutable(
  */
 export function connectorWorkspace(entryDirectory: string): string {
   return join(entryDirectory, '..', 'cortana-connectors')
-}
-
-/**
- * What start at login launches: Electrobun's launcher, beside the bundled Bun
- * that runs this host (`Contents/MacOS` on macOS, `bin` elsewhere).
- */
-export function appLauncher(
-  execPath: string = process.execPath,
-  platform: string = process.platform
-): string {
-  return join(dirname(execPath), platform === 'win32' ? 'launcher.exe' : 'launcher')
 }
 
 /**

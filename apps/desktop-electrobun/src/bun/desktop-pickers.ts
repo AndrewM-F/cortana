@@ -1,6 +1,7 @@
 import { dirname } from 'node:path'
 import { ServiceError, type createServiceRegistry } from '@adea-ai/app-framework/service-registry'
 import type { Sidecar } from '@adea-ai/app-framework/sidecar'
+import { sidecarReplyValue } from '@adea-ai/app-framework/sidecar-services'
 
 /**
  * Native dialogs for `desktop_path_pick`, `desktop_settings_import`,
@@ -90,7 +91,9 @@ async function pickPath<Principal>(
   if (path === undefined) return null
   const picked = selectedPath(path)
   if (!save) return picked
-  return replyValue(await bridge.call('desktop_save_path_in', { kind, folder: picked })) as string
+  return sidecarReplyValue(
+    await bridge.call('desktop_save_path_in', { kind, folder: picked })
+  ) as string
 }
 
 function parseKind(value: unknown): string {
@@ -132,12 +135,6 @@ function parseVaultExport(value: unknown): VaultExportRequest {
   return request as VaultExportRequest
 }
 
-/** Forward a bridge reply, keeping its readable error. */
-function replyValue(reply: Awaited<ReturnType<Sidecar['call']>>): unknown {
-  if (reply.ok) return reply.value
-  throw new ServiceError(reply.reason, reply.error)
-}
-
 function parseNone(value: unknown): null {
   if (
     value !== undefined &&
@@ -166,7 +163,7 @@ export function registerPickerServices<Principal>(options: {
       async run(principal) {
         const path = await pickPath(services, bridge, principal, 'settings-import')
         if (path === null) return null
-        return replyValue(await bridge.call('desktop_settings_import_file', { path }))
+        return sidecarReplyValue(await bridge.call('desktop_settings_import_file', { path }))
       },
     }),
     services.register('desktop_settings_export', {
@@ -175,7 +172,7 @@ export function registerPickerServices<Principal>(options: {
       async run(principal) {
         const path = await pickPath(services, bridge, principal, 'settings-export')
         if (path === null) return null
-        return replyValue(await bridge.call('desktop_settings_export_file', { path }))
+        return sidecarReplyValue(await bridge.call('desktop_settings_export_file', { path }))
       },
     }),
     services.register('desktop_database_backup', {
@@ -187,7 +184,7 @@ export function registerPickerServices<Principal>(options: {
           throw new ServiceError('command_failed', 'database backup requires explicit approval')
         const path = await pickPath(services, bridge, principal, 'backup-export')
         if (path === null) return null
-        return replyValue(
+        return sidecarReplyValue(
           await bridge.call(
             'desktop_database_backup_file',
             { path, approved },
@@ -205,7 +202,7 @@ export function registerPickerServices<Principal>(options: {
           throw new ServiceError('command_failed', 'database restore requires explicit approval')
         const path = await pickPath(services, bridge, principal, 'backup-import')
         if (path === null) return null
-        return replyValue(
+        return sidecarReplyValue(
           await bridge.call(
             'desktop_database_restore_file',
             { path, approved },
@@ -223,7 +220,7 @@ export function registerPickerServices<Principal>(options: {
           throw new ServiceError('command_failed', 'vault export requires explicit approval')
         const output = await pickPath(services, bridge, principal, 'vault-export')
         if (output === null) return null
-        return replyValue(
+        return sidecarReplyValue(
           await bridge.call('desktop_vault_export_start_at', { ...request, output })
         )
       },

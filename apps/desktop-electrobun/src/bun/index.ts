@@ -1,8 +1,11 @@
 import { ApplicationMenu, BrowserWindow, Utils } from 'electrobun/bun'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { readPackagedVersion } from '@adea-ai/app-framework/app-bundle'
-import { startDesktopHostWithRetry } from '@adea-ai/app-framework/desktop-host'
+import { packagedLauncherPath, readPackagedVersion } from '@adea-ai/app-framework/app-bundle'
+import {
+  startDesktopHostWithRetainedLease,
+  startDesktopHostWithRetry,
+} from '@adea-ai/app-framework/desktop-host'
 import {
   CLIENT_ASSET_MANIFEST_FILE,
   loadClientAssetManifest,
@@ -11,19 +14,27 @@ import {
   createApplicationMenu,
   createApplicationMenuHandler,
 } from '@adea-ai/app-framework/application-menu'
-import { INHERITED_LAUNCH_LEASE_ENV } from '@adea-ai/app-framework/packaged-launch-admission'
-import { recoverPackagedUpdateLaunchGate } from '@adea-ai/app-framework/packaged-update-startup'
+import {
+  acquirePackagedLaunchAdmission,
+  INHERITED_LAUNCH_LEASE_ENV,
+} from '@adea-ai/app-framework/packaged-launch-admission'
+import {
+  preparePackagedUpdateStartup,
+  recoverPackagedUpdateLaunchGate,
+} from '@adea-ai/app-framework/packaged-update-startup'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
-import { registerNativeUtilities } from '@adea-ai/app-framework/native-utilities'
+import {
+  electrobunFileDialogs,
+  registerNativeUtilities,
+} from '@adea-ai/app-framework/native-utilities'
 import {
   createDesktopUpdater,
   registerUpdateServices,
+  type UpdateShutdownTiming,
 } from '@adea-ai/app-framework/desktop-updater'
 import changelog from '../../../../CHANGELOG.md' with { type: 'text' }
-import releaseConfig from '../../release-config.json' with { type: 'json' }
-import { PACKAGED_IDENTITY, RELEASE_REPOSITORY, UPDATE_HELPER, appConfig } from '../app-config'
+import { PACKAGED_IDENTITY, UPDATE_HELPER, appConfig } from '../app-config'
 import {
-  appLauncher,
   bridgeExecutable,
   cliExecutable,
   connectorWorkspace,
@@ -45,6 +56,10 @@ import {
 const smoke = smokeRequested()
 if (smoke) console.log(`${SMOKE_STAGE_PREFIX}worker`)
 
+const HOST_DRAIN_TIMEOUT_MS = 5000
+// The update helper's process fence is 30 seconds; once terminal close starts, the process
+// must exit before that fence instead of reopening a stopped window.
+const HOST_TERMINAL_CLOSE_FENCE_MS = 25000
 const appDirectory = join(import.meta.dir, '..')
 const inheritedLaunchDescriptor = process.env[INHERITED_LAUNCH_LEASE_ENV]
 delete process.env[INHERITED_LAUNCH_LEASE_ENV]
@@ -65,30 +80,32 @@ const clientRoot = join(appDirectory, 'client')
 const immutableClientAssets = await loadClientAssetManifest(
   join(clientRoot, CLIENT_ASSET_MANIFEST_FILE)
 )
+const launchAdmission = await acquirePackagedLaunchAdmission({
+  entryDirectory: import.meta.dir,
+  descriptor: inheritedLaunchDescriptor,
+})
 const authorize = (principal: string) => principal === 'app-window'
 const services = createServiceRegistry<string>()
 const { version } = readPackagedVersion(import.meta.dir)
+// Every packaged launch gets the updater. Admission only decides whether startup also leases
+// retained asset generations or runs unmanaged; an unavailable update is reported and skipped.
+const updateStartup = await preparePackagedUpdateStartup({
+  entryDirectory: import.meta.dir,
+  dataDirectory,
+  identity: PACKAGED_IDENTITY,
+  loadManifest: (root) => loadClientAssetManifest(join(root, CLIENT_ASSET_MANIFEST_FILE)),
+  admission: launchAdmission,
+})
+if (updateStartup.status === 'unavailable')
+  console.error(`updates unavailable: ${updateStartup.reason}`)
+let preparedUpdateStartup = updateStartup.status === 'ready' ? updateStartup : undefined
 
 registerNativeUtilities({
   services,
   info: { name: appConfig.name, version, platform: process.platform },
   authorize,
   openExternal: (url) => Utils.openExternal(url),
-  pickFolder: (startingFolder) =>
-    Utils.openFileDialog({
-      ...(startingFolder === undefined ? {} : { startingFolder }),
-      canChooseFiles: false,
-      canChooseDirectory: true,
-      allowsMultipleSelection: false,
-    }),
-  pickFiles: ({ startingFolder, extensions, multiple }) =>
-    Utils.openFileDialog({
-      ...(startingFolder === undefined ? {} : { startingFolder }),
-      allowedFileTypes: extensions === undefined ? '*' : extensions.join(','),
-      canChooseFiles: true,
-      canChooseDirectory: false,
-      allowsMultipleSelection: multiple,
-    }),
+  ...electrobunFileDialogs(Utils),
 })
 
 // The Rust desktop logic runs in the bridge sidecar; the host owns its life.
@@ -98,29 +115,13 @@ const bridge = createBridge({
   connectorWorkspace: connectorWorkspace(import.meta.dir),
   desktopVersion: version,
   autostartName: appConfig.slug,
-  appLauncher: appLauncher(),
+  appLauncher: packagedLauncherPath(),
   log: (line) => console.error(line),
 })
 bridge.start()
 void reconcileConnectors(bridge, (line) => console.error(line))
 registerBridgeServices({ services, bridge, authorize })
 registerPickerServices({ services, bridge, authorize })
-registerUpdateServices({
-  services,
-  authorize,
-  updater: await createDesktopUpdater({
-    release: releaseConfig,
-    repository: RELEASE_REPOSITORY,
-    renderer: appConfig.renderer,
-    entryDirectory: import.meta.dir,
-    dataDirectory,
-    currentVersion: version,
-    changelog,
-    helperScript: UPDATE_HELPER,
-    quit: () => Utils.quit(),
-    log: (line) => console.error(line),
-  }),
-})
 // Electrobun implements application menus on macOS and Windows; the window's own menus
 // cover Linux. The web client handles no framework menu commands yet, so the menu carries
 // the standard roles, the native About panel and help links.
@@ -153,21 +154,119 @@ if (smoke) {
 }
 const renderer = createRendererWatch()
 
-const host = await startDesktopHostWithRetry({
-  clientRoot,
-  // Electrobun copies the client into the bundle, so its hashed assets never change.
-  streamClientAssets: true,
-  immutableClientAssets,
-  portFile: join(dataDirectory, 'desktop-origin-port'),
-  initialPort: appConfig.initialPort ?? undefined,
-  title: appConfig.name,
-  renderer: appConfig.renderer,
-  platform: process.platform,
-  principal: 'app-window',
-  services,
-  construct: (options) => new BrowserWindow(options),
-  ...(smoke ? { onRequest: (kind: string) => renderer.observe(kind) } : {}),
-})
+let closeManagedHost: (() => Promise<void>) | undefined
+let quiesceManagedHost: ((timeoutMs: number) => Promise<void>) | undefined
+let resumeManagedHost: (() => void) | undefined
+/** The updater's quit: close the host within the helper's fence, stop the bridge, exit. */
+const quitManagedApp = async (timing: UpdateShutdownTiming) => {
+  if (!closeManagedHost) throw new Error('Managed desktop host is not ready to quit')
+  const closeTimeoutMs = Math.min(HOST_TERMINAL_CLOSE_FENCE_MS, timing.remainingMs())
+  if (closeTimeoutMs < 1) {
+    // Terminal shutdown has not started. Reject so the updater cancels the helper and resumes
+    // this still-live host after gate cleanup.
+    throw new Error('Insufficient helper time remains to close desktop host safely')
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      closeManagedHost(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Managed desktop host did not finish terminal shutdown')),
+          closeTimeoutMs
+        )
+      }),
+    ])
+  } catch (error) {
+    // Once terminal host shutdown starts there is no safe way to reopen its native window.
+    // End this process so the armed helper can finish the handoff.
+    console.error('managed desktop host shutdown failed; exiting for update handoff', error)
+    bridge.stop()
+    process.exit(1)
+    return
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  bridge.stop()
+  process.exit(0)
+}
+
+let host: Awaited<ReturnType<typeof startDesktopHostWithRetry<string, BrowserWindow>>>
+try {
+  if (preparedUpdateStartup) {
+    const updater = await createDesktopUpdater({
+      release: preparedUpdateStartup.release,
+      repository: preparedUpdateStartup.release.repository,
+      renderer: appConfig.renderer,
+      entryDirectory: import.meta.dir,
+      dataDirectory,
+      currentVersion: preparedUpdateStartup.currentVersion,
+      changelog,
+      helperScript: UPDATE_HELPER,
+      startup: {
+        savedChannel: preparedUpdateStartup.savedChannel,
+        resume: preparedUpdateStartup.resume,
+      },
+      prepareQuit: async (timing) => {
+        if (!quiesceManagedHost) throw new Error('Managed desktop host is not ready to quiesce')
+        const drainTimeoutMs = Math.min(HOST_DRAIN_TIMEOUT_MS, timing.remainingMs() - 1000)
+        if (drainTimeoutMs < 1)
+          throw new Error('Insufficient helper time remains to quiesce desktop assets')
+        await quiesceManagedHost(drainTimeoutMs)
+      },
+      abortPreparedQuit: () => resumeManagedHost?.(),
+      quit: quitManagedApp,
+      log: (line) => console.error(line),
+    })
+    registerUpdateServices({ services, updater, authorize })
+  }
+
+  const hostOptions = {
+    clientRoot,
+    // Electrobun copies the client into the bundle, so its hashed assets never change.
+    streamClientAssets: true,
+    immutableClientAssets,
+    portFile: join(dataDirectory, 'desktop-origin-port'),
+    initialPort: appConfig.initialPort ?? undefined,
+    title: appConfig.name,
+    renderer: appConfig.renderer,
+    platform: process.platform,
+    principal: 'app-window',
+    services,
+    construct: (options) => new BrowserWindow(options),
+    ...(smoke ? { onRequest: (kind: string) => renderer.observe(kind) } : {}),
+  } satisfies Parameters<typeof startDesktopHostWithRetry<string, BrowserWindow>>[0]
+  if (preparedUpdateStartup) {
+    const startup = preparedUpdateStartup
+    preparedUpdateStartup = undefined
+    const managed = await startDesktopHostWithRetainedLease(
+      { ...hostOptions, retainedClientAssets: startup.retainedClientAssets },
+      startup.releaseLease
+    )
+    closeManagedHost = () => managed.close()
+    quiesceManagedHost = (timeoutMs) => managed.quiesceClientAssets(timeoutMs)
+    resumeManagedHost = () => managed.resumeClientAssetsAfterCancelledShutdown()
+    host = managed
+  } else {
+    host = await startDesktopHostWithRetry(hostOptions)
+  }
+} catch (error) {
+  bridge.stop()
+  if (preparedUpdateStartup) {
+    const release = preparedUpdateStartup.releaseLease.release.bind(
+      preparedUpdateStartup.releaseLease
+    )
+    preparedUpdateStartup = undefined
+    try {
+      await release()
+    } catch (releaseError) {
+      throw new AggregateError([error, releaseError], 'Packaged startup and lease release failed', {
+        cause: releaseError,
+      })
+    }
+  }
+  throw error
+}
 host.window.on('close', () => bridge.stop())
 
 if (smoke) {
