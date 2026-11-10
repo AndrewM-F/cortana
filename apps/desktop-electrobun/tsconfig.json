@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "Preserve",
     "moduleResolution": "Bundler",
-    "types": ["bun"],
+    "types": ["bun", "@adea-ai/app-framework/electrobun-types"],
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,

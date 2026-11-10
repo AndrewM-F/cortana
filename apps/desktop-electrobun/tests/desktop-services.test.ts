@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
 import {
-  appLauncher,
   bridgeExecutable,
   cliExecutable,
   connectorWorkspace,
@@ -98,12 +97,6 @@ describe('bridge services', () => {
     expect(cliExecutable(entry, {}, 'linux')).toBe(join(sidecars, 'cortana'))
     expect(cliExecutable(entry, {}, 'win32')).toBe(join(sidecars, 'cortana.exe'))
     expect(connectorWorkspace(entry)).toBe(join('/app', 'Resources', 'app', 'cortana-connectors'))
-  })
-
-  test('start at login launches the launcher beside the bundled Bun', () => {
-    const bin = join('/app', 'bin')
-    expect(appLauncher(join(bin, 'bun'), 'linux')).toBe(join(bin, 'launcher'))
-    expect(appLauncher(join(bin, 'bun.exe'), 'win32')).toBe(join(bin, 'launcher.exe'))
   })
 })
 

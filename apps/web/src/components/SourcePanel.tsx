@@ -11,7 +11,7 @@ import { createStore, reconcile } from 'solid-js/store'
 import { activeJobs, describeSourceJobProgress } from '../sourceJobs'
 import { operationalSources, sourceHealth, type OperationalSource } from '../operations'
 import { SourceIcon } from './sourceIcons'
-import { createMediaQuery } from '@/lib/mediaQuery'
+import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
 
 import { sourceDisplayName } from './sourceIconData'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
@@ -83,7 +83,7 @@ export function SourcePanel(props: {
   onCancelSourceJob?: (id: string) => void
   jobs?: DesktopSourceJob[]
 }) {
-  const compact = createMediaQuery(() => '(max-width: 799px)')
+  const compact = createMediaQuery(DEFAULT_NARROW_QUERY)
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set())
   const sourceJobError = () => props.sourceJobError ?? ''
   const sourceToggleBusy = () => props.sourceToggleBusy ?? null

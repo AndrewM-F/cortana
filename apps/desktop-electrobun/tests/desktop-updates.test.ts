@@ -1,7 +1,6 @@
 import { expect, test } from 'bun:test'
 import { discoveryNames, updateTrust } from '@adea-ai/app-framework/desktop-updater'
 import { parseReleaseConfig } from '@adea-ai/app-framework/release-config'
-import { parsePackagedReleaseConfig } from '@adea-ai/app-framework/packaged-release-config'
 import releaseConfig from '../release-config.json' with { type: 'json' }
 import { PACKAGED_IDENTITY, RELEASE_REPOSITORY, appConfig } from '../src/app-config'
 import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
@@ -48,10 +47,10 @@ test('trust binds Cortana releases to the configured keys and release feed', () 
   expect([...trust!.keys]).toEqual(Object.entries(releaseConfig.releaseSigningKeys))
 })
 
-test('the bundled release config passes the packaged startup identity check', () => {
-  // Launch-gate recovery reads the bundled release-config.json under this identity.
-  const packaged = parsePackagedReleaseConfig(releaseConfig, PACKAGED_IDENTITY)
-  expect(packaged.repository).toBe(RELEASE_REPOSITORY)
-  expect(packaged.releaseFeed.app).toBe(PACKAGED_IDENTITY.slug)
-  expect(packaged.appId).toBe(appConfig.identifier)
+test('the bundled release config carries the identity packaged startup checks', () => {
+  // Packaged update startup reads the bundled release-config.json and requires these to match.
+  expect(releaseConfig.repository).toBe(RELEASE_REPOSITORY)
+  expect(releaseConfig.releaseFeed.app).toBe(PACKAGED_IDENTITY.slug)
+  expect(releaseConfig.appId).toBe(PACKAGED_IDENTITY.identifier)
+  expect(releaseConfig.appName).toBe(PACKAGED_IDENTITY.name)
 })

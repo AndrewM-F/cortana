@@ -161,7 +161,8 @@ export const desktopAuditEvents: AuditEvent[] = [
   { id: 7, action: 'settings_saved', at_unix_seconds: 1785000120 },
 ]
 
-export const desktopUpdate: DesktopUpdate = {
+// Mutable so a test can swap the release notes or changelog it renders.
+export const desktopUpdate: { -readonly [Key in keyof DesktopUpdate]: DesktopUpdate[Key] } = {
   current_version: webPackage.version,
   available_version: '9.9.9',
   release_date: '2026-07-30T00:00:00Z',

@@ -381,7 +381,7 @@ const syncInstalledServiceReport: DesktopServiceReport = {
     state: 'running',
   })),
 }
-mock.module('./api', () => ({
+const apiMock = {
   isDesktopApp: true,
   isDemoMode: false,
   getStatus: () => {
@@ -754,6 +754,21 @@ mock.module('./api', () => ({
       summary: 'Cancelling source validation…',
     }
     return Promise.resolve(state.sourceJob)
+  },
+}
+// The framework update adapter calls the desktop_update_* services by name.
+const updateServices: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> = {
+  desktop_update_status: () => apiMock.getDesktopUpdate(),
+  desktop_update_check: () => apiMock.checkDesktopUpdate(),
+  desktop_update_install: (args) =>
+    apiMock.installDesktopUpdate(String(args?.['expectedVersion']), args?.['restart'] === true),
+  desktop_update_cancel: () => apiMock.cancelDesktopUpdate(),
+}
+mock.module('./api', () => ({
+  ...apiMock,
+  invokeDesktopUpdate: (command: string, args?: Record<string, unknown>) => {
+    const service = updateServices[command]
+    return service ? service(args) : Promise.reject(new Error(`unexpected ${command}`))
   },
 }))
 const { App, ServiceHealthIndicator } = await import('./App')
@@ -1962,7 +1977,7 @@ test('the shared updater release link uses the native URL bridge', async () => {
       expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
     )
     await openUpdaterFromMenu()
-    fireEvent.click(screen.getByRole('button', { name: 'View releases' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'View releases' }))
     await waitFor(() => expect(state.openUrlCalls).toEqual(['https://github.com/adea-ai/cortana']))
   } finally {
     state.openUrlError = originalError
@@ -2226,7 +2241,7 @@ test('updates can cancel native installation and retain a retryable state', asyn
         })
       ).toBeTruthy()
     )
-    expect(screen.getByText('Update cancelled. You can retry when ready.')).toBeTruthy()
+    expect(await screen.findByText('Update cancelled. You can retry when ready.')).toBeTruthy()
   } finally {
     state.deferDesktopUpdateInstall = false
     state.deferredDesktopUpdateInstall = []
@@ -5213,7 +5228,8 @@ test('changing the update channel saves first and refreshes the shared updater o
   })) as HTMLSelectElement
   await waitFor(() => expect(channel.value).toBe('stable'))
   await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable']))
-  expect(within(dialog).getByText('A newer release, v9.9.9, is ready.')).toBeTruthy()
+  expect(await within(dialog).findByText('A newer release, v9.9.9, is ready.')).toBeTruthy()
+  await waitFor(() => expect(channel.disabled).toBe(false))
 
   fireEvent.change(channel, { target: { value: 'dev' } })
   await waitFor(() => expect(state.saveDesktopUpdateChannelCalls).toEqual(['dev']))
@@ -5240,6 +5256,8 @@ test('a failed channel save rolls the controlled selection back without checking
   })) as HTMLSelectElement
   await waitFor(() => expect(channel.value).toBe('stable'))
   await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable']))
+  // The control stays disabled until that first check has answered.
+  await waitFor(() => expect(channel.disabled).toBe(false))
 
   fireEvent.change(channel, { target: { value: 'dev' } })
   await waitFor(() => expect(channel.value).toBe('stable'))
@@ -5259,6 +5277,8 @@ test('a failed new-channel check keeps the channel that persisted successfully',
   })) as HTMLSelectElement
   await waitFor(() => expect(channel.value).toBe('stable'))
   await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable']))
+  // The control stays disabled until that first check has answered.
+  await waitFor(() => expect(channel.disabled).toBe(false))
 
   fireEvent.change(channel, { target: { value: 'dev' } })
   await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable', 'dev']))
