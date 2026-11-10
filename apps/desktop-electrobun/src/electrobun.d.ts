@@ -7,6 +7,12 @@ declare module 'electrobun/bun' {
     on(event: 'close', handler: () => void): unknown
     close(): unknown
   }
+  export const ApplicationMenu: {
+    setApplicationMenu(
+      menu: import('@adea-ai/app-framework/application-menu').ApplicationMenuItem[]
+    ): void
+    on(name: 'application-menu-clicked', handler: (event: unknown) => void): void
+  }
   export const Utils: {
     paths: { userData: string }
     openExternal(url: string): boolean

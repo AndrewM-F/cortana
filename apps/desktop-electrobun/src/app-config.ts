@@ -18,6 +18,16 @@ export const appConfig = {
   urlSchemes: [],
 } as const
 
+/**
+ * Cortana's packaged release identity, checked against the bundled release-config.json. Its
+ * slug is the release feed's app name, which differs from the shell's `appConfig.slug`.
+ */
+export const PACKAGED_IDENTITY = {
+  slug: 'cortana',
+  identifier: appConfig.identifier,
+  name: appConfig.name,
+} as const
+
 /** Where Cortana's signed desktop releases are published. */
 export const RELEASE_REPOSITORY = 'adea-ai/cortana'
 
