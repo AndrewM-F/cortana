@@ -31,8 +31,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{Duration, Utc};
 use cortana::{
     addon::{
-        AddonAvailability, AddonError, AddonHost, AddonManifest, AddonSigningKeyConfig,
-        SignedAddonManifest, TrustedAddonKey, VerifiedAddonManifest, verify_signed_manifest,
+        AddonAvailability, AddonHost, AddonManifest, AddonSigningKeyConfig, SignedAddonManifest,
+        TrustedAddonKey, VerifiedAddonManifest, verify_signed_manifest,
     },
     api::{self, AppState},
     auth::AuthPolicy,
@@ -397,24 +397,20 @@ fn packaging_unsigned_or_foreign_manifests_never_install() {
 }
 
 #[test]
-fn packaging_release_key_config_trusts_nothing_until_its_public_key_is_published() {
+fn packaging_release_key_config_trusts_only_its_published_public_key() {
     let config: AddonSigningKeyConfig = serde_json::from_str(
         &fs::read_to_string("packaging/app-library/signing-key.json").unwrap(),
     )
     .unwrap();
     assert_eq!(config.key_id, "cortana-addon-2026");
-    if config.public_key.is_empty() {
-        assert_eq!(config.trusted_key(), Err(AddonError::UntrustedKey));
-        // A manifest self-signed under the release key ID finds no key to pass.
-        let mut self_signed = signed_manifest();
-        self_signed.key_id = config.key_id.clone();
-        assert_eq!(
-            verify_signed_manifest(&self_signed, &[]),
-            Err(AddonError::UntrustedKey)
-        );
-    } else {
-        assert_eq!(config.trusted_key().unwrap().key_id, config.key_id);
-    }
+    // The release key is published: its config yields exactly that trusted key.
+    assert!(!config.public_key.is_empty());
+    let trusted = config.trusted_key().unwrap();
+    assert_eq!(trusted.key_id, config.key_id);
+    // A manifest signed by any other key under the release key ID is refused.
+    let mut forged = signed_manifest();
+    forged.key_id = config.key_id.clone();
+    assert!(verify_signed_manifest(&forged, &[trusted]).is_err());
 }
 
 // ---- context provider / context bundle -----------------------------------
@@ -451,6 +447,58 @@ async fn context_provider_serves_a_bundle_the_control_plane_adapter_accepts() {
             .transports
             .contains(&TransportProfile::DirectLocal)
     );
+}
+
+#[tokio::test]
+async fn context_bundle_never_carries_redacted_memory_or_another_workspace_secret() {
+    let machine = machine().await;
+    let marker = "redacted-release-secret-7f3a";
+    let input: cortana::memory::MemoryInput = serde_json::from_value(json!({
+        "kind": "semantic",
+        "project": "proj-a",
+        "title": "Release deploy credential",
+        "content": format!("The release deploy runs from the staging host with {marker}."),
+        "acl": ["proj-a"],
+    }))
+    .unwrap();
+    let memory = machine.store.remember(&input).unwrap();
+    let app = lane_app(&machine, false);
+    let request = context_request("workspace-a", "proj-a", "agent-a");
+    let bundle_text = |body: &Value| body.to_string();
+
+    // Before redaction the memory is in scope and reaches the bundle.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        LOCAL_CONTEXT_PATH,
+        Some(request.clone()),
+        AGENT_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(bundle_text(&body).contains(marker), "{body}");
+
+    // After redaction no slice, citation or digest input carries it.
+    assert!(machine.store.forget_memory(&memory.id).unwrap());
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        LOCAL_CONTEXT_PATH,
+        Some(request.clone()),
+        AGENT_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bundle = control_plane_accepts(&body, &request).unwrap();
+    assert!(!bundle_text(&body).contains(marker), "{body}");
+    assert!(
+        bundle
+            .memories
+            .iter()
+            .all(|slice| !slice.content.contains(marker))
+    );
+    // Workspace B's private document never crosses into workspace A's bundle.
+    assert!(!bundle_text(&body).contains("must never see"), "{body}");
 }
 
 #[tokio::test]

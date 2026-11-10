@@ -79,6 +79,34 @@ function graphDerivation(
   }
 }
 
+/** Every prop but the graph; each test sets the graph and whatever it exercises. */
+const baseViewProps = {
+  graphLoading: false,
+  graphAppendLoading: false,
+  graphError: '',
+  evidence: [],
+  onSelectDocument: () => {},
+  graphFocused: false,
+  graphEdgeKind: 'all',
+  graphOrigin: 'all',
+  graphCanGoBack: false,
+  graphCanGoForward: false,
+  graphMinConfidence: null,
+} satisfies Omit<Parameters<typeof KnowledgeGraphView>[0], 'graph'>
+
+/** Count `toLocaleLowerCase` calls on chosen strings; returns the restore function. */
+function countLowerCasing(record: (value: string) => void): () => void {
+  const original = String.prototype.toLocaleLowerCase
+  const spy = spyOn(String.prototype, 'toLocaleLowerCase').mockImplementation(function (
+    this: string,
+    ...locales
+  ) {
+    record(String(this))
+    return original.apply(this, locales)
+  })
+  return () => spy.mockRestore()
+}
+
 test('does not scan graph nodes for an absent selection', async () => {
   class MeasuredNodes extends Array<BrainGraphPage['nodes'][number]> {
     static findCalls = 0
@@ -101,22 +129,7 @@ test('does not scan graph nodes for an absent selection', async () => {
     }))
   )
   MeasuredNodes.findCalls = 0
-  render(() => (
-    <KnowledgeGraphView
-      graph={graph}
-      graphLoading={false}
-      graphAppendLoading={false}
-      graphError=""
-      evidence={[]}
-      onSelectDocument={() => {}}
-      graphFocused={false}
-      graphEdgeKind="all"
-      graphOrigin="all"
-      graphCanGoBack={false}
-      graphCanGoForward={false}
-      graphMinConfidence={null}
-    />
-  ))
+  render(() => <KnowledgeGraphView {...baseViewProps} graph={graph} />)
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Open document: Scan document 0' })).toBeTruthy()
   )
@@ -142,32 +155,12 @@ test('keeps search query normalization bounded for a large graph', async () => {
     source: null,
     document_id: `document-${index}`,
   }))
-  const original = String.prototype.toLocaleLowerCase
   let queryNormalizations = 0
-  const lowerCase = spyOn(String.prototype, 'toLocaleLowerCase').mockImplementation(function (
-    this: string,
-    ...locales
-  ) {
-    if (String(this) === 'Needle') queryNormalizations += 1
-    return original.apply(this, locales)
+  const restoreLowerCase = countLowerCasing((value) => {
+    if (value === 'Needle') queryNormalizations += 1
   })
   try {
-    render(() => (
-      <KnowledgeGraphView
-        graph={graph}
-        graphLoading={false}
-        graphAppendLoading={false}
-        graphError=""
-        evidence={[]}
-        onSelectDocument={() => {}}
-        graphFocused={false}
-        graphEdgeKind="all"
-        graphOrigin="all"
-        graphCanGoBack={false}
-        graphCanGoForward={false}
-        graphMinConfidence={null}
-      />
-    ))
+    render(() => <KnowledgeGraphView {...baseViewProps} graph={graph} />)
     fireEvent.input(screen.getByRole('searchbox', { name: 'Filter graph nodes' }), {
       target: { value: ' Needle ' },
     })
@@ -180,7 +173,7 @@ test('keeps search query normalization bounded for a large graph', async () => {
     })
     await waitFor(() => expect(screen.getByText('Document 511')).toBeTruthy())
   } finally {
-    lowerCase.mockRestore()
+    restoreLowerCase()
   }
 })
 
@@ -188,34 +181,13 @@ test('reuses normalized node fields while searching and refreshes them when grap
   const graph = graphWithEdges([])
   graph.nodes = [{ ...graph.nodes[0]!, label: 'Watch Alpha', project: 'Project Z' }]
   const [currentGraph, setCurrentGraph] = createSignal(graph)
-  const original = String.prototype.toLocaleLowerCase
   const reads = new Map<string, number>()
-  const lowerCase = spyOn(String.prototype, 'toLocaleLowerCase').mockImplementation(function (
-    this: string,
-    ...locales
-  ) {
-    const value = String(this)
+  const restoreLowerCase = countLowerCasing((value) => {
     if (value === 'Watch Alpha' || value === 'Watch Beta')
       reads.set(value, (reads.get(value) ?? 0) + 1)
-    return original.apply(this, locales)
   })
   try {
-    render(() => (
-      <KnowledgeGraphView
-        graph={currentGraph()}
-        graphLoading={false}
-        graphAppendLoading={false}
-        graphError=""
-        evidence={[]}
-        onSelectDocument={() => {}}
-        graphFocused={false}
-        graphEdgeKind="all"
-        graphOrigin="all"
-        graphCanGoBack={false}
-        graphCanGoForward={false}
-        graphMinConfidence={null}
-      />
-    ))
+    render(() => <KnowledgeGraphView {...baseViewProps} graph={currentGraph()} />)
     const input = screen.getByRole('searchbox', { name: 'Filter graph nodes' }) as HTMLInputElement
     expect(reads.has('Watch Alpha')).toBe(false)
     fireEvent.input(input, { target: { value: 'alp' } })
@@ -246,7 +218,7 @@ test('reuses normalized node fields while searching and refreshes them when grap
     )
     expect(reads.get('Watch Beta')).toBe(1)
   } finally {
-    lowerCase.mockRestore()
+    restoreLowerCase()
   }
 })
 
@@ -260,32 +232,12 @@ test('normalizes later fields only when earlier fields do not match', async () =
     source: null,
     document_id: `document-${index}`,
   }))
-  const original = String.prototype.toLocaleLowerCase
   let projectNormalizations = 0
-  const lowerCase = spyOn(String.prototype, 'toLocaleLowerCase').mockImplementation(function (
-    this: string,
-    ...locales
-  ) {
-    if (String(this) === 'FIND PROJECT') projectNormalizations += 1
-    return original.apply(this, locales)
+  const restoreLowerCase = countLowerCasing((value) => {
+    if (value === 'FIND PROJECT') projectNormalizations += 1
   })
   try {
-    render(() => (
-      <KnowledgeGraphView
-        graph={graph}
-        graphLoading={false}
-        graphAppendLoading={false}
-        graphError=""
-        evidence={[]}
-        onSelectDocument={() => {}}
-        graphFocused={false}
-        graphEdgeKind="all"
-        graphOrigin="all"
-        graphCanGoBack={false}
-        graphCanGoForward={false}
-        graphMinConfidence={null}
-      />
-    ))
+    render(() => <KnowledgeGraphView {...baseViewProps} graph={graph} />)
     const input = screen.getByRole('searchbox', { name: 'Filter graph nodes' })
     fireEvent.input(input, { target: { value: 'doc' } })
     await waitFor(() =>
@@ -304,7 +256,7 @@ test('normalizes later fields only when earlier fields do not match', async () =
     )
     expect(projectNormalizations).toBe(256)
   } finally {
-    lowerCase.mockRestore()
+    restoreLowerCase()
   }
 })
 
@@ -312,22 +264,7 @@ test('updates active search results when a reactive graph node changes in place'
   const initial = graphWithEdges([])
   initial.nodes = [{ ...initial.nodes[0]!, label: 'Old title' }]
   const [graph, setGraph] = createStore(initial)
-  render(() => (
-    <KnowledgeGraphView
-      graph={graph}
-      graphLoading={false}
-      graphAppendLoading={false}
-      graphError=""
-      evidence={[]}
-      onSelectDocument={() => {}}
-      graphFocused={false}
-      graphEdgeKind="all"
-      graphOrigin="all"
-      graphCanGoBack={false}
-      graphCanGoForward={false}
-      graphMinConfidence={null}
-    />
-  ))
+  render(() => <KnowledgeGraphView {...baseViewProps} graph={graph} />)
   const input = screen.getByRole('searchbox', { name: 'Filter graph nodes' })
   fireEvent.input(input, { target: { value: 'old title' } })
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('1 of 1 matching 1'))
@@ -345,19 +282,10 @@ test('relationship options follow enabled graph kinds and preserve the selected 
 
   render(() => (
     <KnowledgeGraphView
+      {...baseViewProps}
       graph={currentGraph()}
-      graphLoading={false}
-      graphAppendLoading={false}
-      graphError=""
-      evidence={[]}
-      onSelectDocument={() => {}}
-      graphFocused={false}
       graphEdgeKind={kind()}
       onGraphEdgeKindChange={setKind}
-      graphOrigin="all"
-      graphCanGoBack={false}
-      graphCanGoForward={false}
-      graphMinConfidence={null}
     />
   ))
 
@@ -379,22 +307,7 @@ test('relationship options follow enabled graph kinds and preserve the selected 
 
 test('legacy, empty, and malformed edge-kind metadata use safe relationship options', async () => {
   const [currentGraph, setCurrentGraph] = createSignal(graphWithEdges([]))
-  render(() => (
-    <KnowledgeGraphView
-      graph={currentGraph()}
-      graphLoading={false}
-      graphAppendLoading={false}
-      graphError=""
-      evidence={[]}
-      onSelectDocument={() => {}}
-      graphFocused={false}
-      graphEdgeKind="all"
-      graphOrigin="all"
-      graphCanGoBack={false}
-      graphCanGoForward={false}
-      graphMinConfidence={null}
-    />
-  ))
+  render(() => <KnowledgeGraphView {...baseViewProps} graph={currentGraph()} />)
 
   const select = screen.getByRole('combobox', {
     name: 'Filter graph relationships',
@@ -426,22 +339,7 @@ test('indexes dense visible edge targets and updates them with graph and node fi
   MeasuredEdges.predicateCalls = 0
   MeasuredEdges.targetReads = 0
 
-  render(() => (
-    <KnowledgeGraphView
-      graph={currentGraph()}
-      graphLoading={false}
-      graphAppendLoading={false}
-      graphError=""
-      evidence={[]}
-      onSelectDocument={() => {}}
-      graphFocused={false}
-      graphEdgeKind="all"
-      graphOrigin="all"
-      graphCanGoBack={false}
-      graphCanGoForward={false}
-      graphMinConfidence={null}
-    />
-  ))
+  render(() => <KnowledgeGraphView {...baseViewProps} graph={currentGraph()} />)
 
   await waitFor(() => expect(document.querySelectorAll('.graph-link')).toHaveLength(12))
   // The initial empty-node memo pass adds one extra scan before the visible-node pass and Set build.
@@ -488,19 +386,11 @@ test('filters retrieved evidence when graph data is unavailable', async () => {
   const selectEvidence = spyOn({ select: (_id: string) => {} }, 'select')
   render(() => (
     <KnowledgeGraphView
+      {...baseViewProps}
       graph={null}
-      graphLoading={false}
-      graphAppendLoading={false}
       graphError="Graph unavailable"
       evidence={evidence}
       onSelect={selectEvidence}
-      onSelectDocument={() => {}}
-      graphFocused={false}
-      graphEdgeKind="all"
-      graphOrigin="all"
-      graphCanGoBack={false}
-      graphCanGoForward={false}
-      graphMinConfidence={null}
     />
   ))
   await waitFor(() =>

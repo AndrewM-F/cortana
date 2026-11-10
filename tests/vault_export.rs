@@ -44,19 +44,45 @@ fn insert_document_with_metadata(
         .expect("insert document");
 }
 
-#[test]
-fn edited_projection_is_not_reported_as_unchanged() {
+/// A temporary directory holding an empty store.
+fn open_store() -> (tempfile::TempDir, Store) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
-    insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let options = VaultExportOptions {
-        output: directory.path().join("vault"),
+    (directory, store)
+}
+
+/// Export the `work` workspace for a `work` principal into `<directory>/vault`.
+fn work_options(directory: &std::path::Path) -> VaultExportOptions {
+    VaultExportOptions {
+        output: directory.join("vault"),
         workspaces: BTreeSet::from(["work".into()]),
         principal_acl: vec!["work".into()],
         dry_run: false,
         cancel: Arc::new(AtomicBool::new(false)),
         progress: None,
-    };
+    }
+}
+
+/// The export's in-progress staging directory beside the vault.
+fn staging_directory(parent: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_dir(parent)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".vault.cortana-staging-")
+        })
+        .expect("stage is present")
+        .path()
+}
+
+#[test]
+fn edited_projection_is_not_reported_as_unchanged() {
+    let (directory, store) = open_store();
+    insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
+    let options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     std::fs::write(&first.files[0], "local edits").unwrap();
     let result = export_vault(&store, &options);
@@ -73,17 +99,9 @@ fn edited_projection_is_not_reported_as_unchanged() {
 #[test]
 fn edited_projection_survives_canonical_change_and_scope_removal() {
     for change in ["update", "remove-scope"] {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let (directory, store) = open_store();
         insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-        let mut options = VaultExportOptions {
-            output: directory.path().join("vault"),
-            workspaces: BTreeSet::from(["work".into()]),
-            principal_acl: vec!["work".into()],
-            dry_run: false,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: None,
-        };
+        let mut options = work_options(directory.path());
         let first = export_vault(&store, &options).unwrap();
         std::fs::write(&first.files[0], "local edits").unwrap();
         if change == "update" {
@@ -106,34 +124,16 @@ fn edited_projection_survives_canonical_change_and_scope_removal() {
 
 #[test]
 fn changed_staged_copy_is_not_published_when_live_source_matches() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let mut options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let mut options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     let original = std::fs::read(&first.files[0]).unwrap();
     insert_document(&store, "work", "two", "other", vec!["work".into()]);
     let parent = directory.path().to_path_buf();
     options.progress = Some(Arc::new(move |progress| {
         if progress.phase == "writing" && progress.files_written == 1 {
-            let stage = std::fs::read_dir(&parent)
-                .unwrap()
-                .map(Result::unwrap)
-                .find(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".vault.cortana-staging-")
-                })
-                .expect("stage is present")
-                .path();
+            let stage = staging_directory(&parent);
             // Reproduce the post-copy state of a torn read after the live source
             // has already been restored: source bytes match but staged bytes do not.
             std::fs::write(stage.join("work/notes/one.md"), "torn staged bytes").unwrap();
@@ -151,34 +151,16 @@ fn changed_staged_copy_is_not_published_when_live_source_matches() {
 
 #[test]
 fn missing_staged_document_is_not_published() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let mut options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let mut options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     let original = std::fs::read(&first.files[0]).unwrap();
     insert_document(&store, "work", "two", "other", vec!["work".into()]);
     let parent = directory.path().to_path_buf();
     options.progress = Some(Arc::new(move |progress| {
         if progress.phase == "writing" && progress.files_written == 1 {
-            let stage = std::fs::read_dir(&parent)
-                .unwrap()
-                .map(Result::unwrap)
-                .find(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".vault.cortana-staging-")
-                })
-                .expect("stage is present")
-                .path();
+            let stage = staging_directory(&parent);
             std::fs::remove_file(stage.join("work/notes/one.md")).unwrap();
         }
     }));
@@ -194,17 +176,9 @@ fn missing_staged_document_is_not_published() {
 
 #[test]
 fn edit_during_staging_stops_publication_without_discarding_the_edit() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "first", vec!["work".into()]);
-    let mut options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let mut options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     insert_document(&store, "work", "one", "new canonical", vec!["work".into()]);
     let edited = first.files[0].clone();
@@ -223,17 +197,9 @@ fn edit_during_staging_stops_publication_without_discarding_the_edit() {
 
 #[test]
 fn missing_generated_file_can_be_rebuilt() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     std::fs::remove_file(&first.files[0]).unwrap();
     let rebuilt = export_vault(&store, &options).unwrap();
@@ -249,17 +215,9 @@ fn missing_generated_file_can_be_rebuilt() {
 #[test]
 fn symlinked_managed_document_is_not_followed() {
     use std::os::unix::fs::symlink;
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     let outside = directory.path().join("outside");
     std::fs::write(&outside, "outside data").unwrap();
@@ -271,17 +229,9 @@ fn symlinked_managed_document_is_not_followed() {
 
 #[test]
 fn vault_manifest_cannot_reference_files_outside_the_vault() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let options = work_options(directory.path());
     export_vault(&store, &options).unwrap();
     let outside = directory.path().join("outside");
     std::fs::write(&outside, "outside data").unwrap();
@@ -297,17 +247,9 @@ fn vault_manifest_cannot_reference_files_outside_the_vault() {
 
 #[test]
 fn editing_current_vault_does_not_modify_previous_vault() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let (directory, store) = open_store();
     insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
-    let options = VaultExportOptions {
-        output: directory.path().join("vault"),
-        workspaces: BTreeSet::from(["work".into()]),
-        principal_acl: vec!["work".into()],
-        dry_run: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: None,
-    };
+    let options = work_options(directory.path());
     let first = export_vault(&store, &options).unwrap();
     let original = std::fs::read(&first.files[0]).unwrap();
     let settings = options.output.join(".obsidian");
