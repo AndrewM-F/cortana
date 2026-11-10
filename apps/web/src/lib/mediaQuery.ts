@@ -3,6 +3,7 @@ import { createEffect, createSignal, onCleanup } from 'solid-js'
 type SharedQuery = {
   mql: MediaQueryList
   subscribers: Set<(matches: boolean) => void>
+  listener: (event: MediaQueryListEvent) => void
 }
 
 // One MediaQueryList listener per query text, shared by every subscriber.
@@ -26,10 +27,11 @@ export function createMediaQuery(query: () => string): () => boolean {
     if (!entry) {
       const subscribers = new Set<(matches: boolean) => void>()
       const mql = window.matchMedia(text)
-      mql.addEventListener('change', (event) => {
+      const listener = (event: MediaQueryListEvent) => {
         subscribers.forEach((subscriber) => subscriber(event.matches))
-      })
-      entry = { mql, subscribers }
+      }
+      mql.addEventListener('change', listener)
+      entry = { mql, subscribers, listener }
       sharedQueries.set(text, entry)
     }
     setMatches(entry.mql.matches)
@@ -37,7 +39,10 @@ export function createMediaQuery(query: () => string): () => boolean {
     entry.subscribers.add(subscriber)
     onCleanup(() => {
       entry.subscribers.delete(subscriber)
-      if (entry.subscribers.size === 0) sharedQueries.delete(text)
+      if (entry.subscribers.size === 0) {
+        entry.mql.removeEventListener('change', entry.listener)
+        sharedQueries.delete(text)
+      }
     })
   })
   return matches
