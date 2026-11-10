@@ -37,6 +37,13 @@ if [ -n "${CI_PROJECT_URL:-}" ]; then git remote set-url origin "$CI_PROJECT_URL
 git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main"
 git merge-base --is-ancestor "$sha" refs/remotes/origin/main ||
   { say "refusing: $sha is not on origin/main"; exit 1; }
+# The runner rewrites gitlab.com URLs to carry the job token (url.<token URL>.insteadOf in the
+# checkout's config), and `git remote get-url` applies that rewrite, so the framework's cut would see
+# a credentialed origin and refuse it. Drop the rewrite now that the fetch is done.
+for key in $(git config --local --name-only --get-regexp '^url\..*\.insteadof$' || true); do
+  git config --local --unset-all "$key"
+done
+say "origin: $(git remote get-url origin | sed -E 's#//[^/@]+@#//#')"
 repo=${CI_PROJECT_NAME:-$(basename "$(git remote get-url origin)" .git)}
 case "$repo" in
   adea) app_dir=apps/desktop renderer=cef ;;
