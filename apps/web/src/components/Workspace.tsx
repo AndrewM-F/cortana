@@ -27,6 +27,7 @@ import {
 import { Dynamic } from 'solid-js/web'
 
 import { writeClipboardText } from '../clipboard'
+import { createLatestAsync } from '../latestAsync'
 import { isDesktopApp, openDesktopUrl } from '../api'
 import { codeRevisionLabel } from '../codeEvidence'
 import { isFavoriteDocument, toggleFavoriteDocument } from '../favoriteDocuments'
@@ -353,9 +354,11 @@ function BrainDocumentView(props: {
   const [favorite, setFavorite] = createSignal(isFavoriteDocument(props.document.id))
   const [sourceOpenError, setSourceOpenError] = createSignal(false)
   const [copyStatus, setCopyStatus] = createSignal('')
+  const latestCopy = createLatestAsync()
 
   createComputed(() => {
     const id = props.document.id
+    latestCopy.invalidate()
     setFavorite(isFavoriteDocument(id))
     setSourceOpenError(false)
     setCopyStatus('')
@@ -365,11 +368,13 @@ function BrainDocumentView(props: {
   const sourceHref = () =>
     props.document.uri ? safeSourceLink(props.document.uri, { allowLocalFile: isDesktopApp }) : null
   const copyDocumentValue = async (value: string, success: string) => {
+    const isCurrent = latestCopy.start()
+    setCopyStatus('')
     try {
       await writeClipboardText(value)
-      setCopyStatus(success)
+      if (isCurrent()) setCopyStatus(success)
     } catch {
-      setCopyStatus('Copy failed. Select the canonical text and copy it manually.')
+      if (isCurrent()) setCopyStatus('Copy failed. Select the canonical text and copy it manually.')
     }
   }
   return (

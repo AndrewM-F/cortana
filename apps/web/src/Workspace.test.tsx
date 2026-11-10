@@ -2,11 +2,48 @@ import { isActionDisabled } from './test/actionState'
 import { afterEach, expect, test } from 'bun:test'
 import { createSignal } from 'solid-js'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { act } from './test/act'
 import { Workspace } from './components/Workspace'
 import { safeSourceLink } from './sourceLinks'
 import { answerResponse, canonicalDocument } from './test/fixtures'
 import type { AnswerResponse, BrainDocument } from './types'
 afterEach(cleanup)
+test('document copy feedback follows the latest request and selected document', async () => {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const requests: { resolve(): void; reject(error: Error): void }[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: () => new Promise<void>((resolve, reject) => requests.push({ resolve, reject })),
+    },
+  })
+  try {
+    const [selected, setSelected] = createSignal<BrainDocument>(canonicalDocument)
+    render(() => <Workspace {...props} document={selected()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy citation' }))
+    await act(() => requests[1]!.resolve())
+    expect(screen.getByText('Citation copied.')).toBeTruthy()
+    await act(() => requests[0]!.reject(new Error('old failure')))
+    expect(screen.getByText('Citation copied.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
+    setSelected({ ...canonicalDocument, id: 'other-document', title: 'Other document' })
+    await act(() => requests[2]!.resolve())
+    expect(screen.queryByText('Canonical content copied.')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
+    setSelected({
+      ...canonicalDocument,
+      id: 'other-document',
+      title: 'Other document',
+      content: 'Updated content',
+    })
+    await act(() => requests[3]!.resolve())
+    expect(screen.queryByText('Canonical content copied.')).toBeNull()
+  } finally {
+    if (original) Object.defineProperty(navigator, 'clipboard', original)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+})
 const props = {
   query: 'release',
   answer: null,
