@@ -31,7 +31,7 @@ const fixtureHash = fixtureMode
 const fixtureInputs = fixtureMode
   ? Object.fromEntries(
       await Promise.all(
-        ['api.ts', 'components/Workspace.tsx'].map(async (file) => [
+        ['api/api.ts', 'components/Workspace.tsx'].map(async (file) => [
           file,
           createHash('sha256')
             .update(await readFile(`${appRoot}/apps/web/src/${file}`))

@@ -27,8 +27,8 @@ import { AppIcon } from './AppIcon'
 
 import { writeClipboardText } from '../clipboard'
 import { createLatestAsync } from '../latestAsync'
-import { isDesktopApp, openDesktopUrl } from '../api'
-import { isFavoriteDocument, toggleFavoriteDocument } from '../favoriteDocuments'
+import { isDesktopApp, openDesktopUrl } from '../api/api'
+import { isFavoriteDocument, toggleFavoriteDocument } from '../preferences/favoriteDocuments'
 import { safeSourceLink } from '../sourceLinks'
 import { Badge } from '@adea-ai/ui/components/ui/badge'
 import {

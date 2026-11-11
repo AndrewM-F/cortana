@@ -10,7 +10,7 @@ test('document fixture is serve-only and fails closed on a changed or ambiguous 
   const answerMarker = '): Promise<AnswerResponse> {\n  if (isDemoMode) {'
   const answerFields =
     "      mode: 'synthesized',\n      cached: false,\n      latency_ms: 184,\n      warnings: [],"
-  const statusMarker = "  if (isDemoMode) return (await import('./demo')).demoStatus"
+  const statusMarker = "  if (isDemoMode) return (await import('../demo/demo')).demoStatus"
   const documentsMarker = '): Promise<BrainDocumentPage> {\n  if (isDemoMode) {'
   const contextMarker = '): Promise<ContextBundle> {\n  if (isDemoMode) {'
   const contextFields = '      context,\n      evidence,\n      metrics: {'
@@ -18,14 +18,14 @@ test('document fixture is serve-only and fails closed on a changed or ambiguous 
   assert.equal(plugin.apply, 'serve')
   assert.equal(plugin.transform(marker, '/app/unrelated.ts'), null)
   assert.throws(
-    () => plugin.transform('unexpected', '/app/apps/web/src/api.ts'),
+    () => plugin.transform('unexpected', '/app/apps/web/src/api/api.ts'),
     /injection point changed/
   )
   assert.throws(
-    () => plugin.transform(marker + marker, '/app/apps/web/src/api.ts'),
+    () => plugin.transform(marker + marker, '/app/apps/web/src/api/api.ts'),
     /injection point changed/
   )
-  const code = plugin.transform(source, '/app/apps/web/src/api.ts').code
+  const code = plugin.transform(source, '/app/apps/web/src/api/api.ts').code
   assert.match(code, /b1KnowledgeFixture === 'metadata'/)
   assert.match(code, /b1KnowledgeFixture === 'truncated'/)
   assert.match(code, /b1KnowledgeFixture === 'document-loading'/)

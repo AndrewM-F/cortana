@@ -5,7 +5,7 @@
 // a mocked api bridge cannot see.
 //
 // Deterministic by construction: everything runs against `?demo=1`, whose
-// data lives in apps/web/src/demo.ts. Run via the knowledge-accessibility
+// data lives in apps/web/src/demo/demo.ts. Run via the knowledge-accessibility
 // workflow (Chromium is installed there) or manually:
 //   bun run --cwd apps/web build
 //   node scripts/e2e-journeys.mjs

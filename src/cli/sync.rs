@@ -1,0 +1,539 @@
+use super::*;
+
+pub(crate) fn mcp_source_groups(config: &Config) -> (Vec<String>, Vec<String>) {
+    let mut code = Vec::new();
+    let mut messages = Vec::new();
+    for source in config.sources.iter().filter(|source| source.enabled) {
+        let stored_source = source.source.clone().unwrap_or_else(|| source.name.clone());
+        match source.kind.as_str() {
+            "filesystem" | "github" => code.push(stored_source),
+            "buzz" | "gmail" | "slack" | "discord" => messages.push(stored_source),
+            _ => {}
+        }
+    }
+    (code, messages)
+}
+
+pub(crate) struct SyncLock {
+    _file: std::fs::File,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SyncOverrides {
+    pub(crate) max_documents: Option<usize>,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) max_seconds: Option<u64>,
+}
+
+pub(crate) fn validation_overrides(
+    max_documents: Option<usize>,
+    max_bytes: Option<u64>,
+    max_seconds: Option<u64>,
+) -> SyncOverrides {
+    SyncOverrides {
+        max_documents: Some(max_documents.unwrap_or(VALIDATION_MAX_DOCUMENTS)),
+        max_bytes: Some(max_bytes.unwrap_or(VALIDATION_MAX_BYTES)),
+        max_seconds: Some(max_seconds.unwrap_or(VALIDATION_MAX_SECONDS)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct SourceLimits {
+    pub(crate) max_documents: usize,
+    pub(crate) max_bytes: u64,
+    pub(crate) max_seconds: u64,
+    pub(super) document_batch_size: usize,
+    pub(super) request_concurrency: usize,
+}
+
+impl SourceLimits {
+    // Safe preallocation bound for an ingestion batch. A bounded run can never
+    // hold more than `max_documents` documents in flight, so an arbitrarily
+    // large configured `document_batch_size` must not turn into an oversized
+    // `Vec::with_capacity` allocation. Capacity is only an allocation hint;
+    // flushing still follows `document_batch_size`.
+    pub(super) fn batch_capacity(&self) -> usize {
+        self.document_batch_size.min(self.max_documents).max(1)
+    }
+
+    pub(crate) fn resolve(
+        config: &Config,
+        source: &SourceConfig,
+        overrides: SyncOverrides,
+    ) -> Result<Self> {
+        let limits = Self {
+            max_documents: overrides
+                .max_documents
+                .or(source.max_documents)
+                .unwrap_or(config.ingestion.max_documents_per_source),
+            max_bytes: overrides
+                .max_bytes
+                .or(source.max_bytes)
+                .unwrap_or(config.ingestion.max_bytes_per_source),
+            max_seconds: overrides
+                .max_seconds
+                .or(source.max_duration_seconds)
+                .unwrap_or(config.ingestion.max_duration_seconds),
+            document_batch_size: config.ingestion.document_batch_size,
+            request_concurrency: config
+                .ingestion
+                .request_concurrency
+                .min(config.embedding.request_concurrency),
+        };
+        anyhow::ensure!(
+            limits.max_documents > 0,
+            "source {} requires a positive document budget",
+            source.name
+        );
+        anyhow::ensure!(
+            limits.max_bytes > 0,
+            "source {} requires a positive byte budget",
+            source.name
+        );
+        anyhow::ensure!(
+            limits.max_seconds > 0,
+            "source {} requires a positive duration budget",
+            source.name
+        );
+        anyhow::ensure!(
+            limits.document_batch_size > 0,
+            "ingestion document_batch_size must be positive"
+        );
+        anyhow::ensure!(
+            limits.request_concurrency > 0,
+            "ingestion request_concurrency and embedding request_concurrency must be positive"
+        );
+        Ok(limits)
+    }
+}
+
+pub(crate) struct Cancellation {
+    pub(crate) requested: Arc<AtomicBool>,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl Cancellation {
+    pub(crate) fn install() -> Self {
+        let requested = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&requested);
+        let listener = tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            signal.store(true, Ordering::Release);
+            tracing::warn!("ingestion cancellation requested");
+        });
+        Self {
+            requested,
+            listener,
+        }
+    }
+
+    pub(super) fn inert() -> Self {
+        Self {
+            requested: Arc::new(AtomicBool::new(false)),
+            listener: tokio::spawn(std::future::pending()),
+        }
+    }
+
+    pub(super) fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop(self) {
+        self.listener.abort();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SyncProgress {
+    pub(crate) store: Store,
+    pub(crate) run_id: String,
+}
+
+pub(crate) struct SourceControl<'a> {
+    pub(crate) limits: SourceLimits,
+    pub(crate) started: Instant,
+    pub(crate) cancellation: &'a Cancellation,
+    pub(crate) progress: Option<SyncProgress>,
+}
+
+impl SourceControl<'_> {
+    pub(super) fn check(&self, source: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.cancellation.is_requested(),
+            "source {source} cancelled before reconciliation"
+        );
+        anyhow::ensure!(
+            self.started.elapsed() <= Duration::from_secs(self.limits.max_seconds),
+            "source {source} exceeded the {} second budget before reconciliation",
+            self.limits.max_seconds
+        );
+        Ok(())
+    }
+
+    pub(super) fn remaining(&self, source: &str) -> Result<Duration> {
+        self.check(source)?;
+        Ok(Duration::from_secs(self.limits.max_seconds).saturating_sub(self.started.elapsed()))
+    }
+
+    pub(super) fn record_progress(&self, documents: usize, bytes: u64) -> Result<()> {
+        if let Some(progress) = &self.progress {
+            progress
+                .store
+                .update_sync_progress(&progress.run_id, documents, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn plan_configured_sources(
+    config: &Config,
+    selected: Option<&str>,
+    overrides: SyncOverrides,
+) -> Result<()> {
+    let sources = config
+        .sources
+        .iter()
+        .filter(|source| selected.map_or(source.enabled, |name| source.name == name))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        !sources.is_empty(),
+        "no configured sources matched the selection"
+    );
+    for source in sources {
+        let limits = SourceLimits::resolve(config, source, overrides)?;
+        let scope = if source.kind == "filesystem" {
+            let root = source
+                .root
+                .as_ref()
+                .with_context(|| format!("source {} requires root", source.name))?;
+            serde_json::to_value(connectors::filesystem_plan(
+                root,
+                &source.exclude,
+                limits.max_documents,
+                limits.max_bytes,
+                Duration::from_secs(limits.max_seconds),
+                false,
+            )?)?
+        } else {
+            serde_json::json!({
+                "inspection": "deferred",
+                "reason": "plan mode never calls external connectors"
+            })
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "source": source.name,
+                "kind": source.kind,
+                "enabled": source.enabled,
+                "project": source.project,
+                "limits": limits,
+                "scope": scope,
+            })
+        );
+    }
+    Ok(())
+}
+
+impl SyncLock {
+    pub(crate) fn acquire(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        configure_no_follow(&mut options);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("failed to open sync lock {}", path.display()))?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "sync lock is not a regular file: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            anyhow::ensure!(
+                metadata.uid() == unsafe { libc::geteuid() },
+                "sync lock is not owned by the current user: {}",
+                path.display()
+            );
+            anyhow::ensure!(
+                metadata.nlink() == 1,
+                "sync lock has multiple hard links: {}",
+                path.display()
+            );
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        FileExt::try_lock_exclusive(&file).with_context(|| {
+            format!(
+                "another Cortana sync is already active (lock: {})",
+                path.display()
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+pub(crate) async fn sync_configured_sources(
+    config: &Config,
+    store: &Store,
+    embedder: &dyn Embedder,
+    selected: Option<&str>,
+    reconcile: bool,
+    overrides: SyncOverrides,
+    cancellation: &Cancellation,
+) -> Result<()> {
+    cleanup_connector_spools(&config.data_dir)?;
+    let sources = config
+        .sources
+        .iter()
+        .filter(|source| source.enabled && selected.is_none_or(|name| source.name == name))
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        anyhow::bail!("no enabled configured sources matched the selection");
+    }
+    let mut failures = Vec::new();
+    for source in sources {
+        let limits = SourceLimits::resolve(config, source, overrides)?;
+        let canonical_source = canonical_source(source);
+        let run_id = store.begin_sync(
+            &canonical_source,
+            &source.project,
+            limits.max_documents,
+            limits.max_bytes,
+            limits.max_seconds,
+        )?;
+        let control = SourceControl {
+            limits,
+            started: Instant::now(),
+            cancellation,
+            progress: Some(SyncProgress {
+                store: store.clone(),
+                run_id: run_id.clone(),
+            }),
+        };
+        let result = async {
+            let scope =
+                sync_source_documents(config, store, embedder, source, &control, reconcile).await?;
+            control.check(&source.name)?;
+            let deleted = if reconcile {
+                store.reconcile(&canonical_source, &source.project, &scope.seen)?
+            } else {
+                0
+            };
+            Ok::<_, anyhow::Error>((scope, deleted))
+        }
+        .await;
+        match result {
+            Ok((scope, deleted)) => {
+                store.finish_sync(
+                    &run_id,
+                    SyncRunStatus::Succeeded,
+                    Some(scope.documents),
+                    Some(scope.bytes),
+                    Some(deleted),
+                )?;
+                println!("synced source={} deleted={deleted}", source.name);
+            }
+            Err(error) => {
+                let status = failure_status(&error);
+                store.finish_sync(&run_id, status, None, None, None)?;
+                eprintln!(
+                    "source sync failed: source={} status={} error={error:#}",
+                    source.name,
+                    status.as_str()
+                );
+                failures.push(source.name.clone());
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "source sync failed for: {}",
+        failures.join(", ")
+    );
+    Ok(())
+}
+
+pub(crate) fn failure_status(error: &anyhow::Error) -> SyncRunStatus {
+    let message = format!("{error:#}").to_lowercase();
+    if is_cancelled_status(&message) {
+        SyncRunStatus::Cancelled
+    } else if is_budget_exceeded(&message) {
+        SyncRunStatus::BudgetExceeded
+    } else {
+        SyncRunStatus::Failed
+    }
+}
+
+fn is_cancelled_status(message: &str) -> bool {
+    message.contains("cancel")
+}
+
+pub(super) fn is_budget_exceeded(message: &str) -> bool {
+    const BUDGET_EXCEEDED_MARKERS: [&str; 6] = [
+        "budget",
+        "safety bound",
+        "timed out after",
+        "timed out before",
+        "exceeded duration budget",
+        "connector timed out",
+    ];
+
+    BUDGET_EXCEEDED_MARKERS
+        .into_iter()
+        .any(|marker| message.contains(marker))
+}
+pub(crate) async fn sync_source_documents(
+    config: &Config,
+    store: &Store,
+    embedder: &dyn Embedder,
+    source: &SourceConfig,
+    control: &SourceControl<'_>,
+    reconcile: bool,
+) -> Result<SyncScope> {
+    if source.kind == "filesystem" {
+        let root = source
+            .root
+            .as_ref()
+            .with_context(|| format!("source {} requires root", source.name))?;
+        let plan = connectors::filesystem_plan(
+            root,
+            &source.exclude,
+            control.limits.max_documents,
+            control.limits.max_bytes,
+            control.remaining(&source.name)?,
+            !reconcile,
+        )?;
+        tracing::info!(
+            source = source.name,
+            documents = plan.documents,
+            bytes = plan.bytes,
+            complete = plan.complete,
+            "filesystem source passed ingestion preflight"
+        );
+        control.check(&source.name)?;
+        let documents = connectors::filesystem_document_iter(
+            root,
+            source.source.as_deref().unwrap_or(&source.name),
+            &source.project,
+            &source.exclude,
+        )?;
+        let mut seen = Vec::new();
+        let mut batch = Vec::with_capacity(control.limits.batch_capacity());
+        let mut content_bytes = 0_u64;
+        for document in documents {
+            control.check(&source.name)?;
+            let mut document = document?;
+            normalize_documents(std::slice::from_mut(&mut document), source);
+            let document_bytes = u64::try_from(document.content.len()).unwrap_or(u64::MAX);
+            if reconcile {
+                content_bytes = content_bytes.saturating_add(document_bytes);
+                anyhow::ensure!(
+                    seen.len() < control.limits.max_documents,
+                    "source {} exceeds the {} document budget",
+                    source.name,
+                    control.limits.max_documents
+                );
+                anyhow::ensure!(
+                    content_bytes <= control.limits.max_bytes,
+                    "source {} exceeds the {} byte budget",
+                    source.name,
+                    control.limits.max_bytes
+                );
+            } else if seen.len() >= control.limits.max_documents
+                || content_bytes.saturating_add(document_bytes) > control.limits.max_bytes
+            {
+                // A bounded non-reconciling run stops at its budgets instead
+                // of failing, mirroring the capped connector snapshot below:
+                // the partial snapshot never deletes records absent from it.
+                break;
+            } else {
+                content_bytes = content_bytes.saturating_add(document_bytes);
+            }
+            seen.push(document.source_id.clone());
+            batch.push(document);
+            if batch.len() >= control.limits.document_batch_size {
+                ingest_documents_controlled(
+                    store,
+                    embedder,
+                    std::mem::take(&mut batch),
+                    &source.name,
+                    control,
+                )
+                .await?;
+            }
+        }
+        if !batch.is_empty() {
+            ingest_documents_controlled(store, embedder, batch, &source.name, control).await?;
+        }
+        return Ok(SyncScope {
+            documents: seen.len(),
+            bytes: content_bytes,
+            seen,
+        });
+    }
+
+    // A capped connector snapshot is partial by definition, so upstream
+    // document limiting is only ever applied to runs that will not reconcile.
+    // Reconciliation runs keep the uncapped full snapshot so the fail-closed
+    // validation below still rejects a source that exceeds its budget instead
+    // of silently truncating and deleting the remainder of the index.
+    let document_cap = (!reconcile).then_some(control.limits.max_documents);
+    let (spool, diagnostics) =
+        run_connector_to_spool(config, source, control, document_cap, false).await?;
+    let result = async {
+        let scope = validate_connector_spool(&spool, source, control)?;
+        let reader = std::io::BufReader::new(
+            std::fs::File::open(&spool)
+                .with_context(|| format!("failed to open {}", spool.display()))?,
+        );
+        let mut seen = Vec::new();
+        let mut batch = Vec::with_capacity(control.limits.batch_capacity());
+        for line in reader.lines() {
+            control.check(&source.name)?;
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut document: Document = serde_json::from_str(&line).with_context(|| {
+                format!("connector {} emitted invalid Document JSONL", source.name)
+            })?;
+            normalize_documents(std::slice::from_mut(&mut document), source);
+            seen.push(document.source_id.clone());
+            batch.push(document);
+            if batch.len() >= control.limits.document_batch_size {
+                ingest_documents_controlled(
+                    store,
+                    embedder,
+                    std::mem::take(&mut batch),
+                    &source.name,
+                    control,
+                )
+                .await?;
+            }
+        }
+        if !batch.is_empty() {
+            ingest_documents_controlled(store, embedder, batch, &source.name, control).await?;
+        }
+        Ok(SyncScope { seen, ..scope })
+    }
+    .await;
+    let _ = std::fs::remove_file(&spool);
+    let _ = std::fs::remove_file(&diagnostics);
+    result
+}
+
+pub(crate) struct SyncScope {
+    pub(super) seen: Vec<String>,
+    pub(crate) documents: usize,
+    pub(crate) bytes: u64,
+}

@@ -1,0 +1,1499 @@
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use rusqlite::types::Type;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    params_from_iter,
+};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::auth::acl_allows;
+use crate::chunking::{CHUNKING_CONTRACT_VERSION, ChunkSpec};
+use crate::classification::{self, CandidateClassification};
+use crate::code_intelligence::{
+    CodeRelation, CodeSymbolFilters, ParseLimits, ParseOutput, RelationKind, RelationOrigin,
+    RelationPage, RelationQuery, SymbolSearchHit, parse_document, parser_cache_key,
+};
+use crate::consolidation::{
+    self, ConsolidationDecision, ConsolidationOutcome, ConsolidationPolicy, PolicyContext,
+};
+use crate::memory::{self, MemoryInput, MemoryRecord, MemorySearchResult, MemoryStats};
+use crate::model::{Document, StoredChunk};
+use crate::observation::{self, ObservationCandidate, ObservationCandidateInput};
+
+mod audit;
+mod backup;
+mod code_index;
+mod documents;
+mod embeddings;
+mod memories;
+mod memory_candidates;
+mod migrations;
+mod search;
+mod stats;
+mod sync_state;
+
+use self::audit::record_audit_in_transaction;
+use self::code_index::{code_index_current, replace_code_index};
+use self::documents::backfill_document_links;
+use self::migrations::{
+    column_exists, ensure_column, ensure_document_content_column, migrate_embedding_blobs,
+    migrate_memory_axes, migrate_memory_candidates, migrate_memory_dedupe_scope,
+};
+#[cfg(test)]
+use self::{
+    backup::{publish_verified_backup, publish_verified_backup_with_unlink},
+    memories::memory_contains_prefix_token,
+    migrations::{
+        delete_legacy_cache_embedding_if_unchanged, migrate_legacy_cache_embedding_if_unchanged,
+    },
+};
+
+const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_RUNS_PER_SOURCE: usize = 100;
+const MAX_CODE_INDEX_SCAN: usize = 10_000;
+const MAX_CODE_SYMBOL_SCAN: usize = 100_000;
+const MAX_CODE_RELATION_SCAN: usize = 100_000;
+
+const DEVICE_IDENTITY_META_KEY: &str = "device_identity.v1";
+const SYNC_SELF_DEVICE_META_KEY: &str = "sync.self_device";
+const SYNC_INCARNATION_META_KEY: &str = crate::sync_engine::SYNC_INCARNATION_META;
+const SYNC_GENERATION_META_KEY: &str = crate::sync_engine::SYNC_GENERATION_META;
+const SYNC_STATE_TABLES: &[&str] = &[
+    "sync_journal",
+    "sync_watermarks",
+    "sync_peer_objects",
+    "sync_peer_receipts",
+    "sync_conflicts",
+    "sync_quarantine",
+];
+const SYNC_RESTORE_INCONSISTENT_MESSAGE: &str = concat!(
+    "refusing to restore a database with partial device identity or sync history but no ",
+    "device identity: it cannot be fenced against its peers. No database contents were ",
+    "replaced and no recovery copy was created. Keep the snapshot and any current database copies."
+);
+const SYNC_RESTORE_IDENTITY_MESSAGE: &str = concat!(
+    "refusing to restore a snapshot that is not this device's own over this device's sync ",
+    "identity: the restore would erase this device's keys or turn it into another device that ",
+    "may still be running. Restore a snapshot taken by this device, or restore into an empty ",
+    "database path. No database contents were replaced and no recovery copy was created."
+);
+
+struct ExistingMemory {
+    id: String,
+    kind: String,
+    content_type: String,
+    retention_tier: String,
+    scope: String,
+    project: String,
+    title: String,
+    content: String,
+    source: String,
+    source_id: String,
+    status: String,
+    acl: Vec<String>,
+    confidence: f64,
+    importance: f64,
+    provenance_json: String,
+    valid_until: Option<String>,
+    supersedes_id: Option<String>,
+}
+
+struct ExistingImportChunk {
+    id: String,
+    embedding: Vec<f32>,
+}
+
+struct ExistingConsolidationJob {
+    id: String,
+    status: String,
+    attempts: i64,
+    memory_id: Option<String>,
+    updated_at: String,
+}
+
+pub(crate) fn bump_corpus_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    transaction.execute(
+        "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+         WHERE key='corpus_revision'",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn bump_memory_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    transaction.execute(
+        "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+         WHERE key='memory_revision'",
+        [],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Store {
+    connection: Arc<Mutex<Connection>>,
+    read_connection: Arc<Mutex<Connection>>,
+    /// Dedicated connection for readiness and metrics statistics. These
+    /// grouped full-corpus queries must not queue behind document retrievals
+    /// sharing `read_connection` and exhaust the HTTP readiness deadline.
+    stats_connection: Arc<Mutex<StatsConnection>>,
+    /// Dedicated connection for memory lifecycle counts so they do not queue
+    /// behind paged document reads on `read_connection`.
+    memory_stats_connection: Arc<Mutex<Connection>>,
+    /// A dedicated control-plane connection keeps liveness/readiness probes
+    /// independent from the shared read connection used by document and
+    /// status queries. A slow full-corpus read must not make the service look
+    /// unavailable when the database itself is still responsive.
+    probe_connection: Arc<Mutex<Connection>>,
+    memory_max_active: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct StoreStats {
+    pub documents: i64,
+    pub chunks: i64,
+    pub embedding_fingerprint: Option<String>,
+    pub embedding_cache_entries: i64,
+    pub embedding_cache_hits: i64,
+    pub query_cache_entries: i64,
+    pub query_cache_hits: i64,
+    pub sources: Vec<SourceStats>,
+    pub sync_runs: Vec<SourceSyncStats>,
+}
+
+const MAX_STATUS_STATS_CACHE_ENTRIES: usize = 32;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum StatsCacheKey {
+    Owner,
+    Scoped {
+        acl: Vec<String>,
+        allowed_sync_sources: Vec<(String, String)>,
+    },
+}
+
+struct CachedStoreStats {
+    data_version: i64,
+    stats: StoreStats,
+}
+
+struct StatsConnection {
+    connection: Connection,
+    cached_stats: HashMap<StatsCacheKey, CachedStoreStats>,
+    cache_order: VecDeque<StatsCacheKey>,
+    #[cfg(test)]
+    full_stats_computations: usize,
+}
+
+impl StatsConnection {
+    fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            cached_stats: HashMap::new(),
+            cache_order: VecDeque::new(),
+            #[cfg(test)]
+            full_stats_computations: 0,
+        }
+    }
+
+    fn data_version(&self) -> rusqlite::Result<i64> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+
+    fn cached(&mut self, key: &StatsCacheKey, data_version: i64) -> Option<StoreStats> {
+        let stats = self
+            .cached_stats
+            .get(key)
+            .filter(|cached| cached.data_version == data_version)
+            .map(|cached| cached.stats.clone())?;
+        self.cache_order.retain(|cached_key| cached_key != key);
+        self.cache_order.push_back(key.clone());
+        Some(stats)
+    }
+
+    fn insert(&mut self, key: StatsCacheKey, data_version: i64, stats: StoreStats) {
+        let replacing = self.cached_stats.contains_key(&key);
+        self.cache_order.retain(|cached_key| cached_key != &key);
+        if !replacing {
+            while self.cached_stats.len() >= MAX_STATUS_STATS_CACHE_ENTRIES {
+                let Some(evicted_key) = self.cache_order.pop_front() else {
+                    break;
+                };
+                self.cached_stats.remove(&evicted_key);
+            }
+        }
+        self.cache_order.push_back(key.clone());
+        self.cached_stats.insert(
+            key,
+            CachedStoreStats {
+                data_version,
+                stats,
+            },
+        );
+    }
+}
+
+fn scoped_stats_cache_key(
+    principal_acl: &[String],
+    allowed_sync_sources: &HashSet<(String, String)>,
+) -> StatsCacheKey {
+    let mut acl = principal_acl.to_vec();
+    acl.sort_unstable();
+    acl.dedup();
+    let mut allowed_sync_sources = allowed_sync_sources.iter().cloned().collect::<Vec<_>>();
+    allowed_sync_sources.sort_unstable();
+    StatsCacheKey::Scoped {
+        acl,
+        allowed_sync_sources,
+    }
+}
+
+fn cached_stats_snapshot(
+    stats_connection: &mut StatsConnection,
+    key: StatsCacheKey,
+    query: impl FnOnce(&Connection) -> Result<StoreStats>,
+) -> Result<StoreStats> {
+    let data_version_before = stats_connection.data_version()?;
+    if let Some(stats) = stats_connection.cached(&key, data_version_before) {
+        return Ok(stats);
+    }
+
+    #[cfg(test)]
+    {
+        stats_connection.full_stats_computations += 1;
+    }
+
+    let transaction = stats_connection.connection.transaction()?;
+    let stats = query(&transaction)?;
+    transaction.commit()?;
+    let data_version_after = stats_connection.data_version()?;
+    if data_version_before != data_version_after {
+        bail!("database changed while collecting status statistics");
+    }
+
+    stats_connection.insert(key, data_version_after, stats.clone());
+    Ok(stats)
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct ConsolidationJobReview {
+    pub status: String,
+    pub decision: String,
+    pub classification: String,
+    pub policy_version: String,
+    pub attempts: i64,
+    pub memory_id: Option<String>,
+    pub last_error: Option<String>,
+    pub updated_at: String,
+    pub reason_code: Option<String>,
+    pub explanation: Option<String>,
+    pub supporting_memory_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct MemoryCandidateReview {
+    #[serde(flatten)]
+    pub candidate: ObservationCandidate,
+    pub consolidation: Option<ConsolidationJobReview>,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct BoundedMemoryCandidates<T> {
+    pub candidates: Vec<T>,
+    pub truncated: bool,
+}
+
+const CANDIDATE_PAGE_RESPONSE_OVERHEAD_BYTES: usize = 64;
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct PublicAclSummary {
+    pub project: String,
+    pub documents: usize,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct SourceStats {
+    pub source: String,
+    pub project: String,
+    pub documents: i64,
+    pub chunks: i64,
+    pub latest_updated_at: Option<String>,
+}
+
+const SOURCE_STATS_QUERY: &str = "SELECT d.source,d.project,COUNT(*),
+            SUM((SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id)),
+            MAX(d.updated_at)
+     FROM documents d
+     GROUP BY d.source,d.project ORDER BY d.project,d.source";
+
+const SCOPED_SOURCE_STATS_QUERY: &str = "WITH visible_documents AS (
+       SELECT d.id,d.source,d.project,d.updated_at
+       FROM documents d
+       WHERE json_valid(d.acl_json)
+         AND json_type(d.acl_json)='array'
+         AND NOT EXISTS (
+           SELECT 1 FROM json_each(d.acl_json) AS document_acl
+           WHERE document_acl.type<>'text'
+         )
+         AND (
+           json_array_length(d.acl_json)=0
+           OR EXISTS (
+             SELECT 1 FROM json_each(?1) AS principal_acl
+             WHERE principal_acl.type='text'
+               AND (
+                 principal_acl.value='*'
+                 OR EXISTS (
+                   SELECT 1 FROM json_each(d.acl_json) AS document_acl
+                   WHERE document_acl.type='text'
+                     AND document_acl.value=principal_acl.value
+                 )
+               )
+           )
+         )
+     )
+     SELECT visible_documents.source,visible_documents.project,
+            COUNT(*),
+            SUM((SELECT COUNT(*) FROM chunks c
+                 WHERE c.document_id=visible_documents.id)),
+            MAX(visible_documents.updated_at)
+     FROM visible_documents
+     GROUP BY visible_documents.source,visible_documents.project
+     ORDER BY visible_documents.source,visible_documents.project";
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct SourceSyncStats {
+    pub source: String,
+    pub project: String,
+    pub status: String,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+    pub documents: Option<i64>,
+    pub bytes: Option<i64>,
+    pub deleted: Option<i64>,
+    pub progress_documents: i64,
+    pub progress_bytes: i64,
+    pub progress_updated_at: Option<String>,
+    pub budget_documents: i64,
+    pub budget_bytes: i64,
+    pub budget_seconds: i64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AuditEvent {
+    pub timestamp: String,
+    pub principal: String,
+    pub action: String,
+    pub project: Option<String>,
+    pub source: Option<String>,
+    pub outcome: String,
+    pub result_count: Option<i64>,
+    pub latency_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct DocumentSummary {
+    pub id: String,
+    pub source: String,
+    pub source_id: String,
+    pub title: String,
+    pub uri: Option<String>,
+    pub updated_at: String,
+    pub project: String,
+    pub chunk_count: usize,
+    pub content_chars: usize,
+    #[serde(skip)]
+    pub acl: Vec<String>,
+    #[serde(skip)]
+    pub content_revision: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentGraphLink {
+    pub source: DocumentSummary,
+    pub target: DocumentSummary,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentGraphMetadata {
+    pub document_id: String,
+    pub thread_key: Option<String>,
+    pub authors: Vec<String>,
+    pub entities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct DocumentReference {
+    pub id: String,
+    pub source: String,
+    pub source_id: String,
+    pub title: String,
+    pub uri: Option<String>,
+    pub updated_at: String,
+    pub project: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DocumentDetail {
+    #[serde(flatten)]
+    pub summary: DocumentSummary,
+    pub content: String,
+    pub metadata: Value,
+    pub acl: Vec<String>,
+    pub backlinks: Vec<DocumentReference>,
+    pub surrounding: Vec<DocumentReference>,
+    pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub struct DocumentPage {
+    pub documents: Vec<DocumentSummary>,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentCursor {
+    pub updated_at: String,
+    pub id: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SyncRunStatus {
+    Succeeded,
+    Failed,
+    Cancelled,
+    BudgetExceeded,
+}
+
+impl SyncRunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::BudgetExceeded => "budget_exceeded",
+        }
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        reject_database_symlinks(path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS documents(
+               id TEXT PRIMARY KEY, source TEXT NOT NULL, source_id TEXT NOT NULL,
+               title TEXT NOT NULL, uri TEXT, content_hash TEXT NOT NULL,
+               updated_at TEXT NOT NULL, project TEXT NOT NULL, acl_json TEXT NOT NULL,
+               metadata_json TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
+               UNIQUE(source, source_id));
+             CREATE TABLE IF NOT EXISTS document_links(
+               document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+               target TEXT NOT NULL,
+               PRIMARY KEY(document_id,target));
+             CREATE TABLE IF NOT EXISTS chunks(
+               id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+               ordinal INTEGER NOT NULL, content TEXT NOT NULL, embedding_json TEXT NOT NULL,
+               embedding_blob BLOB, chunk_key TEXT, strategy TEXT,
+               parent_key TEXT, previous_key TEXT, next_key TEXT,
+               start_byte INTEGER, end_byte INTEGER, policy_version TEXT);
+             CREATE TABLE IF NOT EXISTS code_indexes(
+               document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+               repository_id TEXT, revision TEXT, language TEXT NOT NULL,
+               parser_version TEXT NOT NULL, content_hash TEXT NOT NULL,
+               status TEXT NOT NULL, output_json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS embedding_cache(
+               fingerprint TEXT NOT NULL, content_hash TEXT NOT NULL,
+               embedding_json TEXT NOT NULL, embedding_blob BLOB, hits INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL, last_used_at TEXT NOT NULL,
+               PRIMARY KEY(fingerprint,content_hash));
+             CREATE TABLE IF NOT EXISTS sync_runs(
+               id TEXT PRIMARY KEY, source TEXT NOT NULL, project TEXT NOT NULL,
+               status TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT,
+               documents INTEGER, bytes INTEGER, deleted INTEGER,
+               progress_documents INTEGER NOT NULL DEFAULT 0,
+               progress_bytes INTEGER NOT NULL DEFAULT 0,
+               progress_updated_at TEXT,
+               budget_documents INTEGER NOT NULL, budget_bytes INTEGER NOT NULL,
+               budget_seconds INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS query_cache(
+               cache_key TEXT PRIMARY KEY, response_json TEXT NOT NULL,
+               created_at TEXT NOT NULL, last_used_at TEXT NOT NULL,
+               hits INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS audit_events(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
+               principal TEXT NOT NULL, action TEXT NOT NULL, project TEXT, source TEXT,
+               outcome TEXT NOT NULL, result_count INTEGER, latency_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS sync_journal(
+               journal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               object_kind TEXT NOT NULL,
+               object_id TEXT NOT NULL,
+               revision INTEGER NOT NULL,
+               origin_device TEXT NOT NULL,
+               fingerprint TEXT NOT NULL,
+               tombstone INTEGER NOT NULL DEFAULT 0,
+               changed_at TEXT NOT NULL,
+               UNIQUE(object_kind, object_id, revision));
+             CREATE INDEX IF NOT EXISTS idx_sync_journal_object
+               ON sync_journal(object_kind, object_id, revision DESC);
+             CREATE TABLE IF NOT EXISTS sync_watermarks(
+               peer_device TEXT PRIMARY KEY,
+               imported_watermark INTEGER NOT NULL DEFAULT 0,
+               legacy_imported_watermark INTEGER NOT NULL DEFAULT 0,
+               acked_watermark INTEGER NOT NULL DEFAULT 0,
+               peer_incarnation TEXT,
+               peer_generation INTEGER,
+               recovery_high_water INTEGER NOT NULL DEFAULT 0,
+               updated_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS sync_conflicts(
+               conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               object_kind TEXT NOT NULL,
+               object_id TEXT NOT NULL,
+               local_revision INTEGER NOT NULL,
+               remote_revision INTEGER NOT NULL,
+               local_origin TEXT NOT NULL,
+               remote_origin TEXT NOT NULL,
+               resolution TEXT NOT NULL,
+               payload_json TEXT NOT NULL,
+               remote_tombstone INTEGER NOT NULL DEFAULT 0,
+               local_payload_json TEXT,
+               remote_peer_device TEXT,
+               remote_journal_id INTEGER,
+               remote_fingerprint TEXT,
+               remote_changed_at TEXT,
+               created_at TEXT NOT NULL,
+               resolved_at TEXT);
+             CREATE TABLE IF NOT EXISTS sync_quarantine(
+               quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               peer_device TEXT NOT NULL,
+               reason TEXT NOT NULL,
+               fence_json TEXT,
+               entries_json TEXT NOT NULL,
+               up_to_journal_id INTEGER NOT NULL,
+               created_at TEXT NOT NULL,
+               released_at TEXT);
+             CREATE TABLE IF NOT EXISTS sync_peer_receipts(
+               peer_device TEXT NOT NULL,
+               remote_journal_id INTEGER NOT NULL,
+               entry_digest TEXT NOT NULL,
+               PRIMARY KEY(peer_device, remote_journal_id));
+             CREATE TABLE IF NOT EXISTS sync_peer_objects(
+               peer_device TEXT NOT NULL,
+               object_kind TEXT NOT NULL,
+               object_id TEXT NOT NULL,
+               remote_journal_id INTEGER NOT NULL,
+               entry_digest TEXT NOT NULL,
+               PRIMARY KEY(peer_device, object_kind, object_id));
+             CREATE TABLE IF NOT EXISTS memories(
+               id TEXT PRIMARY KEY,
+               kind TEXT NOT NULL,
+               content_type TEXT NOT NULL DEFAULT 'semantic',
+               retention_tier TEXT NOT NULL DEFAULT 'durable',
+               scope TEXT NOT NULL DEFAULT 'workspace',
+               project TEXT NOT NULL,
+               title TEXT NOT NULL,
+               content TEXT NOT NULL,
+               source TEXT NOT NULL,
+               source_id TEXT NOT NULL,
+               dedupe_key TEXT,
+               confidence REAL NOT NULL,
+               importance REAL NOT NULL,
+               status TEXT NOT NULL,
+               acl_json TEXT NOT NULL,
+               provenance_json TEXT NOT NULL,
+               observed_at TEXT NOT NULL,
+               valid_from TEXT NOT NULL,
+               valid_until TEXT,
+               supersedes_id TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS memory_candidates(
+               id TEXT PRIMARY KEY,
+               observation_kind TEXT NOT NULL,
+               content_type TEXT NOT NULL,
+               retention_tier TEXT NOT NULL,
+               scope TEXT NOT NULL,
+               created_by TEXT NOT NULL DEFAULT 'legacy-owner',
+               project TEXT NOT NULL,
+               title TEXT NOT NULL,
+               content TEXT NOT NULL,
+               source TEXT NOT NULL,
+               source_id TEXT NOT NULL,
+               dedupe_key TEXT,
+               confidence REAL NOT NULL,
+               importance REAL NOT NULL,
+               sensitivity TEXT NOT NULL,
+               status TEXT NOT NULL,
+               acl_json TEXT NOT NULL,
+               provenance_json TEXT NOT NULL,
+               expires_at TEXT NOT NULL,
+               rejection_reason TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS memory_consolidation_jobs(
+               id TEXT PRIMARY KEY,
+               candidate_id TEXT NOT NULL,
+               policy_version TEXT NOT NULL,
+               classification TEXT NOT NULL,
+               decision TEXT NOT NULL,
+               status TEXT NOT NULL,
+               priority INTEGER NOT NULL,
+               attempts INTEGER NOT NULL DEFAULT 0,
+               last_error TEXT,
+               memory_id TEXT,
+               reason_code TEXT,
+               explanation TEXT,
+               supporting_memory_ids_json TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               UNIQUE(candidate_id,policy_version));
+             CREATE TABLE IF NOT EXISTS memory_consolidation_control(
+               singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+               paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+               updated_at TEXT NOT NULL);
+             INSERT OR IGNORE INTO memory_consolidation_control(singleton,paused,updated_at)
+               VALUES(1,0,'1970-01-01T00:00:00Z');
+             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+               memory_id UNINDEXED, title, content, tokenize='unicode61');
+             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+               chunk_id UNINDEXED, title, content, tokenize='unicode61');
+             CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents(project, source);
+             CREATE INDEX IF NOT EXISTS idx_documents_browse
+               ON documents(updated_at DESC,id DESC);
+             CREATE INDEX IF NOT EXISTS idx_document_links_target
+               ON document_links(target);
+             CREATE INDEX IF NOT EXISTS idx_chunks_document_ordinal
+               ON chunks(document_id,ordinal);
+             CREATE INDEX IF NOT EXISTS idx_sync_runs_source
+               ON sync_runs(source,project,started_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
+               ON audit_events(timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_memories_scope
+               ON memories(project,kind,status,updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_memories_status
+               ON memories(status,updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_memory_candidates_scope
+               ON memory_candidates(project,status,created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_memory_candidates_expiry
+               ON memory_candidates(status,expires_at);",
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('corpus_revision','0')",
+            [],
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('memory_revision','0')",
+            [],
+        )?;
+        ensure_document_content_column(&connection)?;
+        ensure_column(&connection, "chunks", "chunk_key", "TEXT")?;
+        ensure_column(&connection, "chunks", "strategy", "TEXT")?;
+        ensure_column(&connection, "chunks", "parent_key", "TEXT")?;
+        ensure_column(&connection, "chunks", "previous_key", "TEXT")?;
+        ensure_column(&connection, "chunks", "next_key", "TEXT")?;
+        ensure_column(&connection, "chunks", "start_byte", "INTEGER")?;
+        ensure_column(&connection, "chunks", "end_byte", "INTEGER")?;
+        ensure_column(&connection, "chunks", "policy_version", "TEXT")?;
+        ensure_column(
+            &connection,
+            "sync_runs",
+            "progress_documents",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "sync_runs",
+            "progress_bytes",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&connection, "sync_runs", "progress_updated_at", "TEXT")?;
+        let had_legacy_import_watermark =
+            column_exists(&connection, "sync_watermarks", "legacy_imported_watermark")?;
+        ensure_column(
+            &connection,
+            "sync_watermarks",
+            "legacy_imported_watermark",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        if !had_legacy_import_watermark {
+            connection.execute(
+                "UPDATE sync_watermarks SET legacy_imported_watermark=imported_watermark",
+                [],
+            )?;
+        }
+        ensure_column(&connection, "sync_watermarks", "peer_incarnation", "TEXT")?;
+        ensure_column(&connection, "sync_watermarks", "peer_generation", "INTEGER")?;
+        ensure_column(
+            &connection,
+            "sync_watermarks",
+            "recovery_high_water",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "sync_conflicts",
+            "remote_tombstone",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&connection, "sync_conflicts", "local_payload_json", "TEXT")?;
+        ensure_column(&connection, "sync_conflicts", "remote_peer_device", "TEXT")?;
+        ensure_column(
+            &connection,
+            "sync_conflicts",
+            "remote_journal_id",
+            "INTEGER",
+        )?;
+        ensure_column(&connection, "sync_conflicts", "remote_fingerprint", "TEXT")?;
+        ensure_column(&connection, "sync_conflicts", "remote_changed_at", "TEXT")?;
+        backfill_document_links(&mut connection)?;
+        migrate_embedding_blobs(&mut connection)?;
+        migrate_memory_axes(&mut connection)?;
+        migrate_memory_dedupe_scope(&mut connection)?;
+        migrate_memory_candidates(&mut connection)?;
+        ensure_column(
+            &connection,
+            "memory_consolidation_jobs",
+            "reason_code",
+            "TEXT",
+        )?;
+        ensure_column(
+            &connection,
+            "memory_consolidation_jobs",
+            "explanation",
+            "TEXT",
+        )?;
+        ensure_column(
+            &connection,
+            "memory_consolidation_jobs",
+            "supporting_memory_ids_json",
+            "TEXT",
+        )?;
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_memories_scope
+               ON memories(project,kind,status,updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_memories_status
+               ON memories(status,updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_memories_axes
+               ON memories(project,content_type,retention_tier,scope,status,updated_at DESC);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_project_dedupe
+               ON memories(project,dedupe_key) WHERE dedupe_key IS NOT NULL",
+        )?;
+        secure_database_files(path)?;
+        let read_connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        read_connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        let stats_connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        stats_connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        let memory_stats_connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        memory_stats_connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        let probe_connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        probe_connection.busy_timeout(Duration::from_millis(250))?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+            read_connection: Arc::new(Mutex::new(read_connection)),
+            stats_connection: Arc::new(Mutex::new(StatsConnection::new(stats_connection))),
+            memory_stats_connection: Arc::new(Mutex::new(memory_stats_connection)),
+            probe_connection: Arc::new(Mutex::new(probe_connection)),
+            memory_max_active: Arc::new(AtomicUsize::new(memory::DEFAULT_MEMORY_MAX_ACTIVE)),
+        })
+    }
+
+    /// Run a cheap control-plane probe without contending with the shared
+    /// read connection. This verifies that schema metadata is available while
+    /// avoiding expensive document/grouped-statistics queries.
+    pub fn probe(&self) -> Result<()> {
+        let connection = self
+            .probe_connection
+            .lock()
+            .expect("probe connection lock poisoned");
+        let revision: Option<String> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key='corpus_revision'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(revision.is_some(), "database metadata is unavailable");
+        Ok(())
+    }
+
+    /// Configure the active-memory ceiling on this process-wide store handle.
+    /// The setting is shared by all clones used by HTTP, MCP, and CLI paths.
+    pub fn configure_memory_limit(&self, max_active: usize) -> Result<()> {
+        anyhow::ensure!(
+            (1..=1_000_000).contains(&max_active),
+            "memory max_active must be between 1 and 1000000"
+        );
+        self.memory_max_active
+            .store(max_active, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    pub fn corpus_revision(&self) -> Result<u64> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let value: String = connection.query_row(
+            "SELECT value FROM meta WHERE key='corpus_revision'",
+            [],
+            |row| row.get(0),
+        )?;
+        value.parse().context("invalid corpus revision")
+    }
+
+    pub fn memory_revision(&self) -> Result<u64> {
+        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let value: String = connection.query_row(
+            "SELECT value FROM meta WHERE key='memory_revision'",
+            [],
+            |row| row.get(0),
+        )?;
+        value.parse().context("invalid memory revision")
+    }
+
+    pub fn cached_query(&self, cache_key: &str, ttl_seconds: u64) -> Result<Option<String>> {
+        if ttl_seconds == 0 {
+            return Ok(None);
+        }
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let value: Option<(String, String)> = connection
+            .query_row(
+                "SELECT response_json,created_at FROM query_cache WHERE cache_key=?1",
+                [cache_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((response, created_at)) = value else {
+            return Ok(None);
+        };
+        let created_at = match DateTime::parse_from_rfc3339(&created_at) {
+            Ok(created_at) => created_at.with_timezone(&Utc),
+            Err(_) => {
+                let _ = optional_write(&connection, || {
+                    connection.execute("DELETE FROM query_cache WHERE cache_key=?1", [cache_key])
+                });
+                return Ok(None);
+            }
+        };
+        if (Utc::now() - created_at).num_seconds() > ttl_seconds as i64 {
+            optional_write(&connection, || {
+                connection.execute("DELETE FROM query_cache WHERE cache_key=?1", [cache_key])
+            })?;
+            return Ok(None);
+        }
+        optional_write(&connection, || {
+            connection.execute(
+                "UPDATE query_cache SET hits=hits+1,last_used_at=?2 WHERE cache_key=?1",
+                params![cache_key, Utc::now().to_rfc3339()],
+            )
+        })?;
+        Ok(Some(response))
+    }
+
+    /// Remove one answer-cache row after the caller detects that its payload
+    /// no longer matches the current response contract. Cache cleanup is
+    /// best-effort, just like hit counters, so a busy writer must not turn a
+    /// valid retrieval into an error.
+    pub fn invalidate_cached_query(&self, cache_key: &str) -> Result<()> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        optional_write(&connection, || {
+            connection.execute("DELETE FROM query_cache WHERE cache_key=?1", [cache_key])
+        })?;
+        Ok(())
+    }
+
+    pub fn cache_query(&self, cache_key: &str, response: &str, max_entries: usize) -> Result<()> {
+        if max_entries == 0 {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let connection = self.connection.lock().expect("store lock poisoned");
+        connection.execute(
+            "INSERT INTO query_cache(cache_key,response_json,created_at,last_used_at,hits)
+             VALUES(?1,?2,?3,?3,0)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               response_json=excluded.response_json,created_at=excluded.created_at,
+               last_used_at=excluded.last_used_at",
+            params![cache_key, response, now],
+        )?;
+        connection.execute(
+            "DELETE FROM query_cache WHERE cache_key IN (
+               SELECT cache_key FROM query_cache
+               ORDER BY last_used_at DESC
+               LIMIT -1 OFFSET ?1
+             )",
+            [i64::try_from(max_entries).unwrap_or(i64::MAX)],
+        )?;
+        Ok(())
+    }
+
+    /// Read one bounded metadata value from the key-value meta table.
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let mut statement = connection.prepare("SELECT value FROM meta WHERE key = ?1")?;
+        let mut rows = statement.query([key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Write one bounded metadata value into the key-value meta table.
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        optional_write(&connection, || {
+            connection.execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+        })?
+        .map(|_| ())
+        .ok_or_else(|| anyhow::anyhow!("meta write skipped while the store was busy"))
+    }
+}
+
+pub(crate) fn metadata_reference_strings(value: &Value) -> Vec<String> {
+    let mut values = HashSet::new();
+    collect_metadata_reference_strings(value, &mut values);
+    let mut values = values.into_iter().collect::<Vec<_>>();
+    values.sort();
+    values
+}
+
+fn safe_graph_metadata_value(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+fn collect_metadata_reference_strings(value: &Value, values: &mut HashSet<String>) {
+    if values.len() >= 256 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_metadata_reference_strings(item, values);
+            }
+        }
+        Value::Object(items) => {
+            for (key, item) in items {
+                if is_reference_metadata_key(key) {
+                    collect_reference_values(item, values);
+                } else {
+                    collect_metadata_reference_strings(item, values);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_reference_metadata_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "uri"
+            | "url"
+            | "link"
+            | "links"
+            | "ref"
+            | "refs"
+            | "reference"
+            | "references"
+            | "related"
+            | "source_id"
+            | "document_id"
+            | "parent_uri"
+            | "parent_id"
+    )
+}
+
+fn collect_reference_values(value: &Value, values: &mut HashSet<String>) {
+    if values.len() >= 256 {
+        return;
+    }
+    match value {
+        Value::String(value) if !value.is_empty() && value.len() <= 4096 => {
+            values.insert(value.clone());
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_reference_values(item, values);
+            }
+        }
+        Value::Object(items) => {
+            for item in items.values() {
+                collect_reference_values(item, values);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn evict_embedding_if_unchanged(
+    connection: &Connection,
+    fingerprint: &str,
+    content_hash: &str,
+    blob: Option<&[u8]>,
+    json: &str,
+) -> Result<Option<usize>> {
+    optional_write(connection, || {
+        connection.execute(
+            "DELETE FROM embedding_cache WHERE fingerprint=?1 AND content_hash=?2
+             AND embedding_blob IS ?3 AND embedding_json=?4",
+            params![fingerprint, content_hash, blob, json],
+        )
+    })
+}
+
+fn optional_write<T>(
+    connection: &Connection,
+    operation: impl FnOnce() -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    connection.busy_timeout(Duration::ZERO)?;
+    let result = operation();
+    connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn verify_database(path: &Path) -> Result<()> {
+    open_verified_database(path).map(drop)
+}
+
+fn open_verified_database(path: &Path) -> Result<Connection> {
+    reject_database_symlinks(path)?;
+    anyhow::ensure!(
+        path.is_file(),
+        "database does not exist: {}",
+        path.display()
+    );
+    let metadata = std::fs::metadata(path)?;
+    anyhow::ensure!(metadata.len() > 0, "database is empty: {}", path.display());
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Pin the same SQLite read snapshot for verification and the later copy.
+    connection.execute_batch("BEGIN")?;
+    let result: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    anyhow::ensure!(result == "ok", "database integrity check failed: {result}");
+    // These core tables and columns existed in the earliest Cortana stores.
+    // Integrity alone only proves that a file is SQLite, not that restoring it
+    // would preserve a usable Cortana index. Later columns remain optional so
+    // older snapshots can still be migrated when opened.
+    for (table, query) in [
+        ("meta", "SELECT key,value FROM meta LIMIT 0"),
+        (
+            "documents",
+            "SELECT id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json FROM documents LIMIT 0",
+        ),
+        (
+            "chunks",
+            "SELECT id,document_id,ordinal,content,embedding_json FROM chunks LIMIT 0",
+        ),
+    ] {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(present, "not a Cortana snapshot: missing {table} table");
+        connection
+            .prepare(query)
+            .with_context(|| format!("not a Cortana snapshot: incompatible {table} schema"))?;
+    }
+    Ok(connection)
+}
+
+#[cfg(unix)]
+fn secure_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    reject_symlink(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to secure {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn secure_file(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("refusing to use symlinked database path {}", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to inspect database path {}", path.display())),
+    }
+}
+
+fn reject_database_symlinks(database: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        reject_symlink(&PathBuf::from(path))?;
+    }
+    Ok(())
+}
+
+fn secure_database_files(database: &Path) -> Result<()> {
+    reject_database_symlinks(database)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => secure_file(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect database sidecar {}", path.display())
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
+    let acl_json: String = row.get(6)?;
+    let acl = serde_json::from_str(&acl_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(6, Type::Text, Box::new(error))
+    })?;
+    let embedding_blob: Option<Vec<u8>> = row.get(7)?;
+    let embedding_json: String = row.get(8)?;
+    let embedding = embedding_blob.map_or_else(
+        || {
+            serde_json::from_str(&embedding_json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
+            })
+        },
+        |blob| {
+            decode_embedding(&blob).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(7, Type::Blob, error.into())
+            })
+        },
+    )?;
+    let updated_at: String = row.get(9)?;
+    Ok(StoredChunk {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        source_id: row.get(2)?,
+        title: row.get(3)?,
+        uri: row.get(4)?,
+        content: row.get(5)?,
+        acl,
+        embedding,
+        updated_at: DateTime::parse_from_rfc3339(&updated_at)
+            .map(|value| value.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        strategy: row.get(10)?,
+        parent_key: row.get(11)?,
+        previous_key: row.get(12)?,
+        next_key: row.get(13)?,
+        metadata: serde_json::from_str(&row.get::<_, String>(14)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(14, Type::Text, Box::new(error))
+        })?,
+    })
+}
+
+fn reconstruct_chunk_rows(rows: &mut rusqlite::Rows<'_>, maximum: usize) -> Result<(String, bool)> {
+    let mut content = String::new();
+    while let Some(row) = rows.next()? {
+        let chunk_bytes = row.get::<_, Vec<u8>>(0)?;
+        let original_bytes = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
+        let chunk = bounded_utf8_bytes(chunk_bytes, maximum.saturating_add(512));
+        append_reconstructed_chunk(&mut content, &chunk);
+        if content.len() > maximum || original_bytes > maximum.saturating_add(512) {
+            content.truncate(previous_char_boundary(&content, maximum));
+            return Ok((content, true));
+        }
+    }
+    Ok((content, false))
+}
+
+fn append_reconstructed_chunk(content: &mut String, chunk: &str) {
+    if content.is_empty() {
+        content.push_str(chunk);
+        return;
+    }
+    let maximum = content.len().min(chunk.len()).min(512);
+    let overlap = (1..=maximum)
+        .rev()
+        .find(|size| {
+            content.is_char_boundary(content.len() - size)
+                && chunk.is_char_boundary(*size)
+                && content[content.len() - size..] == chunk[..*size]
+        })
+        .unwrap_or_default();
+    if overlap == 0 {
+        content.push_str("\n\n");
+    }
+    content.push_str(&chunk[overlap..]);
+}
+
+fn bounded_utf8_bytes(mut content: Vec<u8>, maximum: usize) -> String {
+    content.truncate(maximum);
+    while std::str::from_utf8(&content).is_err() {
+        content.pop();
+    }
+    String::from_utf8(content).expect("validated UTF-8")
+}
+
+fn previous_char_boundary(content: &str, maximum: usize) -> usize {
+    let mut end = maximum.min(content.len());
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn encode_embedding(embedding: &[f32]) -> Vec<u8> {
+    embedding
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn decode_embedding(value: &[u8]) -> Result<Vec<f32>> {
+    anyhow::ensure!(
+        value.len().is_multiple_of(std::mem::size_of::<f32>()),
+        "embedding blob length is not divisible by four"
+    );
+    Ok(value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect())
+}
+
+fn embedding_is_compatible(embedding: &[f32], expected_dimension: Option<usize>) -> bool {
+    !embedding.is_empty()
+        && expected_dimension.is_none_or(|dimension| embedding.len() == dimension)
+        && embedding.iter().all(|value| value.is_finite())
+}
+
+fn cosine(left: &[f32], right: &[f32]) -> f32 {
+    if left.len() != right.len() || left.is_empty() {
+        return 0.0;
+    }
+    let dot = left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
+    let left_norm = left.iter().map(|value| value * value).sum::<f32>().sqrt();
+    let right_norm = right.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if left_norm == 0.0 || right_norm == 0.0 {
+        0.0
+    } else {
+        dot / (left_norm * right_norm)
+    }
+}
+
+pub(crate) fn stable_id(source: &str, source_id: &str) -> String {
+    hex_digest(format!("{source}\0{source_id}").as_bytes())
+}
+
+fn hex_digest(value: &[u8]) -> String {
+    Sha256::digest(value)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn document_hash(document: &Document) -> Result<String> {
+    let mut metadata = document.metadata.clone();
+    if let Some(code) = metadata.get_mut("code").and_then(Value::as_object_mut) {
+        // Observation time is useful provenance, but it is not part of the
+        // searchable payload or derived-index identity. Excluding it lets an
+        // unchanged repository scan reuse chunks, embeddings, and relations.
+        code.remove("observed_at");
+    }
+    let value = serde_json::to_vec(&serde_json::json!({
+        "title": document.title,
+        "content": document.content,
+        "uri": document.uri,
+        "project": document.project,
+        "acl": document.acl,
+        "metadata": metadata,
+    }))?;
+    Ok(hex_digest(&value))
+}
+
+fn cache_embedding_with_connection(
+    connection: &Connection,
+    fingerprint: &str,
+    content: &str,
+    embedding: &[f32],
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    connection.execute(
+        "INSERT INTO embedding_cache(
+           fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
+         VALUES(?1,?2,'[]',?3,0,?4,?4)
+         ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
+           embedding_json='[]',embedding_blob=excluded.embedding_blob,
+           last_used_at=excluded.last_used_at",
+        params![
+            fingerprint,
+            hex_digest(content.as_bytes()),
+            encode_embedding(embedding),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_document_and_links(
+    transaction: &Transaction<'_>,
+    id: &str,
+    hash: &str,
+    document: &Document,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title,uri=excluded.uri,
+         content_hash=excluded.content_hash,updated_at=excluded.updated_at,project=excluded.project,
+         acl_json=excluded.acl_json,metadata_json=excluded.metadata_json,content=excluded.content",
+        params![id, document.source, document.source_id, document.title, document.uri, hash,
+            document.updated_at.to_rfc3339(), document.project,
+            serde_json::to_string(&document.acl)?, document.metadata.to_string(),
+            document.content],
+    )?;
+    transaction.execute("DELETE FROM document_links WHERE document_id=?1", [id])?;
+    for target in metadata_reference_strings(&document.metadata) {
+        transaction.execute(
+            "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
+            params![id, target],
+        )?;
+    }
+    Ok(())
+}
+
+/// Return stored chunk IDs and vectors only when the imported text still maps
+/// one-to-one to the same stored ordinals. The import format has no explicit
+/// chunk IDs, so matching text/order lets updates preserve richer stored
+/// identity and lineage metadata.
+fn stored_chunks_with_matching_content(
+    connection: &Connection,
+    document_id: &str,
+    chunks: &[(String, Vec<f32>)],
+) -> Result<Option<Vec<ExistingImportChunk>>> {
+    let mut statement = connection.prepare(
+        "SELECT id,ordinal,content,embedding_blob,embedding_json
+         FROM chunks WHERE document_id=?1 ORDER BY ordinal,id",
+    )?;
+    let rows = statement.query_map([document_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<Vec<u8>>>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut existing_chunks = Vec::with_capacity(chunks.len());
+    for row in rows {
+        let (id, ordinal, content, embedding_blob, embedding_json) = row?;
+        let Some((expected_content, _)) = chunks.get(existing_chunks.len()) else {
+            return Ok(None);
+        };
+        if ordinal != i64::try_from(existing_chunks.len()).unwrap_or(i64::MAX)
+            || content != *expected_content
+        {
+            return Ok(None);
+        }
+        let stored_embedding = match embedding_blob {
+            Some(blob) => match decode_embedding(&blob) {
+                Ok(embedding) => embedding,
+                Err(_) => return Ok(None),
+            },
+            None => match serde_json::from_str::<Vec<f32>>(&embedding_json) {
+                Ok(embedding) => embedding,
+                Err(_) => return Ok(None),
+            },
+        };
+        existing_chunks.push(ExistingImportChunk {
+            id,
+            embedding: stored_embedding,
+        });
+    }
+    if existing_chunks.len() != chunks.len() {
+        return Ok(None);
+    }
+    Ok(Some(existing_chunks))
+}
+
+fn same_embedding_bits(left: &[f32], right: &[f32]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
+fn lexical_query_terms(query: &str) -> Vec<String> {
+    const STOPWORDS: [&str; 30] = [
+        "a", "an", "and", "are", "be", "can", "did", "do", "does", "for", "from", "how", "i", "in",
+        "is", "it", "my", "of", "on", "or", "our", "should", "the", "this", "to", "was", "were",
+        "what", "when", "with",
+    ];
+    let raw = query
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|character: char| {
+                    !character.is_alphanumeric()
+                        && character != '_'
+                        && character != '-'
+                        && character != '.'
+                })
+                .replace('"', "")
+                .to_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let meaningful = raw
+        .iter()
+        .filter(|token| !STOPWORDS.contains(&token.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let selected = if meaningful.is_empty() {
+        raw
+    } else {
+        meaningful
+    };
+    selected
+        .into_iter()
+        .map(|token| format!("\"{token}\""))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

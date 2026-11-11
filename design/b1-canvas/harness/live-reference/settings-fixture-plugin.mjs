@@ -11,7 +11,7 @@ export function settingsFixturePlugin() {
     enforce: 'pre',
     transform(code, id) {
       const path = id.split('?')[0]
-      if (path.endsWith('/apps/web/src/api.ts')) {
+      if (path.endsWith('/apps/web/src/api/api.ts')) {
         const channelsMarker =
           'export async function listDesktopDiscordChannels(source: string): Promise<DiscordChannelList> {'
         const modelsMarker = '): Promise<ProviderModelList> {\n  if (!isDesktopApp)'
@@ -32,7 +32,7 @@ export function settingsFixturePlugin() {
           map: null,
         }
       }
-      if (path.endsWith('/apps/web/src/demoDesktop.ts')) {
+      if (path.endsWith('/apps/web/src/demo/demoDesktop.ts')) {
         if (code.split(settingsMarker).length !== 2)
           throw new Error('Settings fixture boundary changed')
         const replacement = `  const b1Fixture = ${fixture}

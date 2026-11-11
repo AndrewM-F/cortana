@@ -19,7 +19,7 @@ const appHead = execFileSync('git', ['rev-parse', 'HEAD'], {
   encoding: 'utf8',
 }).trim()
 const apiHash = createHash('sha256')
-  .update(await readFile(`${appRoot}/apps/web/src/api.ts`))
+  .update(await readFile(`${appRoot}/apps/web/src/api/api.ts`))
   .digest('hex')
 const fixtureHash = createHash('sha256')
   .update(await readFile(new URL('./graph-fixture-plugin.mjs', import.meta.url)))

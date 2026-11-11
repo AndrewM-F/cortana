@@ -49,7 +49,7 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-config --strict-markers"
-testpaths = ["tests"]
+testpaths = ["tests/python"]
 pythonpath = ["src"]
 markers = [
   "integration: tests that exercise cross-process, packaging, or installer boundaries",

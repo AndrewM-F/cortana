@@ -1,0 +1,1263 @@
+use super::*;
+
+impl Store {
+    pub fn upsert(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
+        self.upsert_generic(document, chunks)
+    }
+
+    /// Insert or update a pre-embedded document without moving an existing
+    /// identity to a different project. Chunk state is compared by ordered
+    /// text and vector; the check and write share a SQLite write transaction.
+    pub fn upsert_preserving_project(
+        &self,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<bool> {
+        self.upsert_preembedded_preserving_project(document, chunks, None)
+    }
+
+    /// Import pre-embedded chunks without moving an existing identity to a
+    /// different project. The stored generation is checked and the chunk,
+    /// FTS, and embedding-cache changes share one SQLite write transaction.
+    pub fn upsert_preserving_project_with_fingerprint(
+        &self,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+        embedding_fingerprint: &str,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            !embedding_fingerprint.trim().is_empty(),
+            "embedding fingerprint is empty"
+        );
+        self.upsert_preembedded_preserving_project(document, chunks, Some(embedding_fingerprint))
+    }
+
+    fn upsert_generic(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
+        let id = stable_id(&document.source, &document.source_id);
+        let hash = document_hash(document)?;
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let previous: Option<(String, bool, bool, Option<String>)> = connection
+            .query_row(
+                "SELECT content_hash,length(content)>0,
+                        EXISTS(SELECT 1 FROM chunks WHERE document_id=documents.id),
+                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
+                 FROM documents WHERE id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if previous
+            .as_ref()
+            .is_some_and(|(previous_hash, has_content, has_chunks, code_index)| {
+                previous_hash == &hash
+                    && *has_content
+                    && (chunks.is_empty() || *has_chunks)
+                    && code_index_current(document, code_index.as_deref())
+            })
+        {
+            return Ok(false);
+        }
+        let transaction = connection.transaction()?;
+        Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
+        transaction.execute(
+            "DELETE FROM chunks_fts WHERE chunk_id IN
+             (SELECT id FROM chunks WHERE document_id=?1)",
+            [&id],
+        )?;
+        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+        write_document_and_links(&transaction, &id, &hash, document)?;
+        for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
+            let chunk_id = format!("{id}:{ordinal}");
+            transaction.execute(
+                "INSERT INTO chunks(
+                   id,document_id,ordinal,content,embedding_json,embedding_blob
+                 ) VALUES(?1,?2,?3,?4,'[]',?5)",
+                params![
+                    chunk_id,
+                    id,
+                    ordinal as i64,
+                    content,
+                    encode_embedding(embedding)
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
+                params![chunk_id, document.title, content],
+            )?;
+        }
+        replace_code_index(&transaction, &id, document)?;
+        crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
+        bump_corpus_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    fn upsert_preembedded_preserving_project(
+        &self,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+        embedding_fingerprint: Option<&str>,
+    ) -> Result<bool> {
+        let id = stable_id(&document.source, &document.source_id);
+        let hash = document_hash(document)?;
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_project: Option<String> = transaction
+            .query_row("SELECT project FROM documents WHERE id=?1", [&id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        anyhow::ensure!(
+            existing_project
+                .as_ref()
+                .is_none_or(|project| project == &document.project),
+            "embedded document identity already belongs to a different project"
+        );
+        if let Some(expected_fingerprint) = embedding_fingerprint {
+            let current_fingerprint: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM meta WHERE key='embedding_fingerprint'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            anyhow::ensure!(
+                current_fingerprint.as_deref() == Some(expected_fingerprint),
+                "embedding model differs from this index (configured fingerprint: {expected_fingerprint})"
+            );
+        }
+        if Self::preembedded_upsert_is_unchanged(&transaction, &id, &hash, document, chunks)? {
+            if let Some(fingerprint) = embedding_fingerprint {
+                for (content, embedding) in chunks {
+                    cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
+                }
+            }
+            transaction.commit()?;
+            return Ok(false);
+        }
+
+        let existing_chunks = if chunks.is_empty() {
+            None
+        } else {
+            stored_chunks_with_matching_content(&transaction, &id, chunks)?
+        };
+        if let Some(existing_chunks) = existing_chunks {
+            // The pre-embedded format carries ordered text and vectors, but no
+            // stable chunk key or lineage. When each ordinal still contains
+            // the same text, preserve its existing identity and metadata while
+            // refreshing vectors and canonical document metadata in place.
+            let previous_title: String =
+                transaction.query_row("SELECT title FROM documents WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })?;
+            Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
+            write_document_and_links(&transaction, &id, &hash, document)?;
+            if previous_title != document.title {
+                transaction.execute(
+                    "UPDATE chunks_fts SET title=?2 WHERE chunk_id IN
+                     (SELECT id FROM chunks WHERE document_id=?1)",
+                    params![id, document.title],
+                )?;
+            }
+            for (existing, (content, embedding)) in existing_chunks.iter().zip(chunks) {
+                if !same_embedding_bits(&existing.embedding, embedding) {
+                    transaction.execute(
+                        "UPDATE chunks SET embedding_json='[]',embedding_blob=?2 WHERE id=?1",
+                        params![existing.id, encode_embedding(embedding)],
+                    )?;
+                }
+                if let Some(fingerprint) = embedding_fingerprint {
+                    cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
+                }
+            }
+            replace_code_index(&transaction, &id, document)?;
+            crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
+            bump_corpus_revision(&transaction)?;
+            transaction.commit()?;
+            return Ok(true);
+        }
+
+        // A content, order, or count mismatch has no safe stable-ID mapping in
+        // this import contract, so replace the complete derived chunk set.
+        Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
+        transaction.execute(
+            "DELETE FROM chunks_fts WHERE chunk_id IN
+             (SELECT id FROM chunks WHERE document_id=?1)",
+            [&id],
+        )?;
+        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+        write_document_and_links(&transaction, &id, &hash, document)?;
+        for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
+            let chunk_id = format!("{id}:{ordinal}");
+            transaction.execute(
+                "INSERT INTO chunks(
+                   id,document_id,ordinal,content,embedding_json,embedding_blob
+                 ) VALUES(?1,?2,?3,?4,'[]',?5)",
+                params![
+                    chunk_id,
+                    id,
+                    ordinal as i64,
+                    content,
+                    encode_embedding(embedding)
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
+                params![chunk_id, document.title, content],
+            )?;
+            if let Some(fingerprint) = embedding_fingerprint {
+                cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
+            }
+        }
+        replace_code_index(&transaction, &id, document)?;
+        crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
+        bump_corpus_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    fn preembedded_upsert_is_unchanged(
+        connection: &Connection,
+        id: &str,
+        hash: &str,
+        document: &Document,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<bool> {
+        let previous: Option<(String, bool, Option<String>)> = connection
+            .query_row(
+                "SELECT content_hash,length(content)>0,
+                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
+                 FROM documents WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((previous_hash, has_content, code_index)) = previous else {
+            return Ok(false);
+        };
+        if previous_hash != hash
+            || !has_content
+            || !code_index_current(document, code_index.as_deref())
+        {
+            return Ok(false);
+        }
+        if chunks.is_empty() {
+            // No derived chunk state was supplied. An unchanged canonical
+            // record must therefore preserve any locally derived chunks.
+            return Ok(true);
+        }
+        // `chunks_fts.chunk_id` is UNINDEXED, so verifying it here would scan
+        // the complete FTS corpus once per unchanged document. Supported
+        // mutations update chunks and FTS in one transaction; identical
+        // imports rely on that invariant, and externally damaged FTS is not
+        // repaired by this no-op path.
+        let Some(existing_chunks) = stored_chunks_with_matching_content(connection, id, chunks)?
+        else {
+            return Ok(false);
+        };
+        Ok(existing_chunks
+            .iter()
+            .zip(chunks)
+            .all(|(stored, (_, embedding))| same_embedding_bits(&stored.embedding, embedding)))
+    }
+
+    /// Insert a clean, provider-free evaluation corpus in one transaction.
+    /// This is intentionally scoped to synthetic evaluation data: production
+    /// ingestion keeps the per-document upsert semantics above so a partial
+    /// sync can be resumed safely.
+    pub fn insert_evaluation_corpus(
+        &self,
+        documents: &[Document],
+        embedding: &[f32],
+    ) -> Result<()> {
+        anyhow::ensure!(!embedding.is_empty(), "evaluation embedding is empty");
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction()?;
+        for document in documents {
+            let id = stable_id(&document.source, &document.source_id);
+            let hash = document_hash(document)?;
+            transaction.execute(
+                "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    id,
+                    document.source,
+                    document.source_id,
+                    document.title,
+                    document.uri,
+                    hash,
+                    document.updated_at.to_rfc3339(),
+                    document.project,
+                    serde_json::to_string(&document.acl)?,
+                    document.metadata.to_string(),
+                    document.content,
+                ],
+            )?;
+            for target in metadata_reference_strings(&document.metadata) {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
+                    params![id, target],
+                )?;
+            }
+            let chunk_id = format!("{id}:0");
+            transaction.execute(
+                "INSERT INTO chunks(
+                   id,document_id,ordinal,content,embedding_json,embedding_blob
+                 ) VALUES(?1,?2,0,?3,'[]',?4)",
+                params![chunk_id, id, document.content, encode_embedding(embedding)],
+            )?;
+            transaction.execute(
+                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
+                params![chunk_id, document.title, document.content],
+            )?;
+            replace_code_index(&transaction, &id, document)?;
+            bump_corpus_revision(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Upsert a document using the versioned structured-chunk contract. The
+    /// canonical document row is identical to `upsert`; only derived chunk
+    /// identity and lineage fields differ. This makes rollout reversible by
+    /// deleting/rebuilding derived chunks without rewriting source content.
+    pub fn upsert_structured(
+        &self,
+        document: &Document,
+        chunks: &[(ChunkSpec, Vec<f32>)],
+    ) -> Result<bool> {
+        let id = stable_id(&document.source, &document.source_id);
+        let hash = document_hash(document)?;
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let previous: Option<(String, bool, Option<String>, Option<String>)> = connection
+            .query_row(
+                "SELECT d.content_hash,length(d.content)>0,
+                        (SELECT c.policy_version FROM chunks c
+                         WHERE c.document_id=d.id ORDER BY c.ordinal LIMIT 1),
+                        (SELECT output_json FROM code_indexes WHERE document_id=d.id)
+                 FROM documents d WHERE d.id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if previous
+            .as_ref()
+            .is_some_and(|(previous_hash, has_content, policy, code_index)| {
+                previous_hash == &hash
+                    && *has_content
+                    && policy.as_deref() == Some(CHUNKING_CONTRACT_VERSION)
+                    && code_index_current(document, code_index.as_deref())
+            })
+        {
+            return Ok(false);
+        }
+        let transaction = connection.transaction()?;
+        Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
+        transaction.execute(
+            "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
+            [&id],
+        )?;
+        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+        transaction.execute(
+            "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title,uri=excluded.uri,
+             content_hash=excluded.content_hash,updated_at=excluded.updated_at,project=excluded.project,
+             acl_json=excluded.acl_json,metadata_json=excluded.metadata_json,content=excluded.content",
+            params![id, document.source, document.source_id, document.title, document.uri, hash,
+                document.updated_at.to_rfc3339(), document.project,
+                serde_json::to_string(&document.acl)?, document.metadata.to_string(),
+                document.content],
+        )?;
+        transaction.execute("DELETE FROM document_links WHERE document_id=?1", [&id])?;
+        for target in metadata_reference_strings(&document.metadata) {
+            transaction.execute(
+                "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
+                params![id, target],
+            )?;
+        }
+        for (spec, embedding) in chunks {
+            let chunk_id = format!("{id}:{}", spec.key);
+            transaction.execute(
+                "INSERT INTO chunks(
+                   id,document_id,ordinal,content,embedding_json,embedding_blob,
+                   chunk_key,strategy,parent_key,previous_key,next_key,start_byte,end_byte,policy_version
+                 ) VALUES(?1,?2,?3,?4,'[]',?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    chunk_id,
+                    id,
+                    spec.ordinal as i64,
+                    &spec.content,
+                    encode_embedding(embedding),
+                    &spec.key,
+                    spec.strategy.as_str(),
+                    &spec.parent_key,
+                    spec.previous_key.as_deref(),
+                    spec.next_key.as_deref(),
+                    spec.start_byte as i64,
+                    spec.end_byte as i64,
+                    spec.policy_version,
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
+                params![chunk_id, document.title, &spec.content],
+            )?;
+        }
+        replace_code_index(&transaction, &id, document)?;
+        crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
+        bump_corpus_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    pub fn needs_update(&self, document: &Document) -> Result<bool> {
+        let id = stable_id(&document.source, &document.source_id);
+        let hash = document_hash(document)?;
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let previous: Option<(String, bool, Option<String>)> = connection
+            .query_row(
+                "SELECT content_hash,length(content)>0,
+                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
+                 FROM documents WHERE id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(!previous
+            .as_ref()
+            .is_some_and(|(previous_hash, has_content, code_index)| {
+                previous_hash == &hash
+                    && *has_content
+                    && code_index_current(document, code_index.as_deref())
+            }))
+    }
+
+    /// Structured chunking is a derived-index revision. A document with the
+    /// same canonical hash still needs one rebuild when its chunks were
+    /// created by the legacy ordinal-only policy.
+    pub fn needs_structured_update(&self, document: &Document) -> Result<bool> {
+        if self.needs_update(document)? {
+            return Ok(true);
+        }
+        let id = stable_id(&document.source, &document.source_id);
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let policy: Option<String> = connection
+            .query_row(
+                "SELECT c.policy_version FROM chunks c
+                 WHERE c.document_id=?1 ORDER BY c.ordinal LIMIT 1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(policy.as_deref() != Some(CHUNKING_CONTRACT_VERSION))
+    }
+
+    pub fn refresh_timestamp(&self, document: &Document) -> Result<()> {
+        let id = stable_id(&document.source, &document.source_id);
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction()?;
+        let updated_at = document.updated_at.to_rfc3339();
+        let changed = transaction.execute(
+            "UPDATE documents SET updated_at=?2 WHERE id=?1 AND updated_at<>?2",
+            params![id, updated_at],
+        )?;
+        if changed > 0 {
+            bump_corpus_revision(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn reconcile(
+        &self,
+        source: &str,
+        project: &str,
+        seen_source_ids: &[String],
+    ) -> Result<usize> {
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS reconcile_seen(
+               source_id TEXT PRIMARY KEY
+             ) WITHOUT ROWID;
+             DELETE FROM reconcile_seen;",
+        )?;
+        {
+            let mut insert = transaction
+                .prepare("INSERT OR IGNORE INTO reconcile_seen(source_id) VALUES(?1)")?;
+            for source_id in seen_source_ids {
+                insert.execute([source_id])?;
+            }
+        }
+        let stale = {
+            let mut statement = transaction.prepare(
+                "SELECT d.id FROM documents d
+                 WHERE d.source=?1 AND d.project=?2
+                   AND NOT EXISTS(
+                     SELECT 1 FROM reconcile_seen s WHERE s.source_id=d.source_id
+                   )",
+            )?;
+            statement
+                .query_map(params![source, project], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in &stale {
+            transaction.execute(
+                "DELETE FROM chunks_fts WHERE chunk_id IN
+                 (SELECT id FROM chunks WHERE document_id=?1)",
+                [id],
+            )?;
+            Self::release_tenant_bytes(&transaction, id)?;
+            transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
+            crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
+        }
+        if !stale.is_empty() {
+            bump_corpus_revision(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(stale.len())
+    }
+
+    pub fn list_documents_scoped(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+        query: Option<&str>,
+        cursor: Option<&DocumentCursor>,
+        limit: usize,
+        principal_acl: &[String],
+    ) -> Result<DocumentPage> {
+        let mut connection = self
+            .read_connection
+            .lock()
+            .expect("store read lock poisoned");
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        // Select only candidate metadata first. Body and chunk summaries are
+        // expensive on large corpora, so compute them only after ACL filtering
+        // has identified the rows that will be returned. The read transaction
+        // keeps candidate metadata and summaries on one database snapshot.
+        let mut statement = transaction.prepare(
+            "WITH page AS MATERIALIZED (
+               SELECT id FROM documents
+               WHERE (?1 IS NULL OR project=?1)
+                 AND (?2 IS NULL OR source=?2)
+                 AND (?3 IS NULL OR instr(lower(title),lower(?3))>0
+                      OR instr(lower(source),lower(?3))>0
+                      OR instr(lower(source_id),lower(?3))>0)
+                 AND (?4 IS NULL OR updated_at<?4 OR (updated_at=?4 AND id<?5))
+               ORDER BY updated_at DESC,id DESC
+               LIMIT ?6
+             )
+             SELECT d.id,d.updated_at,d.acl_json
+             FROM page JOIN documents d ON d.id=page.id
+             ORDER BY d.updated_at DESC,d.id DESC",
+        )?;
+        let page_size = limit.clamp(1, 100);
+        let mut scan_cursor = cursor.cloned();
+        let mut candidates = Vec::with_capacity(page_size.saturating_add(1));
+        loop {
+            let scan_limit = page_size.saturating_mul(4).max(64);
+            let rows = statement
+                .query_map(
+                    params![
+                        project,
+                        source,
+                        query,
+                        scan_cursor.as_ref().map(|value| value.updated_at.as_str()),
+                        scan_cursor.as_ref().map(|value| value.id.as_str()),
+                        i64::try_from(scan_limit).unwrap_or(400),
+                    ],
+                    |row| {
+                        let acl_json = row.get::<_, String>(2)?;
+                        let acl =
+                            serde_json::from_str::<Vec<String>>(&acl_json).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    2,
+                                    Type::Text,
+                                    Box::new(error),
+                                )
+                            })?;
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, acl))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let scanned = rows.len();
+            for candidate in rows {
+                scan_cursor = Some(DocumentCursor {
+                    updated_at: candidate.1.clone(),
+                    id: candidate.0.clone(),
+                });
+                if acl_allows(&candidate.2, principal_acl) {
+                    candidates.push(candidate);
+                    if candidates.len() > page_size {
+                        break;
+                    }
+                }
+            }
+            if candidates.len() > page_size || scanned < scan_limit {
+                break;
+            }
+        }
+        drop(statement);
+
+        let has_more = candidates.len() > page_size;
+        candidates.truncate(page_size);
+        let placeholders = vec!["?"; candidates.len()].join(",");
+        let summary_sql = format!(
+            "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json,
+                    d.content_hash,
+                    (SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id),
+                    CASE WHEN length(d.content)>0 THEN length(d.content)
+                         ELSE COALESCE((SELECT SUM(length(c.content)) FROM chunks c
+                                        WHERE c.document_id=d.id),0) END
+             FROM documents d
+             WHERE d.id IN ({placeholders})
+             ORDER BY d.updated_at DESC,d.id DESC"
+        );
+        let mut documents = Vec::new();
+        if !candidates.is_empty() {
+            let mut summary_statement = transaction.prepare(&summary_sql)?;
+            let rows = summary_statement
+                .query_map(
+                    params_from_iter(candidates.iter().map(|(id, _, _)| id.as_str())),
+                    |row| {
+                        let acl_json = row.get::<_, String>(7)?;
+                        let acl =
+                            serde_json::from_str::<Vec<String>>(&acl_json).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    7,
+                                    Type::Text,
+                                    Box::new(error),
+                                )
+                            })?;
+                        let content_revision = row.get::<_, String>(8)?;
+                        let chunk_count =
+                            usize::try_from(row.get::<_, i64>(9)?).unwrap_or(usize::MAX);
+                        let content_chars =
+                            usize::try_from(row.get::<_, i64>(10)?).unwrap_or(usize::MAX);
+                        Ok(DocumentSummary {
+                            id: row.get(0)?,
+                            source: row.get(1)?,
+                            source_id: row.get(2)?,
+                            title: row.get(3)?,
+                            uri: row.get(4)?,
+                            updated_at: row.get(5)?,
+                            project: row.get(6)?,
+                            chunk_count,
+                            content_chars,
+                            acl,
+                            content_revision,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            documents = rows;
+        }
+        transaction.commit()?;
+        Ok(DocumentPage {
+            documents,
+            has_more,
+        })
+    }
+
+    pub fn document_summary_scoped(
+        &self,
+        id: &str,
+        principal_acl: &[String],
+    ) -> Result<Option<DocumentSummary>> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let record = connection
+            .query_row(
+                "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,
+                        d.acl_json,d.content_hash,
+                        (SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id),
+                        CASE WHEN length(d.content)>0 THEN length(d.content)
+                             ELSE COALESCE((SELECT SUM(length(c.content))
+                                            FROM chunks c WHERE c.document_id=d.id),0) END
+                 FROM documents d WHERE d.id=?1",
+                [id],
+                |row| {
+                    let acl_json = row.get::<_, String>(7)?;
+                    let acl = serde_json::from_str::<Vec<String>>(&acl_json).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(7, Type::Text, Box::new(error))
+                    })?;
+                    Ok(DocumentSummary {
+                        id: row.get(0)?,
+                        source: row.get(1)?,
+                        source_id: row.get(2)?,
+                        title: row.get(3)?,
+                        uri: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        project: row.get(6)?,
+                        chunk_count: usize::try_from(row.get::<_, i64>(9)?).unwrap_or(usize::MAX),
+                        content_chars: usize::try_from(row.get::<_, i64>(10)?)
+                            .unwrap_or(usize::MAX),
+                        acl,
+                        content_revision: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(record.filter(|document| acl_allows(&document.acl, principal_acl)))
+    }
+
+    pub fn graph_document_links_scoped(
+        &self,
+        document_ids: &[String],
+        principal_acl: &[String],
+        limit: usize,
+    ) -> Result<Vec<DocumentGraphLink>> {
+        if document_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let document_ids_json = serde_json::to_string(document_ids)?;
+        let scan_limit = limit.clamp(1, 400).saturating_mul(4);
+        let mut statement = connection.prepare(
+            "WITH page_documents(id) AS (
+               SELECT value FROM json_each(?1) WHERE type='text'
+             ), candidate_links(source_id,target_id) AS (
+               SELECT source.id,target.id
+               FROM page_documents page
+               JOIN document_links link ON link.document_id=page.id
+               JOIN documents source ON source.id=link.document_id
+               JOIN documents target
+                 ON target.project=source.project
+                AND target.id<>source.id
+                AND (target.id=link.target
+                     OR (target.source=source.source AND target.source_id=link.target)
+                     OR target.uri=link.target)
+               UNION
+               SELECT source.id,target.id
+               FROM page_documents page
+               JOIN documents target ON target.id=page.id
+               JOIN document_links link
+                 ON link.target=target.id
+                 OR link.target=target.source_id
+                 OR (target.uri IS NOT NULL AND link.target=target.uri)
+               JOIN documents source
+                 ON source.id=link.document_id
+                AND source.project=target.project
+                AND source.id<>target.id
+                AND (link.target=target.id
+                     OR (source.source=target.source AND link.target=target.source_id)
+                     OR link.target=target.uri)
+             )
+             SELECT source.id,source.source,source.source_id,source.title,source.uri,
+                    source.updated_at,source.project,source.acl_json,source.content_hash,
+                    target.id,target.source,target.source_id,target.title,target.uri,
+                    target.updated_at,target.project,target.acl_json,target.content_hash
+             FROM candidate_links candidate
+             JOIN documents source ON source.id=candidate.source_id
+             JOIN documents target ON target.id=candidate.target_id
+             ORDER BY source.updated_at DESC,source.id DESC,target.updated_at DESC,target.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = statement
+            .query_map(
+                params![
+                    document_ids_json,
+                    i64::try_from(scan_limit).unwrap_or(1_600)
+                ],
+                |row| {
+                    let source_acl_json = row.get::<_, String>(7)?;
+                    let target_acl_json = row.get::<_, String>(16)?;
+                    let source_acl = serde_json::from_str::<Vec<String>>(&source_acl_json)
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                7,
+                                Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    let target_acl = serde_json::from_str::<Vec<String>>(&target_acl_json)
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                16,
+                                Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    Ok(DocumentGraphLink {
+                        source: DocumentSummary {
+                            id: row.get(0)?,
+                            source: row.get(1)?,
+                            source_id: row.get(2)?,
+                            title: row.get(3)?,
+                            uri: row.get(4)?,
+                            updated_at: row.get(5)?,
+                            project: row.get(6)?,
+                            chunk_count: 0,
+                            content_chars: 0,
+                            acl: source_acl,
+                            content_revision: row.get(8)?,
+                        },
+                        target: DocumentSummary {
+                            id: row.get(9)?,
+                            source: row.get(10)?,
+                            source_id: row.get(11)?,
+                            title: row.get(12)?,
+                            uri: row.get(13)?,
+                            updated_at: row.get(14)?,
+                            project: row.get(15)?,
+                            chunk_count: 0,
+                            content_chars: 0,
+                            acl: target_acl,
+                            content_revision: row.get(17)?,
+                        },
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|link| {
+                acl_allows(&link.source.acl, principal_acl)
+                    && acl_allows(&link.target.acl, principal_acl)
+            })
+            .take(limit.clamp(1, 400))
+            .collect())
+    }
+
+    pub fn graph_document_metadata_scoped(
+        &self,
+        document_ids: &[String],
+        principal_acl: &[String],
+    ) -> Result<Vec<DocumentGraphMetadata>> {
+        if document_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let document_ids_json = serde_json::to_string(document_ids)?;
+        let mut statement = connection.prepare(
+            "WITH page_documents(id) AS (
+               SELECT value FROM json_each(?1) WHERE type='text'
+             )
+             SELECT d.id,d.acl_json,
+                    CASE
+                      WHEN json_type(d.metadata_json,'$.thread_id')='text'
+                        AND length(json_extract(d.metadata_json,'$.thread_id'))<=256
+                        THEN json_extract(d.metadata_json,'$.thread_id')
+                      WHEN json_type(d.metadata_json,'$.conversation_id')='text'
+                        AND length(json_extract(d.metadata_json,'$.conversation_id'))<=256
+                        THEN json_extract(d.metadata_json,'$.conversation_id')
+                      WHEN json_type(d.metadata_json,'$.series_id')='text'
+                        AND length(json_extract(d.metadata_json,'$.series_id'))<=256
+                        THEN json_extract(d.metadata_json,'$.series_id')
+                    END,
+                    CASE WHEN json_type(d.metadata_json,'$.author')='text'
+                               AND length(json_extract(d.metadata_json,'$.author'))<=256
+                         THEN json_extract(d.metadata_json,'$.author') END,
+                    COALESCE((SELECT json_group_array(value)
+                              FROM json_each(d.metadata_json,'$.authors')
+                              WHERE json_type(d.metadata_json,'$.authors')='array'
+                                AND type='text' AND CAST(key AS INTEGER)<16
+                                AND length(value)<=256),'[]'),
+                    COALESCE((SELECT json_group_array(value)
+                              FROM json_each(d.metadata_json,'$.entities')
+                              WHERE json_type(d.metadata_json,'$.entities')='array'
+                                AND type='text' AND CAST(key AS INTEGER)<32
+                                AND length(value)<=256),'[]')
+             FROM page_documents page JOIN documents d ON d.id=page.id
+             ORDER BY d.updated_at DESC,d.id DESC",
+        )?;
+        let rows = statement
+            .query_map([document_ids_json], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut metadata = Vec::with_capacity(rows.len());
+        for (document_id, acl_json, thread_key, author, authors_json, entities_json) in rows {
+            let acl = serde_json::from_str::<Vec<String>>(&acl_json)?;
+            if !acl_allows(&acl, principal_acl) {
+                continue;
+            }
+            let mut authors = serde_json::from_str::<Vec<String>>(&authors_json)?;
+            if let Some(author) = author {
+                authors.push(author);
+            }
+            authors.retain(|value| safe_graph_metadata_value(value));
+            authors.sort();
+            authors.dedup();
+            let mut entities = serde_json::from_str::<Vec<String>>(&entities_json)?;
+            entities.retain(|value| safe_graph_metadata_value(value));
+            entities.sort();
+            entities.dedup();
+            metadata.push(DocumentGraphMetadata {
+                document_id,
+                thread_key: thread_key.filter(|value| safe_graph_metadata_value(value)),
+                authors,
+                entities,
+            });
+        }
+        Ok(metadata)
+    }
+
+    pub fn document_scoped(
+        &self,
+        id: &str,
+        principal_acl: &[String],
+        max_content_bytes: usize,
+    ) -> Result<Option<DocumentDetail>> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let record = connection
+            .query_row(
+                "SELECT d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json,
+                        d.metadata_json,
+                        CAST(substr(CAST(d.content AS BLOB),1,?2) AS BLOB),
+                        length(CAST(d.content AS BLOB)),COUNT(c.id),
+                        CASE WHEN length(d.content)>0 THEN length(d.content)
+                             ELSE COALESCE(SUM(length(c.content)),0) END
+                 FROM documents d LEFT JOIN chunks c ON c.document_id=d.id
+                 WHERE d.id=?1 GROUP BY d.id",
+                params![
+                    id,
+                    i64::try_from(max_content_bytes.saturating_add(4)).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            source,
+            source_id,
+            title,
+            uri,
+            updated_at,
+            project,
+            acl_json,
+            metadata_json,
+            stored_content,
+            stored_content_bytes,
+            chunk_count,
+            content_chars,
+        )) = record
+        else {
+            return Ok(None);
+        };
+        let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+        if !acl_allows(&acl, principal_acl) {
+            return Ok(None);
+        }
+        let metadata = serde_json::from_str(&metadata_json)?;
+        let backlinks = document_backlinks(
+            &connection,
+            id,
+            &source,
+            &source_id,
+            uri.as_deref(),
+            &project,
+            principal_acl,
+        )?;
+        let surrounding = surrounding_documents(&connection, id, &source, &project, principal_acl)?;
+        let (content, truncated) = if stored_content.is_empty() {
+            let legacy_fetch_limit = max_content_bytes.saturating_add(512);
+            let mut statement = connection.prepare(
+                "SELECT CAST(substr(CAST(content AS BLOB),1,?2) AS BLOB),
+                        length(CAST(content AS BLOB))
+                 FROM chunks WHERE document_id=?1 ORDER BY ordinal",
+            )?;
+            let mut rows = statement.query(params![
+                id,
+                i64::try_from(legacy_fetch_limit).unwrap_or(i64::MAX)
+            ])?;
+            reconstruct_chunk_rows(&mut rows, max_content_bytes)?
+        } else {
+            let truncated =
+                usize::try_from(stored_content_bytes).unwrap_or(usize::MAX) > max_content_bytes;
+            (
+                bounded_utf8_bytes(stored_content, max_content_bytes),
+                truncated,
+            )
+        };
+        Ok(Some(DocumentDetail {
+            summary: DocumentSummary {
+                id: id.to_string(),
+                source,
+                source_id,
+                title,
+                uri,
+                updated_at,
+                project,
+                chunk_count: usize::try_from(chunk_count).unwrap_or(usize::MAX),
+                content_chars: usize::try_from(content_chars).unwrap_or(usize::MAX),
+                acl: acl.clone(),
+                content_revision: String::new(),
+            },
+            content,
+            metadata,
+            acl,
+            backlinks,
+            surrounding,
+            truncated,
+        }))
+    }
+
+    /// Load the canonical code document behind a repository-qualified source identity.
+    pub fn code_document_by_source_id_scoped(
+        &self,
+        source_id: &str,
+        project: Option<&str>,
+        principal_acl: &[String],
+    ) -> Result<Option<Document>> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let mut statement = connection.prepare(
+            "SELECT source,source_id,title,uri,updated_at,project,acl_json,metadata_json,content
+             FROM documents WHERE source_id=?1 AND (?2 IS NULL OR project=?2)
+             ORDER BY updated_at DESC LIMIT 8",
+        )?;
+        let rows = statement.query_map(params![source_id, project], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                source,
+                source_id,
+                title,
+                uri,
+                updated_at,
+                project,
+                acl_json,
+                metadata_json,
+                content,
+            ) = row?;
+            let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+            if !acl_allows(&acl, principal_acl) {
+                continue;
+            }
+            return Ok(Some(Document {
+                source,
+                source_id,
+                title,
+                content,
+                uri,
+                updated_at: updated_at.parse()?,
+                project,
+                acl,
+                metadata: serde_json::from_str(&metadata_json)?,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn all_chunks(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Vec<StoredChunk>> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let mut statement = connection.prepare(
+            "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
+                    c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,
+                    c.parent_key,c.previous_key,c.next_key,d.metadata_json
+             FROM chunks c JOIN documents d ON d.id=c.document_id
+             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
+        )?;
+        let rows = statement.query_map(params![project, source], row_to_chunk)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn public_acl_summary(&self) -> Result<Vec<PublicAclSummary>> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let mut statement = connection.prepare(
+            "SELECT project,COUNT(*) FROM documents
+             WHERE acl_json='[]' GROUP BY project ORDER BY project",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok(PublicAclSummary {
+                    project: row.get(0)?,
+                    documents: usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn backfill_project_acls(&self, mappings: &[(String, Vec<String>)]) -> Result<usize> {
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction()?;
+        let mut changed = 0_usize;
+        for (project, labels) in mappings {
+            anyhow::ensure!(!labels.is_empty(), "ACL labels must not be empty");
+            changed = changed.saturating_add(transaction.execute(
+                "UPDATE documents SET acl_json=?2 WHERE project=?1 AND acl_json='[]'",
+                params![project, serde_json::to_string(labels)?],
+            )?);
+        }
+        if changed > 0 {
+            bump_corpus_revision(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+}
+
+pub(super) fn backfill_document_links(connection: &mut Connection) -> Result<()> {
+    let indexed: Option<String> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key='document_links_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if indexed.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO document_links(document_id,target)
+         SELECT document_id,target FROM (
+           SELECT d.id AS document_id,j.value AS target,
+                  row_number() OVER (PARTITION BY d.id ORDER BY j.fullkey) AS ordinal
+           FROM documents d,json_tree(d.metadata_json) j
+           WHERE j.type='text' AND length(j.value) BETWEEN 1 AND 4096
+             AND (
+               lower(CAST(j.key AS TEXT)) IN (
+                 'uri','url','link','links','ref','refs','reference','references',
+                 'related','source_id','document_id','parent_uri','parent_id'
+               )
+               OR lower(j.path) IN (
+                 '$.links','$.refs','$.references','$.related'
+               )
+               OR lower(j.path) LIKE '%.links'
+               OR lower(j.path) LIKE '%.refs'
+               OR lower(j.path) LIKE '%.references'
+               OR lower(j.path) LIKE '%.related'
+             )
+         ) WHERE ordinal<=256",
+        [],
+    )?;
+    transaction.execute(
+        "INSERT INTO meta(key,value) VALUES('document_links_version','1')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn document_backlinks(
+    connection: &Connection,
+    id: &str,
+    source: &str,
+    source_id: &str,
+    uri: Option<&str>,
+    project: &str,
+    principal_acl: &[String],
+) -> Result<Vec<DocumentReference>> {
+    let mut statement = connection.prepare(
+        "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json
+         FROM document_links l JOIN documents d ON d.id=l.document_id
+         WHERE d.id<>?1 AND d.project=?2
+           AND ((d.source=?3 AND l.target=?4) OR (?5 IS NOT NULL AND l.target=?5))
+         GROUP BY d.id
+         ORDER BY d.updated_at DESC,d.id DESC
+         LIMIT 200",
+    )?;
+    let rows = statement
+        .query_map(params![id, project, source, source_id, uri], |row| {
+            Ok((
+                DocumentReference {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    source_id: row.get(2)?,
+                    title: row.get(3)?,
+                    uri: row.get(4)?,
+                    updated_at: row.get(5)?,
+                    project: row.get(6)?,
+                },
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut references = Vec::with_capacity(12);
+    for (reference, acl_json) in rows {
+        let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+        if acl_allows(&acl, principal_acl) {
+            references.push(reference);
+            if references.len() == 12 {
+                break;
+            }
+        }
+    }
+    Ok(references)
+}
+
+fn surrounding_documents(
+    connection: &Connection,
+    id: &str,
+    source: &str,
+    project: &str,
+    principal_acl: &[String],
+) -> Result<Vec<DocumentReference>> {
+    let mut statement = connection.prepare(
+        "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json
+         FROM documents d
+         WHERE d.id<>?1 AND d.source=?2 AND d.project=?3
+         ORDER BY abs(julianday(d.updated_at)-julianday(
+             (SELECT updated_at FROM documents WHERE id=?1)
+         )),d.updated_at DESC,d.id DESC
+         LIMIT 64",
+    )?;
+    let rows = statement
+        .query_map(params![id, source, project], |row| {
+            Ok((
+                DocumentReference {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    source_id: row.get(2)?,
+                    title: row.get(3)?,
+                    uri: row.get(4)?,
+                    updated_at: row.get(5)?,
+                    project: row.get(6)?,
+                },
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut references = Vec::with_capacity(8);
+    for (reference, acl_json) in rows {
+        let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+        if acl_allows(&acl, principal_acl) {
+            references.push(reference);
+            if references.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(references)
+}

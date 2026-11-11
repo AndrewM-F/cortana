@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { demoStatus } from './demo'
+import { demoStatus } from './demo/demo'
 import {
   describeSyncRunProgress,
   embeddingLabel,

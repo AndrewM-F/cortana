@@ -184,8 +184,8 @@ test('desktop change detection covers the shell, the bridge, the web seam and bu
     'apps/desktop/core/src/bridge.rs',
     'apps/desktop/core/Cargo.toml',
     'apps/desktop/core/Cargo.lock',
-    'apps/web/src/desktopTransport.ts',
-    'apps/web/src/api.ts',
+    'apps/web/src/api/desktopTransport.ts',
+    'apps/web/src/api/api.ts',
     'apps/web/package.json',
     'bun.lock',
     'package.json',
@@ -195,7 +195,7 @@ test('desktop change detection covers the shell, the bridge, the web seam and bu
   ]) {
     assert.equal(requiresDesktop([path]), true, path)
   }
-  for (const path of ['apps/web/src/desktopTransport.test.ts', 'docs/README.md']) {
+  for (const path of ['apps/web/src/api/desktopTransport.test.ts', 'docs/README.md']) {
     assert.equal(requiresDesktop([path]), false, path)
   }
 })

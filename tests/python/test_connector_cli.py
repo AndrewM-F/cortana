@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from cortana import __version__
+from cortana.connectors import __main__ as connector_cli
+from cortana.connectors.__main__ import main
+from cortana.connectors.model import Document
+
+
+def test_connector_cli_emits_buzz_jsonl(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    with sqlite3.connect(logs.parent / "retention.db") as connection:
+        connection.execute(
+            "CREATE TABLE persona_events (kind, pubkey, d_tag, content, created_at, raw_event)"
+        )
+    (logs / "agent.log").write_text("event", encoding="utf-8")
+
+    assert main(["--project", "agents", "buzz", "--root", str(tmp_path)]) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["project"] == "agents"
+    assert "emitted=1" in captured.err
+
+
+def test_connector_cli_applies_bounded_document_cap(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    documents = [
+        Document(source="buzz", source_id=str(index), title="Event", content="body")
+        for index in range(3)
+    ]
+    monkeypatch.setattr(connector_cli, "fetch_buzz", lambda *_args: documents)
+
+    assert connector_cli.main(["--max-documents", "2", "buzz"]) == 0
+
+    captured = capsys.readouterr()
+    assert len(captured.out.splitlines()) == 2
+    assert "emitted=2" in captured.err
+
+
+def test_connector_cli_preserves_drive_cap_in_either_argument_position(
+    tmp_path: Path,
+) -> None:
+    before = connector_cli.parser().parse_args(
+        ["--max-documents", "7", "google-drive", "--token", str(tmp_path / "token.json")]
+    )
+    after = connector_cli.parser().parse_args(
+        ["google-drive", "--token", str(tmp_path / "token.json"), "--max-documents", "9"]
+    )
+
+    assert before.max_documents == 7
+    assert after.max_documents == 9
+
+
+def test_connector_cli_rejects_non_positive_document_cap() -> None:
+    with pytest.raises(RuntimeError, match="greater than zero"):
+        connector_cli.main(["--max-documents", "0", "buzz"])
+
+
+def test_connector_cli_reports_version(capsys: pytest.CaptureFixture[str]) -> None:
+    assert connector_cli.main(["--version"]) == 0
+    output = capsys.readouterr()
+    assert output.out.strip() == __version__
+    assert output.err == ""
+
+
+def test_connector_cli_dispatches_chat_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = [Document(source="test", source_id="1", title="One", content="Body")]
+    monkeypatch.setattr(connector_cli, "fetch_slack", lambda *_args, **_kwargs: expected)
+    monkeypatch.setattr(connector_cli, "fetch_discord", lambda *_args, **_kwargs: expected)
+
+    slack_args = connector_cli.parser().parse_args(
+        ["--project", "work", "slack", "--channel", "C1"]
+    )
+    discord_args = connector_cli.parser().parse_args(
+        [
+            "--project",
+            "work",
+            "discord",
+            "--channel",
+            "D1",
+            "--token",
+            "/tmp/discord-token.json",
+            "--oauth-client",
+            "/tmp/discord-client.json",
+        ]
+    )
+    assert list(connector_cli._documents(slack_args)) == expected
+    assert list(connector_cli._documents(discord_args)) == expected
+
+
+def test_connector_cli_requires_existing_google_token(tmp_path: Path) -> None:
+    args = connector_cli.parser().parse_args(
+        ["google-drive", "--token", str(tmp_path / "missing.json")]
+    )
+    with pytest.raises(RuntimeError, match="does not exist"):
+        connector_cli._documents(args)
+
+
+def test_connector_cli_requires_connector_when_not_reporting_version() -> None:
+    with pytest.raises(RuntimeError, match="connector command is required"):
+        connector_cli.main([])
+
+
+def test_connector_entrypoint_reports_expected_failures(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(_argv: list[str] | None = None) -> int:
+        raise RuntimeError("expected failure")
+
+    monkeypatch.setattr(connector_cli, "main", fail)
+
+    assert connector_cli.entrypoint() == 1
+    assert capsys.readouterr().err == "connector error: expected failure\n"

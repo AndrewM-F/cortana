@@ -8,7 +8,7 @@ import { createSignal, Index, onMount } from 'solid-js'
 
 import { DEFAULT_THEME, themeDisplayName, type ThemeMode } from '../../theme'
 import type { DesktopSettings, WorkspaceSettings } from '../../types'
-import { readWorkspaceLogoFile, writeWorkspaceLogo } from '../../workspaceLogoStore'
+import { readWorkspaceLogoFile, writeWorkspaceLogo } from '../../preferences/workspaceLogoStore'
 import { WorkspaceLogo } from '../../workspaceLogos'
 import {
   clearWorkspaceThemePreference,
@@ -17,7 +17,7 @@ import {
   readWorkspaceThemePreferences,
   writeDeviceThemePreference,
   writeWorkspaceThemePreference,
-} from '../../workspaceThemePreference'
+} from '../../preferences/workspaceThemePreference'
 import { useSettingsConfirm } from './SettingsConfirm'
 import {
   deriveWorkspaceIdentifier,

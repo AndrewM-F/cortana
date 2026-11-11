@@ -11,7 +11,7 @@ import {
   migrateDesktopSecrets,
   openDesktopSecretFile,
   startDesktopVaultExport,
-} from '../../api'
+} from '../../api/api'
 
 import type { DesktopSettings, DesktopVaultExport } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'

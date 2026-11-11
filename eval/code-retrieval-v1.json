@@ -12,9 +12,9 @@
     },
     {
       "id": "store",
-      "path": "crates/core/src/store.rs",
+      "path": "crates/core/src/store/code_index.rs",
       "symbol": "code_relations",
-      "expected_line": 5217,
+      "expected_line": 111,
       "expected_fragment": "pub fn code_relations"
     },
     {
@@ -82,9 +82,9 @@
     },
     {
       "id": "api",
-      "path": "crates/server/src/api.rs",
+      "path": "crates/server/src/api/code.rs",
       "symbol": "code_symbols",
-      "expected_line": 2700,
+      "expected_line": 3,
       "expected_fragment": "async fn code_symbols"
     }
   ],

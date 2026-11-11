@@ -11,7 +11,7 @@ import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
 import { Download, RefreshCw } from 'lucide-solid'
 import { createEffect, createSignal, onCleanup } from 'solid-js'
 
-import { getDesktopAudit, getRuntimeAudit } from '../../api'
+import { getDesktopAudit, getRuntimeAudit } from '../../api/api'
 import type { AuditEvent } from '../../types'
 import { SettingsSection } from '@adea-ai/ui/components/composites/settings'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'

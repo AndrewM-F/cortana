@@ -7,7 +7,7 @@ import {
   readWorkspaceLogo,
   readWorkspaceLogoFile,
   writeWorkspaceLogo,
-} from './workspaceLogoStore'
+} from './preferences/workspaceLogoStore'
 afterEach(() => {
   cleanup()
   try {

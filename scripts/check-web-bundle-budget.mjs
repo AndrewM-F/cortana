@@ -51,7 +51,7 @@ export function verifyWebBundleBudget() {
   const initialKeys = staticImportKeys(manifest, appKey ? [entryKey, appKey] : [entryKey])
   const productionKeys = new Set(
     Object.keys(manifest).filter(
-      (key) => key !== 'src/demoDesktop.ts' && manifest[key]?.file?.endsWith('.js')
+      (key) => key !== 'src/demo/demoDesktop.ts' && manifest[key]?.file?.endsWith('.js')
     )
   )
 

@@ -24,7 +24,7 @@ const fixtureHash = createHash('sha256')
   .digest('hex')
 const inputHashes = Object.fromEntries(
   await Promise.all(
-    ['api.ts', 'demoDesktop.ts', 'sourceJobs.ts'].map(async (file) => [
+    ['api/api.ts', 'demo/demoDesktop.ts', 'sourceJobs.ts'].map(async (file) => [
       file,
       createHash('sha256')
         .update(await readFile(`${appRoot}/apps/web/src/${file}`))

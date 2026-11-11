@@ -3,7 +3,7 @@ import { act } from './test/act'
 import { searchField, submitSearch } from './test/searchMenu'
 import { afterEach, expect, mock, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
-import { demoEvidence, demoStatus } from './demo'
+import { demoEvidence, demoStatus } from './demo/demo'
 import {
   answerResponse,
   canonicalDocument,
@@ -21,7 +21,7 @@ import type {
 
 // Capture the real api module, then register a mock that delegates every export
 // to a mutable state object so each test controls the network boundary.
-const realApi = await import('./api')
+const realApi = await import('./api/api')
 type DocumentsCall = {
   project: string | undefined
   source: string | undefined
@@ -84,7 +84,7 @@ const state = {
   getDocument: null as ((id: string, signal?: AbortSignal) => Promise<BrainDocument>) | null,
   document: canonicalDocument,
 }
-mock.module('./api', () => ({
+mock.module('./api/api', () => ({
   ...realApi,
   isDesktopApp: false,
   isDemoMode: false,

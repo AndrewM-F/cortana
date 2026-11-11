@@ -1,4 +1,4 @@
-import { demoEvidence } from '../demo'
+import { demoEvidence } from '../demo/demo'
 import webPackage from '../../package.json'
 import type {
   AnswerResponse,
