@@ -10,6 +10,34 @@ They complement `.github/CONTRIBUTING.md`. More specific instructions in nested 
 
 <!-- code-foundry-managed: mission -->
 
+## Reviews and merging (GitLab)
+
+These rules apply to every GitLab merge request and take precedence over older GitHub-era draft
+and pull request guidance elsewhere in this file.
+
+Every adea-ai project requires all threads resolved before merge, so the merge queue cannot merge
+an MR that has an open thread.
+
+- Reviewers (people, Codex, GitLab Duo) post each change request as its own resolvable thread: a
+  diff-line comment, "Start thread", or a submitted review. With glab:
+  `glab api --method POST projects/<id>/merge_requests/<iid>/discussions -f body=...`. Add
+  `position[...]` from the MR's `diff_refs` for a line. Do not use `glab mr note`: it posts a
+  comment that cannot be resolved. Approvals and "looks good" go in a plain comment or Approve.
+- Read every note before you mark an MR ready, after every push, and before you call it done. Use
+  `glab api projects/<id>/merge_requests/<iid>/discussions`; `glab mr view` alone misses them.
+  Codex posts from the maintainer's own account, so a note that looks like yours may be a review.
+  P1, P2 and "blocker" findings must be fixed.
+- Resolve before ready. For each thread, fix it and reply with the commit, or reply with why not,
+  then resolve it. Never resolve a thread without a reply. Plain comments with findings (older
+  Codex reviews) get the same reply, even though they cannot be resolved. Mark an MR ready only
+  when it has no open thread: one with open threads cannot merge, so its pipeline is wasted
+  runner time.
+- Recheck after merge. Reviewers sometimes post after the merge. Fix still-valid findings in a new
+  MR.
+- Batch small work. Put small fixes, docs and chores as commits on the repo's draft
+  `chore/batch` MR instead of opening one MR each. The CI thread marks it ready once, for a single
+  CI run. Open a standalone MR (ready, not draft) only for feature-sized or urgent work.
+
 ## Mission
 
 - Keep formatting, linting, type checking, builds, tests, and coverage reproducible locally and in CI.

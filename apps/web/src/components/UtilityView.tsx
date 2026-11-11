@@ -32,7 +32,7 @@ import { Stat, StatGroup } from '@adea-ai/ui/components/composites/stat'
 
 import type { UtilityKind } from '../utilityKinds'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
-export { isUtilityKind, type UtilityKind } from '../utilityKinds'
+export type { UtilityKind } from '../utilityKinds'
 
 const TITLES: Record<UtilityKind, { eyebrow: string; title: string; description: string }> = {
   conversations: {
