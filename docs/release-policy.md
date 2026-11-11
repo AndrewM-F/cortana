@@ -4,8 +4,8 @@ This policy supersedes the historical release-window and promotion sections in
 [releases.md](releases.md). Release Please still owns source versions and changelogs.
 
 Cortana Desktop releases ship the Electrobun shell (`apps/desktop-electrobun`) from GitLab
-release tag pipelines, with the app-framework's local release mode
-(`.gitlab/desktop-release.yml`, `scripts/desktop-release.sh`).
+release tag pipelines, with the app-framework's `adea-desktop-release` and Cortana's hooks
+(`.gitlab/desktop-release.yml`, `scripts/desktop-release-hooks.sh`).
 `apps/desktop-electrobun/release-config.json` is the release configuration. Its `releaseWorkflows`
 still names the GitHub workflows, which have not run since GitHub Actions was turned off on the
 mirror (October 31); the local release mode does not use them.
@@ -45,8 +45,8 @@ visible only through finalize. Keep both when syncing Code Foundry.
 
 Each local desktop release also publishes the App Library add-on for the platform it builds
 ([contract](contracts/app-library-add-on.md#release-signing)). After `release:publish` stages the
-R2 tree, `scripts/desktop-release.sh` (or the fallback `release-local.sh desktop`) runs
-`scripts/sign-addon-manifest.mjs`. It copies
+R2 tree, the `release:extend-plan` hook (`scripts/desktop-release-hooks.sh`, or the fallback
+`release-local.sh desktop`) runs `scripts/sign-addon-manifest.mjs`. It copies
 the release build's `cortana` runtime to `cortana/<tag>/cortana-addon-<tag>-<platform>` (`.exe` on
 Windows), signs `<asset>.addon.json` beside it with `CORTANA_ADDON_SIGNING_KEY` (key id
 `cortana-addon-2026`, separate from the desktop update key), lists both in the staged `release.json`

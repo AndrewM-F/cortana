@@ -1,4 +1,5 @@
-# Desktop releases (scripts/desktop-release.sh). Release Please (CircleCI) tags each release
+# Desktop releases, published by the app-framework's adea-desktop-release with Cortana's hooks
+# (scripts/desktop-release-hooks.sh: add-on key check, signed add-on in the plan). Release Please (CircleCI) tags each release
 # v<version> on main; that tag's pipeline builds the macOS arm64 daily on the Mac shell runner,
 # ad-hoc signed, and the linux-x64 daily in an x86-64 container (emulated through Rosetta on the
 # Mac's Docker runner), publishes each to the release feed (https://adea.dev/releases/) and links the files
@@ -20,6 +21,9 @@
   # One release job at a time per project: a daily and a promotion never race on the feed.
   resource_group: desktop-release
   timeout: 90m
+  variables:
+    DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
+    ADEA_APP_RENDERER: native
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $DESKTOP_RELEASE_ENABLED == "true"
 
@@ -30,7 +34,8 @@ desktop-daily:macos-arm64:
   extends: .desktop-release
   stage: build
   script:
-    - bash scripts/desktop-release.sh daily
+    - bun install --frozen-lockfile
+    - node_modules/.bin/adea-desktop-release daily
 
 # The same daily for linux-x64, added to the same release (the framework publishes each platform
 # beside the ones the feed already has). The container starts as root only to install the build's
@@ -58,7 +63,7 @@ desktop-daily:linux-x64:
     # Whatever owner the runner gave the checkout, `ci` must be able to write it.
     - chown -R ci:ci "$CI_PROJECT_DIR"
   script:
-    - setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci bash -c 'mise install --yes && eval "$(mise env -s bash)" && bash scripts/desktop-release.sh daily'
+    - setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci bash -c 'mise install --yes && eval "$(mise env -s bash)" && bun install --frozen-lockfile && node_modules/.bin/adea-desktop-release daily'
 
 desktop-stable:
   extends: .desktop-release
@@ -68,4 +73,5 @@ desktop-stable:
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $DESKTOP_RELEASE_ENABLED == "true" && $STABLE_PROMOTION_HELD != "true"
   script:
-    - bash scripts/desktop-release.sh stable
+    - bun install --frozen-lockfile
+    - node_modules/.bin/adea-desktop-release stable

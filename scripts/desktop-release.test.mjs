@@ -39,25 +39,46 @@ test('the linux-x64 daily builds in an x86-64 container, releasing as the unpriv
   assert.deepEqual(linux.tags, ['linux-x64', 'tests'])
   assert.deepEqual(linux.image.docker, { platform: '$ADEA_RUNNER_PLATFORM', user: 'root' })
   assert.equal(linux.variables.ADEA_RUNNER_PLATFORM, 'linux/amd64')
-  assert.ok(!linux.before_script.join('\n').includes('desktop-release.sh'))
+  assert.ok(!linux.before_script.join('\n').includes('adea-desktop-release'))
   assert.equal(linux.script.length, 1)
   assert.ok(linux.script[0].startsWith('setpriv --reuid=ci --regid=ci --init-groups '))
-  assert.ok(linux.script[0].endsWith("bash scripts/desktop-release.sh daily'"))
+  assert.ok(
+    linux.script[0].endsWith(
+      "bun install --frozen-lockfile && node_modules/.bin/adea-desktop-release daily'"
+    )
+  )
+})
+
+test("releases run the framework's adea-desktop-release for the Electrobun app", () => {
+  assert.deepEqual(base.variables, {
+    DESKTOP_RELEASE_APP_DIR: 'apps/desktop-electrobun',
+    ADEA_APP_RENDERER: 'native',
+  })
+  const app = JSON.parse(read('apps/desktop-electrobun/package.json'))
+  assert.equal(
+    app.scripts['release:preflight'],
+    'bash ../../scripts/desktop-release-hooks.sh preflight'
+  )
+  assert.equal(
+    app.scripts['release:extend-plan'],
+    'bash ../../scripts/desktop-release-hooks.sh extend-plan'
+  )
 })
 
 test('the daily publishes before promotion, and promotion can be held', () => {
-  assert.deepEqual(daily.script, ['bash scripts/desktop-release.sh daily'])
-  assert.deepEqual(stable.script, ['bash scripts/desktop-release.sh stable'])
+  const install = 'bun install --frozen-lockfile'
+  assert.deepEqual(daily.script, [install, 'node_modules/.bin/adea-desktop-release daily'])
+  assert.deepEqual(stable.script, [install, 'node_modules/.bin/adea-desktop-release stable'])
   assert.deepEqual(stable.needs, ['desktop-daily:macos-arm64'])
   assert.ok(stable.rules[0].if.includes('$STABLE_PROMOTION_HELD != "true"'))
 })
 
-test('the release script parses and never traces its secrets', () => {
-  assert.equal(spawnSync('bash', ['-n', path('scripts/desktop-release.sh')]).status, 0)
-  const script = read('scripts/desktop-release.sh')
+test('the release hooks parse and never trace the add-on key', () => {
+  assert.equal(spawnSync('bash', ['-n', path('scripts/desktop-release-hooks.sh')]).status, 0)
+  const script = read('scripts/desktop-release-hooks.sh')
   assert.doesNotMatch(script, /set -[a-z]*x|set -o xtrace/)
-  // Each key is decoded only into the environment of the process that signs with it.
+  // The key is decoded only into the environment of the process that signs with it.
   const uses = script.split('\n').filter((line) => /\$[A-Z_]+_KEY_B64"/.test(line))
-  assert.equal(uses.length, 3)
+  assert.equal(uses.length, 2)
   for (const line of uses) assert.match(line, /^\s*[A-Z_]+="\$\(b64d "\$[A-Z_]+_KEY_B64"\)" /)
 })
