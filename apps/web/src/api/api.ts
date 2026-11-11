@@ -581,7 +581,7 @@ export async function listMemoryCandidates(
   if (isDesktopApp) {
     const page = await invokeDesktop<CandidatePage>('brain_memory_candidates', { request })
     if (page.truncated) {
-      throw new Error('Memory candidate review was truncated; narrow the search or status filter')
+      throw new Error('List truncated. Narrow the search or filter.')
     }
     return page.candidates
   }
@@ -593,7 +593,7 @@ export async function listMemoryCandidates(
   if (!response.ok) throw new Error(`Memory candidate review failed (${response.status})`)
   const page = parseCandidatePage(await response.json())
   if (page.truncated) {
-    throw new Error('Memory candidate review was truncated; narrow the search or status filter')
+    throw new Error('List truncated. Narrow the search or filter.')
   }
   return page.candidates
 }

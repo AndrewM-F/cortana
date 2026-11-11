@@ -15,7 +15,7 @@ export function AppErrorBoundary(props: { children: JSX.Element }) {
               announceAs="alert"
               icon={<AlertTriangle aria-hidden="true" />}
               title="Cortana needs a reload"
-              detail="The workspace hit an unexpected renderer error. Your local index and settings are safe."
+              detail="Something went wrong. Your index and settings are safe."
               action={() => window.location.reload()}
               actionLabel="Reload workspace"
             />

@@ -352,7 +352,7 @@ test('Conversations separates the unreachable-brain error from the offline hint'
   ))
   expect(screen.getByText('The brain is unreachable')).toBeTruthy()
   expect(
-    screen.getByText('Failed to fetch. Start the Rust API or add ?demo=1 to preview the workspace.')
+    screen.getByText('Failed to fetch. Start the API, or add ?demo=1 to preview.')
   ).toBeTruthy()
   // An error that already ends a sentence is not given a second stop.
   cleanup()
@@ -375,9 +375,7 @@ test('Conversations separates the unreachable-brain error from the offline hint'
     />
   ))
   expect(
-    screen.getByText(
-      'Answer request failed (503). Start the Rust API or add ?demo=1 to preview the workspace.'
-    )
+    screen.getByText('Answer request failed (503). Start the API, or add ?demo=1 to preview.')
   ).toBeTruthy()
 })
 test('shadcn conversations compose cards and actions from the generated primitives', () => {

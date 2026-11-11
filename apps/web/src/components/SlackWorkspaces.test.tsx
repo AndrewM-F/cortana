@@ -194,11 +194,7 @@ test('slack workspace chooser warns when discovery is truncated at 100 teams', a
     expect(
       screen
         .getAllByRole('alert')
-        .some((alert) =>
-          alert.textContent?.includes(
-            'Slack returned more than 100 teams; select from the first 100.'
-          )
-        )
+        .some((alert) => alert.textContent?.includes('Showing the first 100 teams.'))
     ).toBe(true)
   )
 })

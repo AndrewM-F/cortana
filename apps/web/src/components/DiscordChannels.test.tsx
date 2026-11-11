@@ -290,11 +290,7 @@ test('discord chooser warns when discovery is truncated at 100 servers', async (
     expect(
       screen
         .getAllByRole('alert')
-        .some((alert) =>
-          alert.textContent?.includes(
-            'Discord returned more than 100 servers; select from the first 100.'
-          )
-        )
+        .some((alert) => alert.textContent?.includes('Showing the first 100 servers.'))
     ).toBe(true)
   )
   await waitFor(() => expect(screen.getByText('Engineering')).toBeTruthy())

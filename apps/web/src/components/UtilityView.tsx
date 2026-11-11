@@ -38,17 +38,17 @@ const TITLES: Record<UtilityKind, { eyebrow: string; title: string; description:
   conversations: {
     eyebrow: 'Session',
     title: 'Conversations',
-    description: 'The live query, answer, and evidence state of this workspace session.',
+    description: 'Query, answer and evidence for this session.',
   },
   'agent-tools': {
     eyebrow: 'Retrieval',
     title: 'Agent tools',
-    description: 'The token-bounded context bundle generated for the current conversation.',
+    description: 'Context bundle for this conversation.',
   },
   index: {
     eyebrow: 'Brain',
     title: 'Index',
-    description: 'Live document, chunk, source, and cache metrics reported by the brain.',
+    description: 'Live document, chunk, source and cache metrics.',
   },
 }
 
@@ -148,7 +148,7 @@ function ConversationsView(props: {
             icon={<AlertTriangle aria-hidden="true" />}
             announceAs="alert"
             title="The brain is unreachable"
-            detail={`${props.error.replace(/[.!?]+$/, '')}. Start the Rust API or add ?demo=1 to preview the workspace.`}
+            detail={`${props.error.replace(/[.!?]+$/, '')}. Start the API, or add ?demo=1 to preview.`}
             action={props.onSearchFocus}
             actionLabel="Search the brain"
           />
@@ -161,7 +161,7 @@ function ConversationsView(props: {
               headingLevel={2}
               icon={<MessageCircle aria-hidden="true" />}
               title="No conversation yet"
-              detail="Ask a question in the search bar above. The current query, answer, and cited evidence will be tracked here."
+              detail="Ask a question in the search bar above."
               action={props.onSearchFocus}
               actionLabel="Search the brain"
             />
@@ -283,7 +283,7 @@ function AgentToolsView(props: {
                 headingLevel={3}
                 icon={<TerminalSquare aria-hidden="true" />}
                 title="No context generated yet"
-                detail="Retrieve the token-bounded context bundle for the current conversation. It is the same citation-ready surface the agent integrations receive."
+                detail="The same cited context agents receive."
                 action={props.onRetrieveContext}
                 actionLabel="Retrieve context"
               />
@@ -410,10 +410,7 @@ function IndexView(props: {
               }
             : { busy: true, announceAs: 'status' as const })}
           title={props.statusError ? 'Index unavailable' : 'Loading index'}
-          detail={
-            props.statusError ||
-            'Waiting for the runtime status snapshot before reporting live index metrics.'
-          }
+          detail={props.statusError || 'Waiting for runtime status…'}
           {...(props.onRetryStatus
             ? {
                 action: props.onRetryStatus,

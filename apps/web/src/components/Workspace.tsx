@@ -311,7 +311,7 @@ export function Workspace(props: {
           <EmptyState
             class="self-stretch"
             title="Cortana could not reach the brain"
-            detail={`${props.error.replace(/[.!?\s]+$/, '')}. Start the Rust API or add ?demo=1 to preview the workspace.`}
+            detail={`${props.error.replace(/[.!?\s]+$/, '')}. Start the API, or add ?demo=1 to preview.`}
             action={props.onRetry}
             announceAs="alert"
           />
@@ -320,7 +320,7 @@ export function Workspace(props: {
           <EmptyState
             class="self-stretch"
             title="Choose a document"
-            detail="Open a workspace and source in the sidebar, then select any indexed document."
+            detail="Pick a source in the sidebar, then a document."
           />
         </Match>
         <Match when={props.loading && props.evidence.length === 0}>
@@ -405,7 +405,7 @@ function BrainDocumentView(props: {
       await writeClipboardText(value)
       if (isCurrent()) setCopyStatus(success)
     } catch {
-      if (isCurrent()) setCopyStatus('Copy failed. Select the canonical text and copy it manually.')
+      if (isCurrent()) setCopyStatus('Copy failed. Select the text and copy it.')
     }
   }
   return (

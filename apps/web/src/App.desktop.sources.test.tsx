@@ -854,7 +854,7 @@ test('GitHub code sources expose an explicit workspace-scoped repository allowli
         name: 'Setup',
       })
     ).toBeTruthy()
-    expect(await screen.findByText(/only these repositories are indexed/)).toBeTruthy()
+    expect(await screen.findByText(/only these are indexed/)).toBeTruthy()
   } finally {
     state.settings = originalSettings
   }

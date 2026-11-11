@@ -110,11 +110,7 @@ export function readWorkspaceLogoFile(file: File): Promise<string> {
           LOGO_EXTENSION_TYPES[file.name.split('.').at(-1)?.toLowerCase() || ''] ||
           ''
   if (!DECODABLE_LOGO_TYPES.has(logoType)) {
-    return Promise.reject(
-      new Error(
-        'Choose a raster image such as PNG, JPEG, WebP, GIF, AVIF, BMP, TIFF, HEIC, or HEIF.'
-      )
-    )
+    return Promise.reject(new Error('Choose an image (PNG, JPEG, WebP…).'))
   }
   const readableFile: Blob = file.type === logoType ? file : file.slice(0, file.size, logoType)
   const readAsDataUrl = (): Promise<string> =>
@@ -219,7 +215,7 @@ function loadLogoImage(file: Blob): Promise<HTMLImageElement> {
         return
       }
       cleanup()
-      reject(new Error('Workspace logo could not be decoded. Try exporting it as PNG or JPEG.'))
+      reject(new Error('Couldn’t read that logo. Try PNG or JPEG.'))
     }
     if (typeof image.addEventListener === 'function') image.addEventListener('error', onError)
     else {

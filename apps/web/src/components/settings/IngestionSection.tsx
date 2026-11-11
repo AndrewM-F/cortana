@@ -19,7 +19,8 @@ export function IngestionSection(incoming: SettingsSectionProps) {
     <SettingsSection
       bodyLayout="content"
       title="Ingestion safety budgets"
-      description="These hard limits protect the machine even when a connector returns more data than expected. Scheduled sync remains opt-in."
+      description="Hard limits for every connector."
+      help="These limits hold even when a connector returns more data than expected. Scheduled sync stays opt-in."
     >
       <FieldGroup columns={2}>
         <NumberField

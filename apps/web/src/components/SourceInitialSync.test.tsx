@@ -521,7 +521,9 @@ test('an active source job locks only that source configuration', async () => {
   render(() => (
     <SettingsView onSaved={() => {}} initialSection="sources" sourceJobs={[activeJob]} />
   ))
-  await waitFor(() => expect(screen.getByText(/Settings for work-code are locked/)).toBeTruthy())
+  await waitFor(() =>
+    expect(screen.getByText(/work-code is locked while its operation runs/)).toBeTruthy()
+  )
   await openAdvancedSource()
   const workNames = screen.getAllByLabelText(/^Source name/) as HTMLInputElement[]
   expect(workNames).toHaveLength(1)
@@ -747,7 +749,7 @@ test('a plan without validation coverage gates the start behind budget validatio
       })
     )
     await waitFor(() =>
-      expect(screen.getByText(/latest validation used smaller limits/)).toBeTruthy()
+      expect(screen.getByText(/Last validation used smaller limits/)).toBeTruthy()
     )
     expect(
       isActionDisabled(
@@ -792,7 +794,7 @@ test('shared source-job snapshots unlock the initial-sync plan without local pol
       })
     )
     await waitFor(() =>
-      expect(screen.getByText(/latest validation used smaller limits/)).toBeTruthy()
+      expect(screen.getByText(/Last validation used smaller limits/)).toBeTruthy()
     )
     fireEvent.click(
       screen.getByRole('button', {

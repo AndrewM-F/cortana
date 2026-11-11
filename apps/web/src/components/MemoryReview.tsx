@@ -230,7 +230,7 @@ function CandidateQueue(props: {
             <EmptyState
               headingLevel={3}
               title="No candidates match this view"
-              detail="Adjust the search text or switch the status view to see other candidates."
+              detail="Change the search or status filter."
             />
           </Show>
         </ScrollArea>

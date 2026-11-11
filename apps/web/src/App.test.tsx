@@ -857,7 +857,7 @@ test('settings navigation explains the desktop-only view in web mode', async () 
       })
     ).toBeTruthy()
   )
-  expect(screen.getByText(/Install Cortana Desktop to manage local models/)).toBeTruthy()
+  expect(screen.getByText(/Install Cortana Desktop to manage settings/)).toBeTruthy()
   // The desktop-only updates shortcut must not appear in the web footer.
   expect(
     screen.queryByRole('button', {

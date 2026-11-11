@@ -206,15 +206,16 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
     <SettingsSection
       bodyLayout="content"
       title="Local runtime"
-      description="Storage and audit configuration for this machine. Moving the data directory requires a restart and does not copy existing data."
+      description="Storage and audit for this machine."
+      help="Moving the data directory needs a restart and does not copy existing data."
     >
       <FieldGroup columns={2}>
         <FormField
           label="Effective secret file"
           hint={
             props.settings.secret_file_managed
-              ? 'Owner-only Desktop-managed path for provider, connector, and agent tokens'
-              : 'Externally managed runtime.env_file; Desktop will not write this path'
+              ? 'Owner-only file managed by Desktop'
+              : 'Managed outside Desktop (runtime.env_file)'
           }
           class="col-span-full"
         >

@@ -105,8 +105,8 @@ function ActivityEmpty(props: {
       detail={
         props.error ||
         (props.loading
-          ? 'Waiting for the runtime status snapshot before reporting source health or sync history.'
-          : 'Every configured source is idle and the latest syncs finished cleanly. New activity appears here as it happens.')
+          ? 'Waiting for runtime status…'
+          : 'All sources idle. Latest syncs finished cleanly.')
       }
       actionTooltip="Review configuration and resolve setup requirements."
       {...(props.error && props.onRetryStatus

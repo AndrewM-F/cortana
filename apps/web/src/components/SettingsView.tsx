@@ -289,7 +289,7 @@ function SettingsViewContent(incoming: {
       ) {
         setModelsError((previous) => ({
           ...previous,
-          [kind]: 'Provider endpoint changed while refreshing; run refresh again.',
+          [kind]: 'Endpoint changed. Refresh again.',
         }))
         return
       }
@@ -531,7 +531,7 @@ function SettingsViewContent(incoming: {
   }
   async function persistConnectedSources(sources: SourceSettings[]): Promise<DesktopSettings> {
     if (!settings()! || dirty() || saving()) {
-      throw new Error('Save or discard current settings changes before connecting a source.')
+      throw new Error('Save or discard changes first.')
     }
     setSaving(true)
     setError('')
@@ -843,7 +843,7 @@ function SettingsViewContent(incoming: {
               headingLevel={1}
               icon={<Settings2 aria-hidden="true" />}
               title="Desktop settings"
-              detail="Install Cortana Desktop to manage local models, secrets, workspaces, and services."
+              detail="Install Cortana Desktop to manage settings."
             />
           </div>
         </>
@@ -1048,7 +1048,7 @@ function SetupGuide(incoming: {
         <Text as="p" variant="micro" tone="muted">
           {props.dirty
             ? 'Unsaved setup changes are ready for review.'
-            : 'The Save changes button creates an owner-only configuration with a rollback copy.'}
+            : 'Saving keeps a rollback copy.'}
         </Text>
       </CardFooter>
     </Card>
@@ -1193,18 +1193,18 @@ function ServicesSection(incoming: {
   // the warning raises without sending the reader to the docs.
   const installHint = (service: DesktopServiceReport['services'][number]) => {
     if (report()?.supported !== true) {
-      return 'Background service schedules are not supported on this platform.'
+      return 'Not supported on this platform.'
     }
     if (service.name === 'sync') {
-      return 'Recurring ingestion is opt-in: use Enable recurring sync above, which re-checks every enabled source before scheduling it.'
+      return 'Opt-in. Use Enable recurring sync above.'
     }
     if (service.name === 'vault') {
-      return 'Vault export installs with the core service set once a vault output path is configured.'
+      return 'Installs with core services once a vault path is set.'
     }
     if (service.name === 'embedding' && props.settings.embedding.provider !== 'local') {
-      return 'Not installed by design: the local embedding service is only used when the embedding provider is local.'
+      return 'Only used with a local embedding provider.'
     }
-    return 'Installs with the core service set: use Install core services above.'
+    return 'Use Install core services above.'
   }
   const serviceAction = async (
     service: DesktopServiceReport['services'][number],
@@ -1322,12 +1322,12 @@ function ServicesSection(incoming: {
   }
   const databaseAction = async (action: 'backup' | 'restore') => {
     if (props.dirty) {
-      setDatabaseError('Save or discard draft changes before using database recovery.')
+      setDatabaseError('Save or discard changes first.')
       return
     }
     const activeServices = report()?.services.filter((service) => serviceIsRunning(service)) ?? []
     if (action === 'restore' && (report()?.supported !== true || activeServices.length > 0)) {
-      setDatabaseError('Stop all Cortana services before restoring a database snapshot.')
+      setDatabaseError('Stop all services before restoring.')
       return
     }
     const confirmation =
@@ -1401,9 +1401,7 @@ function ServicesSection(incoming: {
   }
   const installSync = async () => {
     if (props.dirty) {
-      setLocalError(
-        'Save changes before enabling recurring sync so the validated configuration is current.'
-      )
+      setLocalError('Save changes before enabling recurring sync.')
       return
     }
     if (!schedule()! || !scheduleDraft()) {
@@ -1494,12 +1492,13 @@ function ServicesSection(incoming: {
     <SettingsSection
       bodyLayout="content"
       title="Services"
-      description="Inspect and control Cortana runtime services. Recurring ingestion stays absent until its dedicated, validation-gated action is confirmed."
+      description="Cortana’s background services."
+      help="Recurring ingestion is never installed until you confirm its validation-gated action."
     >
       <Card size="flush">
         <SettingsRow
           label="Open Cortana Desktop at login"
-          description="The window may be closed while the tray and runtime continue independently."
+          description="The tray and runtime keep running when the window closes."
         >
           <Switch
             aria-label="Open Cortana Desktop at login"
@@ -2038,7 +2037,8 @@ function ReadinessSection(incoming: {
     <SettingsSection
       bodyLayout="content"
       title="System readiness"
-      description="A read-only scan checks local tools and Cortana's production gates. The first Connector environment install needs explicit approval here; previously installed environments are maintained automatically after Desktop updates. This scan never starts a connector, installs a schedule, or writes indexed data."
+      description="Read-only check of local tools and production gates."
+      help="The first connector environment install needs your approval here; after that, Desktop updates maintain it. The scan never starts a connector, installs a schedule or writes indexed data."
     >
       <div class="readiness-actions">
         <ActionButton
@@ -2172,7 +2172,7 @@ function ReadinessSection(incoming: {
                 </AlertDescription>
                 <AlertAction>
                   <ActionButton
-                    tooltip="Adopt the stored embedding generation after confirming that its vectors are interchangeable."
+                    tooltip="Adopt the stored embedding generation"
                     variant="outline"
                     size="xs"
                     type="button"
@@ -2198,7 +2198,7 @@ function ReadinessSection(incoming: {
                       . Review the failed check details above before retrying.
                     </>
                   ) : (
-                    'Readiness is blocked, but no individual check reported a failure. Review the production gates above, then run the scan again.'
+                    'Readiness blocked with no failed check. Rescan.'
                   )}
                 </span>
               </AlertDescription>
