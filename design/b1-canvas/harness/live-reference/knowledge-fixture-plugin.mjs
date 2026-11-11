@@ -14,7 +14,7 @@ export function knowledgeFixturePlugin() {
           "              if (!isDesktopApp && (globalThis as typeof globalThis & { b1KnowledgeFixture?: string }).b1KnowledgeFixture !== 'source-error') return\n"
         return { code: code.replaceAll(clickMarker, replacement), map: null }
       }
-      if (!id.split('?')[0].endsWith('/apps/web/src/api.ts')) return null
+      if (!id.split('?')[0].endsWith('/apps/web/src/api/api.ts')) return null
       if (code.split(marker).length !== 2)
         throw new Error('Knowledge fixture injection point changed')
       const documentMarker =
@@ -22,7 +22,7 @@ export function knowledgeFixturePlugin() {
       const answerMarker = '): Promise<AnswerResponse> {\n  if (isDemoMode) {'
       const answerFields =
         "      mode: 'synthesized',\n      cached: false,\n      latency_ms: 184,\n      warnings: [],"
-      const statusMarker = "  if (isDemoMode) return (await import('./demo')).demoStatus"
+      const statusMarker = "  if (isDemoMode) return (await import('../demo/demo')).demoStatus"
       const documentsMarker = '): Promise<BrainDocumentPage> {\n  if (isDemoMode) {'
       const contextMarker = '): Promise<ContextBundle> {\n  if (isDemoMode) {'
       const contextFields = '      context,\n      evidence,\n      metrics: {'

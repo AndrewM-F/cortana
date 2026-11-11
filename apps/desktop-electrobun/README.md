@@ -12,8 +12,8 @@ apps/desktop-electrobun     this shell: Bun host (framework desktop-host + servi
 
 ## How a command reaches Rust
 
-1. The renderer calls `invokeDesktop(command, args)` (`apps/web/src/api.ts`).
-   `apps/web/src/desktopTransport.ts` sends it to the framework service of the same name,
+1. The renderer calls `invokeDesktop(command, args)` (`apps/web/src/api/api.ts`).
+   `apps/web/src/api/desktopTransport.ts` sends it to the framework service of the same name,
    through the framework desktop client's authenticated loopback channel.
 2. `src/bun/desktop-services.ts` registers each migrated command with the framework's
    `registerSidecarServices`, which forwards the call to the bridge.

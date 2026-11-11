@@ -71,7 +71,7 @@ import {
   runDesktopServicesActionAll,
   backupDesktopDatabase,
   restoreDesktopDatabase,
-} from '../api'
+} from '../api/api'
 import { buildSetupSteps } from '../setup'
 import { type ProviderModelKind } from '../types'
 import type {

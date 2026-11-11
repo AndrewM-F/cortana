@@ -1,7 +1,7 @@
 import { act } from './test/act'
 import { afterEach, expect, mock, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
-import { demoStatus } from './demo'
+import { demoStatus } from './demo/demo'
 import { firstDocumentsPage } from './test/fixtures'
 
 // The demo's status call answers before its desktop settings have loaded, and
@@ -10,8 +10,8 @@ import { firstDocumentsPage } from './test/fixtures'
 // before it picks a workspace, however the two arrive. The status mock answers
 // at once while the demo desktop module is still being imported, so the status
 // order is the first one on offer.
-const realApi = await import('./api')
-mock.module('./api', () => ({
+const realApi = await import('./api/api')
+mock.module('./api/api', () => ({
   ...realApi,
   isDesktopApp: false,
   isDemoMode: true,

@@ -53,7 +53,7 @@ import {
   startDesktopSourceConnectionCheck,
   startDesktopSourceTrialSync,
   startDesktopSourceValidation,
-} from '../../api'
+} from '../../api/api'
 import { INITIAL_SYNC_BUDGETS } from '../../types'
 import type {
   BuzzCommunitySummary,

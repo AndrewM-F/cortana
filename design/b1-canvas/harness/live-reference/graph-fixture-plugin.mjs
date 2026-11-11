@@ -6,7 +6,7 @@ export function graphFixturePlugin() {
     apply: 'serve',
     enforce: 'pre',
     transform(code, id) {
-      if (!id.split('?')[0].endsWith('/apps/web/src/api.ts')) return null
+      if (!id.split('?')[0].endsWith('/apps/web/src/api/api.ts')) return null
       if (code.split(marker).length !== 2) throw new Error('Graph fixture injection point changed')
       const replacement = `): Promise<BrainGraphPage> {
   if (isDemoMode && cursor) {

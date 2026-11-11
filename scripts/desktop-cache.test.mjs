@@ -228,7 +228,7 @@ echo false`,
 test('renderer keyboard tests and visual evidence do not require native compilation', () => {
   assert.equal(
     requiresDesktop([
-      'apps/web/src/components/m7/M7ApplicationHeader.test.tsx',
+      'apps/web/src/components/shell/ApplicationShell.test.tsx',
       'docs/verification/keyboard-order.md',
       'docs/verification/header-keyboard-order.png',
       'scripts/capture-m7-visuals.mjs',
@@ -238,7 +238,10 @@ test('renderer keyboard tests and visual evidence do not require native compilat
 })
 
 test('renderer test-only changes stay in Code Foundry validation', () => {
-  for (const path of ['apps/web/src/contracts.test.ts', 'apps/web/src/nested/component.test.tsx']) {
+  for (const path of [
+    'apps/web/src/api/contracts.test.ts',
+    'apps/web/src/nested/component.test.tsx',
+  ]) {
     assert.equal(requiresDesktop([path]), false, path)
   }
 })
@@ -251,9 +254,9 @@ test('native, shared ABI, renderer production and transitive build inputs retain
     'apps/desktop/core/src/bridge.rs',
     'apps/desktop/core/Cargo.lock',
     'apps/desktop-electrobun/src/bun/index.ts',
-    'apps/web/src/desktopTransport.ts',
-    'apps/web/src/api.ts',
-    'apps/web/src/components/m7/M7ApplicationHeader.tsx',
+    'apps/web/src/api/desktopTransport.ts',
+    'apps/web/src/api/api.ts',
+    'apps/web/src/components/shell/ApplicationShell.tsx',
     'apps/web/tooling/generate-ui-tailwind-sources.ts',
     'apps/web/vite.config.ts',
     'apps/web/public/icon.png',
@@ -276,7 +279,11 @@ test('native, shared ABI, renderer production and transitive build inputs retain
     '.github/workflows/desktop.yml',
   ]) {
     assert.equal(requiresDesktop([path]), true, path)
-    assert.equal(requiresDesktop(['apps/web/src/contracts.test.ts', path]), true, `mixed: ${path}`)
+    assert.equal(
+      requiresDesktop(['apps/web/src/api/contracts.test.ts', path]),
+      true,
+      `mixed: ${path}`
+    )
   }
 })
 
@@ -338,7 +345,7 @@ test('Code Foundry retains web validation and includes toolchain inputs', async 
   const filters = readTaskFilters(config)
   for (const lane of ['integration', 'e2e', 'performance']) {
     for (const path of [
-      'apps/web/src/components/m7/M7ApplicationHeader.test.tsx',
+      'apps/web/src/components/shell/ApplicationShell.test.tsx',
       'crates/core/src/config.rs',
       '.cargo/config.toml',
       '.mise.toml',

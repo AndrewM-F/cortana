@@ -30,7 +30,7 @@ function jobOf(
 
 // Capture the real api module, then register a mock so the hook polls the
 // exact native status boundary like the desktop bridge would.
-const realApi = await import('./api')
+const realApi = await import('./api/api')
 const state = {
   statusCalls: [] as string[],
   polled: new Map<string, DesktopSourceJob | Error>(),
@@ -45,7 +45,7 @@ beforeEach(() => {
   state.recovered = []
   state.recoveryError = null
 })
-mock.module('./api', () => ({
+mock.module('./api/api', () => ({
   ...realApi,
   isDesktopApp: true,
   getDesktopSourceJobs: () =>

@@ -1,0 +1,1370 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query as AxumQuery, State},
+    http::{HeaderValue, Request, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tracing::Level;
+use uuid::Uuid;
+
+use crate::{
+    answer::{AnswerEngine, AnswerRequest, AnswerResponse, QueryRuntimeStatus},
+    auth::{
+        ADMIN_SCOPE, AuthPolicy, MEMORY_SCOPE, Principal, QUERY_SCOPE, STATUS_SCOPE, acl_allows,
+    },
+    code_intelligence::{
+        CodeSymbolFilters, Language, RelationQuery, decode_relation_cursor, encode_relation_cursor,
+    },
+    config::{Config, WorkspaceConfig},
+    context::{self as context_bundle, ContextBundle},
+    contracts::API_CONTRACT_VERSION,
+    derived::{DerivedMemoryResponse, derive_authorized_memory},
+    embed::Embedder,
+    knowledge_graph::{
+        EdgeKind, EdgeOrigin, GraphContract, GraphEdge, GraphNodeId, NodeKind, RelationshipSupport,
+        require_acl_intersection,
+    },
+    memory::MemoryInput,
+    observation::ObservationCandidateInput,
+    retrieval,
+    source_status::{self, ConfiguredSourceStatus},
+    store::{AuditEvent, DocumentCursor, DocumentPage, DocumentSummary, Store, StoreStats},
+};
+
+#[cfg(test)]
+use crate::model::Evidence;
+
+const MAX_DOCUMENT_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DOCUMENT_SCOPE_LENGTH: usize = 256;
+const MAX_DOCUMENT_QUERY_LENGTH: usize = 256;
+const MAX_DOCUMENT_ID_LENGTH: usize = 128;
+const MAX_VISIBLE_WORKSPACES: usize = 128;
+const MAX_GRAPH_LABEL_BYTES: usize = 512;
+const MAX_GRAPH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Backfill bound for per-page document graph links; sized to keep a full
+/// list page's link payload well inside MAX_GRAPH_RESPONSE_BYTES.
+const DOCUMENT_PAGE_LINK_LIMIT: usize = 200;
+const READY_EMBEDDING_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const READY_STORE_STATS_TIMEOUT: Duration = Duration::from_secs(2);
+
+mod local_lane_routes;
+
+mod auth;
+mod code;
+mod documents;
+mod graph;
+mod health;
+mod memory;
+mod search;
+mod sync;
+
+use self::{auth::*, code::*, documents::*, graph::*, health::*, memory::*, search::*, sync::*};
+
+pub use local_lane_routes::AddonRuntime;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Store,
+    pub embedder: Arc<dyn Embedder>,
+    metrics: Arc<RuntimeMetrics>,
+    auth: Arc<RwLock<AuthRuntime>>,
+    ingestion: Arc<IngestionStatus>,
+    workspaces: Arc<Vec<WorkspaceConfig>>,
+    graph_edge_kinds: Arc<BTreeSet<EdgeKind>>,
+    answer: AnswerEngine,
+    retrieval_tuning: retrieval::RetrievalTuning,
+    memory_defaults: crate::memory::MemoryDefaults,
+    audit_max_events: usize,
+    auth_config_path: Option<std::path::PathBuf>,
+    status_stats_cache: Arc<Mutex<HashMap<String, CachedStatusStats>>>,
+    /// Present only when this server runs from an installed App Library
+    /// add-on root; enables the loopback lane and proposal routes.
+    addon: Option<Arc<AddonRuntime>>,
+}
+
+#[derive(Clone)]
+struct CachedStatusStats {
+    captured_at: Instant,
+    stats: StoreStats,
+}
+
+#[derive(Clone)]
+struct AuthRuntime {
+    policy: AuthPolicy,
+    /// A remote listener must never be left without a bearer policy after a
+    /// reload. Loopback-only services may use local-owner mode.
+    remote_listener: bool,
+}
+
+impl AuthRuntime {
+    fn new(policy: AuthPolicy, remote_listener: bool) -> Self {
+        Self {
+            policy,
+            remote_listener,
+        }
+    }
+}
+
+impl AppState {
+    pub fn new(store: Store, embedder: Arc<dyn Embedder>) -> Self {
+        let answer = AnswerEngine::new(
+            store.clone(),
+            embedder.clone(),
+            None,
+            crate::config::QueryConfig::default(),
+        );
+        Self {
+            store,
+            embedder,
+            metrics: Arc::new(RuntimeMetrics::new()),
+            auth: Arc::new(RwLock::new(AuthRuntime::new(AuthPolicy::default(), false))),
+            ingestion: Arc::new(IngestionStatus::default()),
+            workspaces: Arc::new(Vec::new()),
+            graph_edge_kinds: Arc::new(
+                crate::config::KnowledgeGraphConfig::default()
+                    .enabled_edge_kinds
+                    .into_iter()
+                    .collect(),
+            ),
+            answer,
+            retrieval_tuning: retrieval::RetrievalTuning::default(),
+            memory_defaults: crate::memory::MemoryDefaults::default(),
+            audit_max_events: crate::config::AuthConfig::default().audit_max_events,
+            auth_config_path: None,
+            status_stats_cache: Arc::new(Mutex::new(HashMap::new())),
+            addon: None,
+        }
+    }
+
+    pub fn with_config(mut self, config: &Config, scheduled: bool) -> Self {
+        self.ingestion = Arc::new(IngestionStatus::from_config(config, scheduled));
+        self.workspaces = Arc::new(config.workspaces.clone());
+        self.graph_edge_kinds = Arc::new(
+            config
+                .knowledge_graph
+                .enabled_edge_kinds
+                .iter()
+                .copied()
+                .collect(),
+        );
+        self.memory_defaults = crate::memory::MemoryDefaults {
+            confidence: config.memory.default_confidence,
+            importance: config.memory.default_importance,
+        };
+        self.audit_max_events = config.auth.audit_max_events;
+        self.retrieval_tuning = config.query.retrieval_tuning();
+        self
+    }
+
+    pub fn with_answer_engine(mut self, answer: AnswerEngine) -> Self {
+        self.retrieval_tuning = answer.retrieval_tuning();
+        self.answer = answer;
+        self
+    }
+
+    pub fn with_memory_defaults(mut self, confidence: f32, importance: f32) -> Self {
+        self.memory_defaults = crate::memory::MemoryDefaults {
+            confidence,
+            importance,
+        };
+        self
+    }
+
+    /// Serve the add-on lane from `data_root` (the machine's app data root;
+    /// the add-on owns `<data_root>/addons/cortana`).
+    pub fn with_addon_root(mut self, data_root: impl Into<std::path::PathBuf>) -> Self {
+        self.addon = Some(Arc::new(AddonRuntime::new(data_root)));
+        self
+    }
+
+    pub fn with_addon_root_option(self, data_root: Option<std::path::PathBuf>) -> Self {
+        match data_root {
+            Some(root) => self.with_addon_root(root),
+            None => self,
+        }
+    }
+
+    pub fn with_auth_config_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.auth_config_path = Some(path.into());
+        self
+    }
+
+    pub fn auth_policy(&self) -> AuthPolicy {
+        self.auth_snapshot().policy
+    }
+
+    pub fn with_auth_policy(mut self, auth: AuthPolicy) -> Self {
+        self.auth = Arc::new(RwLock::new(AuthRuntime::new(auth, false)));
+        self
+    }
+
+    pub fn with_auth_policy_for_listener(
+        mut self,
+        auth: AuthPolicy,
+        remote_listener: bool,
+    ) -> Self {
+        self.auth = Arc::new(RwLock::new(AuthRuntime::new(auth, remote_listener)));
+        self
+    }
+
+    fn auth_snapshot(&self) -> AuthRuntime {
+        self.auth
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn cache_status_stats(&self, key: String, stats: StoreStats) {
+        let mut cache = self
+            .status_stats_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A bounded cache keeps a rotating set of scoped principals from
+        // becoming an unbounded memory consumer. The oldest entry is not
+        // required for correctness; any entry is safe to evict because a
+        // cache miss still fails closed when a fresh probe is unavailable.
+        if cache.len() >= 32
+            && !cache.contains_key(&key)
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, value)| value.captured_at)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            key,
+            CachedStatusStats {
+                captured_at: Instant::now(),
+                stats,
+            },
+        );
+    }
+
+    fn cached_status_stats(&self, key: &str) -> Option<CachedStatusStats> {
+        self.status_stats_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn replace_auth_policy(&self, policy: AuthPolicy) -> Result<()> {
+        let mut runtime = self
+            .auth
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        anyhow::ensure!(
+            !runtime.remote_listener || policy.requires_token(),
+            "remote listeners must retain at least one configured bearer principal"
+        );
+        runtime.policy = policy;
+        Ok(())
+    }
+
+    fn set_remote_listener(&self, remote_listener: bool) -> Result<()> {
+        let mut runtime = self
+            .auth
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        anyhow::ensure!(
+            !remote_listener || runtime.policy.requires_token(),
+            "remote listeners must retain at least one configured bearer principal"
+        );
+        runtime.remote_listener = remote_listener;
+        Ok(())
+    }
+}
+
+struct RuntimeMetrics {
+    started: Instant,
+    searches: AtomicU64,
+    contexts: AtomicU64,
+    answers: AtomicU64,
+    errors: AtomicU64,
+    retrieval_fallbacks: AtomicU64,
+    principals: Mutex<HashMap<String, PrincipalMetrics>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PrincipalMetrics {
+    searches: u64,
+    contexts: u64,
+    answers: u64,
+    errors: u64,
+    retrieval_fallbacks: u64,
+}
+
+impl RuntimeMetrics {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            searches: AtomicU64::new(0),
+            contexts: AtomicU64::new(0),
+            answers: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            retrieval_fallbacks: AtomicU64::new(0),
+            principals: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn uptime_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    fn record(&self, principal: &Principal, metric: PrincipalMetric) {
+        match metric {
+            PrincipalMetric::Search => self.searches.fetch_add(1, Ordering::Relaxed),
+            PrincipalMetric::Context => self.contexts.fetch_add(1, Ordering::Relaxed),
+            PrincipalMetric::Answer => self.answers.fetch_add(1, Ordering::Relaxed),
+            PrincipalMetric::Error => self.errors.fetch_add(1, Ordering::Relaxed),
+            PrincipalMetric::RetrievalFallback => {
+                self.retrieval_fallbacks.fetch_add(1, Ordering::Relaxed)
+            }
+        };
+        let mut principals = self
+            .principals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counters = principals.entry(principal.name.clone()).or_default();
+        match metric {
+            PrincipalMetric::Search => counters.searches = counters.searches.saturating_add(1),
+            PrincipalMetric::Context => counters.contexts = counters.contexts.saturating_add(1),
+            PrincipalMetric::Answer => counters.answers = counters.answers.saturating_add(1),
+            PrincipalMetric::Error => counters.errors = counters.errors.saturating_add(1),
+            PrincipalMetric::RetrievalFallback => {
+                counters.retrieval_fallbacks = counters.retrieval_fallbacks.saturating_add(1)
+            }
+        }
+    }
+
+    fn counters_for(&self, principal: &Principal, owner: bool) -> PrincipalMetrics {
+        if owner {
+            return PrincipalMetrics {
+                searches: self.searches.load(Ordering::Relaxed),
+                contexts: self.contexts.load(Ordering::Relaxed),
+                answers: self.answers.load(Ordering::Relaxed),
+                errors: self.errors.load(Ordering::Relaxed),
+                retrieval_fallbacks: self.retrieval_fallbacks.load(Ordering::Relaxed),
+            };
+        }
+        self.principals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&principal.name)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PrincipalMetric {
+    Search,
+    Context,
+    Answer,
+    Error,
+    RetrievalFallback,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchRequest {
+    query: String,
+    project: Option<String>,
+    source: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeSymbolRequest {
+    query: String,
+    project: Option<String>,
+    source: Option<String>,
+    repository_id: Option<String>,
+    revision: Option<String>,
+    language: Option<String>,
+    file: Option<String>,
+    qualified_name: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeRelationQuery {
+    symbol_id: String,
+    project: Option<String>,
+    #[serde(default)]
+    query: RelationQuery,
+    #[serde(default = "default_relation_depth")]
+    depth: usize,
+    cursor: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct CodeSymbolResponse {
+    contract_version: &'static str,
+    corpus_revision: u64,
+    embedding_fingerprint: String,
+    correlation_id: String,
+    results: Vec<crate::code_intelligence::SymbolSearchHit>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct CodeRelationResponse {
+    contract_version: &'static str,
+    corpus_revision: u64,
+    embedding_fingerprint: String,
+    correlation_id: String,
+    page: crate::code_intelligence::RelationPage,
+}
+
+const fn default_relation_depth() -> usize {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRequest {
+    query: String,
+    project: Option<String>,
+    source: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default = "default_context_tokens")]
+    max_tokens: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryRememberRequest {
+    kind: String,
+    content_type: Option<String>,
+    retention_tier: Option<String>,
+    scope: Option<String>,
+    project: String,
+    title: String,
+    content: String,
+    source: Option<String>,
+    source_id: Option<String>,
+    dedupe_key: Option<String>,
+    confidence: Option<f32>,
+    importance: Option<f32>,
+    acl: Option<Vec<String>>,
+    provenance: Option<serde_json::Value>,
+    supersedes_id: Option<String>,
+    valid_until: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryRecallRequest {
+    query: String,
+    project: Option<String>,
+    kind: Option<String>,
+    content_type: Option<String>,
+    retention_tier: Option<String>,
+    scope: Option<String>,
+    #[serde(default = "default_memory_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryExportParams {
+    project: Option<String>,
+    kind: Option<String>,
+    content_type: Option<String>,
+    retention_tier: Option<String>,
+    scope: Option<String>,
+    #[serde(default = "default_memory_export_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DerivedMemoryParams {
+    project: Option<String>,
+    #[serde(default = "default_derived_memory_limit")]
+    limit: usize,
+}
+
+fn default_derived_memory_limit() -> usize {
+    64
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryForgetRequest {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryCandidateRequest {
+    observation_kind: String,
+    content_type: String,
+    retention_tier: String,
+    scope: String,
+    project: String,
+    title: String,
+    content: String,
+    source: String,
+    source_id: String,
+    dedupe_key: Option<String>,
+    confidence: f32,
+    importance: f32,
+    sensitivity: String,
+    acl: Option<Vec<String>>,
+    provenance: serde_json::Value,
+    expires_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryCandidateListParams {
+    project: Option<String>,
+    observation_kind: Option<String>,
+    scope: Option<String>,
+    #[serde(default = "default_memory_candidate_limit")]
+    limit: usize,
+    query: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryConsolidationRequest {
+    policy: crate::consolidation::ConsolidationPolicy,
+    #[serde(default)]
+    explicit_approval: bool,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryCandidateEditRequest {
+    title: String,
+    content: String,
+}
+
+fn default_memory_candidate_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct MemoryForgetResponse {
+    id: String,
+    forgotten: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct Health {
+    status: &'static str,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct Status {
+    status: &'static str,
+    #[serde(skip_serializing_if = "is_false")]
+    stats_stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_warning: Option<&'static str>,
+    uptime_seconds: u64,
+    searches_total: u64,
+    contexts_total: u64,
+    answers_total: u64,
+    errors_total: u64,
+    retrieval_fallbacks_total: u64,
+    query: QueryRuntimeStatus,
+    ingestion: IngestionStatus,
+    workspaces: Vec<WorkspaceConfig>,
+    memory: crate::memory::MemoryStats,
+    #[serde(flatten)]
+    stats: StoreStats,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentListParams {
+    project: Option<String>,
+    source: Option<String>,
+    query: Option<String>,
+    cursor: Option<String>,
+    #[serde(default = "default_document_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphParams {
+    project: Option<String>,
+    source: Option<String>,
+    query: Option<String>,
+    cursor: Option<String>,
+    focus_document_id: Option<String>,
+    edge_kind: Option<EdgeKind>,
+    origin: Option<EdgeOrigin>,
+    min_confidence: Option<f32>,
+    #[serde(default = "default_document_limit")]
+    limit: usize,
+    #[serde(default)]
+    include_derived: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EncodedDocumentCursor {
+    updated_at: String,
+    id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EncodedGraphCursor {
+    contract_version: String,
+    corpus_revision: u64,
+    scope_hash: String,
+    updated_at: String,
+    id: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct DocumentListResponse {
+    documents: Vec<DocumentSummary>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct GraphNode {
+    contract_version: &'static str,
+    id: GraphNodeId,
+    kind: NodeKind,
+    label: String,
+    project: String,
+    source: Option<String>,
+    canonical_record_id: Option<String>,
+    /// Compatibility alias for pre-M10 Desktop clients.
+    document_id: Option<String>,
+    updated_at: String,
+    acl: Vec<String>,
+    content_revision: String,
+    lifecycle_status: &'static str,
+    #[serde(flatten)]
+    derived: Option<GraphDerivedMetadata>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct GraphDerivedMetadata {
+    representation_contract_version: String,
+    derivation_version: String,
+    memory_revision: u64,
+    supporting_memory_ids: Vec<String>,
+    contradicting_memory_ids: Vec<String>,
+    citation_authority: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct GraphResponse {
+    contract_version: &'static str,
+    corpus_revision: u64,
+    response_bytes: usize,
+    nodes: Vec<GraphNode>,
+    edges: Vec<GraphEdge>,
+    next_cursor: Option<String>,
+    truncated: bool,
+    limits: GraphResponseLimits,
+    derivation: GraphDerivationStatus,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct GraphResponseLimits {
+    page_size: usize,
+    max_nodes: usize,
+    max_edges: usize,
+    max_response_bytes: usize,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct GraphDerivationStatus {
+    version: &'static str,
+    mode: &'static str,
+    semantic_neighbors_enabled: bool,
+    enabled_edge_kinds: Vec<EdgeKind>,
+    disabled_edge_kinds: Vec<EdgeKind>,
+    rebuild_required: bool,
+    failures: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+struct IngestionStatus {
+    #[serde(skip)]
+    data_dir: std::path::PathBuf,
+    mode: &'static str,
+    scheduled: bool,
+    max_documents_per_source: usize,
+    max_bytes_per_source: u64,
+    max_duration_seconds: u64,
+    request_concurrency: usize,
+    validation_max_age_hours: u64,
+    sync_freshness_hours: u64,
+    validation_state_error: Option<String>,
+    configured_sources: Vec<ConfiguredSourceStatus>,
+    #[serde(skip)]
+    validation_fingerprints: BTreeMap<String, String>,
+}
+
+impl Default for IngestionStatus {
+    fn default() -> Self {
+        Self::from_config(&Config::default(), false)
+    }
+}
+
+impl IngestionStatus {
+    fn from_config(config: &Config, scheduled: bool) -> Self {
+        let configured_sources = config
+            .sources
+            .iter()
+            .map(|source| source_status::configured_source_status(config, source))
+            .collect();
+        let validation_fingerprints = source_status::validation_fingerprints(config);
+        Self {
+            data_dir: config.data_dir.clone(),
+            mode: if scheduled { "scheduled" } else { "manual" },
+            scheduled,
+            max_documents_per_source: config.ingestion.max_documents_per_source,
+            max_bytes_per_source: config.ingestion.max_bytes_per_source,
+            max_duration_seconds: config.ingestion.max_duration_seconds,
+            request_concurrency: config.ingestion.request_concurrency,
+            validation_max_age_hours: config.ingestion.validation_max_age_hours,
+            sync_freshness_hours: config.ingestion.sync_freshness_hours,
+            validation_state_error: None,
+            configured_sources,
+            validation_fingerprints,
+        }
+        .refreshed()
+    }
+
+    fn refreshed(&self) -> Self {
+        let mut status = self.clone();
+        match source_status::refresh_source_validations(
+            &mut status.configured_sources,
+            &self.data_dir,
+            self.validation_max_age_hours,
+            &self.validation_fingerprints,
+        ) {
+            Ok(()) => status.validation_state_error = None,
+            Err(message) => {
+                tracing::warn!(%message, "failed to load source validation state");
+                status.validation_state_error = Some(message);
+                for source in &mut status.configured_sources {
+                    source.validation = None;
+                }
+            }
+        }
+        status
+    }
+
+    fn visible_to(&self, principal: &Principal) -> Self {
+        let acl = principal.acl_labels();
+        let mut status = self.clone();
+        if principal.is_owner() {
+            return status;
+        }
+        status
+            .configured_sources
+            .retain(|source| acl_allows(&source.acl, &acl));
+        status
+    }
+
+    /// Canonical (source, project) keys of the ACL-visible configured sources.
+    /// Sync runs are recorded under these keys, so the scoped stats query can
+    /// keep surfacing failed/running/budget-exceeded health for an authorized
+    /// source that has not indexed any documents yet.
+    fn visible_sync_source_keys(&self) -> HashSet<(String, String)> {
+        self.configured_sources
+            .iter()
+            .map(|source| (source.source.clone(), source.project.clone()))
+            .collect()
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { Json(Health { status: "ok" }) }))
+        .route("/readyz", get(ready))
+        .route("/metrics", get(metrics))
+        .route("/v1/status", get(status))
+        .route("/v1/provider/capabilities", get(provider_capabilities))
+        .route("/v1/documents", get(list_documents))
+        .route("/v1/documents/{id}", get(document))
+        .route("/v1/graph", get(graph))
+        .route("/v1/search", post(search))
+        .route("/v1/code/symbols", post(code_symbols))
+        .route("/v1/code/relations", get(code_relations))
+        .route("/v1/context", post(context))
+        .route("/v1/memory", post(remember_memory))
+        .route("/v1/memory/recall", post(recall_memories))
+        .route("/v1/memory/forget", post(forget_memory))
+        .route("/v1/memory/export", get(export_memories))
+        .route("/v1/memory/derived", get(derived_memories))
+        .route("/v1/memory/reflect", post(reflect_memory))
+        .route(
+            "/v1/memory/candidates",
+            post(propose_memory_candidate).get(list_memory_candidates),
+        )
+        .route(
+            "/v1/memory/candidates/export",
+            get(export_memory_candidates),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/cancel",
+            post(cancel_memory_candidate),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/redact",
+            post(redact_memory_candidate),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/classify",
+            post(classify_memory_candidate),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/consolidate",
+            post(consolidate_memory_candidate),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/edit",
+            post(edit_memory_candidate),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/working",
+            post(mark_memory_candidate_working),
+        )
+        .route(
+            "/v1/memory/candidates/{id}/retry",
+            post(retry_memory_candidate),
+        )
+        .route(
+            "/v1/memory/consolidation/pause",
+            post(pause_memory_consolidation),
+        )
+        .route(
+            "/v1/memory/consolidation/resume",
+            post(resume_memory_consolidation),
+        )
+        .route(
+            "/v1/memory/consolidation/status",
+            get(memory_consolidation_status),
+        )
+        .route("/v1/answer", post(answer))
+        .route("/v1/audit", get(audit_events))
+        .route("/v1/sync/status", get(sync_status))
+        .route("/v1/sync/conflicts", get(sync_conflicts))
+        .route(
+            "/v1/sync/conflicts/{id}/resolve",
+            post(resolve_sync_conflict),
+        )
+        .route("/v1/auth/reload", post(reload_auth))
+        .merge(local_lane_routes::routes())
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(60),
+        ))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state)
+}
+
+async fn authorize(
+    State(state): State<AppState>,
+    mut request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    let path = request.uri().path();
+    let auth = state.auth_snapshot();
+    // Liveness is intentionally public so local service managers can probe it.
+    // Readiness performs bounded store/provider work and must not be an
+    // unauthenticated remote probe; `remote_listener` is carried with the
+    // policy snapshot so loopback Desktop checks remain frictionless.
+    if path == "/healthz" || (path == "/readyz" && !auth.remote_listener) {
+        return next.run(request).await;
+    }
+    let principal = if auth.policy.requires_token() {
+        request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(|token| auth.policy.authenticate(token))
+    } else {
+        Some(Principal::local("local-http"))
+    };
+    let Some(principal) = principal else {
+        if let Some(action) = code_audit_action(path) {
+            record_audit(
+                &state,
+                &Principal::local("http-unauthenticated"),
+                action,
+                None,
+                None,
+                "unauthorized",
+                None,
+                started,
+            );
+            return code_http_error(StatusCode::UNAUTHORIZED);
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"cortana\"")],
+            "authorization required",
+        )
+            .into_response();
+    };
+    let required_scope = match path {
+        "/metrics" | "/v1/audit" | "/v1/auth/reload" => ADMIN_SCOPE,
+        path if path.starts_with("/v1/sync/") => ADMIN_SCOPE,
+        "/v1/memory"
+        | "/v1/memory/recall"
+        | "/v1/memory/forget"
+        | "/v1/memory/export"
+        | "/v1/memory/derived"
+        | "/v1/memory/reflect"
+        | "/v1/memory/candidates"
+        | "/v1/memory/consolidation/pause"
+        | "/v1/memory/consolidation/resume"
+        | "/v1/memory/consolidation/status" => MEMORY_SCOPE,
+        path if path.starts_with("/v1/memory/candidates/") => MEMORY_SCOPE,
+        path if path.starts_with(local_lane_routes::PROPOSALS_PATH) => MEMORY_SCOPE,
+        "/v1/status" | "/v1/provider/capabilities" | "/readyz" => STATUS_SCOPE,
+        _ => QUERY_SCOPE,
+    };
+    if !principal.has_scope(required_scope) {
+        if let Some(action) = code_audit_action(path) {
+            record_audit(
+                &state,
+                &principal,
+                action,
+                None,
+                None,
+                "forbidden",
+                None,
+                started,
+            );
+            return code_http_error(StatusCode::FORBIDDEN);
+        }
+        if path.ends_with("/consolidate") && path.starts_with("/v1/memory/candidates/") {
+            record_audit(
+                &state,
+                &principal,
+                "memory.candidate.consolidate",
+                None,
+                None,
+                "forbidden",
+                None,
+                started,
+            );
+        }
+        return ApiError::new(StatusCode::FORBIDDEN, "query scope required".into()).into_response();
+    }
+    let audit_principal = principal.clone();
+    let code_action = code_audit_action(path);
+    request.extensions_mut().insert(principal);
+    let response = next.run(request).await;
+    if let Some(action) = code_action
+        && (response.status().is_client_error() || response.status().is_server_error())
+    {
+        record_audit(
+            &state,
+            &audit_principal,
+            action,
+            None,
+            None,
+            if response.status().is_client_error() {
+                "transport_invalid"
+            } else {
+                "transport_failed"
+            },
+            None,
+            started,
+        );
+        return code_http_error(response.status());
+    }
+    response
+}
+
+fn code_audit_action(path: &str) -> Option<&'static str> {
+    match path {
+        "/v1/code/symbols" => Some("code.symbols"),
+        "/v1/code/relations" => Some("code.relations"),
+        _ => None,
+    }
+}
+
+fn code_http_error(status: StatusCode) -> Response {
+    let correlation_id = Uuid::new_v4().to_string();
+    let (code, message, retryable) = if status == StatusCode::UNAUTHORIZED {
+        ("unauthorized", "authorization required", false)
+    } else if status == StatusCode::FORBIDDEN {
+        ("forbidden", "query scope required", false)
+    } else if status.is_client_error() {
+        ("invalid_request", "code query request is invalid", false)
+    } else {
+        ("index_unavailable", "code query is unavailable", true)
+    };
+    let mut response = Json(serde_json::json!({
+        "code": code,
+        "message": message,
+        "retryable": retryable,
+        "contract_version": API_CONTRACT_VERSION,
+        "correlation_id": correlation_id,
+    }))
+    .into_response();
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        "x-cortana-correlation-id",
+        HeaderValue::from_str(&correlation_id).expect("UUID is a valid header value"),
+    );
+    response
+}
+
+/// Structured error for every handler-return lane: renders the public-api
+/// contract envelope (`code`, `message`, `retryable`, `contract_version`,
+/// `correlation_id`) instead of a bare text body, so external consumers get
+/// one error shape regardless of route.
+#[derive(Debug, Clone)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: String) -> Self {
+        Self { status, message }
+    }
+
+    fn code(&self) -> &'static str {
+        match self.status {
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::UNPROCESSABLE_ENTITY => "validation_failed",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+            StatusCode::BAD_REQUEST => "invalid_request",
+            _ if self.status.is_server_error() => "internal_error",
+            _ => "invalid_request",
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        self.status.is_server_error()
+            || self.status == StatusCode::TOO_MANY_REQUESTS
+            || self.status == StatusCode::CONFLICT
+    }
+}
+
+impl From<(StatusCode, String)> for ApiError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self::new(status, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let correlation_id = Uuid::new_v4().to_string();
+        let mut response = Json(serde_json::json!({
+            "code": self.code(),
+            "message": self.message,
+            "retryable": self.retryable(),
+            "contract_version": API_CONTRACT_VERSION,
+            "correlation_id": correlation_id,
+        }))
+        .into_response();
+        *response.status_mut() = self.status;
+        response.headers_mut().insert(
+            "x-cortana-correlation-id",
+            HeaderValue::from_str(&correlation_id).expect("UUID is a valid header value"),
+        );
+        response
+    }
+}
+
+async fn provider_capabilities() -> Json<crate::provider::CapabilityDescriptor> {
+    Json(crate::provider::CapabilityDescriptor::current())
+}
+
+fn default_document_limit() -> usize {
+    50
+}
+
+#[derive(Deserialize)]
+struct AuditParams {
+    #[serde(default = "default_audit_limit")]
+    limit: usize,
+}
+
+async fn audit_events(
+    State(state): State<AppState>,
+    Extension(_principal): Extension<Principal>,
+    AxumQuery(params): AxumQuery<AuditParams>,
+) -> Result<Json<Vec<AuditEvent>>, ApiError> {
+    state
+        .store
+        .audit_events(params.limit.clamp(1, 500))
+        .map(Json)
+        .map_err(|e| ApiError::from(internal_error(e)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_audit(
+    state: &AppState,
+    principal: &Principal,
+    action: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    outcome: &str,
+    count: Option<usize>,
+    started: Instant,
+) {
+    if let Err(error) = state.store.record_audit(
+        &principal.name,
+        action,
+        project,
+        source,
+        outcome,
+        count,
+        elapsed_ms(started),
+        state.audit_max_events,
+    ) {
+        tracing::warn!(%error, "query audit write failed");
+    }
+}
+
+fn validate_query(query: &str) -> Result<(), ApiError> {
+    if query.trim().is_empty() {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "query must not be empty".into(),
+        ))
+    } else if query.len() > retrieval::MAX_QUERY_BYTES {
+        Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("query exceeds {} bytes", retrieval::MAX_QUERY_BYTES),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_retrieval_scope(project: Option<&str>, source: Option<&str>) -> Result<(), ApiError> {
+    validate_document_scope("project", project)?;
+    validate_document_scope("source", source)
+}
+
+fn internal_error(error: anyhow::Error) -> (StatusCode, String) {
+    tracing::error!(%error, "Cortana API request failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Cortana could not complete the request".into(),
+    )
+}
+
+fn status_stats_error(error: anyhow::Error) -> (StatusCode, String) {
+    let detail = error.to_string();
+    if detail.contains("stats probe timed out") {
+        tracing::warn!(%error, "Cortana status snapshot is temporarily unavailable");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Cortana is warming up; live status will be available shortly".into(),
+        );
+    }
+    internal_error(error)
+}
+
+fn default_limit() -> usize {
+    10
+}
+
+fn default_memory_limit() -> usize {
+    10
+}
+
+fn default_memory_export_limit() -> usize {
+    10_000
+}
+
+fn default_context_tokens() -> usize {
+    8_000
+}
+
+fn default_audit_limit() -> usize {
+    100
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub async fn serve(
+    state: AppState,
+    address: &str,
+    web_dir: Option<&Path>,
+    allow_remote: bool,
+) -> Result<()> {
+    let socket: std::net::SocketAddr = address.parse()?;
+    let authenticated = state.auth_snapshot().policy.requires_token();
+    anyhow::ensure!(
+        socket.ip().is_loopback() || (allow_remote && authenticated),
+        "refusing non-loopback bind without --allow-remote and a bearer token"
+    );
+    state.set_remote_listener(!socket.ip().is_loopback())?;
+    if !socket.ip().is_loopback() {
+        tracing::warn!(%socket, "serving a bearer-authenticated remote endpoint; terminate TLS upstream");
+    }
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let mut app = router(state);
+    if let Some(directory) = web_dir {
+        let index = directory.join("index.html");
+        anyhow::ensure!(
+            index.is_file(),
+            "workspace build is missing: run `bun run build` or use --no-web"
+        );
+        app =
+            app.fallback_service(ServeDir::new(directory).not_found_service(ServeFile::new(index)));
+    }
+    tracing::info!(%socket, web = web_dir.is_some(), "Cortana API listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl-C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install terminate handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
+}
+
+/// Pins the wire schemas the web hand-mirrors in `apps/web/src/types.ts`.
+///
+/// `schema_for!` generates each wire type's JSON Schema from the Rust
+/// definition; the committed fixture is the contract the bun test
+/// (`scripts/wire-schema-contract.test.mjs`) asserts the hand-mirror
+/// against. When a wire type changes intentionally, re-run with
+/// `CORTANA_REGEN_WIRE_SCHEMAS=1` to regenerate the fixture and update the
+/// hand-mirror in the same commit.
+#[cfg(test)]
+mod wire_schema_snapshots {
+    use super::{IngestionStatus, Status};
+    use cortana_core::context::ContextBundle;
+    use cortana_core::derived::DerivedMemoryResponse;
+    use cortana_retrieval::answer::AnswerResponse;
+    use cortana_retrieval::reflection::ReflectResponse;
+    use schemars::Schema;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn wire_schema_fixture_matches_the_rust_types() {
+        let mut schemas: BTreeMap<String, Schema> = BTreeMap::new();
+        schemas.insert(
+            "ContextBundle".to_string(),
+            schemars::schema_for!(ContextBundle),
+        );
+        schemas.insert(
+            "DerivedMemoryResponse".to_string(),
+            schemars::schema_for!(DerivedMemoryResponse),
+        );
+        schemas.insert(
+            "ReflectResponse".to_string(),
+            schemars::schema_for!(ReflectResponse),
+        );
+        schemas.insert(
+            "AnswerResponse".to_string(),
+            schemars::schema_for!(AnswerResponse),
+        );
+        schemas.insert("BrainStatus".to_string(), schemars::schema_for!(Status));
+        schemas.insert(
+            "IngestionStatus".to_string(),
+            schemars::schema_for!(IngestionStatus),
+        );
+
+        let serialized =
+            serde_json::to_string_pretty(&schemas).expect("wire schema map serializes");
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/wire-schemas.json");
+
+        if std::env::var("CORTANA_REGEN_WIRE_SCHEMAS").is_ok_and(|v| v == "1") {
+            std::fs::write(&fixture_path, &serialized).expect("wire schema fixture is writable");
+            return;
+        }
+
+        let committed = std::fs::read_to_string(&fixture_path)
+            .expect("committed wire schema fixture exists; re-run with CORTANA_REGEN_WIRE_SCHEMAS=1 to regenerate");
+        // Compare parsed values: pretty-print array layout can legitimately
+        // differ between serde_json builds, while the content is the contract.
+        let committed_value: serde_json::Value =
+            serde_json::from_str(&committed).expect("committed fixture is valid JSON");
+        let serialized_value: serde_json::Value =
+            serde_json::from_str(&serialized).expect("serialized schemas are valid JSON");
+        assert_eq!(
+            committed_value, serialized_value,
+            "wire schema fixture is stale; re-run with CORTANA_REGEN_WIRE_SCHEMAS=1 and review the types.ts hand-mirror diff"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

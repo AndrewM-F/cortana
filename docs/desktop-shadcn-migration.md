@@ -34,7 +34,7 @@ values only; component structure and interaction do not fork.
 
 ## Reproducible visual baseline
 
-The fixture is the non-secret `?demo=1` dataset in `apps/web/src/demo.ts`. It uses `example.test`
+The fixture is the non-secret `?demo=1` dataset in `apps/web/src/demo/demo.ts`. It uses `example.test`
 URLs, invented people and channels, and no local paths or credentials.
 
 From a checkout with dependencies installed:
@@ -240,7 +240,7 @@ confirmations; native service, backup/restore, installer, authorization, validat
 initial-sync, updater, import, and secure-storage safety messages retain their previous bounded
 semantics.
 
-The deterministic Desktop settings fixture in `apps/web/src/demoDesktop.ts` exists only behind
+The deterministic Desktop settings fixture in `apps/web/src/demo/demoDesktop.ts` exists only behind
 `?demo=1`. It contains invented
 identities, `example.test` URLs, masked `/example` paths, configuration metadata, and configured
 secret indicators without secret values. It lets the visual evidence job exercise real Settings

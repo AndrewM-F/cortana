@@ -1,0 +1,308 @@
+use super::*;
+
+impl Store {
+    /// Search the rebuildable code-symbol projection after applying document ACLs.
+    /// Exact identifiers rank before qualified-name, signature, and documentation matches.
+    pub fn search_code_symbols(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        source: Option<&str>,
+        filters: &CodeSymbolFilters,
+        principal_acl: &[String],
+        limit: usize,
+    ) -> Result<Vec<SymbolSearchHit>> {
+        let limit = limit.clamp(1, crate::model::MAX_RESULT_LIMIT);
+        let query = query.trim().to_ascii_lowercase();
+        anyhow::ensure!(!query.is_empty(), "code symbol query is empty");
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let index_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
+             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
+            params![project, source],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            usize::try_from(index_count).unwrap_or(usize::MAX) <= MAX_CODE_INDEX_SCAN,
+            "code symbol index scan budget exceeded"
+        );
+        let mut statement = connection.prepare(
+            "SELECT ci.output_json,d.acl_json FROM code_indexes ci
+             JOIN documents d ON d.id=ci.document_id
+             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
+        )?;
+        let rows = statement.query_map(params![project, source], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut matches = Vec::new();
+        let mut scanned = 0_usize;
+        for row in rows {
+            let (output_json, acl_json) = row?;
+            let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+            if !acl_allows(&acl, principal_acl) {
+                continue;
+            }
+            let output: ParseOutput = serde_json::from_str(&output_json)?;
+            for symbol in output.symbols {
+                scanned = scanned.saturating_add(1);
+                anyhow::ensure!(
+                    scanned <= MAX_CODE_SYMBOL_SCAN,
+                    "code symbol scan budget exceeded"
+                );
+                if filters
+                    .repository_id
+                    .as_deref()
+                    .is_some_and(|value| symbol.repository_id.as_deref() != Some(value))
+                    || filters
+                        .revision
+                        .as_deref()
+                        .is_some_and(|value| symbol.revision.as_deref() != Some(value))
+                    || filters
+                        .language
+                        .is_some_and(|value| symbol.language != value)
+                    || filters
+                        .file
+                        .as_deref()
+                        .is_some_and(|value| symbol.file != value)
+                    || filters
+                        .qualified_name
+                        .as_deref()
+                        .is_some_and(|value| symbol.qualified_name != value)
+                {
+                    continue;
+                }
+                let exact = symbol.name.eq_ignore_ascii_case(&query)
+                    || symbol.qualified_name.eq_ignore_ascii_case(&query);
+                let searchable = format!(
+                    "{} {} {} {}",
+                    symbol.name,
+                    symbol.qualified_name,
+                    symbol.signature,
+                    symbol.documentation.as_deref().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                if exact || searchable.contains(&query) {
+                    matches.push((exact, symbol));
+                }
+            }
+        }
+        matches.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.qualified_name.cmp(&right.1.qualified_name))
+                .then_with(|| left.1.file.cmp(&right.1.file))
+        });
+        let exact_count = matches.iter().filter(|(exact, _)| *exact).count();
+        Ok(matches
+            .into_iter()
+            .take(limit)
+            .map(|(exact, symbol)| SymbolSearchHit {
+                symbol,
+                exact,
+                ambiguous: exact && exact_count > 1,
+            })
+            .collect())
+    }
+
+    /// Return a bounded, ACL-filtered graph page. Resolution and traversal operate only over
+    /// visible indexes, are repository/revision scoped, and never guess ambiguous targets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn code_relations(
+        &self,
+        symbol_id: &str,
+        project: Option<&str>,
+        principal_acl: &[String],
+        query: RelationQuery,
+        depth: usize,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<RelationPage> {
+        let limit = limit.clamp(1, crate::model::MAX_RESULT_LIMIT);
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let index_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
+             WHERE (?1 IS NULL OR d.project=?1)",
+            [project],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            usize::try_from(index_count).unwrap_or(usize::MAX) <= MAX_CODE_INDEX_SCAN,
+            "code relation index scan budget exceeded"
+        );
+        let mut statement = connection.prepare(
+            "SELECT ci.output_json,d.acl_json FROM code_indexes ci
+             JOIN documents d ON d.id=ci.document_id WHERE (?1 IS NULL OR d.project=?1)",
+        )?;
+        let rows = statement.query_map([project], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut relations = Vec::<CodeRelation>::new();
+        let mut symbols = HashMap::<(Option<String>, Option<String>, String), Vec<String>>::new();
+        for row in rows {
+            let (output_json, acl_json) = row?;
+            let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+            if !acl_allows(&acl, principal_acl) {
+                continue;
+            }
+            let output: ParseOutput = serde_json::from_str(&output_json)?;
+            for symbol in output.symbols {
+                for name in [symbol.name, symbol.qualified_name] {
+                    symbols
+                        .entry((symbol.repository_id.clone(), symbol.revision.clone(), name))
+                        .or_default()
+                        .push(symbol.id.clone());
+                }
+            }
+            anyhow::ensure!(
+                relations.len().saturating_add(output.relations.len()) <= MAX_CODE_RELATION_SCAN,
+                "code relation scan budget exceeded"
+            );
+            relations.extend(output.relations);
+        }
+
+        for relation in &mut relations {
+            if relation.to_symbol_id.is_some() {
+                continue;
+            }
+            let key = (
+                relation.repository_id.clone(),
+                relation.revision.clone(),
+                relation.to_name.clone(),
+            );
+            if let Some(candidates) = symbols.get(&key) {
+                let unique = candidates.iter().collect::<HashSet<_>>();
+                if unique.len() == 1 {
+                    relation.to_symbol_id = unique.into_iter().next().cloned();
+                    relation.resolved = true;
+                    relation.origin = RelationOrigin::Resolved;
+                    relation.confidence = relation.confidence.max(0.9);
+                } else if unique.len() > 1 {
+                    relation.origin = RelationOrigin::Ambiguous;
+                    relation.resolved = false;
+                    relation.confidence = relation.confidence.min(0.5);
+                }
+            }
+        }
+
+        let max_depth = match query {
+            RelationQuery::Impact => depth.clamp(1, 3),
+            _ => 1,
+        };
+        let mut frontier = HashSet::from([symbol_id.to_string()]);
+        let mut visited = frontier.clone();
+        let mut selected = Vec::<CodeRelation>::new();
+        let mut selected_ids = HashSet::<String>::new();
+        for _ in 0..max_depth {
+            let mut next = HashSet::<String>::new();
+            for relation in &relations {
+                let from = relation.from_symbol_id.as_deref();
+                let to = relation.to_symbol_id.as_deref();
+                let include = match query {
+                    RelationQuery::Neighborhood => {
+                        from.is_some_and(|id| frontier.contains(id))
+                            || to.is_some_and(|id| frontier.contains(id))
+                    }
+                    RelationQuery::Callers => {
+                        relation.kind == RelationKind::Call
+                            && to.is_some_and(|id| frontier.contains(id))
+                    }
+                    RelationQuery::Callees => {
+                        relation.kind == RelationKind::Call
+                            && from.is_some_and(|id| frontier.contains(id))
+                    }
+                    RelationQuery::Dependencies => {
+                        matches!(
+                            relation.kind,
+                            RelationKind::Import | RelationKind::Dependency
+                        ) && from.is_some_and(|id| frontier.contains(id))
+                    }
+                    RelationQuery::Impact => to.is_some_and(|id| frontier.contains(id)),
+                };
+                if !include {
+                    continue;
+                }
+                if selected_ids.insert(relation.id.clone()) {
+                    selected.push(relation.clone());
+                }
+                for adjacent in [from, to].into_iter().flatten() {
+                    if !visited.contains(adjacent) {
+                        next.insert(adjacent.to_string());
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            visited.extend(next.iter().cloned());
+            frontier = next;
+        }
+        selected.sort_by(|left, right| left.id.cmp(&right.id));
+        let total = selected.len();
+        let start = after_id
+            .and_then(|after| {
+                selected
+                    .iter()
+                    .position(|relation| relation.id.as_str() > after)
+            })
+            .unwrap_or(0);
+        let page = selected
+            .iter()
+            .skip(start)
+            .take(limit)
+            .cloned()
+            .collect::<Vec<_>>();
+        let next_anchor = page.last().map(|relation| relation.id.clone());
+        let truncated = start + page.len() < total;
+        Ok(RelationPage {
+            relations: page,
+            next_cursor: truncated.then_some(next_anchor).flatten(),
+            truncated,
+        })
+    }
+}
+
+pub(super) fn replace_code_index(
+    transaction: &Transaction<'_>,
+    document_id: &str,
+    document: &Document,
+) -> Result<()> {
+    transaction.execute(
+        "DELETE FROM code_indexes WHERE document_id=?1",
+        [document_id],
+    )?;
+    if document.metadata.get("code").is_none() {
+        return Ok(());
+    }
+    let output = parse_document(document, &ParseLimits::default(), &AtomicBool::new(false));
+    let repository_id = document
+        .metadata
+        .get("code")
+        .and_then(|value| value.get("repository_id"))
+        .and_then(Value::as_str);
+    let revision = document
+        .metadata
+        .get("code")
+        .and_then(|value| value.get("revision"))
+        .and_then(Value::as_str);
+    let output_json = serde_json::to_string(&output)?;
+    transaction.execute(
+        "INSERT INTO code_indexes(document_id,repository_id,revision,language,parser_version,content_hash,status,output_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![document_id, repository_id, revision, output.language.as_str(), &output.parser_version,
+            &output.content_hash, format!("{:?}", output.status).to_ascii_lowercase(), output_json],
+    )?;
+    Ok(())
+}
+
+pub(super) fn code_index_current(document: &Document, output_json: Option<&str>) -> bool {
+    if document.metadata.get("code").is_none() {
+        return output_json.is_none();
+    }
+    output_json
+        .and_then(|value| serde_json::from_str::<ParseOutput>(value).ok())
+        .is_some_and(|output| {
+            output.parser_version == crate::code_intelligence::BOUNDED_PARSER_VERSION
+                && output.cache_key == parser_cache_key(document, &ParseLimits::default())
+        })
+}

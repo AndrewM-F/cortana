@@ -1,0 +1,489 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from conftest import response, write_token
+
+from cortana.connectors import google
+from cortana.connectors.google import (
+    GoogleSession,
+    _gmail_document,
+    _plain_text,
+    _private_cache,
+    _timestamp,
+    fetch_calendar,
+    fetch_drive,
+)
+
+
+def test_google_session_retries_transient_get_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("transient read timeout", request=request)
+        return response({"ok": True}, request=request)
+
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session:
+        result = session.request("GET", "https://example.test/retry")
+
+    assert result.json() == {"ok": True}
+    assert attempts == 2
+
+
+def test_google_session_retries_transient_403_with_rate_limit_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    attempts = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return response(
+                {"error": {"errors": [{"reason": "rateLimitExceeded"}]}, "code": 403},
+                status=403,
+                request=request,
+            )
+        return response({"ok": True}, request=request)
+
+    monkeypatch.setattr(google.time, "sleep", delays.append)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session:
+        result = session.request("GET", "https://example.test/retry")
+
+    assert result.json() == {"ok": True}
+    assert attempts == 2
+    assert delays == [0.25]
+
+
+def test_google_session_does_not_retry_permanent_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    attempts = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return response(
+            {"error": {"errors": [{"reason": "forbidden"}]}, "code": 403},
+            status=403,
+            request=request,
+        )
+
+    monkeypatch.setattr(google.time, "sleep", delays.append)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session, pytest.raises(httpx.HTTPStatusError):
+        session.request("GET", "https://example.test/retry")
+
+    assert attempts == 1
+    assert delays == []
+
+
+def test_google_private_cache_rejects_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "cache-target.sqlite3"
+    target.touch()
+    linked = tmp_path / "cache.sqlite3"
+    try:
+        linked.symlink_to(target)
+    except (NotImplementedError, OSError):
+        return
+
+    with pytest.raises(RuntimeError, match="must not be a symlink"):
+        _private_cache(linked)
+
+
+def test_google_session_refreshes_and_secures_token_file(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(
+        token,
+        json.dumps(
+            {
+                "refresh_token": "refresh",
+                "client_id": "client",
+                "client_secret": "secret",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return response({"access_token": "new-access", "expires_in": 100}, request=request)
+        return response({"ok": True}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session:
+        assert session.request("GET", "https://api.test/data").json() == {"ok": True}
+
+    saved = json.loads(token.read_text(encoding="utf-8"))
+    assert saved["token"] == "new-access"
+    assert token.stat().st_mode & 0o777 == 0o600
+
+
+def test_google_session_retries_unauthorized_response(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(
+        token,
+        json.dumps(
+            {
+                "token": "expired",
+                "refresh_token": "refresh",
+                "client_id": "client",
+                "client_secret": "secret",
+            }
+        ),
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == "/token":
+            return response({"access_token": "fresh"}, request=request)
+        calls += 1
+        return response({"ok": True}, 401 if calls == 1 else 200, request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session:
+        assert session.request("GET", "https://api.test/data").json() == {"ok": True}
+    assert calls == 2
+
+
+def test_google_session_refresh_allows_desktop_client_without_secret(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(
+        token,
+        json.dumps({"refresh_token": "refresh", "client_id": "desktop-client"}),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert b"client_secret" not in request.content
+        return response({"access_token": "fresh"}, request=request)
+
+    with GoogleSession(
+        token,
+        httpx.Client(transport=httpx.MockTransport(handler)),
+    ) as session:
+        assert session._access_token() == "fresh"
+
+
+@pytest.mark.parametrize("code", ["invalid_grant", "invalid_client"])
+def test_google_session_reports_sanitized_refresh_error_code(tmp_path: Path, code: str) -> None:
+    token = tmp_path / "token.json"
+    write_token(
+        token,
+        json.dumps(
+            {
+                "refresh_token": "refresh-token-secret",
+                "client_id": "client-id-secret",
+            }
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return response(
+            {
+                "error": code,
+                "error_description": "do not expose this provider detail or token",
+            },
+            status=400,
+            request=request,
+        )
+
+    with (
+        GoogleSession(token, httpx.Client(transport=httpx.MockTransport(handler))) as session,
+        pytest.raises(RuntimeError, match=rf"Google OAuth refresh failed \(400: {code}\)") as error,
+    ):
+        session._access_token()
+
+    message = str(error.value)
+    assert "refresh-token-secret" not in message
+    assert "client-id-secret" not in message
+    assert "do not expose" not in message
+    if code == "invalid_grant":
+        assert "reauthorize the Google source" in message
+
+
+def test_google_session_keeps_unknown_refresh_error_generic(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, json.dumps({"refresh_token": "refresh", "client_id": "client"}))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            content=b'{"error":"provider-specific-secret","error_description":"private"}',
+            request=request,
+        )
+
+    with (
+        GoogleSession(token, httpx.Client(transport=httpx.MockTransport(handler))) as session,
+        pytest.raises(RuntimeError, match=r"Google OAuth refresh failed \(400\)$") as error,
+    ):
+        session._access_token()
+
+    assert "provider-specific-secret" not in str(error.value)
+    assert "private" not in str(error.value)
+
+
+def test_google_helpers_normalize_html_dates_and_snippets() -> None:
+    assert _plain_text("<style>x{}</style><p>Hello &amp; world</p>", "text/html") == "Hello & world"
+    assert _timestamp("Tue, 29 Jul 2026 12:00:00 +0000").year == 2026
+    message = _gmail_document(
+        {
+            "id": "m2",
+            "snippet": "Fallback text",
+            "payload": {
+                "headers": [
+                    {"name": "Subject", "value": "Fallback"},
+                    {"name": "Date", "value": "Tue, 29 Jul 2026 12:00:00 +0000"},
+                ]
+            },
+        },
+        "personal",
+    )
+    assert "Fallback text" in message.content
+    assert message.uri.endswith("/m2")
+
+
+def test_google_session_reports_unrefreshable_credentials(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, "{}")
+    with (
+        GoogleSession(token, httpx.Client()) as session,
+        pytest.raises(RuntimeError, match="missing refresh_token"),
+    ):
+        session.request("GET", "https://api.test/data")
+
+
+def test_google_session_rejects_invalid_json_and_non_google_refresh_uri(tmp_path: Path) -> None:
+    invalid = tmp_path / "invalid.json"
+    write_token(invalid, "not-json")
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        GoogleSession(invalid, httpx.Client())
+
+    token = tmp_path / "external.json"
+    write_token(
+        token,
+        json.dumps(
+            {
+                "refresh_token": "refresh",
+                "client_id": "client",
+                "token_uri": "https://attacker.example/token",
+            }
+        ),
+    )
+    with (
+        GoogleSession(token, httpx.Client()) as session,
+        pytest.raises(RuntimeError, match="HTTPS Google OAuth"),
+    ):
+        session.request("GET", "https://api.test/data")
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+@pytest.mark.parametrize(
+    "shared",
+    [
+        {"client_id": "shared-client"},
+        {"token_uri": "https://oauth2.googleapis.com/token"},
+        {"client_id": "shared-client", "token_uri": "https://oauth2.googleapis.com/token"},
+    ],
+)
+def test_google_cache_does_not_cross_accounts_with_shared_client_identity(
+    tmp_path: Path, kind: str, shared: dict[str, str]
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, json.dumps({"token": "account-a", **shared}))
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["authorization"].removeprefix("Bearer ")
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        if request.url.path.endswith("/events"):
+            events = (
+                []
+                if "syncToken" in request.url.params
+                else [{"id": "shared", "summary": account, "start": {"date": "2026-01-01"}}]
+            )
+            return response({"items": events, "nextSyncToken": "100"}, request=request)
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text=account, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    def fetch() -> str:
+        if kind == "drive":
+            return list(
+                fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)
+            )[0].content
+        return list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title
+
+    assert fetch() == "account-a"
+    write_token(token, json.dumps({"token": "account-b", **shared}))
+    assert fetch() == "account-b"
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+def test_google_connector_cache_lock_excludes_other_processes(tmp_path: Path, kind: str) -> None:
+    cache = tmp_path / "cache"
+    lock = google._google_cache_lock(cache, kind)
+    probe = (
+        "import sqlite3,sys; sqlite3.connect(sys.argv[1], timeout=0.1).execute('BEGIN IMMEDIATE')"
+    )
+    try:
+        blocked = subprocess.run(
+            [sys.executable, "-c", probe, str(cache / f"{kind}-lock.sqlite3")],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert blocked.returncode != 0
+        assert "locked" in blocked.stderr.lower()
+    finally:
+        lock.close()
+    released = subprocess.run(
+        [sys.executable, "-c", probe, str(cache / f"{kind}-lock.sqlite3")],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert released.returncode == 0, released.stderr
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+def test_google_cache_lock_released_after_generator_close(tmp_path: Path, kind: str) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        if request.url.path.endswith("/events"):
+            return response(
+                {
+                    "items": [{"id": "event", "summary": "event", "start": {"date": "2026-01-01"}}],
+                    "nextSyncToken": "100",
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "file",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text="content", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    documents = (
+        fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)
+        if kind == "drive"
+        else fetch_calendar(token, "work", client=client, cache_dir=cache)
+    )
+    next(iter(documents))
+    documents.close()
+    lock = google._google_cache_lock(cache, kind)
+    lock.close()
+
+
+@pytest.mark.parametrize("kind", ["drive", "calendar"])
+def test_google_cache_keeps_stable_account_across_access_token_rotation(
+    tmp_path: Path, kind: str
+) -> None:
+    token = tmp_path / "token.json"
+    creds = {"token": "access-one", "refresh_token": "stable-refresh", "client_id": "client"}
+    write_token(token, json.dumps(creds))
+    cache = tmp_path / "cache"
+    content_calls = 0
+    delta_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal content_calls, delta_calls
+        if request.url.path.endswith("/calendarList"):
+            return response({"items": [{"id": "primary"}]}, request=request)
+        if request.url.path.endswith("/events"):
+            if "syncToken" in request.url.params:
+                delta_calls += 1
+                return response({"items": [], "nextSyncToken": "100"}, request=request)
+            return response(
+                {
+                    "items": [{"id": "event", "summary": "kept", "start": {"date": "2026-01-01"}}],
+                    "nextSyncToken": "100",
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/files"):
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "shared",
+                            "name": "note",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        content_calls += 1
+        return httpx.Response(200, text="kept", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    def fetch() -> str:
+        if kind == "drive":
+            return list(
+                fetch_drive(token, "work", client=client, cache_dir=cache, max_documents=1)
+            )[0].content
+        return list(fetch_calendar(token, "work", client=client, cache_dir=cache))[0].title
+
+    assert fetch() == "kept"
+    creds["token"] = "access-two"
+    write_token(token, json.dumps(creds))
+    assert fetch() == "kept"
+    assert content_calls == (1 if kind == "drive" else 0)
+    assert delta_calls == (1 if kind == "calendar" else 0)

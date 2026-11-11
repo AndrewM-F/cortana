@@ -1,0 +1,59 @@
+import { afterEach, expect, mock, test } from 'bun:test'
+import { cleanup, fireEvent, render, screen } from 'solid-testing-library'
+import { createSignal } from 'solid-js'
+import type { DesktopSettings } from '../types'
+import { desktopSettings } from '../test/fixtures'
+afterEach(cleanup)
+const realApi = await import('../api/api')
+mock.module('../api/api', () => ({
+  ...realApi,
+  isDesktopApp: false,
+}))
+const { SettingsView } = await import('./SettingsView')
+test('browser settings adopt a demo fixture that arrives after the view mounts', async () => {
+  const [ds, setDs] = createSignal<DesktopSettings | undefined>(undefined)
+  render(() => <SettingsView onSaved={() => undefined} desktopSettings={ds()} />)
+  expect(
+    screen.getByRole('heading', {
+      name: 'Desktop settings',
+    })
+  ).toBeTruthy()
+  setDs(desktopSettings)
+  expect(
+    await screen.findByRole('heading', {
+      level: 1,
+      name: 'Settings',
+    })
+  ).toBeTruthy()
+  expect(
+    screen.getByRole('tab', {
+      name: 'Services',
+    })
+  ).toBeTruthy()
+  expect(
+    screen
+      .getByRole('tab', {
+        name: 'Readiness',
+      })
+      .getAttribute('aria-selected')
+  ).toBe('true')
+  fireEvent.click(
+    screen.getByRole('tab', {
+      name: 'Sources',
+    })
+  )
+  expect(
+    screen
+      .getByRole('tab', {
+        name: 'Sources',
+      })
+      .getAttribute('aria-selected')
+  ).toBe('true')
+  expect(
+    screen
+      .getByRole('tab', {
+        name: 'Readiness',
+      })
+      .getAttribute('aria-selected')
+  ).toBe('false')
+})

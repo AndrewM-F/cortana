@@ -13,7 +13,7 @@ test('settings fixtures are serve-only and reject changed injection boundaries',
   assert.equal(plugin.apply, 'serve')
   assert.equal(plugin.transform(settings, '/app/unrelated.ts'), null)
   assert.throws(
-    () => plugin.transform('changed', '/app/apps/web/src/demoDesktop.ts'),
+    () => plugin.transform('changed', '/app/apps/web/src/demo/demoDesktop.ts'),
     /boundary changed/
   )
   assert.throws(
@@ -21,7 +21,7 @@ test('settings fixtures are serve-only and reject changed injection boundaries',
     /boundary changed/
   )
   assert.match(
-    plugin.transform(settings, '/app/apps/web/src/demoDesktop.ts').code,
+    plugin.transform(settings, '/app/apps/web/src/demo/demoDesktop.ts').code,
     /sources-discord/
   )
   assert.match(
@@ -29,16 +29,19 @@ test('settings fixtures are serve-only and reject changed injection boundaries',
     /Synthetic validation running/
   )
   assert.throws(
-    () => plugin.transform(channels + channels, '/app/apps/web/src/api.ts'),
+    () => plugin.transform(channels + channels, '/app/apps/web/src/api/api.ts'),
     /boundary changed/
   )
-  assert.match(plugin.transform(channels + models, '/app/apps/web/src/api.ts').code, /isDemoMode/)
   assert.match(
-    plugin.transform(channels + models, '/app/apps/web/src/api.ts').code,
+    plugin.transform(channels + models, '/app/apps/web/src/api/api.ts').code,
+    /isDemoMode/
+  )
+  assert.match(
+    plugin.transform(channels + models, '/app/apps/web/src/api/api.ts').code,
     /embedding-models/
   )
   assert.match(
-    plugin.transform(channels + models, '/app/apps/web/src/api.ts').code,
+    plugin.transform(channels + models, '/app/apps/web/src/api/api.ts').code,
     /query-refresh/
   )
 })

@@ -41,7 +41,7 @@ import {
   isDesktopApp,
   openDesktopUrl,
   startDesktopSourceAuthorization,
-} from './api'
+} from './api/api'
 import { isGraphEdgeKind, isGraphEdgeKindList, isGraphEdgeOrigin } from './graphEdgeKinds'
 import { mergeGraphPages } from './graphPages'
 
@@ -75,12 +75,12 @@ function utilityKindOf(value: AppView): UtilityKind {
 import { ContextPanel } from './components/ContextPanel'
 import { AppErrorBoundary } from './components/AppErrorBoundary'
 import {
-  M7ApplicationShell,
+  ApplicationShell,
   type AppView,
-  M7PanelBoundary,
-  M7ShellProvider,
-  M7StatusBar,
-} from './components/m7/M7ApplicationShell'
+  PanelBoundary,
+  ShellProvider,
+  StatusBar,
+} from './components/shell/ApplicationShell'
 import { SettingsConfirmProvider, useSettingsConfirm } from './components/settings/SettingsConfirm'
 import { SourcePanel } from './components/SourcePanel'
 import { isUtilityKind, type UtilityKind } from './utilityKinds'
@@ -96,7 +96,7 @@ import {
   readWorkspacePreference,
   writeSourceSelectionPreference,
   writeWorkspacePreference,
-} from './workspacePreference'
+} from './preferences/workspacePreference'
 import {
   activeJobs,
   describeSourceJobAttention,
@@ -111,7 +111,10 @@ import { APPEARANCE_STORAGE_KEY } from './theme'
 import { PixelPane } from '@adea-ai/ui/components/layout/pixel-pane'
 import { PixelResizeHandle } from '@adea-ai/ui/components/layout/pixel-resize-handle'
 import { createMediaQuery } from '@adea-ai/app-framework/app-utilities'
-import { resolveWorkspaceTheme, WORKSPACE_THEME_EVENT } from './workspaceThemePreference'
+import {
+  resolveWorkspaceTheme,
+  WORKSPACE_THEME_EVENT,
+} from './preferences/workspaceThemePreference'
 import type {
   AnswerResponse,
   BrainDocument,
@@ -137,9 +140,9 @@ import { createBoundedCache } from './lib/boundedCache'
 import { PROJECT_URL } from './lib/project'
 import './shadcn.css'
 const loadSettingsView = () => import('./components/SettingsView')
-const M7ActivityInbox = lazy(() =>
-  import('./components/m7/M7ActivityInbox').then((module) => ({
-    default: module.M7ActivityInbox,
+const ActivityInbox = lazy(() =>
+  import('./components/shell/ActivityInbox').then((module) => ({
+    default: module.ActivityInbox,
   }))
 )
 const UtilityView = lazy(() =>
@@ -169,16 +172,16 @@ const UpdateChannelControl = lazy(() =>
     default: module.UpdateChannelControl,
   }))
 )
-const loadHelpCenterDialog = () => import('./components/help-center-dialog')
+const loadHelpCenterDialog = () => import('./components/HelpCenterDialog')
 const HelpCenterDialog = lazy(() =>
   loadHelpCenterDialog().then((module) => ({
     default: module.HelpCenterDialog,
   }))
 )
-const loadCommandPalette = () => import('./components/m7/M7CommandPalette')
-const M7CommandPalette = lazy(() =>
+const loadCommandPalette = () => import('./components/shell/CommandPalette')
+const CommandPalette = lazy(() =>
   loadCommandPalette().then((module) => ({
-    default: module.M7CommandPalette,
+    default: module.CommandPalette,
   }))
 )
 // Settings and the command palette are reached on essentially every session,
@@ -609,7 +612,7 @@ function CortanaApplication() {
   createEffect(() => {
     if (!isDemoMode) return
     let active = true
-    void import('./demoDesktop').then(
+    void import('./demo/demoDesktop').then(
       ({ demoDesktopInfo, demoDesktopServices, demoDesktopState }) => {
         if (!active) return
         const requested = new URLSearchParams(window.location.search).get('demo-state')
@@ -2149,8 +2152,8 @@ function CortanaApplication() {
   // while it is active the source and context panels collapse so the graph
   // spans the whole width between the rail and the status bar.
   return (
-    <M7ShellProvider sidebarOpen={sidebarOpen} onSidebarOpenChange={setSidebarOpen}>
-      <M7ApplicationShell
+    <ShellProvider sidebarOpen={sidebarOpen} onSidebarOpenChange={setSidebarOpen}>
+      <ApplicationShell
         header={{
           get systemActions() {
             return (
@@ -2327,7 +2330,7 @@ function CortanaApplication() {
         workspace={effectiveWorkspace()}
         onWorkspaceChange={chooseWorkspace}
         status={
-          <M7StatusBar demo={isDemoMode}>
+          <StatusBar demo={isDemoMode}>
             <StatusBarItem>
               Index {statusError() ? 'offline' : status() ? 'online' : 'checking'}
             </StatusBarItem>
@@ -2340,7 +2343,7 @@ function CortanaApplication() {
               Docs: {status() ? status()!.documents.toLocaleString() : '—'}
             </StatusBarItem>
             <IngestionIndicator status={status()} />
-          </M7StatusBar>
+          </StatusBar>
         }
       >
         <Show when={feedbackError()}>
@@ -2466,7 +2469,7 @@ function CortanaApplication() {
                 width={paneWidths().source}
               >
                 <Show when={!graphFullScreen()}>
-                  <M7PanelBoundary
+                  <PanelBoundary
                     side="start"
                     breakpoint={800}
                     open={leftOpen()}
@@ -2533,7 +2536,7 @@ function CortanaApplication() {
                       onCancelSourceJob={cancelSourceJob}
                       jobs={sourceJobs.jobs}
                     />
-                  </M7PanelBoundary>
+                  </PanelBoundary>
                 </Show>
               </PixelPane>
               <PixelPane role="region" aria-label="Knowledge workspace">
@@ -2578,7 +2581,7 @@ function CortanaApplication() {
               </PixelPane>
               <PixelPane role="region" aria-label="Agent context" width={paneWidths().context}>
                 <Show when={!graphFullScreen()}>
-                  <M7PanelBoundary
+                  <PanelBoundary
                     side="end"
                     breakpoint={1281}
                     open={rightOpen()}
@@ -2602,7 +2605,7 @@ function CortanaApplication() {
                       onSelect={setSelected}
                       onClose={() => setRightOpen(false)}
                     />
-                  </M7PanelBoundary>
+                  </PanelBoundary>
                 </Show>
               </PixelPane>
               <Show when={sourcePaneActive()}>
@@ -2635,7 +2638,7 @@ function CortanaApplication() {
                 </div>
               }
             >
-              <M7ActivityInbox
+              <ActivityInbox
                 status={status()}
                 statusError={statusError()}
                 sourceJobs={sourceJobs.jobs}
@@ -2727,7 +2730,7 @@ function CortanaApplication() {
           </Show>
           <Show when={commandPaletteMounted()}>
             <Suspense>
-              <M7CommandPalette
+              <CommandPalette
                 open={commandPaletteOpen()}
                 finalFocus={commandPaletteOriginRef}
                 onOpenChange={setCommandPaletteOpen}
@@ -2743,8 +2746,8 @@ function CortanaApplication() {
             </Suspense>
           </Show>
         </div>
-      </M7ApplicationShell>
-    </M7ShellProvider>
+      </ApplicationShell>
+    </ShellProvider>
   )
 }
 function IngestionIndicator(incoming: { status: BrainStatus | null }) {

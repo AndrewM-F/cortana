@@ -8,14 +8,14 @@ test('fixture modifies only the uniquely identified Graph demo boundary', () => 
   const marker = '): Promise<BrainGraphPage> {\n  if (isDemoMode) {'
   assert.equal(plugin.transform(marker, '/app/unrelated.ts'), null)
   assert.throws(
-    () => plugin.transform('unexpected', '/app/apps/web/src/api.ts'),
+    () => plugin.transform('unexpected', '/app/apps/web/src/api/api.ts'),
     /injection point changed/
   )
   assert.throws(
-    () => plugin.transform(marker + marker, '/app/apps/web/src/api.ts'),
+    () => plugin.transform(marker + marker, '/app/apps/web/src/api/api.ts'),
     /injection point changed/
   )
-  const code = plugin.transform(marker, '/app/apps/web/src/api.ts').code
+  const code = plugin.transform(marker, '/app/apps/web/src/api/api.ts').code
   assert.match(code, /isDemoMode && cursor/)
   assert.match(code, /fixture === 'delay'/)
   assert.match(code, /fixture === 'failure'/)

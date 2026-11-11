@@ -19,7 +19,7 @@ import {
   listMemoryCandidates,
   setMemoryConsolidationPaused,
   type MemoryCandidateAction,
-} from '../api'
+} from '../api/api'
 import type {
   AgentMemory,
   DerivedMemoryResponse,

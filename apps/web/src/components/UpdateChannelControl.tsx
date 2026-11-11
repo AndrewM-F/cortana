@@ -3,7 +3,7 @@ import {
   type UpdateChannel,
 } from '@adea-ai/ui/components/composites/update-dialog'
 import type { UpdateDialogProps } from '@adea-ai/ui/components/composites/update-dialog'
-import { getDesktopUpdateChannel, saveDesktopUpdateChannel } from '../api'
+import { getDesktopUpdateChannel, saveDesktopUpdateChannel } from '../api/api'
 
 type UpdateDialogChannelControls = Parameters<NonNullable<UpdateDialogProps['channelControl']>>[0]
 

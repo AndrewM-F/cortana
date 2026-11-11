@@ -1,0 +1,313 @@
+use super::*;
+
+pub(super) async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    ready_with_probe_timeout(state, READY_EMBEDDING_PROBE_TIMEOUT).await
+}
+
+pub(super) async fn ready_with_probe_timeout(
+    state: AppState,
+    probe_timeout: Duration,
+) -> impl IntoResponse {
+    ready_with_probe_timeouts(state, READY_STORE_STATS_TIMEOUT, probe_timeout).await
+}
+
+async fn ready_with_probe_timeouts(
+    state: AppState,
+    store_timeout: Duration,
+    probe_timeout: Duration,
+) -> impl IntoResponse {
+    let result = match store_probe_with_timeout(state.store.clone(), store_timeout).await {
+        Ok(_) => probe_with_timeout(state.embedder.as_ref(), probe_timeout).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => (StatusCode::OK, Json(Health { status: "ready" })),
+        Err(error) => {
+            tracing::error!(%error, "readiness check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(Health {
+                    status: "unavailable",
+                }),
+            )
+        }
+    }
+}
+
+async fn store_probe_with_timeout(store: Store, timeout: Duration) -> Result<()> {
+    blocking_stats_with_timeout(move || store.probe(), timeout).await
+}
+
+async fn store_stats_with_timeout(store: Store, timeout: Duration) -> Result<StoreStats> {
+    blocking_stats_with_timeout(move || store.stats(), timeout).await
+}
+
+async fn store_stats_scoped_with_timeout(
+    store: Store,
+    acl: Vec<String>,
+    source_keys: HashSet<(String, String)>,
+    timeout: Duration,
+) -> Result<StoreStats> {
+    blocking_stats_with_timeout(move || store.stats_scoped(&acl, &source_keys), timeout).await
+}
+
+async fn memory_stats_with_timeout(
+    store: Store,
+    principal_acl: Option<Vec<String>>,
+    timeout: Duration,
+) -> Result<crate::memory::MemoryStats> {
+    blocking_stats_with_timeout(
+        move || match principal_acl {
+            Some(acl) => store.memory_stats_scoped(&acl),
+            None => store.memory_stats(),
+        },
+        timeout,
+    )
+    .await
+}
+
+pub(super) async fn blocking_stats_with_timeout<F, T>(stats: F, timeout: Duration) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let task = tokio::task::spawn_blocking(stats);
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(anyhow!("readiness stats probe worker failed: {error}")),
+        Err(_) => Err(anyhow!("readiness stats probe timed out after {timeout:?}")),
+    }
+}
+
+async fn probe_with_timeout(embedder: &dyn Embedder, timeout: Duration) -> Result<()> {
+    match tokio::time::timeout(timeout, embedder.probe()).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!(
+            "embedding provider probe timed out after {timeout:?}"
+        )),
+    }
+}
+
+pub(super) async fn status(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Status>, ApiError> {
+    let acl = principal.acl_labels();
+    let owner = principal.is_owner();
+    let ingestion = state.ingestion.refreshed().visible_to(&principal);
+    let visible_sync_sources = ingestion.visible_sync_source_keys();
+    let cache_key = if owner {
+        "owner".to_string()
+    } else {
+        let mut source_keys = visible_sync_sources.iter().cloned().collect::<Vec<_>>();
+        source_keys.sort();
+        let fallback_key = format!("scoped:{acl:?}:{source_keys:?}");
+        serde_json::to_string(&(acl.clone(), source_keys)).unwrap_or(fallback_key)
+    };
+    let fresh_stats = if owner {
+        store_stats_with_timeout(state.store.clone(), READY_STORE_STATS_TIMEOUT).await
+    } else {
+        store_stats_scoped_with_timeout(
+            state.store.clone(),
+            acl,
+            visible_sync_sources,
+            READY_STORE_STATS_TIMEOUT,
+        )
+        .await
+    };
+    let (stats, stats_stale, stats_age_seconds, stats_warning) = match fresh_stats {
+        Ok(stats) => {
+            state.cache_status_stats(cache_key.clone(), stats.clone());
+            (stats, false, None, None)
+        }
+        Err(error) => match state.cached_status_stats(&cache_key) {
+            Some(cached) => (
+                cached.stats,
+                true,
+                Some(cached.captured_at.elapsed().as_secs()),
+                Some(
+                    "database statistics are temporarily stale; showing the last successful snapshot",
+                ),
+            ),
+            None => return Err(status_stats_error(error).into()),
+        },
+    };
+    let source_projects = if owner {
+        stats
+            .sources
+            .iter()
+            .map(|source| source.project.clone())
+            .collect::<Vec<_>>()
+    } else {
+        let mut projects = ingestion
+            .configured_sources
+            .iter()
+            .map(|source| source.project.clone())
+            .collect::<Vec<_>>();
+        projects.extend(stats.sources.iter().map(|source| source.project.clone()));
+        projects
+    };
+    let visible_workspaces = if owner {
+        state.workspaces.as_ref().clone()
+    } else {
+        let projects = source_projects
+            .iter()
+            .map(|project| project.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        state
+            .workspaces
+            .iter()
+            .filter(|workspace| projects.contains(&workspace.id.to_ascii_lowercase()))
+            .cloned()
+            .collect()
+    };
+    let workspaces = fallback_workspaces(&visible_workspaces, source_projects);
+    let counters = state.metrics.counters_for(&principal, owner);
+    // Memory statistics use their own read-only connection so they cannot
+    // queue behind document reads. Keep this synchronous aggregate off the
+    // async request worker and within the existing readiness deadline.
+    let memory = memory_stats_with_timeout(
+        state.store.clone(),
+        (!owner).then(|| principal.visible_acl()),
+        READY_STORE_STATS_TIMEOUT,
+    )
+    .await
+    .unwrap_or_default();
+    Ok(Json(Status {
+        status: "ok",
+        stats_stale,
+        stats_age_seconds,
+        stats_warning,
+        uptime_seconds: state.metrics.uptime_seconds(),
+        searches_total: counters.searches,
+        contexts_total: counters.contexts,
+        answers_total: counters.answers,
+        errors_total: counters.errors,
+        retrieval_fallbacks_total: counters.retrieval_fallbacks,
+        query: state.answer.status(),
+        ingestion,
+        workspaces,
+        memory,
+        stats,
+    }))
+}
+
+pub(super) fn fallback_workspaces(
+    configured: &[WorkspaceConfig],
+    source_projects: impl IntoIterator<Item = String>,
+) -> Vec<WorkspaceConfig> {
+    if !configured.is_empty() {
+        // Explicit configuration is authoritative. Never silently hide a
+        // workspace (and its source assignment) from the operator UI.
+        return configured.to_vec();
+    }
+    let mut project_ids: BTreeSet<String> = source_projects
+        .into_iter()
+        .map(|project| project.to_ascii_lowercase())
+        .collect();
+    let mut workspaces = Vec::new();
+
+    for project in ["work", "personal", "special"] {
+        if project_ids.remove(project) {
+            workspaces.push(WorkspaceConfig {
+                id: project.to_string(),
+                name: title_case(project),
+                account_label: None,
+                color: None,
+            });
+        }
+    }
+    for project in project_ids {
+        if workspaces.len() >= MAX_VISIBLE_WORKSPACES {
+            break;
+        }
+        workspaces.push(WorkspaceConfig {
+            id: project.clone(),
+            name: title_case(&project),
+            account_label: None,
+            color: None,
+        });
+    }
+
+    if !workspaces.is_empty() {
+        return workspaces;
+    }
+
+    ["work", "personal", "special"]
+        .into_iter()
+        .map(|id| WorkspaceConfig {
+            id: id.to_string(),
+            name: title_case(id),
+            account_label: None,
+            color: None,
+        })
+        .collect()
+}
+
+fn title_case(value: &str) -> String {
+    let mut characters = value.chars();
+    characters
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + characters.as_str())
+        .unwrap_or_default()
+}
+
+pub(super) async fn metrics(
+    State(state): State<AppState>,
+    Extension(_principal): Extension<Principal>,
+) -> Result<impl IntoResponse, ApiError> {
+    let stats = store_stats_with_timeout(state.store.clone(), READY_STORE_STATS_TIMEOUT)
+        .await
+        .map_err(internal_error)?;
+    let body = format!(
+        "# HELP cortana_uptime_seconds Process uptime in seconds.\n\
+         # TYPE cortana_uptime_seconds gauge\n\
+         cortana_uptime_seconds {}\n\
+         # HELP cortana_documents Indexed canonical documents.\n\
+         # TYPE cortana_documents gauge\n\
+         cortana_documents {}\n\
+         # HELP cortana_chunks Indexed evidence chunks.\n\
+         # TYPE cortana_chunks gauge\n\
+         cortana_chunks {}\n\
+         # HELP cortana_embedding_cache_entries Persisted embedding cache entries.\n\
+         # TYPE cortana_embedding_cache_entries gauge\n\
+         cortana_embedding_cache_entries {}\n\
+         # HELP cortana_embedding_cache_hits_total Persisted embedding cache hits.\n\
+         # TYPE cortana_embedding_cache_hits_total counter\n\
+         cortana_embedding_cache_hits_total {}\n\
+         # HELP cortana_query_cache_entries Persisted planned-answer cache entries.\n\
+         # TYPE cortana_query_cache_entries gauge\n\
+         cortana_query_cache_entries {}\n\
+         # HELP cortana_query_cache_hits_total Persisted planned-answer cache hits.\n\
+         # TYPE cortana_query_cache_hits_total counter\n\
+         cortana_query_cache_hits_total {}\n\
+         # HELP cortana_search_requests_total Raw evidence search requests.\n\
+         # TYPE cortana_search_requests_total counter\n\
+         cortana_search_requests_total {}\n\
+         # HELP cortana_context_requests_total Context bundle requests.\n\
+         # TYPE cortana_context_requests_total counter\n\
+         cortana_context_requests_total {}\n\
+         # HELP cortana_answer_requests_total Planned answer requests.\n\
+         # TYPE cortana_answer_requests_total counter\n\
+         cortana_answer_requests_total {}\n\
+         # HELP cortana_query_errors_total Query pipeline errors.\n\
+         # TYPE cortana_query_errors_total counter\n\
+         cortana_query_errors_total {}\n\
+         # HELP cortana_retrieval_fallbacks_total Queries that used lexical retrieval because the embedding provider was unavailable or timed out.\n\
+         # TYPE cortana_retrieval_fallbacks_total counter\n\
+         cortana_retrieval_fallbacks_total {}\n",
+        state.metrics.uptime_seconds(),
+        stats.documents,
+        stats.chunks,
+        stats.embedding_cache_entries,
+        stats.embedding_cache_hits,
+        stats.query_cache_entries,
+        stats.query_cache_hits,
+        state.metrics.searches.load(Ordering::Relaxed),
+        state.metrics.contexts.load(Ordering::Relaxed),
+        state.metrics.answers.load(Ordering::Relaxed),
+        state.metrics.errors.load(Ordering::Relaxed),
+        state.metrics.retrieval_fallbacks.load(Ordering::Relaxed),
+    );
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body))
+}

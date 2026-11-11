@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup } from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
 
-import { getDesktopSourceJobs, getDesktopSourceValidation, isDesktopApp } from './api'
+import { getDesktopSourceJobs, getDesktopSourceValidation, isDesktopApp } from './api/api'
 import { formatDuration } from './lib/formatDuration'
 import { useDesktopForeground } from './lib/foreground'
 import type { DesktopSourceJob } from './types'

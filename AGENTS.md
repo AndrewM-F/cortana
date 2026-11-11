@@ -331,7 +331,7 @@ trigger CI. Applicable passing checks and protections gate merge, rather than WI
 - `src/`, `crates/`: Rust runtime, core, retrieval, server and MCP workspace members.
 - `src/cortana/`: Python connector package; `pyproject.toml` and `uv.lock` own its tools.
 - `apps/web/`: Solid app and consumer integration; `apps/desktop-electrobun/` is the Desktop shell and `apps/desktop/core/` its Rust bridge.
-- `tests/`, `eval/`: cross-language contracts and evaluation evidence.
+- `tests/`, `eval/`: cross-language contracts and evaluation evidence; Rust integration tests sit in `tests/`, Python tests in `tests/python/`.
 - `scripts/`: isolated JS lanes, docs consistency, browser journeys and release checks.
 - [docs/README.md](docs/README.md), [docs/planning.md](docs/planning.md) and
   [docs/project-goal.md](docs/project-goal.md): documentation map and planning ownership.

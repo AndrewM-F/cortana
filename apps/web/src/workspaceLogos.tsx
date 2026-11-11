@@ -2,7 +2,7 @@ import { EntityIcon } from '@adea-ai/ui/components/ui/entity-icon'
 import { createMemo, createSignal, onCleanup, onMount } from 'solid-js'
 
 import type { WorkspaceSettings } from './types'
-import { LOGO_EVENT, readWorkspaceLogo } from './workspaceLogoStore'
+import { LOGO_EVENT, readWorkspaceLogo } from './preferences/workspaceLogoStore'
 
 export function WorkspaceLogo(props: {
   workspace: Pick<WorkspaceSettings, 'id' | 'name' | 'color'>

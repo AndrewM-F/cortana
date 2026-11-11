@@ -1,0 +1,1986 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use chrono::Utc;
+use clap::Parser;
+
+use super::{
+    AclAction, Cancellation, Cli, Command, DEFAULT_CONTEXT_LIMIT, FleetAction, IdentityAction,
+    MemoryAction, ServiceAction, SourceControl, SourceLimits, SyncBundleAction, SyncLock,
+    SyncOverrides, SyncRunStatus, cleanup_connector_spools, command_requires_sync_lock,
+    configured_connector_command, context_bundle, ensure_recurring_sync_validated, failure_status,
+    flush_ingest_batch, ingest_documents, is_budget_exceeded, manage_memory, private_file,
+    require_sync_validation, run_connector_to_spool, validate_configured_source,
+    validate_connector_spool, validation_overrides, write_bounded_candidate_json,
+};
+use cortana::chunking::chunk_document;
+use cortana::config::{Config, SourceConfig};
+use cortana::embed::{DeterministicEmbedder, Embedder};
+use cortana::memory::MemoryInput;
+use cortana::model::Document;
+use cortana::source_validation::{SourceValidationStatus, configuration_fingerprint, record};
+use cortana::store::Store;
+
+#[test]
+fn candidate_json_writer_enforces_the_final_cli_byte_bound() {
+    let mut compact = Vec::new();
+    write_bounded_candidate_json(&mut compact, &vec!["line one\nline two"])
+        .expect("bounded compact output");
+    assert_eq!(compact, b"[\"line one\\nline two\"]\n");
+
+    let mut oversized = Vec::new();
+    let error = write_bounded_candidate_json(
+        &mut oversized,
+        &vec!["x".repeat(cortana::observation::MAX_CANDIDATE_RESPONSE_BYTES)],
+    )
+    .expect_err("oversized final output must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("exceeded the response byte limit")
+    );
+    assert!(oversized.is_empty());
+}
+
+#[test]
+fn acl_plan_can_include_unmapped_public_projects_in_quarantine() {
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "acl",
+        "plan",
+        "--project",
+        "work=work",
+        "--quarantine-unmapped",
+    ])
+    .expect("ACL plan command");
+    match cli.command {
+        Some(Command::Acl {
+            action:
+                AclAction::Plan {
+                    projects,
+                    quarantine_unmapped,
+                },
+        }) => {
+            assert_eq!(projects, vec!["work=work"]);
+            assert!(quarantine_unmapped);
+        }
+        _ => panic!("expected the ACL plan subcommand"),
+    }
+}
+
+#[test]
+fn validate_source_defaults_to_safe_read_only_bounds() {
+    let defaults = validation_overrides(None, None, None);
+    assert_eq!(defaults.max_documents, Some(25));
+    assert_eq!(defaults.max_bytes, Some(5 * 1024 * 1024));
+    assert_eq!(defaults.max_seconds, Some(60));
+
+    let explicit = validation_overrides(Some(100), Some(64 * 1024 * 1024), Some(900));
+    assert_eq!(explicit.max_documents, Some(100));
+    assert_eq!(explicit.max_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(explicit.max_seconds, Some(900));
+}
+
+#[test]
+fn failure_status_categorizes_sync_errors_by_retry_profile() {
+    use anyhow::anyhow;
+
+    match failure_status(&anyhow!("operation cancelled by operator")) {
+        status @ SyncRunStatus::Cancelled => assert_eq!(status.as_str(), "cancelled"),
+        _ => panic!("expected cancelled classification"),
+    }
+    match failure_status(&anyhow!("connector upstream timed out after 300 seconds")) {
+        status @ SyncRunStatus::BudgetExceeded => {
+            assert_eq!(status.as_str(), "budget_exceeded")
+        }
+        _ => panic!("expected budget_exceeded classification"),
+    }
+    match failure_status(&anyhow!("source work-doc exceeded the 60 second budget")) {
+        status @ SyncRunStatus::BudgetExceeded => {
+            assert_eq!(status.as_str(), "budget_exceeded")
+        }
+        _ => panic!("expected budget_exceeded classification"),
+    };
+    match failure_status(&anyhow!("unexpected ingestion pipeline failure")) {
+        status @ SyncRunStatus::Failed => assert_eq!(status.as_str(), "failed"),
+        _ => panic!("expected failed classification"),
+    };
+}
+
+#[test]
+fn budget_exceeded_markers_are_narrow_and_stable() {
+    assert!(is_budget_exceeded(
+        "connector sync timed out after 120 seconds"
+    ));
+    assert!(is_budget_exceeded(
+        "source-work budget exceeded during reconcile"
+    ));
+    assert!(!is_budget_exceeded("source-work was cancelled by user"));
+    assert!(!is_budget_exceeded("network retryable connection reset"));
+}
+
+#[test]
+fn batch_capacity_is_bounded_by_the_document_budget() {
+    // An arbitrarily large configured batch size must never become an
+    // oversized preallocation on a run with a small document budget.
+    let tiny_budget = SourceLimits {
+        max_documents: 1,
+        max_bytes: 1024,
+        max_seconds: 60,
+        document_batch_size: usize::MAX,
+        request_concurrency: 1,
+    };
+    assert_eq!(tiny_budget.batch_capacity(), 1);
+
+    // max_documents=10 with a batch size larger than the cap: the batch
+    // preallocates for the cap, never beyond it.
+    let bounded = SourceLimits {
+        max_documents: 10,
+        max_bytes: 1024,
+        max_seconds: 60,
+        document_batch_size: 16,
+        request_concurrency: 1,
+    };
+    assert_eq!(bounded.batch_capacity(), 10);
+
+    // Capacity is only an allocation hint: when the budget permits, the
+    // full configured batch size is still used for preallocation.
+    let unbounded = SourceLimits {
+        max_documents: usize::MAX,
+        max_bytes: u64::MAX,
+        max_seconds: 3600,
+        document_batch_size: 16,
+        request_concurrency: 1,
+    };
+    assert_eq!(unbounded.batch_capacity(), 16);
+}
+
+#[tokio::test]
+async fn connector_spool_validation_rejects_snapshots_over_the_document_budget() {
+    // Reconciliation runs validate the full uncapped spool and must keep
+    // failing closed when a source exceeds its document budget instead of
+    // silently truncating and deleting the remainder of the index.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let spool = directory.path().join("connector.jsonl");
+    let mut lines = String::new();
+    for index in 0..11 {
+        let document = Document {
+            source: "connector".into(),
+            source_id: format!("doc-{index}"),
+            title: "Document".into(),
+            content: "body".into(),
+            uri: None,
+            updated_at: Utc::now(),
+            project: "work".into(),
+            acl: Vec::new(),
+            metadata: serde_json::json!({}),
+        };
+        lines.push_str(&serde_json::to_string(&document).expect("serialize"));
+        lines.push('\n');
+    }
+    std::fs::write(&spool, lines).expect("spool");
+
+    let source = SourceConfig {
+        name: "over-budget".into(),
+        kind: "external".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    };
+    let cancellation = Cancellation::inert();
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 1024 * 1024,
+            max_seconds: 60,
+            document_batch_size: 16,
+            request_concurrency: 1,
+        },
+        started: std::time::Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+
+    let error = validate_connector_spool(&spool, &source, &control)
+        .err()
+        .expect("over-budget spool must be rejected");
+    assert!(
+        format!("{error:#}").contains("document budget"),
+        "unexpected error: {error:#}"
+    );
+    cancellation.stop();
+}
+
+#[test]
+fn bounded_validation_caps_builtin_drive_without_mutating_cache() {
+    let config = Config::default();
+    let source = SourceConfig {
+        name: "work-drive".into(),
+        kind: "google-drive".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: Some("/tmp/google-token.json".into()),
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    };
+
+    let command = configured_connector_command(&config, &source, Some(25), true)
+        .expect("bounded connector command");
+    let no_cache = command
+        .iter()
+        .position(|argument| argument == "--no-cache")
+        .expect("validation must disable persistent caches");
+    let subcommand = command
+        .iter()
+        .position(|argument| argument == "google-drive")
+        .expect("Drive connector subcommand");
+    assert!(no_cache < subcommand);
+    assert_eq!(
+        command
+            .windows(2)
+            .find(|window| window[0] == "--max-documents")
+            .map(|window| window[1].as_str()),
+        Some("25")
+    );
+}
+
+#[test]
+fn bounded_sync_caps_builtin_drive_without_no_cache() {
+    let config = Config::default();
+    let source = SourceConfig {
+        name: "work-drive".into(),
+        kind: "google-drive".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: Some("/tmp/google-token.json".into()),
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    };
+
+    let command = configured_connector_command(&config, &source, Some(1), false)
+        .expect("bounded sync connector command");
+    assert!(
+        command.iter().all(|argument| argument != "--no-cache"),
+        "a bounded sync must not disable persistent caches"
+    );
+    assert_eq!(
+        command
+            .windows(2)
+            .filter(|window| window[0] == "--max-documents")
+            .map(|window| window[1].as_str())
+            .collect::<Vec<_>>(),
+        vec!["1", "1"],
+        "the cap must be passed both at root level and to the Drive subcommand"
+    );
+    let subcommand = command
+        .iter()
+        .position(|argument| argument == "google-drive")
+        .expect("Drive connector subcommand");
+    assert!(
+        command[subcommand + 1..]
+            .windows(2)
+            .any(|window| window[0] == "--max-documents" && window[1] == "1"),
+        "the Drive subcommand cap must follow the subcommand"
+    );
+}
+
+#[test]
+fn github_connector_commands_include_only_explicit_repositories() {
+    let config = Config::default();
+    let source = SourceConfig {
+        name: "work-github".into(),
+        kind: "github".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: vec!["acme/one".into(), "acme/two".into()],
+        token_env: Some("GITHUB_TOKEN".into()),
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    };
+    let command = configured_connector_command(&config, &source, Some(25), true)
+        .expect("GitHub connector command");
+    assert!(
+        command
+            .windows(2)
+            .any(|pair| pair[0] == "--repo" && pair[1] == "acme/one")
+    );
+    assert!(
+        command
+            .windows(2)
+            .any(|pair| pair[0] == "--repo" && pair[1] == "acme/two")
+    );
+    assert!(
+        command
+            .windows(2)
+            .any(|pair| pair[0] == "--token-env" && pair[1] == "GITHUB_TOKEN")
+    );
+    assert!(command.iter().any(|argument| argument == "github"));
+}
+
+#[test]
+fn external_connector_commands_never_receive_budget_flags() {
+    let config = Config::default();
+    let source = SourceConfig {
+        name: "external-demo".into(),
+        kind: "external".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: vec![
+            "/usr/bin/upstream-sync".into(),
+            "--profile".into(),
+            "prod".into(),
+        ],
+        acl: Vec::new(),
+    };
+
+    let command = configured_connector_command(&config, &source, Some(25), true)
+        .expect("external connector command");
+    assert_eq!(
+        command, source.command,
+        "external commands must keep their exact invocation"
+    );
+}
+
+#[test]
+fn recurring_sync_requires_current_validation_for_each_enabled_source() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.sources.push(SourceConfig {
+        name: "work-code".into(),
+        kind: "filesystem".into(),
+        enabled: true,
+        project: "work".into(),
+        root: Some(directory.path().join("code")),
+        source: Some("work-code".into()),
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    });
+
+    let error = ensure_recurring_sync_validated(&config)
+        .expect_err("missing source validation must block recurring sync");
+    assert!(error.to_string().contains("work-code"));
+    assert!(error.to_string().contains("current successful validation"));
+}
+
+#[test]
+fn recurring_sync_rejects_unbounded_validation_freshness() {
+    let mut config = Config::default();
+    config.ingestion.validation_max_age_hours = 0;
+
+    let error = ensure_recurring_sync_validated(&config)
+        .expect_err("recurring sync must reject an unbounded validation age");
+    assert!(
+        error
+            .to_string()
+            .contains("requires a positive ingestion.validation_max_age_hours")
+    );
+}
+
+#[test]
+fn selected_reconciling_sync_rejects_unbounded_validation_freshness() {
+    let mut config = Config::default();
+    config.sources.push(filesystem_source("work-code"));
+    config.ingestion.validation_max_age_hours = 0;
+
+    let error = require_sync_validation(&config, Some("work-code"), SyncOverrides::default(), true)
+        .expect_err("single-source reconciling sync must reject an unbounded validation age");
+    assert!(
+        error
+            .to_string()
+            .contains("requires a positive ingestion.validation_max_age_hours")
+    );
+}
+
+#[test]
+fn recurring_sync_requires_a_fresh_validation_not_just_a_successful_one() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let source = SourceConfig {
+        name: "work-code".into(),
+        kind: "filesystem".into(),
+        enabled: true,
+        project: "work".into(),
+        root: Some(directory.path().join("code")),
+        source: Some("work-code".into()),
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    };
+    config.sources.push(source.clone());
+    let limits = SourceLimits::resolve(&config, &source, SyncOverrides::default())
+        .expect("resolved budgets");
+    let mut status = cortana::source_validation::SourceValidationStatus {
+        source: source.name.clone(),
+        project: source.project.clone(),
+        kind: source.kind.clone(),
+        status: "succeeded".into(),
+        validated_at: chrono::Utc::now() - chrono::Duration::days(30),
+        documents: Some(1),
+        bytes: Some(8),
+        max_documents: limits.max_documents,
+        max_bytes: limits.max_bytes,
+        max_seconds: limits.max_seconds,
+        configuration_fingerprint: Some(
+            cortana::source_validation::configuration_fingerprint(&source).unwrap(),
+        ),
+        complete: Some(true),
+        error: None,
+    };
+    cortana::source_validation::record(directory.path(), status.clone())
+        .expect("lapsed validation");
+
+    let error = ensure_recurring_sync_validated(&config)
+        .expect_err("a 30-day-old validation must not bless recurring sync");
+    let message = format!("{error:#}");
+    assert!(message.contains("30 days old"));
+    assert!(message.contains("re-run validate-source"));
+
+    status.validated_at = chrono::Utc::now();
+    cortana::source_validation::record(directory.path(), status).expect("fresh validation");
+    ensure_recurring_sync_validated(&config).expect("a fresh validation must bless recurring sync");
+}
+
+fn filesystem_source(name: &str) -> SourceConfig {
+    SourceConfig {
+        name: name.into(),
+        kind: "filesystem".into(),
+        enabled: true,
+        project: "work".into(),
+        root: Some(std::env::temp_dir()),
+        source: Some(name.into()),
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: Some(25),
+        max_bytes: Some(1024),
+        max_duration_seconds: Some(60),
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    }
+}
+
+fn record_success(
+    data_dir: &std::path::Path,
+    source: &SourceConfig,
+    max_documents: usize,
+    max_bytes: u64,
+    max_seconds: u64,
+) {
+    record(
+        data_dir,
+        SourceValidationStatus {
+            source: source.name.clone(),
+            project: source.project.clone(),
+            kind: source.kind.clone(),
+            status: "succeeded".into(),
+            validated_at: Utc::now(),
+            documents: Some(1),
+            bytes: Some(64),
+            max_documents,
+            max_bytes,
+            max_seconds,
+            configuration_fingerprint: Some(configuration_fingerprint(source).unwrap()),
+            complete: Some(true),
+            error: None,
+        },
+    )
+    .expect("record validation");
+}
+
+#[test]
+fn guarded_sync_without_source_rejects_missing_or_stale_validations() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let current = filesystem_source("work-code");
+    let stale = filesystem_source("notes");
+    config.sources.push(current.clone());
+    config.sources.push(stale.clone());
+
+    // The scheduled guard must fail as soon as any enabled source lacks a
+    // current successful validation.
+    let error = require_sync_validation(&config, None, SyncOverrides::default(), true)
+        .expect_err("guarded run must reject a missing validation");
+    assert!(format!("{error:#}").contains("work-code"));
+    assert!(format!("{error:#}").contains("has not been validated"));
+
+    record_success(directory.path(), &current, 25, 1024, 60);
+    // The second source was validated at budgets below its configured limits.
+    record_success(directory.path(), &stale, 10, 512, 30);
+    let error = require_sync_validation(&config, None, SyncOverrides::default(), true)
+        .expect_err("guarded run must reject a stale validation budget");
+    assert!(format!("{error:#}").contains("notes"));
+    assert!(format!("{error:#}").contains("smaller"));
+}
+
+#[test]
+fn guarded_sync_without_source_passes_when_validations_cover_resolved_limits() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let first = filesystem_source("work-code");
+    let second = filesystem_source("notes");
+    config.sources.push(first.clone());
+    config.sources.push(second.clone());
+    record_success(directory.path(), &first, 25, 1024, 60);
+    record_success(directory.path(), &second, 25, 1024, 60);
+    require_sync_validation(&config, None, SyncOverrides::default(), true)
+        .expect("every enabled source is current at its configured budgets");
+
+    // Run-level budget overrides raise the required validation coverage for
+    // every source, exactly like the sync run they guard.
+    let overrides = SyncOverrides {
+        max_documents: Some(100),
+        max_bytes: Some(2048),
+        max_seconds: Some(300),
+    };
+    let error = require_sync_validation(&config, None, overrides, true)
+        .expect_err("run-level overrides must be covered by validation");
+    assert!(format!("{error:#}").contains("work-code"));
+    assert!(format!("{error:#}").contains("smaller"));
+
+    record_success(directory.path(), &first, 100, 2048, 300);
+    record_success(directory.path(), &second, 100, 2048, 300);
+    require_sync_validation(&config, None, overrides, true)
+        .expect("re-validated sources cover the run-level limits");
+}
+
+#[test]
+fn sampled_validation_blesses_only_equally_bounded_non_reconciling_syncs() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let source = filesystem_source("work-code");
+    config.sources.push(source.clone());
+    record(
+        directory.path(),
+        SourceValidationStatus {
+            source: source.name.clone(),
+            project: source.project.clone(),
+            kind: source.kind.clone(),
+            status: "succeeded".into(),
+            validated_at: Utc::now(),
+            documents: Some(1),
+            bytes: Some(64),
+            max_documents: 25,
+            max_bytes: 1024,
+            max_seconds: 60,
+            configuration_fingerprint: Some(configuration_fingerprint(&source).unwrap()),
+            complete: Some(false),
+            error: None,
+        },
+    )
+    .expect("record sampled validation");
+
+    require_sync_validation(&config, Some("work-code"), SyncOverrides::default(), false)
+        .expect("an equally bounded non-reconciling trial sync accepts a sample");
+
+    let error = require_sync_validation(&config, Some("work-code"), SyncOverrides::default(), true)
+        .expect_err("a reconciling sync must reject a sampled validation");
+    assert!(format!("{error:#}").contains("bounded sample"));
+    assert!(format!("{error:#}").contains("--sample"));
+
+    let error = require_sync_validation(&config, None, SyncOverrides::default(), true)
+        .expect_err("the all-sources gate must reject a sampled validation");
+    assert!(format!("{error:#}").contains("work-code"));
+}
+
+#[test]
+fn validate_source_command_parses_the_sample_flag() {
+    let cli = Cli::try_parse_from(["cortana", "validate-source", "work-code", "--sample"])
+        .expect("validate-source with --sample");
+    match cli.command.expect("command") {
+        Command::ValidateSource { sample, .. } => assert!(sample),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from(["cortana", "validate-source", "work-code"])
+        .expect("plain validate-source");
+    match cli.command.expect("command") {
+        Command::ValidateSource { sample, .. } => assert!(!sample),
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn check_source_command_parses_without_validation_options() {
+    let cli = Cli::try_parse_from(["cortana", "check-source", "work-code"])
+        .expect("check-source command");
+    match cli.command.expect("command") {
+        Command::CheckSource { source } => assert_eq!(source, "work-code"),
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn export_vault_requires_explicit_workspaces_and_supports_dry_run() {
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "export-vault",
+        "/tmp/cortana-vault",
+        "--workspace",
+        "work",
+        "--workspace",
+        "personal",
+        "--dry-run",
+    ])
+    .expect("vault export command");
+    match cli.command.expect("command") {
+        Command::ExportVault {
+            output,
+            workspaces,
+            dry_run,
+        } => {
+            assert_eq!(output, std::path::PathBuf::from("/tmp/cortana-vault"));
+            assert_eq!(workspaces, ["work", "personal"]);
+            assert!(dry_run);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let error = Cli::try_parse_from(["cortana", "export-vault", "/tmp/cortana-vault"])
+        .expect_err("workspace selection is required");
+    assert!(error.to_string().contains("--workspace"));
+}
+
+#[test]
+fn recurring_vault_service_requires_explicit_scope_and_destination() {
+    Cli::try_parse_from(["cortana", "service", "install"])
+        .expect("safe service install remains available without a vault schedule");
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "service",
+        "install",
+        "--enable-vault-service",
+        "--vault-output",
+        "/tmp/cortana-vault",
+        "--vault-workspace",
+        "work",
+        "--vault-seconds",
+        "3600",
+    ])
+    .expect("approved vault schedule");
+    match cli.command.expect("command") {
+        Command::Service {
+            action:
+                ServiceAction::Install {
+                    enable_vault_service,
+                    vault_output,
+                    vault_workspaces,
+                    vault_seconds,
+                    ..
+                },
+        } => {
+            assert!(enable_vault_service);
+            assert_eq!(
+                vault_output,
+                Some(std::path::PathBuf::from("/tmp/cortana-vault"))
+            );
+            assert_eq!(vault_workspaces, ["work"]);
+            assert_eq!(vault_seconds, 3_600);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for args in [
+        vec!["cortana", "service", "install", "--enable-vault-service"],
+        vec![
+            "cortana",
+            "service",
+            "install",
+            "--vault-output",
+            "/tmp/cortana-vault",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[tokio::test]
+async fn filesystem_validation_records_a_partial_scope_only_when_sampled() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("root");
+    std::fs::create_dir_all(&root).expect("source root");
+    std::fs::write(root.join("one.rs"), "aa").expect("first file");
+    std::fs::write(root.join("two.rs"), "bb").expect("second file");
+    let data_dir = directory.path().join("data");
+    let mut config = Config {
+        data_dir: data_dir.clone(),
+        ..Config::default()
+    };
+    config.sources.push(SourceConfig {
+        name: "work-code".into(),
+        kind: "filesystem".into(),
+        enabled: true,
+        project: "work".into(),
+        root: Some(root),
+        source: Some("work-code".into()),
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: None,
+        max_bytes: None,
+        max_duration_seconds: None,
+        exclude: Vec::new(),
+        command: Vec::new(),
+        acl: Vec::new(),
+    });
+    let cancellation = Cancellation::inert();
+
+    // A root larger than the budget fails closed without --sample.
+    let error = validate_configured_source(
+        &config,
+        "work-code",
+        validation_overrides(Some(1), None, None),
+        false,
+        &cancellation,
+    )
+    .await
+    .expect_err("an oversized root must fail a plain validation");
+    assert!(format!("{error:#}").contains("1 document budget"));
+
+    // The same bounded validation records a partial sample with --sample.
+    validate_configured_source(
+        &config,
+        "work-code",
+        validation_overrides(Some(1), None, None),
+        true,
+        &cancellation,
+    )
+    .await
+    .expect("a sampled validation accepts an oversized root");
+    let validations = cortana::source_validation::load(&data_dir).expect("validation state");
+    let record = validations
+        .get("work-code")
+        .expect("persisted validation record");
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(record.documents, Some(1));
+    assert_eq!(record.complete, Some(false));
+
+    // A root that fits the budget records a complete validation even with
+    // --sample, so it keeps full-corpus authority.
+    validate_configured_source(
+        &config,
+        "work-code",
+        validation_overrides(Some(10), None, None),
+        true,
+        &cancellation,
+    )
+    .await
+    .expect("a sample covering the whole corpus succeeds");
+    let validations = cortana::source_validation::load(&data_dir).expect("validation state");
+    assert_eq!(validations["work-code"].complete, Some(true));
+    assert_eq!(validations["work-code"].documents, Some(2));
+
+    // --sample is rejected for non-filesystem kinds before any connector
+    // is contacted.
+    let mut remote = SourceConfig {
+        kind: "google-drive".into(),
+        ..config.sources[0].clone()
+    };
+    remote.name = "drive".into();
+    config.sources.push(remote);
+    let error = validate_configured_source(
+        &config,
+        "drive",
+        validation_overrides(None, None, None),
+        true,
+        &cancellation,
+    )
+    .await
+    .expect_err("--sample must be rejected for connector sources");
+    assert!(format!("{error:#}").contains("does not support --sample"));
+    cancellation.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn validate_source_cancellation_terminates_connector() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.connectors.timeout_seconds = 30;
+    config.sources.push(SourceConfig {
+        name: "slow-validation".into(),
+        kind: "external".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: Some(1),
+        max_bytes: Some(1024),
+        max_duration_seconds: Some(30),
+        exclude: Vec::new(),
+        command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+        acl: Vec::new(),
+    });
+    let cancellation = Cancellation::inert();
+    let mut validation = Box::pin(validate_configured_source(
+        &config,
+        "slow-validation",
+        validation_overrides(None, None, None),
+        false,
+        &cancellation,
+    ));
+
+    tokio::select! {
+        result = &mut validation => panic!("validation completed before cancellation: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+            cancellation.requested.store(true, Ordering::Release);
+        }
+    }
+    let error = tokio::time::timeout(Duration::from_secs(2), validation)
+        .await
+        .expect("connector cancellation should not hang")
+        .expect_err("cancelled validation must fail closed");
+    assert!(format!("{error:#}").contains("cancelled"));
+    cancellation.stop();
+
+    let staging = directory.path().join("staging");
+    if staging.exists() {
+        assert_eq!(
+            std::fs::read_dir(staging)
+                .expect("staging directory")
+                .count(),
+            0,
+            "cancelled connector artifacts must be cleaned up"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aborted_connector_kills_descendants_and_removes_spool() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_path_buf();
+    let marker = path.join("descendant-ran");
+    let ready = path.join("ready");
+    let config = Config {
+        data_dir: path.clone(),
+        ..Config::default()
+    };
+    // Reproduce the desktop wrapper's environment: the CLI itself is
+    // process-group leader, but each connector must still own its group.
+    let mut config = config;
+    config
+        .environment
+        .insert("CORTANA_DESKTOP_PROCESS_GROUP".into(), "1".into());
+    let mut source = filesystem_source("abort");
+    source.kind = "external".into();
+    source.command = vec![
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "(sleep 1; touch '{}') & echo ready > '{}'; wait",
+            marker.display(),
+            ready.display()
+        ),
+    ];
+    let task = tokio::spawn(async move {
+        let cancellation = Cancellation::inert();
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 1,
+                max_bytes: 1024,
+                max_seconds: 30,
+                document_batch_size: 1,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        run_connector_to_spool(&config, &source, &control, None, false).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connector should start");
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!marker.exists(), "descendant survived task abort");
+    assert_eq!(std::fs::read_dir(path.join("staging")).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aborting_one_desktop_connector_preserves_sibling_connector() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_path_buf();
+    let aborted_marker = path.join("aborted-descendant-ran");
+    let aborted_ready = path.join("aborted-ready");
+    let sibling_marker = path.join("sibling-ran");
+    let mut config = Config {
+        data_dir: path.clone(),
+        ..Config::default()
+    };
+    config
+        .environment
+        .insert("CORTANA_DESKTOP_PROCESS_GROUP".into(), "1".into());
+
+    let mut aborted_source = filesystem_source("aborted");
+    aborted_source.kind = "external".into();
+    aborted_source.command = vec![
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "(sleep 1; touch '{}') & touch '{}'; wait",
+            aborted_marker.display(),
+            aborted_ready.display()
+        ),
+    ];
+    let mut sibling_source = filesystem_source("sibling");
+    sibling_source.kind = "external".into();
+    sibling_source.command = vec![
+        "sh".into(),
+        "-c".into(),
+        format!("sleep 0.5; touch '{}'", sibling_marker.display()),
+    ];
+
+    let aborted_config = config.clone();
+    let aborted = tokio::spawn(async move {
+        let cancellation = Cancellation::inert();
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 1,
+                max_bytes: 1024,
+                max_seconds: 30,
+                document_batch_size: 1,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        run_connector_to_spool(&aborted_config, &aborted_source, &control, None, false).await
+    });
+    let sibling_config = config;
+    let sibling = tokio::spawn(async move {
+        let cancellation = Cancellation::inert();
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 1,
+                max_bytes: 1024,
+                max_seconds: 30,
+                document_batch_size: 1,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        run_connector_to_spool(&sibling_config, &sibling_source, &control, None, false).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !aborted_ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("aborted connector should start");
+    aborted.abort();
+    let _ = aborted.await;
+    let (spool, diagnostics) = tokio::time::timeout(Duration::from_secs(3), sibling)
+        .await
+        .expect("sibling connector should finish")
+        .expect("sibling task should not panic")
+        .expect("sibling connector should succeed");
+    let _ = std::fs::remove_file(spool);
+    let _ = std::fs::remove_file(diagnostics);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(sibling_marker.exists(), "sibling connector was terminated");
+    assert!(
+        !aborted_marker.exists(),
+        "aborted connector descendant survived"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_connector_reaps_background_descendant() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_path_buf();
+    let marker = path.join("background-descendant-ran");
+    let config = Config {
+        data_dir: path.clone(),
+        ..Config::default()
+    };
+    let mut source = filesystem_source("background");
+    source.kind = "external".into();
+    source.command = vec![
+        "sh".into(),
+        "-c".into(),
+        format!("(sleep 1; touch '{}') & exit 0", marker.display()),
+    ];
+    let cancellation = Cancellation::inert();
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 1,
+            max_bytes: 1024,
+            max_seconds: 30,
+            document_batch_size: 1,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+    let (spool, diagnostics) = run_connector_to_spool(&config, &source, &control, None, false)
+        .await
+        .expect("connector succeeds");
+    std::fs::remove_file(spool).unwrap();
+    std::fs::remove_file(diagnostics).unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        !marker.exists(),
+        "background descendant survived connector exit"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_connector_does_not_spawn_or_leave_spool_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let marker = directory.path().join("spawned");
+    let mut source = filesystem_source("cancelled");
+    source.kind = "external".into();
+    source.command = vec![
+        "sh".into(),
+        "-c".into(),
+        format!("touch '{}'", marker.display()),
+    ];
+    let cancellation = Cancellation::inert();
+    cancellation.requested.store(true, Ordering::Release);
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 1,
+            max_bytes: 1024,
+            max_seconds: 30,
+            document_batch_size: 1,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+    assert!(
+        run_connector_to_spool(&config, &source, &control, None, false)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!marker.exists(), "cancelled connector must not run");
+    let staging = directory.path().join("staging");
+    assert!(!staging.exists() || std::fs::read_dir(staging).unwrap().count() == 0);
+    cancellation.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_connector_does_not_spawn_or_leave_spool_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let marker = directory.path().join("spawned");
+    let mut source = filesystem_source("expired");
+    source.kind = "external".into();
+    source.command = vec![
+        "sh".into(),
+        "-c".into(),
+        format!("touch '{}'", marker.display()),
+    ];
+    let cancellation = Cancellation::inert();
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 1,
+            max_bytes: 1024,
+            max_seconds: 1,
+            document_batch_size: 1,
+            request_concurrency: 1,
+        },
+        started: Instant::now() - Duration::from_secs(2),
+        cancellation: &cancellation,
+        progress: None,
+    };
+    assert!(
+        run_connector_to_spool(&config, &source, &control, None, false)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!marker.exists(), "expired connector must not run");
+    let staging = directory.path().join("staging");
+    assert!(!staging.exists() || std::fs::read_dir(staging).unwrap().count() == 0);
+    cancellation.stop();
+}
+
+struct BatchRecordingEmbedder {
+    maximum: AtomicUsize,
+}
+
+struct ConcurrencyRecordingEmbedder {
+    active: AtomicUsize,
+    maximum: AtomicUsize,
+}
+
+struct CancellingEmbedder {
+    calls: AtomicUsize,
+    cancellation: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Embedder for BatchRecordingEmbedder {
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.maximum.fetch_max(input.len(), Ordering::SeqCst);
+        Ok(input.iter().map(|_| vec![1.0]).collect())
+    }
+
+    fn fingerprint(&self) -> String {
+        "recording:1".into()
+    }
+}
+
+#[async_trait]
+impl Embedder for ConcurrencyRecordingEmbedder {
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.maximum.fetch_max(active, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(input.iter().map(|_| vec![1.0]).collect())
+    }
+
+    fn fingerprint(&self) -> String {
+        "concurrency-recording:1".into()
+    }
+
+    fn request_concurrency(&self) -> usize {
+        4
+    }
+}
+
+#[async_trait]
+impl Embedder for CancellingEmbedder {
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.cancellation.store(true, Ordering::Release);
+        } else {
+            // Keep the second request in flight long enough for the
+            // cancellation watcher to interrupt the batch after the
+            // first request has committed its documents.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(input.iter().map(|_| vec![1.0]).collect())
+    }
+
+    fn fingerprint(&self) -> String {
+        "cancelling:1".into()
+    }
+
+    fn request_concurrency(&self) -> usize {
+        4
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn connector_spools_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("private.jsonl");
+    drop(private_file(&path).expect("private spool"));
+
+    let mode = std::fs::metadata(path)
+        .expect("spool metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn stale_connector_spools_are_removed_without_touching_other_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let staging = directory.path().join("staging");
+    std::fs::create_dir(&staging).expect("staging directory");
+    std::fs::write(staging.join("connector-old.jsonl"), "private").expect("stale spool");
+    std::fs::write(staging.join("connector-old.stderr"), "diagnostic").expect("stale diagnostics");
+    std::fs::write(staging.join("retain.txt"), "unrelated").expect("retained file");
+
+    assert_eq!(
+        cleanup_connector_spools(directory.path()).expect("cleanup"),
+        2
+    );
+    assert!(staging.join("retain.txt").is_file());
+    assert_eq!(
+        cleanup_connector_spools(directory.path()).expect("repeat cleanup"),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn connector_staging_rejects_symlinked_directories() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let external = directory.path().join("external");
+    std::fs::create_dir(&external).expect("external staging");
+    symlink(&external, directory.path().join("staging")).expect("staging symlink");
+
+    let error = cleanup_connector_spools(directory.path())
+        .expect_err("connector staging symlink must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("symlinked connector staging path")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connector_polling_does_not_block_other_async_tasks() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.connectors.timeout_seconds = 2;
+    let source = SourceConfig {
+        name: "slow-external".into(),
+        kind: "external".into(),
+        enabled: true,
+        project: "work".into(),
+        root: None,
+        source: None,
+        channels: Vec::new(),
+        folders: Vec::new(),
+        exclude_folders: Vec::new(),
+        servers: Vec::new(),
+        teams: Vec::new(),
+        team_names: Vec::new(),
+        communities: Vec::new(),
+        community_names: Vec::new(),
+        repositories: Vec::new(),
+        token_env: None,
+        token: None,
+        oauth_client: None,
+        query: None,
+        labels: Vec::new(),
+        max_content_chars: None,
+        max_documents: Some(1),
+        max_bytes: Some(1024),
+        max_duration_seconds: Some(2),
+        exclude: Vec::new(),
+        command: vec!["sh".into(), "-c".into(), "sleep 0.2; printf done".into()],
+        acl: Vec::new(),
+    };
+    let cancellation = Cancellation::inert();
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 1,
+            max_bytes: 1024,
+            max_seconds: 2,
+            document_batch_size: 1,
+            request_concurrency: 1,
+        },
+        started: std::time::Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let tick_counter = Arc::clone(&ticks);
+    let heartbeat = tokio::spawn(async move {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tick_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let result = run_connector_to_spool(&config, &source, &control, None, false).await;
+    heartbeat.abort();
+    cancellation.stop();
+
+    let (spool, diagnostics) = result.expect("connector should finish");
+    let _ = std::fs::remove_file(spool);
+    let _ = std::fs::remove_file(diagnostics);
+    assert!(
+        ticks.load(Ordering::SeqCst) > 0,
+        "connector polling blocked the Tokio runtime"
+    );
+}
+
+#[tokio::test]
+async fn oversized_documents_respect_embedding_provider_batch_bound() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+    let document = Document {
+        source: "test".into(),
+        source_id: "large".into(),
+        title: "Large".into(),
+        content: "large document content\n".repeat(2_000),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "test".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({}),
+    };
+
+    ingest_documents(&store, &embedder, vec![document])
+        .await
+        .expect("ingest");
+
+    assert_eq!(embedder.maximum.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn empty_documents_commit_without_an_embedding_request() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+    let document = Document {
+        source: "test".into(),
+        source_id: "empty".into(),
+        title: "Empty".into(),
+        content: String::new(),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "test".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({}),
+    };
+
+    ingest_documents(&store, &embedder, vec![document])
+        .await
+        .expect("ingest");
+
+    assert_eq!(store.stats().expect("stats").documents, 1);
+    assert_eq!(embedder.maximum.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ingestion_uses_bounded_embedding_request_concurrency() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let embedder = ConcurrencyRecordingEmbedder {
+        active: AtomicUsize::new(0),
+        maximum: AtomicUsize::new(0),
+    };
+    let document = Document {
+        source: "test".into(),
+        source_id: "concurrent".into(),
+        title: "Concurrent".into(),
+        content: "concurrent embedding content\n".repeat(2_000),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "test".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({}),
+    };
+
+    ingest_documents(&store, &embedder, vec![document])
+        .await
+        .expect("ingest");
+
+    assert_eq!(embedder.maximum.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn interrupted_embedding_batch_preserves_committed_prefix_for_resume() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let cancellation = Cancellation::inert();
+    let embedder = CancellingEmbedder {
+        calls: AtomicUsize::new(0),
+        cancellation: Arc::clone(&cancellation.requested),
+    };
+    let documents = (0..10)
+        .map(|index| Document {
+            source: "test".into(),
+            source_id: format!("resume-{index}"),
+            title: format!("Resume {index}"),
+            content: format!("resume document {index}"),
+            uri: None,
+            updated_at: Utc::now(),
+            project: "test".into(),
+            acl: Vec::new(),
+            metadata: serde_json::json!({}),
+        })
+        .map(|document| {
+            let chunks = chunk_document(&document);
+            (document, chunks)
+        })
+        .collect::<Vec<_>>();
+    let mut pending = documents;
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 10_000,
+            max_seconds: 30,
+            document_batch_size: 16,
+            request_concurrency: 4,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+    let mut changed = 0;
+    let mut unchanged = 0;
+
+    let result = flush_ingest_batch(
+        &store,
+        &embedder,
+        &mut pending,
+        &mut changed,
+        &mut unchanged,
+        "test",
+        &control,
+    )
+    .await;
+    cancellation.stop();
+
+    assert!(result.is_err(), "cancellation should interrupt the batch");
+    assert_eq!(changed, 8, "the completed request should be durable");
+    assert_eq!(
+        pending.len(),
+        2,
+        "only the unfinished tail should be retried"
+    );
+    assert_eq!(store.stats().expect("stats").documents, 8);
+}
+
+#[test]
+fn sync_lock_prevents_overlapping_processes_and_recovers_on_drop() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("sync.lock");
+    let first = SyncLock::acquire(&path).expect("first lock");
+
+    assert!(SyncLock::acquire(&path).is_err());
+    drop(first);
+    SyncLock::acquire(&path).expect("lock after release");
+}
+
+#[test]
+fn identity_fleet_and_bundle_commands_share_the_restore_lock() {
+    let commands = [
+        Command::Identity {
+            action: IdentityAction::Show,
+        },
+        Command::Fleet {
+            action: FleetAction::Verify {
+                token_file: std::path::PathBuf::from("grant.json"),
+            },
+        },
+        Command::SyncBundle {
+            action: SyncBundleAction::Status,
+        },
+    ];
+    for command in commands {
+        assert!(
+            command_requires_sync_lock(Some(&command)),
+            "{command:?} must serialize with restore"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_lock_rejects_symlinked_paths() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let target = directory.path().join("outside.lock");
+    let link = directory.path().join("sync.lock");
+    std::fs::write(&target, b"not a lock").expect("target lock");
+    symlink(&target, &link).expect("lock symlink");
+
+    let error = SyncLock::acquire(&link)
+        .err()
+        .expect("sync lock must not follow a symlink");
+    assert!(error.to_string().contains("sync lock"));
+}
+
+#[test]
+fn context_command_parses_scopes_and_explicit_bounds() {
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "context",
+        "how do releases work?",
+        "--project",
+        "engineering",
+        "--source",
+        "runbooks",
+        "--limit",
+        "5",
+        "--max-tokens",
+        "4096",
+    ])
+    .expect("context command");
+    match cli.command {
+        Some(Command::Context {
+            query,
+            project,
+            source,
+            limit,
+            max_tokens,
+        }) => {
+            assert_eq!(query, "how do releases work?");
+            assert_eq!(project.as_deref(), Some("engineering"));
+            assert_eq!(source.as_deref(), Some("runbooks"));
+            assert_eq!(limit, 5);
+            assert_eq!(max_tokens, Some(4096));
+        }
+        _ => panic!("expected the context subcommand"),
+    }
+}
+
+#[test]
+fn context_command_applies_contract_defaults() {
+    let cli = Cli::try_parse_from(["cortana", "context", "releases"]).expect("context command");
+    match cli.command {
+        Some(Command::Context {
+            query,
+            project,
+            source,
+            limit,
+            max_tokens,
+        }) => {
+            assert_eq!(query, "releases");
+            assert_eq!(project, None);
+            assert_eq!(source, None);
+            assert_eq!(limit, DEFAULT_CONTEXT_LIMIT);
+            assert_eq!(max_tokens, None);
+        }
+        _ => panic!("expected the context subcommand"),
+    }
+}
+
+#[test]
+fn context_command_rejects_out_of_contract_bounds() {
+    for limit in ["0", "51"] {
+        let error = Cli::try_parse_from(["cortana", "context", "query", "--limit", limit])
+            .expect_err("out-of-range limit");
+        assert!(error.to_string().contains("is not in 1..=50"));
+    }
+    for tokens in ["255", "64001"] {
+        let error = Cli::try_parse_from(["cortana", "context", "query", "--max-tokens", tokens])
+            .expect_err("out-of-range max tokens");
+        assert!(error.to_string().contains("is not in 256..=64000"));
+    }
+}
+
+#[test]
+fn migrate_embedding_command_parses_exact_source_and_confirmation() {
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "migrate-embedding",
+        "--from",
+        "legacy:model:16",
+        "--force",
+    ])
+    .expect("embedding migration command");
+    match cli.command {
+        Some(Command::MigrateEmbedding { from, force }) => {
+            assert_eq!(from, "legacy:model:16");
+            assert!(force);
+        }
+        _ => panic!("expected the migrate-embedding subcommand"),
+    }
+}
+
+#[test]
+fn rebuild_embeddings_command_requires_exact_source_and_confirmation() {
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "rebuild-embeddings",
+        "--from",
+        "legacy:model:16",
+        "--force",
+    ])
+    .expect("embedding rebuild command");
+    match cli.command {
+        Some(Command::RebuildEmbeddings { from, force }) => {
+            assert_eq!(from, "legacy:model:16");
+            assert!(force);
+        }
+        _ => panic!("expected the rebuild-embeddings subcommand"),
+    }
+}
+
+#[tokio::test]
+async fn context_bundle_output_is_stable_cited_json() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
+    store
+        .ensure_fingerprint(&embedder.fingerprint())
+        .expect("fingerprint");
+    let content = "Deploy after validation.".to_string();
+    let vector = embedder
+        .embed(std::slice::from_ref(&content))
+        .await
+        .expect("embedding")
+        .remove(0);
+    store
+        .upsert(
+            &Document {
+                source: "notes".into(),
+                source_id: "runbook".into(),
+                title: "Release runbook".into(),
+                content: content.clone(),
+                uri: Some("file:///runbook.md".into()),
+                updated_at: Utc::now(),
+                project: "engineering".into(),
+                acl: Vec::new(),
+                metadata: serde_json::json!({}),
+            },
+            &[(content, vector)],
+        )
+        .expect("upsert");
+    store
+        .remember(&MemoryInput {
+            kind: "procedural".into(),
+            project: "engineering".into(),
+            title: "Deploy preference".into(),
+            content: "Always deploy after validation.".into(),
+            source: "agent".into(),
+            source_id: String::new(),
+            dedupe_key: Some("test:deploy-preference".into()),
+            confidence: 0.9,
+            importance: 0.8,
+            acl: Vec::new(),
+            provenance: serde_json::json!({"test":true}),
+            supersedes_id: None,
+            valid_until: None,
+        })
+        .expect("remember");
+
+    let bundle = context_bundle(
+        &store,
+        &embedder,
+        "deploy",
+        Some("engineering"),
+        None,
+        10,
+        2_000,
+    )
+    .await
+    .expect("context bundle");
+    assert!(bundle.context.contains("### [1] Release runbook"));
+    assert!(
+        bundle
+            .context
+            .contains("source evidence for factual claims")
+    );
+    assert_eq!(bundle.evidence.len(), 1);
+    assert_eq!(bundle.memories.len(), 1);
+    assert_eq!(bundle.metrics.memories_included, 1);
+    assert_eq!(bundle.metrics.retrieved, 1);
+    assert_eq!(bundle.metrics.included, 1);
+    assert_eq!(bundle.metrics.omitted, 0);
+    assert_eq!(bundle.metrics.max_tokens, 2_000);
+
+    let json = serde_json::to_string_pretty(&bundle).expect("serialized bundle");
+    for field in [
+        "\"query\"",
+        "\"context\"",
+        "\"evidence\"",
+        "\"metrics\"",
+        "\"estimated_tokens\"",
+        "\"max_tokens\"",
+    ] {
+        assert!(json.contains(field), "missing {field} in {json}");
+    }
+    assert!(json.contains("### [1] Release runbook"));
+}
+
+#[test]
+fn local_memory_commands_record_metadata_only_audit_events() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.auth.audit_max_events = 10;
+    let store = Store::open(&config.database_path()).expect("store");
+    manage_memory(
+        &config,
+        &store,
+        &MemoryAction::Remember {
+            kind: "preference".into(),
+            content_type: None,
+            retention_tier: None,
+            scope: None,
+            project: "work".into(),
+            title: "Release style".into(),
+            content: "Prefer concise notes.".into(),
+            source: "agent".into(),
+            source_id: String::new(),
+            dedupe_key: Some("test:release-style".into()),
+            confidence: None,
+            importance: None,
+            acl: Vec::new(),
+            provenance: None,
+            supersedes_id: None,
+            valid_until: None,
+        },
+    )
+    .expect("remember command");
+    let id = store
+        .recall_memories("concise notes", Some("work"), None, 1, &["*".into()])
+        .expect("recall")
+        .pop()
+        .expect("memory")
+        .memory
+        .id;
+    manage_memory(
+        &config,
+        &store,
+        &MemoryAction::Recall {
+            query: "concise notes".into(),
+            project: Some("work".into()),
+            kind: None,
+            content_type: None,
+            retention_tier: None,
+            scope: None,
+            limit: 1,
+        },
+    )
+    .expect("recall command");
+    manage_memory(&config, &store, &MemoryAction::Forget { id }).expect("forget command");
+    let audit = store.audit_events(10).expect("audit");
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[0].action, "local-cli/memory/forget");
+    assert_eq!(audit[1].action, "local-cli/memory/recall");
+    assert_eq!(audit[2].action, "local-cli/memory/remember");
+    assert_eq!(audit[2].project.as_deref(), Some("work"));
+    assert_eq!(audit[2].source.as_deref(), Some("agent"));
+}
+
+#[test]
+fn addon_parent_guard_takes_only_a_plain_pid_above_one() {
+    assert_eq!(super::addon_parent_pid(Some("4242")), Some(4242));
+    for refused in [
+        None,
+        Some(""),
+        Some("1"),
+        Some("0"),
+        Some("-5"),
+        Some(" 42"),
+        Some("4x"),
+    ] {
+        assert_eq!(super::addon_parent_pid(refused), None, "{refused:?}");
+    }
+    assert_eq!(super::addon_parent_pid(Some("99999999999")), None);
+}

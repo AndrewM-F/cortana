@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { demoEvidence } from './demo'
+import { demoEvidence } from './demo/demo'
 import { buildAgentContext, estimateTokens } from './context'
 describe('agent context', () => {
   test('packs provenance and numbered evidence', () => {
