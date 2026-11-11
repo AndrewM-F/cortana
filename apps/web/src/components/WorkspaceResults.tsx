@@ -190,8 +190,8 @@ export function AnswerView(props: {
         <Alert variant="warning" role="status">
           <AlertDescription>
             {props.response?.retrieval_mode === 'incomplete'
-              ? 'Some retrieval did not complete; the evidence may be incomplete.'
-              : 'Embedding retrieval is temporarily unavailable; these citations came from exact-term search.'}
+              ? 'Retrieval incomplete. Evidence may be partial.'
+              : 'Semantic search unavailable. Showing exact-term matches.'}
           </AlertDescription>
         </Alert>
       </Show>
@@ -247,8 +247,8 @@ export function AnswerView(props: {
       <Callout size="sm">
         <Text variant="caption" tone="muted" as="p">
           {props.response?.mode === 'synthesized'
-            ? 'Synthesized from the cited passages. Open a source to inspect the original evidence.'
-            : 'Extractive mode keeps citations stable when no synthesis model is configured.'}
+            ? 'Synthesized from the cited passages.'
+            : 'Extracted from the cited passages.'}
         </Text>
       </Callout>
     </article>

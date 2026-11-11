@@ -67,7 +67,8 @@ export function AuditSection() {
     <SettingsSection
       bodyLayout="content"
       title="Audit trail"
-      description="Bounded metadata-only runtime and Desktop events. Queries, document contents, bearer tokens, and secret values are excluded."
+      description="Runtime and Desktop events, metadata only."
+      help="Queries, document contents, bearer tokens and secret values are never recorded."
     >
       <div class="source-settings-toolbar">
         <span>
@@ -115,7 +116,7 @@ export function AuditSection() {
       )}
       <AuditList
         title="Runtime retrieval"
-        detail="Retrieval requests handled by the runtime are recorded here."
+        detail="Retrieval requests handled by the runtime."
         events={runtime()}
       />
       <AuditList

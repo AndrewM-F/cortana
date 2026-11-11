@@ -189,7 +189,7 @@ export function ContextPanel(props: {
               workspace scope.
             </Text>
             <ActionButton
-              tooltip={'Retrieve a bounded workspace context bundle for agent integrations.'}
+              tooltip={'Retrieve context for agents'}
               variant="outline"
               size="sm"
               class="w-full"

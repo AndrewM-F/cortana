@@ -224,11 +224,7 @@ test('buzz community chooser warns when discovery is truncated at 100 communitie
     expect(
       screen
         .getAllByRole('alert')
-        .some((alert) =>
-          alert.textContent?.includes(
-            'Buzz returned more than 100 communities; select from the first 100.'
-          )
-        )
+        .some((alert) => alert.textContent?.includes('Showing the first 100 communities.'))
     ).toBe(true)
   )
 })

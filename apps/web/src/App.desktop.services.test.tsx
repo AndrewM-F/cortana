@@ -413,8 +413,10 @@ test('services settings name the install path for services that are not installe
   // The shell's default report installs nothing, so every card is a
   // not-installed card: a bare "Not installed" with disabled controls left no
   // install path, so each card must name the control that changes its state.
-  await waitFor(() => expect(screen.getByText(/Recurring ingestion is opt-in/)).toBeTruthy())
-  expect(screen.getAllByText(/Installs with the core service set/).length).toBeGreaterThan(0)
+  await waitFor(() =>
+    expect(screen.getByText(/Opt-in. Use Enable recurring sync above/)).toBeTruthy()
+  )
+  expect(screen.getAllByText(/Use Install core services above/).length).toBeGreaterThan(0)
   expect(screen.queryByRole('button', { name: 'Start' })).toBeNull()
   expect(await screen.findByRole('button', { name: /Enable recurring sync/ })).toBeTruthy()
   expect(await screen.findByRole('button', { name: /Install core services/ })).toBeTruthy()
@@ -1185,11 +1187,7 @@ test('readiness labels failed checks in sentence case and explains a block with 
       })
     )
     await waitFor(() => expect(screen.getByText('Local API is ready.')).toBeTruthy())
-    expect(
-      screen.getByText(
-        'Readiness is blocked, but no individual check reported a failure. Review the production gates above, then run the scan again.'
-      )
-    ).toBeTruthy()
+    expect(screen.getByText('Readiness blocked with no failed check. Rescan.')).toBeTruthy()
     expect(screen.queryByText(/unknown runtime check/)).toBeNull()
   } finally {
     state.readinessScan = originalScan

@@ -44,7 +44,7 @@ export function EmbeddingSection(incoming: {
   return (
     <ProviderSection
       title="Embedding model"
-      description="Local Qwen maximizes privacy and cache reuse. Cloud endpoints must use HTTPS."
+      description="Local Qwen is most private. Cloud endpoints need HTTPS."
       provider={props.settings.embedding}
       secrets={props.settings.secrets}
       secretValues={props.secretValues}
@@ -402,7 +402,7 @@ export function QuerySection(incoming: {
   return (
     <ProviderSection
       title="Query and answer model"
-      description="Retrieval always works locally. Enable synthesis to create grounded answers with citations."
+      description="Retrieval is always local. Synthesis adds cited answers."
       provider={props.settings.query}
       secrets={props.secrets}
       secretValues={props.secretValues}
@@ -419,7 +419,7 @@ export function QuerySection(incoming: {
     >
       <SettingsRow
         label="Grounded answer synthesis"
-        description="Uses retrieved evidence and validates citation indices before returning an answer."
+        description="Answers only from cited evidence."
       >
         <Switch
           aria-label="Enable answer synthesis"

@@ -1047,7 +1047,10 @@ test('answer notes use the shared Callout and keep the memory block a labelled r
   const memory = screen.getByRole('region', { name: 'Native agent memory' })
   expect(memory.getAttribute('data-slot')).toBe('callout')
   expect(memory.querySelectorAll('article').length).toBe(2)
-  expect(callouts[2]?.textContent).toContain('Extractive mode keeps citations stable')
+  // Extractive answers also come from a configured model's fallback (no evidence, invalid
+  // citations, a failed request), so the note does not claim the model is unconfigured.
+  expect(callouts[2]?.textContent).toContain('Extracted from the cited passages.')
+  expect(callouts[2]?.textContent).not.toContain('configured')
   expect(document.querySelector('.answer-copy, .answer-memory, .answer-note')).toBeNull()
 })
 test('a reflection keeps its chronology and proposed memories as labelled Callout regions', async () => {

@@ -39,7 +39,7 @@ test('workspace logo files reject unsupported types', async () => {
   const svg = new File(['<svg/>'], 'logo.svg', {
     type: 'image/svg+xml',
   })
-  await expect(readWorkspaceLogoFile(svg)).rejects.toThrow('Choose a raster image')
+  await expect(readWorkspaceLogoFile(svg)).rejects.toThrow('Choose an image')
 })
 test('workspace logo files over 200 KB are resized and compressed to a valid JPEG', async () => {
   const previousImage = globalThis.Image

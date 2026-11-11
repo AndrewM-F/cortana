@@ -201,7 +201,8 @@ export function WorkspaceSection(incoming: {
     <SettingsSection
       bodyLayout="content"
       title="Workspaces"
-      description="Create isolated query scopes and assign each source or account to one workspace. Workspace logos stay local to this Desktop profile and never enter the index or portable settings export."
+      description="Separate query scopes. Each source belongs to one."
+      help="Workspace logos stay in this Desktop profile and never enter the index or a settings export."
     >
       {props.settings.workspaces.length > 6 && (
         <FormField
@@ -377,7 +378,7 @@ export function WorkspaceSection(incoming: {
                       label="Workspace theme"
                       hint={
                         workspaceOverride(workspace().id)
-                          ? `Overrides the device default (${themeLabel(deviceTheme())}). Choose Device default to clear it.`
+                          ? `Overrides the device default (${themeLabel(deviceTheme())}).`
                           : 'Following the device default.'
                       }
                     >

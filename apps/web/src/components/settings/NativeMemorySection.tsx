@@ -23,7 +23,8 @@ export function NativeMemorySection(
     <SettingsSection
       bodyLayout="content"
       title="Native agentic memory"
-      description="Cortana keeps operational memory in its own private local store. Memory is explicit, scoped, auditable, and protected by the local data-directory permissions."
+      description="Private, local, scoped memory."
+      help="Memory is explicit, scoped and auditable, and protected by the data directory’s permissions."
     >
       <Alert role="status">
         <AlertDescription>

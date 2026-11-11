@@ -237,9 +237,7 @@ export function SourcesSection(
       if (!authorization.authorized) {
         return {
           tone: 'error' as const,
-          text: account
-            ? `Not authorized (${account}) — authorize this account to reconnect every source that uses it`
-            : 'Not authorized — authorize to continue',
+          text: account ? `Not authorized (${account})` : 'Not authorized — authorize to continue',
         }
       }
     }
@@ -276,7 +274,7 @@ export function SourcesSection(
     if (validation.complete === false) {
       return {
         tone: 'warning' as const,
-        text: 'Sample validation only — a full validation is required for sync',
+        text: 'Sample validation only. Sync needs a full one.',
       }
     }
     const prefix = authorization?.authorized && account ? `Authorized (${account}) · ` : ''
@@ -740,9 +738,7 @@ export function SourcesSection(
         },
       }))
       if (result.truncated) {
-        setError(
-          'GitHub returned more than 1,000 repositories; select from the most recently updated 1,000.'
-        )
+        setError('Showing the 1,000 most recently updated repositories.')
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'GitHub repository discovery failed')
@@ -775,7 +771,7 @@ export function SourcesSection(
         },
       }))
       if (result.truncated) {
-        setError('Discord returned more than 100 servers; select from the first 100.')
+        setError('Showing the first 100 servers.')
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Discord channel discovery failed')
@@ -828,7 +824,7 @@ export function SourcesSection(
         },
       }))
       if (result.truncated) {
-        setError('Discord returned more than 100 servers; select from the first 100.')
+        setError('Showing the first 100 servers.')
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Discord server discovery failed')
@@ -861,7 +857,7 @@ export function SourcesSection(
         },
       }))
       if (result.truncated) {
-        setError('Slack returned more than 100 teams; select from the first 100.')
+        setError('Showing the first 100 teams.')
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Slack workspace discovery failed')
@@ -895,7 +891,7 @@ export function SourcesSection(
         },
       }))
       if (result.truncated) {
-        setError('Buzz returned more than 100 communities; select from the first 100.')
+        setError('Showing the first 100 communities.')
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Buzz community discovery failed')
@@ -1006,7 +1002,8 @@ export function SourcesSection(
     <SettingsSection
       bodyLayout="content"
       title="Ingestion sources"
-      description="Configure local and account-backed sources per workspace. Saving never ingests data. Most users only need Check connection followed by Initial sync; budget validation runs inside the initial-sync flow, while Trial sync remains an optional guarded recovery check."
+      description="Sources per workspace. Saving never ingests data."
+      help="Most sources need only Check connection, then Initial sync. Budget validation runs inside Initial sync; Trial sync is an optional recovery check."
     >
       <div class="p-4">
         <Dialog open={sourceTypeOpen()} onOpenChange={setSourceTypeOpen}>
@@ -1031,11 +1028,11 @@ export function SourcesSection(
               <DialogTitle>Choose a source type</DialogTitle>
               <DialogDescription>
                 {sourceType() === 'filesystem'
-                  ? `Choose a file or folder for ${selectedWorkspace()?.name || 'the first workspace'}. Cortana will populate the source from your selection.`
+                  ? `Choose a file or folder for ${selectedWorkspace()?.name || 'the first workspace'}.`
                   : sourceType() === 'buzz'
-                    ? `Add a Buzz connector for ${selectedWorkspace()?.name || 'the first workspace'}, then open advanced settings to choose communities.`
-                    : `Connect ${SOURCE_KINDS.find((kind) => kind.value === sourceType())?.label || 'this provider'} to ${selectedWorkspace()?.name || 'the first workspace'}. Cortana will collect the required connection files, save the populated source, and launch authorization.`}{' '}
-                No content is indexed until you run validation or sync.
+                    ? `Add a Buzz connector for ${selectedWorkspace()?.name || 'the first workspace'}, then choose communities.`
+                    : `Connect ${SOURCE_KINDS.find((kind) => kind.value === sourceType())?.label || 'this provider'} to ${selectedWorkspace()?.name || 'the first workspace'}.`}{' '}
+                Nothing is indexed until you sync.
               </DialogDescription>
             </DialogHeader>
             <RadioGroup
@@ -1151,16 +1148,14 @@ export function SourcesSection(
             <Text as="p" variant="micro" tone="muted" class="mt-2">
               {selectedWorkspace()
                 ? `Showing sources assigned to ${selectedWorkspace()!.name}.`
-                : 'Assign legacy sources to a workspace before enabling or syncing them.'}
+                : 'Assign these sources to a workspace before syncing.'}
             </Text>
 
             {activeJob() && (
               <div class="mb-3.5">
                 <Alert class="safety-note" role="status">
                   <AlertDescription>
-                    Settings for {activeJob()!.source} are locked while its operation is running.
-                    Other sources remain configurable, but source actions still wait until this
-                    operation finishes.
+                    {activeJob()!.source} is locked while its operation runs.
                   </AlertDescription>
                 </Alert>
               </div>
@@ -1171,7 +1166,7 @@ export function SourcesSection(
                 <EmptyState
                   headingLevel={3}
                   title="No sources configured"
-                  detail="Choose a source type for this workspace, then save and run bounded validation."
+                  detail="Add a source, then check its connection."
                 />
               )}
               {props.settings.sources.length > 0 && visibleSources().length === 0 && (
@@ -1185,7 +1180,7 @@ export function SourcesSection(
                   detail={
                     sourceWorkspace() === UNASSIGNED_WORKSPACE
                       ? 'All configured sources are assigned to a workspace.'
-                      : 'Add a source to this workspace or switch workspaces from the application sidebar.'
+                      : 'Add one, or switch workspaces in the sidebar.'
                   }
                 />
               )}
@@ -1483,7 +1478,7 @@ export function SourcesSection(
                                     <>
                                       <FormField
                                         label="Include Apple Notes folders"
-                                        hint="one exact folder name per line; leave empty to include every folder. On first validation, allow Cortana or the invoking terminal under macOS Privacy & Security > Automation."
+                                        hint="one folder per line; empty includes all. macOS asks for Automation access."
                                         class="col-span-full"
                                       >
                                         <Textarea
@@ -1500,7 +1495,7 @@ export function SourcesSection(
                                       </FormField>
                                       <FormField
                                         label="Exclude Apple Notes folders"
-                                        hint="one exact folder name per line; exclusions win when both lists match"
+                                        hint="one folder per line; exclusions win"
                                         class="col-span-full"
                                       >
                                         <Textarea
@@ -1560,7 +1555,7 @@ export function SourcesSection(
                                   {source().kind === 'buzz' && (
                                     <FormField
                                       label="Community chooser"
-                                      hint="assign the communities this workspace may index; the list comes from Buzz's read-only agents/teams.json identity file in the configured data directory, so make sure the Buzz app has written it first"
+                                      hint="communities this workspace may index; open Buzz once first"
                                       group
                                       class="col-span-full"
                                     >
@@ -1666,7 +1661,7 @@ export function SourcesSection(
                                     <>
                                       <FormField
                                         label="Google OAuth token file"
-                                        hint="private token created by Cortana; optional when a token path environment variable is configured"
+                                        hint="created by Cortana; optional with a token path variable"
                                         class="col-span-full"
                                       >
                                         <InputGroup>
@@ -1737,7 +1732,7 @@ export function SourcesSection(
                                       </FormField>
                                       <FormField
                                         label="Google token path environment variable"
-                                        hint="optional; its value must be an absolute OAuth token JSON path"
+                                        hint="optional; an absolute token JSON path"
                                       >
                                         <Input
                                           value={source().token_env || ''}
@@ -1817,7 +1812,7 @@ export function SourcesSection(
                                     <>
                                       <FormField
                                         label="Repository chooser"
-                                        hint="discover accessible repositories, then select only the ones Cortana may index"
+                                        hint="select the repositories Cortana may index"
                                         group
                                         class="col-span-full"
                                       >
@@ -1883,7 +1878,7 @@ export function SourcesSection(
                                       </FormField>
                                       <FormField
                                         label="GitHub OAuth token file"
-                                        hint="private token created by Cortana; use this for OAuth or leave blank for an environment token"
+                                        hint="created by Cortana; blank uses an environment token"
                                         class="col-span-full"
                                       >
                                         <InputGroup>
@@ -1924,7 +1919,7 @@ export function SourcesSection(
                                       {source().kind === 'discord' && (
                                         <FormField
                                           label="Server chooser"
-                                          hint="assign the servers this workspace may index; approve Cortana in Discord Desktop first, then discover and check the servers to assign"
+                                          hint="servers this workspace may index; approve in Discord first"
                                           group
                                           class="col-span-full"
                                         >
@@ -1994,7 +1989,7 @@ export function SourcesSection(
                                       {source().kind === 'discord' && (
                                         <FormField
                                           label="Channel chooser"
-                                          hint="discover channels through the running Discord Desktop RPC client, then select only the channels Cortana may index; channels outside assigned servers stay available when no servers are assigned"
+                                          hint="channels Cortana may index; needs Discord Desktop running"
                                           group
                                           class="col-span-full"
                                         >
@@ -2133,7 +2128,7 @@ export function SourcesSection(
                                         }
                                         hint={
                                           source().kind === 'github'
-                                            ? 'one owner/repository per line; only these repositories are indexed'
+                                            ? 'one owner/repository per line; only these are indexed'
                                             : 'comma or line separated'
                                         }
                                         class="col-span-full"
@@ -2246,7 +2241,7 @@ export function SourcesSection(
                                         <>
                                           <FormField
                                             label="Discord RPC token file"
-                                            hint="private access token created through Discord Desktop RPC; used for server, channel, and message reads"
+                                            hint="created through Discord Desktop"
                                             class="col-span-full"
                                           >
                                             <InputGroup>
@@ -2283,7 +2278,7 @@ export function SourcesSection(
                                           </FormField>
                                           <FormField
                                             label="Discord RPC client JSON"
-                                            hint="JSON containing the Discord application client_id and optional client_secret"
+                                            hint="client_id and optional client_secret"
                                             class="col-span-full"
                                           >
                                             <InputGroup>
@@ -2324,7 +2319,7 @@ export function SourcesSection(
                                         <>
                                           <FormField
                                             label="Workspace chooser"
-                                            hint="assign the workspace this source may index; authorize with Slack first, then discover and check the workspace to assign. A Slack user token is scoped to exactly one workspace, so at most one team can be assigned per source"
+                                            hint="one Slack workspace per source; authorize first"
                                             group
                                             class="col-span-full"
                                           >
@@ -2392,7 +2387,7 @@ export function SourcesSection(
                                           </FormField>
                                           <FormField
                                             label="Slack OAuth token file"
-                                            hint="private user token created by Cortana; used only to list the workspace for assignment. The SLACK_BOT_TOKEN environment variable is separate and stays the message-sync credential"
+                                            hint="created by Cortana; only lists the workspace. SLACK_BOT_TOKEN syncs messages."
                                             class="col-span-full"
                                           >
                                             <InputGroup>
@@ -2803,8 +2798,8 @@ function InitialSyncFlow(incoming: {
                 <AlertDescription>
                   <span>
                     {currentPlan.validation_covers_budget === false
-                      ? 'The latest validation used smaller limits. Run a read-only validation with this budget before syncing.'
-                      : 'This source has no validation record. Run a read-only validation with this budget before syncing.'}
+                      ? 'Last validation used smaller limits. Validate again before syncing.'
+                      : 'Not validated yet. Validate before syncing.'}
                   </span>
                 </AlertDescription>
                 {!props.busy && (

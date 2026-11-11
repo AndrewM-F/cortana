@@ -310,7 +310,7 @@ function headerSlots(props: HeaderProps) {
               variant="ghost"
               size="icon-sm"
               aria-label="System status"
-              tooltip="Review source jobs, service health, installation, and update status."
+              tooltip="Jobs, services and updates"
             >
               <Activity aria-hidden="true" />
             </PopoverTrigger>

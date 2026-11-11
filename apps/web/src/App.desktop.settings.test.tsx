@@ -1759,9 +1759,7 @@ test('device default theme applies to workspaces without an override and clears 
   expect((workTheme as HTMLSelectElement).value).toBe('')
   expect(within(workTheme).getByRole('option', { name: 'Device default · Adea' })).toBeTruthy()
   expect(screen.getAllByText('Following the device default.')).toHaveLength(1)
-  expect(
-    screen.getByText('Overrides the device default (Adea). Choose Device default to clear it.')
-  ).toBeTruthy()
+  expect(screen.getByText('Overrides the device default (Adea).')).toBeTruthy()
   expect(screen.getByText('Workspaces without their own theme use Adea.')).toBeTruthy()
   // Work has no override, so changing the device default applies immediately.
   fireEvent.change(deviceTheme, { target: { value: 'nord' } })

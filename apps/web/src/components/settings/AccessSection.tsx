@@ -66,7 +66,8 @@ export function AccessSection(
     <SettingsSection
       bodyLayout="content"
       title="Agent access"
-      description="Create named bearer principals with least-privilege scopes and workspace ACL labels. Token values are write-only and never return to the renderer."
+      description="Tokens for agents, scoped per workspace."
+      help="Each principal gets least-privilege scopes and workspace ACL labels. Token values are write-only and never return to the app."
     >
       <div class="principal-list">
         <Index each={props.settings.auth_principals}>

@@ -394,9 +394,7 @@ test('keeps the review queue available while disabling owner-only consolidation 
 test('surfaces bounded-response truncation instead of presenting a partial queue as complete', async () => {
   const api = client()
   api.listCandidates = () =>
-    Promise.reject(
-      new Error('Memory candidate review was truncated; narrow the search or status filter')
-    )
+    Promise.reject(new Error('List truncated. Narrow the search or filter.'))
   render(() => <MemoryReview client={api} />)
   expect((await screen.findByRole('alert')).textContent).toMatch(/truncated.*narrow/i)
   // The failed queue is not an empty queue: the Empty state stays hidden.
