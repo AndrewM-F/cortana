@@ -11,15 +11,15 @@
   },
   "dependencies": {
     "@adea-ai/app-framework": "0.36.1",
-    "@adea-ai/themes": "0.11.15",
-    "@adea-ai/ui": "0.151.13",
-    "lucide-solid": "^1.65.0",
-    "simple-icons": "^16.33.0",
-    "solid-js": "^1.9.18"
+    "@adea-ai/themes": "0.11.16",
+    "@adea-ai/ui": "0.151.15",
+    "lucide-solid": "^1.71.0",
+    "simple-icons": "^16.37.0",
+    "solid-js": "^1.9.19"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.3",
-    "@testing-library/user-event": "^14.6.7",
-    "tailwindcss": "^4.3.3"
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/user-event": "^14.6.9",
+    "tailwindcss": "^4.3.5"
   }
 }

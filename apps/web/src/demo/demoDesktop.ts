@@ -9,7 +9,7 @@ import type {
   DesktopUpdate,
 } from '../types'
 
-export const demoDesktopSettings: DesktopSettings = {
+const demoDesktopSettings: DesktopSettings = {
   config_path: '/example/cortana/config.toml',
   secret_file_path: '/example/cortana/secrets.env',
   secret_file_managed: true,
@@ -124,7 +124,7 @@ export const demoDesktopServices: DesktopServiceReport = {
   })),
 }
 
-export const demoDesktopUpdate: DesktopUpdate = {
+const demoDesktopUpdate: DesktopUpdate = {
   current_version: 'demo',
   available_version: 'demo-next',
   release_date: '2026-08-27T00:00:00Z',
@@ -138,7 +138,7 @@ export const demoDesktopUpdate: DesktopUpdate = {
   restart_required: false,
 }
 
-export const demoDesktopReadiness: DesktopReadiness = {
+const demoDesktopReadiness: DesktopReadiness = {
   scanned_at_unix_seconds: 1_787_785_600,
   platform: 'demo',
   tools_ready: true,
