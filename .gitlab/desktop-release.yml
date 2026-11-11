@@ -54,6 +54,9 @@ desktop-daily:linux-x64:
   variables:
     ADEA_RUNNER_PLATFORM: linux/amd64
     DESKTOP_LINUX_PACKAGES: awscli
+    # TypeScript 7's tsc.js re-execs with process.execve, which aborts (EINVAL) under emulation;
+    # without it the launcher falls back to execFileSync. Affects node only, not bun.
+    NODE_OPTIONS: --import=data:text/javascript,delete%20process.execve
   before_script:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends $DESKTOP_LINUX_PACKAGES >/dev/null
