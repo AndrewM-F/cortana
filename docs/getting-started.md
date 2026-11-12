@@ -23,7 +23,7 @@ The installer preserves an existing configuration, index, backups, and secrets. 
 authorize an account, download a connector corpus, start a sync, or enable a scheduler by itself.
 
 Before you begin, use a qualified release package for your operating system and CPU and keep
-at least one backup location available. The v0.73.1 source release prepares a macOS arm64 daily <!-- x-release-please-version -->
+at least one backup location available. The v0.74.0 source release prepares a macOS arm64 daily <!-- x-release-please-version -->
 Desktop build; it does not establish Windows or Linux qualification, core archive availability,
 or stable promotion. Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json)
 for the version actually published. The macOS build uses ad-hoc signing when no Developer ID is
@@ -35,7 +35,7 @@ host-acceptance notes in the [Desktop audit](desktop-ux-audit.md).
 
 1. **Download Cortana Desktop.** Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json)
    for an available macOS arm64 package. The source version is
-   **v0.73.1**; <!-- x-release-please-version --> [Release history](releases.md) records its verifier state and remaining trust gate.
+   **v0.74.0**; <!-- x-release-please-version --> [Release history](releases.md) records its verifier state and remaining trust gate.
 2. **Install and launch.** Approve the optional tooling that Cortana offers to install. Choose a
    local Qwen-compatible embedding runtime if you want local embeddings; choose a cloud provider
    if you do not want local model tooling.
