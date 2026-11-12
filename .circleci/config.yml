@@ -4,14 +4,50 @@
 # release: release-please against GitLab (shared script from adea-ai/misc/ci-templates). On an
 #   ordinary commit it opens or updates the release merge request and sets it to auto-merge once its
 #   pipeline exists. Once a release merge request has merged, it checks that the release merge
-#   request's own GitLab pipeline passed, then creates the GitLab release and its v<x.y.z> tag. The
-#   tag's GitLab pipeline builds, signs and publishes the desktop app (.gitlab-ci.yml).
+#   request's own GitLab pipeline passed, then creates the GitLab release and its v<x.y.z> tag.
+#
+# desktop-release: on that tag (a GitLab "Tag Push" trigger), builds and publishes the desktop daily
+#   for macOS arm64 and linux-x64 to the release feed (https://adea.dev/releases/) with the
+#   app-framework's adea-desktop-release and Cortana's hooks (scripts/desktop-release-hooks.sh), then
+#   promotes the newest qualified daily to stable once its soak has passed. The logic is in those
+#   scripts, so the jobs stay thin enough to move to another CI as they are. GitLab's own runners
+#   only test merge requests.
+#   Contexts: release-feed (CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, optional
+#   STABLE_PROMOTION_HELD=true) and cortana-desktop-release (DESKTOP_UPDATE_SIGNING_KEY_B64, key id
+#   cortana-desktop-2026b; CORTANA_ADDON_SIGNING_KEY_B64), each base64 of the key PEM.
 version: 2.1
 
 parameters:
   release_tooling_ref:
     type: string
     default: v1
+
+commands:
+  release-setup:
+    description: The toolchain .mise.toml pins, the aws CLI, the dependencies and the release inputs
+    steps:
+      - run:
+          name: Install mise, the pinned tools and the aws CLI
+          command: |
+            curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh
+            "$HOME/.local/bin/mise" trust --yes "$PWD/.mise.toml"
+            "$HOME/.local/bin/mise" install --yes
+            # A static PATH prefix: bun's script shells source BASH_ENV too, and a live `mise env`
+            # there replaces PATH (node_modules/.bin, or the tools in another directory, go missing).
+            echo "export PATH=\"$("$HOME/.local/bin/mise" bin-paths | paste -sd: -):\$PATH\"" >> "$BASH_ENV"
+            if ! command -v aws >/dev/null; then
+              if [ "$(uname -s)" = Darwin ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install awscli
+              else
+                curl -fsSL -o /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"
+                unzip -q /tmp/awscli.zip -d /tmp && sudo /tmp/aws/install
+              fi
+            fi
+      # The framework's release script reads GitLab's CI variable names.
+      - run:
+          name: Map CircleCI's release inputs to the release script's names
+          command: |
+            echo "export CI_COMMIT_TAG=\"$CIRCLE_TAG\" CI_COMMIT_SHA=\"$CIRCLE_SHA1\" CI_PIPELINE_ID=\"$CIRCLE_WORKFLOW_ID\"" >> "$BASH_ENV"
+      - run: bun install --frozen-lockfile
 
 jobs:
   release:
@@ -31,6 +67,79 @@ jobs:
           name: release-please
           command: NODE_PATH="$HOME/rp/node_modules" node "$HOME/release-please-gitlab.mjs"
 
+  desktop-daily-macos:
+    macos:
+      xcode: 26.2.0
+    resource_class: m4pro.medium
+    environment: &release-env
+      DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
+      ADEA_APP_RENDERER: native
+    steps:
+      - checkout
+      - release-setup
+      - run:
+          name: Build and publish the macOS arm64 daily
+          no_output_timeout: 60m
+          command: node_modules/.bin/adea-desktop-release daily
+
+  # Native x86-64: Electrobun's linux-x64 Hutch cannot run under Rosetta emulation.
+  desktop-daily-linux:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    environment: *release-env
+    steps:
+      - checkout
+      - release-setup
+      - run:
+          name: Build and publish the linux-x64 daily
+          no_output_timeout: 60m
+          command: node_modules/.bin/adea-desktop-release daily
+
+  # Promotes the newest qualified daily (not only this tag's) once its 96 h soak has passed;
+  # otherwise it promotes nothing and succeeds. STABLE_PROMOTION_HELD=true in release-feed holds it.
+  desktop-stable:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    environment: *release-env
+    steps:
+      - run:
+          name: Stop when promotion is held
+          command: |
+            if [ "${STABLE_PROMOTION_HELD:-}" = true ]; then echo "stable promotion is held"; circleci-agent step halt; fi
+      - checkout
+      - release-setup
+      - run:
+          name: Promote to stable
+          command: node_modules/.bin/adea-desktop-release stable
+
+# The release lane, serialized as one unit by the serial-group on its workflow invocation: one
+# tag's jobs finish before the next tag's start, and inside a tag the jobs that write the feed's
+# shared files (release.json, index.json, channels) run one after another.
+job-groups:
+  desktop-release-lane:
+    jobs:
+      - desktop-daily-macos:
+          context: [release-feed, cortana-desktop-release]
+          filters: &release-tags
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
+      # After macOS whatever its outcome: a broken macOS lane never holds back Linux.
+      - desktop-daily-linux:
+          context: [release-feed, cortana-desktop-release]
+          requires:
+            - desktop-daily-macos: [success, failed, canceled]
+          filters: *release-tags
+      # Stable waits for the Linux daily too (a tag promoted first refuses the Linux cut), but not on
+      # its success: a broken Linux lane never holds back stable.
+      - desktop-stable:
+          context: [release-feed]
+          requires:
+            - desktop-daily-macos
+            - desktop-daily-linux: [success, failed, canceled]
+          filters: *release-tags
+
 workflows:
   release:
     when:
@@ -38,3 +147,15 @@ workflows:
     jobs:
       - release:
           context: release-please
+
+  desktop-release:
+    when:
+      matches:
+        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+        value: << pipeline.git.tag >>
+    jobs:
+      - desktop-release-lane:
+          serial-group: << pipeline.project.slug >>/desktop-release
+          filters:
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+$/

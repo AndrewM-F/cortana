@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cortana's hooks for the framework's adea-desktop-release (.gitlab/desktop-release.yml). The
+# Cortana's hooks for the framework's adea-desktop-release (.circleci/config.yml). The
 # framework runs them from apps/desktop-electrobun as package scripts:
 #
 #   release:preflight <tag> <platform>                            before the build
@@ -10,7 +10,7 @@
 # installer looks it up (scripts/sign-addon-manifest.mjs). A stable promotion adds nothing: the
 # add-on is already in the daily's immutable files.
 #
-# Environment: CORTANA_ADDON_SIGNING_KEY_B64 (protected, masked, hidden CI variable), base64 of
+# Environment: CORTANA_ADDON_SIGNING_KEY_B64 (CircleCI context cortana-desktop-release), base64 of
 # the add-on key PEM. It is decoded only into the signing process's environment, never to disk.
 set -euo pipefail
 say() { printf '%s\n' "$*"; }

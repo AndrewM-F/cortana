@@ -7,7 +7,6 @@ include:
       - templates/bun.yml
       - templates/rust.yml
       - templates/python.yml
-  - local: .gitlab/desktop-release.yml
 
 # A release merge request's pipeline runs only the template's release-mr job, so nothing checked that
 # release-please's version bump leaves docs/releases.md consistent. Hand-written prose in the current
