@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.0...v0.74.1) (2026-11-12)
+
+
+### CI
+
+* **release:** move desktop builds and releases to CircleCI ([d1757cf](https://gitlab.com/adea-ai/ade/cortana/commit/d1757cfc2f9f258be1dcf3a73491335f2e9ed341))
+
 ## [0.74.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.73.1...v0.74.0) (2026-11-12)
 
 
