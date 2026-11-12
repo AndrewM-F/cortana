@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.73.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.72.6...v0.73.0) (2026-11-12)
+
+
+### Features
+
+* **desktop:** align the Cortana host with the framework template's packaged startup ([23c42c4](https://gitlab.com/adea-ai/ade/cortana/commit/23c42c4a7463b4a3a29341e650338c19e8d6830b))
+* **desktop:** framework 0.35.0, packaged update path and shared helpers ([b8d72d8](https://gitlab.com/adea-ai/ade/cortana/commit/b8d72d81215e21e7fd92f02d8b9c8afdd117eca6))
+
+
+### Bug Fixes
+
+* batched fixes and docs ([f11f91d](https://gitlab.com/adea-ai/ade/cortana/commit/f11f91dc58a980a30c11df88ffdba57369136f14))
+* batched fixes and docs ([1c93d50](https://gitlab.com/adea-ai/ade/cortana/commit/1c93d50cdf87a4ca9e9ea9ed07e9e4ad96f5c161))
+* **eval:** avoid overwriting report outputs ([a5590d8](https://gitlab.com/adea-ai/ade/cortana/commit/a5590d8d082c6feba8697e3624c7f1c3792f59c6))
+* **release:** drop the runner's token URL rewrite before the desktop cut ([98493ab](https://gitlab.com/adea-ai/ade/cortana/commit/98493ab0fcb3923fe1c9f5543d3c6685e48d7aab))
+* **release:** keep tsc off process.execve in the linux-x64 daily ([b16aca7](https://gitlab.com/adea-ai/ade/cortana/commit/b16aca7198f06c36fe578a2417aa3f9b30e7beb0))
+* **security:** resolve first-pipeline findings ([033a246](https://gitlab.com/adea-ai/ade/cortana/commit/033a2463e44b3ac5bd9d7f5832953be6d1544748))
+* **test:** fetch crates before the offline lockfile check ([991c901](https://gitlab.com/adea-ai/ade/cortana/commit/991c901cd2eee3dfe785343531437beb9be17386))
+* **web:** cut excess copy across settings, sources and status views ([a2616e0](https://gitlab.com/adea-ai/ade/cortana/commit/a2616e03c9742289e5e91afe22fa7bd7d5c2cdc1))
+* **web:** release unused shared media query listeners ([246891a](https://gitlab.com/adea-ai/ade/cortana/commit/246891a8f3c9f22f8d5c9cdc67ca2c1744f902f2))
+
+
+### Performance
+
+* **web:** load the answer, reflection and timeline views on demand ([1eda468](https://gitlab.com/adea-ai/ade/cortana/commit/1eda468cef4d2c5aa18964fdfbf14206ebe9d6e6))
+
+
+### Documentation
+
+* **agents:** use GitButler and stop creating worktrees ([b88b763](https://gitlab.com/adea-ai/ade/cortana/commit/b88b763dbf02a303b434292695e57308da76c7ff))
+* require design canvas sync for UI changes ([6adefe2](https://gitlab.com/adea-ai/ade/cortana/commit/6adefe2edcff9fdf541d4d864f1bb32ad5f8ca1a))
+
+
+### Tests
+
+* share test fixtures; assert redacted memory never reaches context bundles ([1a09512](https://gitlab.com/adea-ai/ade/cortana/commit/1a095124405b69dc2ae09c027eae27a5d88239e1))
+
+
+### CI
+
+* follow ci-templates v1 ([b2cbc98](https://gitlab.com/adea-ai/ade/cortana/commit/b2cbc98c003e8941aafe4b1e31d46b0d53234640))
+* publish desktop releases from GitLab release tag pipelines ([9d53b95](https://gitlab.com/adea-ai/ade/cortana/commit/9d53b95cfd4379e4fdd746c1e87ae91d878a9e03))
+* release Cortana with CircleCI release-please, like the other repos ([d3a653d](https://gitlab.com/adea-ai/ade/cortana/commit/d3a653d5f4d55485851e166a3346da28de2de557))
+* **release:** publish desktop releases with the framework's adea-desktop-release ([9f86ac9](https://gitlab.com/adea-ai/ade/cortana/commit/9f86ac90b84ed0168972ddd9ad5286d6a075493b))
+* run each check once and test the desktop bridge crate ([4d6a638](https://gitlab.com/adea-ai/ade/cortana/commit/4d6a638f045f1fc8c3feebd68f6f350e87c57b93))
+* use ci-templates 1.5.2 ([e061c46](https://gitlab.com/adea-ai/ade/cortana/commit/e061c46f15b3a551faa8b623f4ba993b049dad69))
+* use the shared GitLab CI templates ([a7f96f7](https://gitlab.com/adea-ai/ade/cortana/commit/a7f96f7207b9830a893a6ba77a59b32ccec4b2a6))
+
+
+### Maintenance
+
+* add GitLab templates and use the shared Renovate preset ([a2cd2b9](https://gitlab.com/adea-ai/ade/cortana/commit/a2cd2b9be135682c8d6766cf25c9923fef591d4a))
+* adopt framework helpers, remove dead code and fix tool config ([de5b824](https://gitlab.com/adea-ai/ade/cortana/commit/de5b824a456ce50b071292605dfe4b082d8888d9))
+* carry final GitHub main commits onto GitLab ([983cda4](https://gitlab.com/adea-ai/ade/cortana/commit/983cda4771f6160da1cc64ee4c5e9ac4492fe483))
+* untangle cortana ([b356f19](https://gitlab.com/adea-ai/ade/cortana/commit/b356f195bffe9c2702a0da64b305c5eaa2aaa854))
+
 ## [0.72.6](https://github.com/adea-ai/cortana/compare/v0.72.5...v0.72.6) (2026-11-09)
 
 ### Bug Fixes
