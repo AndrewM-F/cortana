@@ -69,7 +69,12 @@ test('the daily publishes before promotion, and promotion can be held', () => {
   const install = 'bun install --frozen-lockfile'
   assert.deepEqual(daily.script, [install, 'node_modules/.bin/adea-desktop-release daily'])
   assert.deepEqual(stable.script, [install, 'node_modules/.bin/adea-desktop-release stable'])
-  assert.deepEqual(stable.needs, ['desktop-daily:macos-arm64'])
+  // Stable waits for the Linux daily without depending on its success.
+  assert.deepEqual(stable.needs, [
+    'desktop-daily:macos-arm64',
+    { job: 'desktop-daily:linux-x64', optional: true },
+  ])
+  assert.equal(stable.rules[0].when, 'always')
   assert.ok(stable.rules[0].if.includes('$STABLE_PROMOTION_HELD != "true"'))
 })
 
