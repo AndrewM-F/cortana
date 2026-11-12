@@ -1,3 +1,3 @@
 """Cortana second-brain platform."""
 
-__version__ = "0.72.6"  # x-release-please-version
+__version__ = "0.73.0"  # x-release-please-version

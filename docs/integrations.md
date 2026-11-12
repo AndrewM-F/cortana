@@ -15,7 +15,7 @@ configuration only.
 
 ## Current release boundary
 
-The current source version is `v0.72.6`. <!-- x-release-please-version --> The portable skill, MCP, HTTP,
+The current source version is `v0.73.0`. <!-- x-release-please-version --> The portable skill, MCP, HTTP,
 and CLI contracts below are version-aligned with that release. Installing the skill does not expose
 credentials, authorize a source, enable recurring sync, or change client configuration implicitly.
 
