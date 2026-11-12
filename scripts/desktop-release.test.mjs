@@ -63,6 +63,9 @@ test("releases run the framework's adea-desktop-release for the Electrobun app",
     })
   const setup = config.commands['release-setup'].steps.map((step) => step.run?.command ?? step.run)
   assert.ok(setup.some((command) => command.includes('CI_COMMIT_TAG=\\"$CIRCLE_TAG\\"')))
+  // Descriptor signing takes only a positive integer run id, never the workflow id (a UUID).
+  assert.ok(setup.some((command) => command.includes('CI_PIPELINE_ID=\\"$CIRCLE_BUILD_NUM\\"')))
+  assert.ok(!setup.some((command) => command.includes('CIRCLE_WORKFLOW_ID')))
   assert.ok(setup.includes('bun install --frozen-lockfile'))
   const app = JSON.parse(read('apps/desktop-electrobun/package.json'))
   assert.equal(
