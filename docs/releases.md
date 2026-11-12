@@ -12,7 +12,7 @@ under the automated manifest flow.
 ## Current release: v0.73.0 <!-- x-release-please-version -->
 
 The current source version is `v0.73.0`. <!-- x-release-please-version --> It carries the
-connector, sync, import, Buzz and Apple Notes safety fixes merged since v0.72.1, moves to
+connector, sync, import, Buzz and Apple Notes safety fixes merged since the previous release, moves to
 app-framework 0.28.0 and @adea-ai/ui 0.151.2, and lets the App Library add-on lane fall back
 to lexical retrieval inside its deadline when no embedding service is running. The planned publication is a
 macOS arm64 daily Desktop build, not a stable promotion or Windows/Linux qualification.

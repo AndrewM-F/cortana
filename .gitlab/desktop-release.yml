@@ -64,14 +64,27 @@ desktop-daily:linux-x64:
     - chown -R ci:ci "$CI_PROJECT_DIR"
   script:
     - setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci bash -c 'mise install --yes && eval "$(mise env -s bash)" && bun install --frozen-lockfile && node_modules/.bin/adea-desktop-release daily'
+  # The two Rust workspaces' release builds take gigabytes on the shared builds volume; the next
+  # job's checkout would clean them, but until then they fill the Docker disk (v0.73.0 ran out).
+  # stage.ts reads the sidecars from these target directories, so they stay in place for the build.
+  after_script:
+    - rm -rf "$CI_PROJECT_DIR/target" "$CI_PROJECT_DIR/apps/desktop/core/target" "$CI_BUILDS_DIR/.tmp/$CI_JOB_ID"
 
 desktop-stable:
   extends: .desktop-release
   stage: test
   timeout: 20m
-  needs: ['desktop-daily:macos-arm64']
+  # Promotion waits for the linux-x64 daily too: a tag promoted before that daily finishes refuses
+  # it (the cut accepts only an unpromoted tag), and that stable release would never carry Linux.
+  # The need is optional and the rule runs whatever the dailies' outcome, so a broken emulated lane
+  # never holds back stable; the promotion itself still promotes only a qualified daily.
+  needs:
+    - 'desktop-daily:macos-arm64'
+    - job: 'desktop-daily:linux-x64'
+      optional: true
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $DESKTOP_RELEASE_ENABLED == "true" && $STABLE_PROMOTION_HELD != "true"
+      when: always
   script:
     - bun install --frozen-lockfile
     - node_modules/.bin/adea-desktop-release stable
