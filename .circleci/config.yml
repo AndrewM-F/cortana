@@ -42,11 +42,12 @@ commands:
                 unzip -q /tmp/awscli.zip -d /tmp && sudo /tmp/aws/install
               fi
             fi
-      # The framework's release script reads GitLab's CI variable names.
+      # The framework's release script reads GitLab's CI variable names. The run id signs into the
+      # descriptors and must be a positive integer: the build number, not the workflow id (a UUID).
       - run:
           name: Map CircleCI's release inputs to the release script's names
           command: |
-            echo "export CI_COMMIT_TAG=\"$CIRCLE_TAG\" CI_COMMIT_SHA=\"$CIRCLE_SHA1\" CI_PIPELINE_ID=\"$CIRCLE_WORKFLOW_ID\"" >> "$BASH_ENV"
+            echo "export CI_COMMIT_TAG=\"$CIRCLE_TAG\" CI_COMMIT_SHA=\"$CIRCLE_SHA1\" CI_PIPELINE_ID=\"$CIRCLE_BUILD_NUM\"" >> "$BASH_ENV"
       - run: bun install --frozen-lockfile
 
 jobs:
