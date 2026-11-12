@@ -29,9 +29,11 @@ mirror (October 31); the local release mode does not use them.
   aws CLI as root, then releases as the image's unprivileged user.
 - Windows x64 has no release runner yet, so a release records it as skipped.
   `release-local.sh desktop` (adea-ai/misc/local-release) runs the same steps by hand and stays
-  the fallback, including for a dev prerelease.
+  the fallback (daily and stable only).
 
-Dev tags are `v<source version>-dev.N`, with N counting from 1 for each source version. Daily
+Cortana publishes only daily and stable; there is no dev channel. Development runs the App
+Framework developer app, Cortana (Dev), from the checkout (`bun run desktop:developer-app`,
+configured in `apps/desktop-electrobun/developer-app.json`). Daily
 tags are the Release Please tags (`v<source version>`); an unchanged source version reuses the
 same daily tag, so the schedule's cron can run at any interval. The
 installed app accepts a descriptor only when it is signed by a key in `releaseSigningKeys`,

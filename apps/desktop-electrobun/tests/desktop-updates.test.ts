@@ -16,16 +16,16 @@ test('release-config.json matches the app and declares both sidecars', () => {
   expect(parsed.releasePleaseManifestPath).toBe('apps/web/package.json')
 })
 
-test('each channel discovers the descriptor release-config.json signs for the platform', () => {
+test('daily and stable discover the descriptors release-config.json signs; there is no dev channel', () => {
   for (const platform of ['macos-arm64', 'windows-x64', 'linux-x64'] as const) {
     const names = discoveryNames(platform)
     expect(releaseConfig.stableDiscoveryAssets).toContain(names.stable)
     expect(releaseConfig.dailyDiscoveryAssets).toContain(names['pre-release'])
-    expect(releaseConfig.devDiscoveryAssets).toContain(names.dev)
     const descriptors = releaseConfig.descriptors as Record<string, { channel: string }>
     expect(descriptors[names.stable]?.channel).toBe('stable')
     expect(descriptors[names['pre-release']]?.channel).toBe('daily')
-    expect(descriptors[names.dev]?.channel).toBe('dev')
+    // Cortana publishes only daily and stable: the developer app replaces the dev channel.
+    expect(descriptors[names.dev]).toBeUndefined()
   }
 })
 

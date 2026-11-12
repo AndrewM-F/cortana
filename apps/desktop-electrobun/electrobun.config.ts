@@ -1,18 +1,24 @@
 import { signsMacosBuild } from '@adea-ai/app-framework/desktop-build'
+import { developerAppIdentity, isDeveloperApp } from '@adea-ai/app-framework/developer-app'
 import { createRendererProfile } from '@adea-ai/app-framework/renderer-profile'
 import { UPDATE_HELPER, appConfig } from './src/app-config'
 import { applicationVersion } from './scripts/app-version'
 
 const profile = createRendererProfile(appConfig.renderer)
+// The developer app (`bun run desktop:developer-app`, see developer-app.json) is its own app:
+// Cortana (Dev), with its own identifier, beside an installed Cortana. The framework build hook
+// (scripts/secure-build.ts) names its macOS bundle "Cortana (Dev).app".
+const developer = isDeveloperApp() ? developerAppIdentity(appConfig) : undefined
 export default {
   app: {
-    name: appConfig.name,
-    identifier: appConfig.identifier,
+    name: developer?.name ?? appConfig.name,
+    identifier: developer?.identifier ?? appConfig.identifier,
     version: applicationVersion(),
     urlSchemes: process.platform === 'darwin' ? [...appConfig.urlSchemes] : [],
   },
   scripts: { postBuild: 'scripts/secure-build.ts' },
   build: {
+    ...(developer ? { buildFolder: developer.buildFolder } : {}),
     mainProcess: 'bun',
     bun: { entrypoint: 'src/bun/index.ts' },
     views: {},

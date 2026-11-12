@@ -223,6 +223,11 @@ try {
 
   const hostOptions = {
     clientRoot,
+    // The developer app: the UI comes from the web dev server (hot reload) instead of the
+    // bundled client. The framework refuses anything but a loopback dev origin.
+    ...(process.env.ADEA_CLIENT_DEV_URL
+      ? { clientDevOrigin: process.env.ADEA_CLIENT_DEV_URL }
+      : {}),
     // Electrobun copies the client into the bundle, so its hashed assets never change.
     streamClientAssets: true,
     immutableClientAssets,

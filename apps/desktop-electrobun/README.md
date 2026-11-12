@@ -86,7 +86,7 @@ Publishing runs on the framework's reusable `desktop-release-control.yml`,
 `desktop-release-assets.yml` and `desktop-release-finalize.yml`, called from the workflows of the
 same names in `.github/workflows/` and pinned to a full framework commit SHA. `releaseWorkflows`
 names the control and assets callers, the only runs the framework CLIs accept as release
-provenance. A push to main cuts a dev release, the daily schedule cuts a daily and then promotes
+provenance. There are no dev releases. The daily schedule cuts a daily and then promotes
 a qualified daily to stable, and finalize publishes the Release Please draft after a successful
 daily assets run; [docs/release-policy.md](../../docs/release-policy.md) has the details. The
 assets caller passes the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as the
@@ -116,6 +116,8 @@ From the repository root (Rust toolchain and Bun 1.4 required):
 bun run desktop:electrobun:stage   # cargo-build the bridge and runtime, stage build/client + build/sidecars
 bun run desktop:electrobun:build   # web build + stage + Electrobun dev build
 bun run desktop:electrobun:dev     # web build + stage + `electrobun dev`
+bun run desktop:developer-app      # Cortana (Dev): the shell from this checkout, UI hot-reloading from Vite
+bun run desktop:developer-app:install  # add the Cortana (Dev) launcher to /Applications
 bun run desktop:electrobun:test    # host tests (uses the cargo-built bridge when present)
 bun run desktop:electrobun:smoke   # launch the dev build; pass when the bridge answers desktop_info
 ```

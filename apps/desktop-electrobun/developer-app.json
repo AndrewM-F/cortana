@@ -1,0 +1,16 @@
+{
+  "name": "Cortana",
+  "identifier": "ai.cortana.desktop.electrobun",
+  "shellDirectory": ".",
+  "watch": ["src"],
+  "ui": {
+    "directory": "../web",
+    "command": ["bunx", "vite", "--host", "127.0.0.1", "--port", "4173", "--strictPort"],
+    "port": 4173,
+    "warm": ["/"]
+  },
+  "prepare": [
+    ["bun", "run", "--cwd", "../web", "build"],
+    ["bun", "scripts/stage.ts"]
+  ]
+}
