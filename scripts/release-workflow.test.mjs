@@ -105,12 +105,13 @@ test('the assets caller keeps the dispatch shape the framework verifies', () => 
 })
 
 test('the control caller runs the shared framework schedule', () => {
-  // dev on every main push, daily at 12:23 UTC then stable promotion after the soak; the
-  // framework workflow plans the operations, so the caller only names the app.
+  // No dev releases (the developer app replaces them): daily at 12:23 UTC then stable
+  // promotion after the soak; the framework workflow plans the operations, so the caller only
+  // names the app.
   const control = caller.control
-  assert.match(control, /^  push:\n    branches: \[main\]$/m)
+  assert.doesNotMatch(control, /^  push:/m)
   assert.match(control, /^  schedule:\n    - cron: '23 12 \* \* \*'\n  workflow_dispatch:/m)
-  assert.match(control, /options: \[dev, daily, stable\]/)
+  assert.match(control, /options: \[daily, stable\]/)
   assert.match(control, /cancel-in-progress: false/)
   const call = job(control, 'release')
   assert.match(call, /permissions:\n      contents: write\n      actions: write\n/)

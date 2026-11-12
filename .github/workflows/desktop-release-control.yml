@@ -1,20 +1,19 @@
 name: Desktop release control
 # The shared framework release schedule (named in release-config.json as
-# releaseWorkflows.control): every main push cuts a dev release; the daily schedule cuts a
-# daily release and then promotes the newest qualified daily once it has soaked for 96
-# hours, so stable moves about every four days. CI_BILLING_PAUSED=true skips the push and
-# schedule cuts; STABLE_PROMOTION_HELD=true holds promotion.
+# releaseWorkflows.control): the daily schedule cuts a daily release and then promotes the
+# newest qualified daily once it has soaked for 96 hours, so stable moves about every four
+# days. There are no dev releases: development runs the Cortana (Dev) developer app
+# (apps/desktop-electrobun/developer-app.json). CI_BILLING_PAUSED=true skips the schedule
+# cut; STABLE_PROMOTION_HELD=true holds promotion.
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: '23 12 * * *'
   workflow_dispatch:
     inputs:
       operation:
-        description: dev or daily cuts a release from main; stable promotes the qualified daily.
+        description: daily cuts a release from main; stable promotes the qualified daily.
         type: choice
-        options: [dev, daily, stable]
+        options: [daily, stable]
         required: true
 permissions: {}
 # Release cuts and promotions are serialized; never cancel an active one.
@@ -23,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@eef3e501b381729aecc51df31b0deefef9030808 # v0.36.1
+    uses: adea-ai/app-framework/.github/workflows/desktop-release-control.yml@e274fac589670aacfa7817fcfb093356c417273f # v0.38.1
     permissions:
       contents: write
       actions: write

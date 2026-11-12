@@ -32,10 +32,7 @@
     "daily-linux-x64.json",
     "stable-macos-arm64.json",
     "stable-windows-x64.json",
-    "stable-linux-x64.json",
-    "dev-macos-arm64.json",
-    "dev-windows-x64.json",
-    "dev-linux-x64.json"
+    "stable-linux-x64.json"
   ],
   "dailyDiscoveryAssets": [
     "daily-macos-arm64.json",
@@ -47,29 +44,10 @@
     "stable-windows-x64.json",
     "stable-linux-x64.json"
   ],
-  "devDiscoveryAssets": ["dev-macos-arm64.json", "dev-windows-x64.json", "dev-linux-x64.json"],
   "releaseSigningKeys": {
     "cortana-desktop-2026b": "9d4GZPgqXMRFu7OrJ53Xo8gV3Ix/X6Za3Q5Moj42nHI="
   },
   "descriptors": {
-    "dev-macos-arm64.json": {
-      "channel": "dev",
-      "platform": "darwin",
-      "arch": "arm64",
-      "allowedPayloads": ["Cortana-{tag}-macos-arm64.tar.zst"]
-    },
-    "dev-windows-x64.json": {
-      "channel": "dev",
-      "platform": "win32",
-      "arch": "x64",
-      "allowedPayloads": ["Cortana-{tag}-windows-x64.tar.zst"]
-    },
-    "dev-linux-x64.json": {
-      "channel": "dev",
-      "platform": "linux",
-      "arch": "x64",
-      "allowedPayloads": ["Cortana-{tag}-linux-x64.tar.zst"]
-    },
     "daily-macos-arm64.json": {
       "channel": "daily",
       "platform": "darwin",

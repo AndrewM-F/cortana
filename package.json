@@ -12,6 +12,8 @@
     "desktop:electrobun:build": "bun run --cwd apps/desktop-electrobun build",
     "desktop:electrobun:build:release": "bun run --cwd apps/desktop-electrobun build:release",
     "desktop:electrobun:dev": "bun run --cwd apps/desktop-electrobun dev",
+    "desktop:developer-app": "bun run --cwd apps/desktop-electrobun developer-app",
+    "desktop:developer-app:install": "bun run --cwd apps/desktop-electrobun developer-app:install",
     "desktop:electrobun:smoke": "bun run --cwd apps/desktop-electrobun smoke",
     "desktop:electrobun:stage": "bun run --cwd apps/desktop-electrobun stage",
     "desktop:electrobun:test": "bun run --cwd apps/desktop-electrobun test",
@@ -31,7 +33,7 @@
     "typecheck": "vp run orch:typecheck"
   },
   "devDependencies": {
-    "@adea-ai/app-framework": "0.36.1",
+    "@adea-ai/app-framework": "0.38.1",
     "@adea-ai/ui": "0.151.15",
     "@axe-core/playwright": "^4.14.0",
     "@babel/core": "^8.1.0",

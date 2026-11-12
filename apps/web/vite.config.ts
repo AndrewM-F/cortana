@@ -179,6 +179,11 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
     server: {
       host: '127.0.0.1',
       port: 4173,
+      // The developer app (apps/desktop-electrobun/developer-app.json) loads the page through
+      // the shell's origin, which proxies plain requests only; HMR connects here directly.
+      ...(process.env.ADEA_DEVELOPER_APP === '1'
+        ? { hmr: { host: '127.0.0.1', port: 4173, clientPort: 4173 } }
+        : {}),
       fs: {
         allow: [searchForWorkspaceRoot(process.cwd()), ...fontPackagePaths],
       },
