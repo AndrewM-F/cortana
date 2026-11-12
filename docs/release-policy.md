@@ -3,30 +3,33 @@
 This policy supersedes the historical release-window and promotion sections in
 [releases.md](releases.md). Release Please still owns source versions and changelogs.
 
-Cortana Desktop releases ship the Electrobun shell (`apps/desktop-electrobun`) from GitLab
-release tag pipelines, with the app-framework's `adea-desktop-release` and Cortana's hooks
-(`.gitlab/desktop-release.yml`, `scripts/desktop-release-hooks.sh`).
-`apps/desktop-electrobun/release-config.json` is the release configuration. Its `releaseWorkflows`
-still names the GitHub workflows, which have not run since GitHub Actions was turned off on the
-mirror (October 31); the local release mode does not use them.
+Cortana Desktop releases ship the Electrobun shell (`apps/desktop-electrobun`) from CircleCI on
+each release tag, with the app-framework's `adea-desktop-release` and Cortana's hooks
+(`.circleci/config.yml` workflow `desktop-release`, `scripts/desktop-release-hooks.sh`). GitLab's
+runners only test merge requests; the jobs are thin wrappers around those scripts, so the lane can
+move to another CI as is. `apps/desktop-electrobun/release-config.json` is the release
+configuration. Its `releaseWorkflows` still names the GitHub workflows, which have not run since
+GitHub Actions was turned off on the mirror (October 31); the local release mode does not use them.
 
-- A Release Please tag `v<source version>` on main starts a tag pipeline whose
-  `desktop-daily:macos-arm64` job, on the Mac shell runner, cuts that tag's daily, builds the
-  macOS ARM64 installer and update archive with both Rust sidecars (ad-hoc signed), signs the
-  daily and stable descriptors with the update key (key id `cortana-desktop-2026b`), adds the
-  App Library add-on, uploads the staged tree to the release feed
-  (`https://adea.dev/releases/cortana/`, channel pointers last), verifies the feed and links the
-  files on the GitLab release.
+- A Release Please tag `v<source version>` on main starts CircleCI's `desktop-release` workflow
+  (a GitLab "Tag Push" trigger). `desktop-daily-macos` (CircleCI macOS, Apple silicon) cuts that
+  tag's daily, builds the macOS ARM64 installer and update archive with both Rust sidecars
+  (ad-hoc signed), signs the daily and stable descriptors with the update key (key id
+  `cortana-desktop-2026b`), adds the App Library add-on and uploads the staged tree to the
+  release feed (`https://adea.dev/releases/cortana/`, channel pointers last), then verifies the
+  feed.
+- `desktop-daily-linux` adds the Linux x64 build to the same release, on a native x86-64 VM.
+  Electrobun's linux-x64 Hutch cannot run under Rosetta, which is why this left the Mac's
+  emulated Docker runner.
 - `desktop-stable` then promotes the newest qualified daily once `soakHours` (96) have passed
-  since the last stable, so stable moves about every four days. `STABLE_PROMOTION_HELD=true`
+  since the last stable, so stable moves about every four days. It waits for both dailies, but
+  not on the Linux daily's success. `STABLE_PROMOTION_HELD=true` in the `release-feed` context
   holds promotion.
-- Both jobs run only when the protected project variable `DESKTOP_RELEASE_ENABLED` is `true`, one
-  at a time. The update key, add-on key and R2 token are protected, masked project variables
-  (`DESKTOP_UPDATE_SIGNING_KEY_B64`, `CORTANA_ADDON_SIGNING_KEY_B64`, `CLOUDFLARE_ACCOUNT_ID`,
-  `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`), so only protected tags see them.
-- `desktop-daily:linux-x64` adds the Linux x64 build to the same release, in an x86-64
-  container on the Docker runner (emulated through Rosetta, so slow). It installs the build's
-  aws CLI as root, then releases as the image's unprivileged user.
+- The jobs form one job group, `desktop-release-lane`, serialized as a unit by the `serial-group`
+  on its workflow invocation, so one tag's lane finishes before the next tag's starts. Inside a
+  tag, the Linux daily runs after the macOS daily (whatever its outcome), since both rewrite the
+  release's shared files. The R2 token is in the CircleCI context `release-feed`, and the update and add-on keys (`DESKTOP_UPDATE_SIGNING_KEY_B64`,
+  `CORTANA_ADDON_SIGNING_KEY_B64`) are in `cortana-desktop-release`.
 - Windows x64 has no release runner yet, so a release records it as skipped.
   `release-local.sh desktop` (adea-ai/misc/local-release) runs the same steps by hand and stays
   the fallback (daily and stable only).
