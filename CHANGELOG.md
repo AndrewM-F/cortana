@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.73.0...v0.73.1) (2026-11-12)
+
+
+### Bug Fixes
+
+* batched fixes and docs ([a3388ab](https://gitlab.com/adea-ai/ade/cortana/commit/a3388ab768e6de63b1f6501ae9c7f306b0613923))
+
 ## [0.73.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.72.6...v0.73.0) (2026-11-12)
 
 
