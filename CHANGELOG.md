@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.73.1...v0.74.0) (2026-11-12)
+
+
+### Features
+
+* **desktop:** Cortana (Dev) developer app; daily and stable only ([ee6432c](https://gitlab.com/adea-ai/ade/cortana/commit/ee6432c222afc24b472f7df6d2c62f79e1c398b8))
+
 ## [0.73.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.73.0...v0.73.1) (2026-11-12)
 
 
