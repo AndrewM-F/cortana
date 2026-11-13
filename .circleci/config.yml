@@ -86,7 +86,7 @@ jobs:
 
   desktop-daily-macos:
     macos:
-      xcode: 26.2.0
+      xcode: 26.6.0
     resource_class: m4pro.medium
     environment: &release-env
       DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
