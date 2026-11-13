@@ -22,7 +22,7 @@
     "format:write": "oxfmt .",
     "fmt": "oxfmt .",
     "lint": "bun apps/web/tooling/generate-ui-tailwind-sources.ts && bun scripts/check-web-ui-contract.mjs && oxlint --deny-warnings && knip",
-    "docs:check": "uv run python scripts/check-docs-consistency.py",
+    "release:check": "uv run python scripts/check-release-consistency.py",
     "test": "bun scripts/run-js-tests.mjs",
     "test:unit": "node scripts/run-unit-lanes.mjs",
     "test:eval": "cargo test --test evaluation -- --nocapture",

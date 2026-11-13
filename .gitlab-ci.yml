@@ -8,11 +8,9 @@ include:
       - templates/rust.yml
       - templates/python.yml
 
-# A release merge request's pipeline runs only the template's release-mr job, so nothing checked that
-# release-please's version bump leaves docs/releases.md consistent. Hand-written prose in the current
-# release section that names an older minor release passes on main until the next minor bump, then
-# breaks main's docs lane (v0.73.0 did). This holds the release merge request instead.
-release-docs-guard:
+# A release merge request's pipeline runs only the template's release-mr job, so nothing else checks
+# that release-please's bump left every versioned manifest and release-bound fixture on the same version.
+release-consistency-guard:
   stage: static
   image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
   tags: [linux-arm64, light]
@@ -22,7 +20,7 @@ release-docs-guard:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release-please--/
   script:
-    - python3 scripts/check-docs-consistency.py
+    - python3 scripts/check-release-consistency.py
 
 # The unit job's eval lane (cargo test --test evaluation) is part of rust-test, and its web lane
 # (apps/web build) is the build job, so CI skips both here and runs each once.

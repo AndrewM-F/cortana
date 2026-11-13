@@ -1,8 +1,15 @@
 # Agent instructions
 
 Cortana is a local-first knowledge store and memory for people and their agents. It is a Rust
-runtime with a Python connector package, a Solid web app, and an Electrobun desktop shell. Read
-[docs/README.md](docs/README.md) for the documentation map.
+runtime with a Python connector package, a Solid web app, and an Electrobun desktop shell.
+
+## Documentation
+
+All documentation lives in [adea-ai/misc/docs](https://gitlab.com/adea-ai/misc/docs), published at
+[adea.dev/docs](https://adea.dev/docs/reference/cortana/). This repository keeps only READMEs. Do
+not add Markdown docs, specs or plans here, and do not write long explanatory comments; put that
+material in the docs repository in its own merge request, following the
+[writing guide](https://adea.dev/docs/handbook/writing/), and link to it.
 
 ## Safety
 
@@ -20,7 +27,7 @@ runtime with a Python connector package, a Solid web app, and an Electrobun desk
 - In `apps/web`, import components from `@adea-ai/ui/components/*`, shared helpers from `@adea-ai/ui/lib/*`, and the theme stylesheet from `@adea-ai/ui/theme.css`. Do not recreate shared components, generic class helpers, or variants locally.
 - Use shared controls for interactive elements. Do not import or re-export the bare shared `Button`; use `ActionButton` or an interactive `ListRow` for actions. Every app-rendered shared `ActionButton` (including aliases, local re-exports, and values passed through an `as` prop) and every interactive `ListRow` (`as="button"`, `as="a"`, or with `onClick`) must have a helpful explicit `tooltip` prop; punctuation-only placeholders and prop spreads do not satisfy this help contract. Shared compound controls such as `SideRail` own their own help. A semantic shared `FieldSet` needs a shared `FieldLegend` child or explicit `aria-label`/`aria-labelledby`; use the shared `FieldGroup` for layout-only grouping. Do not add raw interactive HTML controls (including `<details>` and `<summary>`) or dynamically select native controls.
 - Let `@adea-ai/ui` own theme tokens and shared component visuals. App CSS may style native domain content and layout with shared tokens; it must not redefine theme tokens or visually restyle shared components through custom classes or `data-slot` selectors. Do not set padding or block sizing on shared controls; choose their shared size variant. Keep width and flex placement in the app layout, and keep a shared control's root display mode; put grid/block/flex arrangement on an inner domain wrapper. A contextual `display: none` may hide a shared control when needed.
-- Do not use JSX inline styles or `classList` in the application; use shared layout primitives for geometry and static object-form classes for conditional classes. Do not weaken shared UI rules in overrides or add class exemptions. See `docs/web-ui-standards.md` for the detailed contract.
+- Do not use JSX inline styles or `classList` in the application; use shared layout primitives for geometry and static object-form classes for conditional classes. Do not weaken shared UI rules in overrides or add class exemptions. The rules above are the contract.
 - Run `bun scripts/check-web-ui-contract.mjs`, `bun test scripts/check-web-ui-contract.test.mjs`, and `bunx oxlint --deny-warnings apps/web/src` when changing the web UI or its contract.
 
 ## Repository map
@@ -29,12 +36,8 @@ runtime with a Python connector package, a Solid web app, and an Electrobun desk
 - `src/cortana/`: Python connector package; `pyproject.toml` and `uv.lock` own its tools.
 - `apps/web/`: Solid app and consumer integration; `apps/desktop-electrobun/` is the Desktop shell and `apps/desktop/core/` its Rust bridge.
 - `tests/`, `eval/`: cross-language contracts and evaluation evidence; Rust integration tests sit in `tests/`, Python tests in `tests/python/`.
-- `scripts/`: isolated JS lanes, docs consistency, browser journeys and release checks.
-- [docs/README.md](docs/README.md), [docs/planning.md](docs/planning.md) and
-  [docs/project-goal.md](docs/project-goal.md): documentation map and planning ownership.
-- [docs/web-ui-standards.md](docs/web-ui-standards.md),
-  [docs/solid-conventions.md](docs/solid-conventions.md) and
-  [apps/desktop/README.md](apps/desktop/README.md): UI, Solid and desktop conventions.
+- `scripts/`: isolated JS lanes, browser journeys and release checks.
+- [apps/desktop/README.md](apps/desktop/README.md): desktop conventions.
 
 ## Tools and commands
 
@@ -48,11 +51,11 @@ From the repository root:
 ```sh
 bun run format:check       # Oxfmt
 bun run lint               # web UI contract and Oxlint
-bun run docs:check         # Python documentation consistency checker through uv
+bun run release:check      # manifests and release fixtures share one version
 bun run typecheck          # web only
 bun run type-check         # Python mypy, Rust all-target check and web types
 bun run test               # isolated JavaScript suites
-bun run test:unit          # lockfile, JS, Python, docs, Rust eval and production web build
+bun run test:unit          # lockfile, JS, Python, release versions, Rust eval and web build
 bun run test:integration   # Python integration lane
 bun run test:smoke         # Python smoke lane
 bun run test:eval          # Rust evaluation integration test
@@ -67,17 +70,16 @@ Root Cargo defaults include the runtime and four member crates; the desktop brid
 parallel groups, bounded by CPU availability and group count;
 `CORTANA_TEST_MAX_PARALLEL=1` helps diagnose flaky runs. The `test:unit` runner
 also validates the Cargo lockfile, runs Rust evaluation and builds the production
-web app alongside JavaScript, non-integration Python and docs checks. Use the relevant
+web app alongside JavaScript, non-integration Python and release-version checks. Use the relevant
 lane rather than treating the web-only `typecheck` as full repository validation.
-For guidance edits, run `bun run docs:check`, Markdown formatting and link/command
-checks; code and browser suites apply when their implementation or contract changes.
+For README or AGENTS.md edits, run Markdown formatting; code and browser suites apply when their implementation or contract changes.
 
 ## Design ownership and visual evidence
 
 Cortana consumes published `@adea-ai/ui` and `@adea-ai/themes` versions in its
 manifests. UI owns controls, accessibility, typography, spacing and token application;
 Themes owns palettes and provenance. Cortana owns domain behavior and app layout.
-Follow the Shared web UI and theme section above and `docs/web-ui-standards.md`.
+Follow the Shared web UI and theme section above.
 
 For visual or interaction changes, build and preview the production web app, then
 follow that document's `scripts/capture-m7-visuals.mjs` and
