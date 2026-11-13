@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.74.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.4...v0.74.5) (2026-11-13)
+
+
+### Bug Fixes
+
+* **connectors:** deep audit fixes for Python connectors, eval fixture and config docs ([293b202](https://gitlab.com/adea-ai/ade/cortana/commit/293b202d537012611edb2c6c161db6a3543b9bb8))
+* **deps:** upgrade rmcp, rusqlite, tokio and rustix past RustSec advisories ([b69d15c](https://gitlab.com/adea-ai/ade/cortana/commit/b69d15cd1620c8fd340c1dd34e04deee37437c1f))
+
+
+### Performance
+
+* **web:** stable rows, kept pages and batched scope switches in the Cortana web app ([72a1574](https://gitlab.com/adea-ai/ade/cortana/commit/72a1574b4ba046cfa8e1a15d604c37857a857bdf))
+
+
+### Documentation
+
+* move documentation to adea.dev/docs and keep only READMEs ([a26dc53](https://gitlab.com/adea-ai/ade/cortana/commit/a26dc530e1fab2cfbc575d540907db0298598c30))
+
+
+### CI
+
+* **release:** cache release installs and move to app-framework 0.39.3 ([86d1fc9](https://gitlab.com/adea-ai/ade/cortana/commit/86d1fc992eb4c43d51fec92e0282b0ffd63ee3d4))
+
 ## [0.74.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.3...v0.74.4) (2026-11-13)
 
 
