@@ -81,14 +81,19 @@ test("releases run the framework's adea-desktop-release for the Electrobun app",
 test('the dailies get the key contexts, and stable waits for Linux without needing it', () => {
   for (const name of ['desktop-daily-macos', 'desktop-daily-linux']) {
     assert.ok(commands(config.jobs[name]).includes('node_modules/.bin/adea-desktop-release daily'))
-    assert.deepEqual(entry(name).context, ['release-feed', 'cortana-desktop-release'])
+    assert.deepEqual(entry(name).context, [
+      'release-feed',
+      'cortana-desktop-release',
+      'release-please',
+    ])
   }
   assert.ok(
     commands(config.jobs['desktop-stable']).includes(
       'node_modules/.bin/adea-desktop-release stable'
     )
   )
-  assert.deepEqual(entry('desktop-stable').context, ['release-feed'])
+  // release-please carries GITLAB_RELEASE_TOKEN, which links the published files on the release.
+  assert.deepEqual(entry('desktop-stable').context, ['release-feed', 'release-please'])
   assert.deepEqual(entry('desktop-stable').requires, [
     'desktop-daily-macos',
     { 'desktop-daily-linux': ['success', 'failed', 'canceled'] },

@@ -122,20 +122,20 @@ job-groups:
   desktop-release-lane:
     jobs:
       - desktop-daily-macos:
-          context: [release-feed, cortana-desktop-release]
+          context: [release-feed, cortana-desktop-release, release-please]
           filters: &release-tags
             tags:
               only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
       # After macOS whatever its outcome: a broken macOS lane never holds back Linux.
       - desktop-daily-linux:
-          context: [release-feed, cortana-desktop-release]
+          context: [release-feed, cortana-desktop-release, release-please]
           requires:
             - desktop-daily-macos: [success, failed, canceled]
           filters: *release-tags
       # Stable waits for the Linux daily too (a tag promoted first refuses the Linux cut), but not on
       # its success: a broken Linux lane never holds back stable.
       - desktop-stable:
-          context: [release-feed]
+          context: [release-feed, release-please]
           requires:
             - desktop-daily-macos
             - desktop-daily-linux: [success, failed, canceled]
