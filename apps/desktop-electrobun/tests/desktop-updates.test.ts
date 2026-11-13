@@ -24,8 +24,9 @@ test('daily and stable discover the descriptors release-config.json signs; there
     const descriptors = releaseConfig.descriptors as Record<string, { channel: string }>
     expect(descriptors[names.stable]?.channel).toBe('stable')
     expect(descriptors[names['pre-release']]?.channel).toBe('daily')
-    // Cortana publishes only daily and stable: the developer app replaces the dev channel.
-    expect(descriptors[names.dev]).toBeUndefined()
+    // Releases are daily and stable only: the developer app replaces the dev channel.
+    expect(new Set(Object.keys(names))).toEqual(new Set(['pre-release', 'stable']))
+    expect(Object.values(descriptors).map((descriptor) => descriptor.channel)).not.toContain('dev')
   }
 })
 
