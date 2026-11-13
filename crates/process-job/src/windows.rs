@@ -83,26 +83,15 @@ impl JobObject {
     }
 
     /// Terminates all current members; closing the handle remains a fallback.
+    ///
+    /// Blocks the calling thread (polling every 10 ms, up to 5 s) until the
+    /// job is empty. Async callers should use [`JobObject::terminate_members`]
+    /// and poll [`JobObject::active_processes`] with an async sleep instead.
     pub fn terminate(&self) -> io::Result<()> {
-        if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        self.terminate_members()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            let queried = unsafe {
-                QueryInformationJobObject(
-                    self.handle,
-                    JobObjectBasicAccountingInformation,
-                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    std::ptr::null_mut(),
-                )
-            };
-            if queried == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if accounting.ActiveProcesses == 0 {
+            if self.active_processes()? == 0 {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -113,6 +102,33 @@ impl JobObject {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Asks the kernel to terminate every member, without waiting for them
+    /// to exit.
+    pub fn terminate_members(&self) -> io::Result<()> {
+        if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The number of processes currently in the job.
+    pub fn active_processes(&self) -> io::Result<u32> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if queried == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(accounting.ActiveProcesses)
     }
 }
 

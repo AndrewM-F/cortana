@@ -88,13 +88,23 @@ async fn probe_with_timeout(embedder: &dyn Embedder, timeout: Duration) -> Resul
     }
 }
 
+const MEMORY_STATS_UNAVAILABLE: &str =
+    "memory statistics are temporarily unavailable; memory counts are not current";
+const STATS_AND_MEMORY_STATS_DEGRADED: &str = "database statistics are temporarily stale and \
+     memory statistics are unavailable; counts are not current";
+
 pub(super) async fn status(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Status>, ApiError> {
     let acl = principal.acl_labels();
     let owner = principal.is_owner();
-    let ingestion = state.ingestion.refreshed().visible_to(&principal);
+    // Refreshing reads the validation state files from disk.
+    let ingestion = {
+        let ingestion = state.ingestion.clone();
+        run_store(move || ingestion.refreshed()).await
+    }
+    .visible_to(&principal);
     let visible_sync_sources = ingestion.visible_sync_source_keys();
     let cache_key = if owner {
         "owner".to_string()
@@ -104,18 +114,30 @@ pub(super) async fn status(
         let fallback_key = format!("scoped:{acl:?}:{source_keys:?}");
         serde_json::to_string(&(acl.clone(), source_keys)).unwrap_or(fallback_key)
     };
-    let fresh_stats = if owner {
-        store_stats_with_timeout(state.store.clone(), READY_STORE_STATS_TIMEOUT).await
-    } else {
-        store_stats_scoped_with_timeout(
-            state.store.clone(),
-            acl,
-            visible_sync_sources,
-            READY_STORE_STATS_TIMEOUT,
-        )
-        .await
+    // Main and memory statistics use separate read-only connections; collect
+    // them together so the request waits for the slower one, not the sum.
+    // (Core already reuses a snapshot until the database's data_version
+    // changes, so a quiet store does not recompute either aggregate.)
+    let main_stats = async {
+        if owner {
+            store_stats_with_timeout(state.store.clone(), READY_STORE_STATS_TIMEOUT).await
+        } else {
+            store_stats_scoped_with_timeout(
+                state.store.clone(),
+                acl,
+                visible_sync_sources,
+                READY_STORE_STATS_TIMEOUT,
+            )
+            .await
+        }
     };
-    let (stats, stats_stale, stats_age_seconds, stats_warning) = match fresh_stats {
+    let memory_stats = memory_stats_with_timeout(
+        state.store.clone(),
+        (!owner).then(|| principal.visible_acl()),
+        READY_STORE_STATS_TIMEOUT,
+    );
+    let (fresh_stats, memory) = tokio::join!(main_stats, memory_stats);
+    let (stats, stats_stale, stats_age_seconds, mut stats_warning) = match fresh_stats {
         Ok(stats) => {
             state.cache_status_stats(cache_key.clone(), stats.clone());
             (stats, false, None, None)
@@ -163,16 +185,14 @@ pub(super) async fn status(
     };
     let workspaces = fallback_workspaces(&visible_workspaces, source_projects);
     let counters = state.metrics.counters_for(&principal, owner);
-    // Memory statistics use their own read-only connection so they cannot
-    // queue behind document reads. Keep this synchronous aggregate off the
-    // async request worker and within the existing readiness deadline.
-    let memory = memory_stats_with_timeout(
-        state.store.clone(),
-        (!owner).then(|| principal.visible_acl()),
-        READY_STORE_STATS_TIMEOUT,
-    )
-    .await
-    .unwrap_or_default();
+    // Zero memory counts would read as "no memories"; say they are missing.
+    let memory = memory.unwrap_or_else(|error| {
+        tracing::warn!(%error, "memory statistics are unavailable for status");
+        stats_warning = Some(stats_warning.map_or(MEMORY_STATS_UNAVAILABLE, |_| {
+            STATS_AND_MEMORY_STATS_DEGRADED
+        }));
+        crate::memory::MemoryStats::default()
+    });
     Ok(Json(Status {
         status: "ok",
         stats_stale,

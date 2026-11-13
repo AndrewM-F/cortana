@@ -4,9 +4,9 @@ pub(super) async fn sync_status(
     State(state): State<AppState>,
     Extension(_principal): Extension<Principal>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
-        .store
-        .sync_status()
+    let store = state.store.clone();
+    run_store(move || store.sync_status())
+        .await
         .map(Json)
         .map_err(|e| ApiError::from(internal_error(e)))
 }
@@ -21,9 +21,10 @@ pub(super) async fn sync_conflicts(
     Extension(_principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<SyncConflictsParams>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conflicts = state
-        .store
-        .sync_list_conflicts(params.limit.unwrap_or(50).clamp(1, 500))
+    let store = state.store.clone();
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let conflicts = run_store(move || store.sync_list_conflicts(limit))
+        .await
         .map_err(internal_error)?;
     Ok(Json(serde_json::json!({
         "contract_version": API_CONTRACT_VERSION,
@@ -43,9 +44,10 @@ pub(super) async fn resolve_sync_conflict(
     Json(request): Json<SyncConflictResolveRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let started = Instant::now();
-    state
-        .store
-        .sync_resolve_conflict(conflict_id, request.accept_remote)
+    let store = state.store.clone();
+    let accept_remote = request.accept_remote;
+    run_store(move || store.sync_resolve_conflict(conflict_id, accept_remote))
+        .await
         .map_err(|_| {
             (
                 StatusCode::NOT_FOUND,

@@ -67,6 +67,10 @@ struct Credential {
 #[derive(Clone)]
 pub struct AuthPolicy {
     credentials: Vec<Credential>,
+    /// Whether any `[[auth.tokens]]` principal is configured, including ones
+    /// that are emergency-disabled. Disabling every principal must deny all
+    /// requests rather than fall back to tokenless local access.
+    tokens_configured: bool,
 }
 
 impl Default for AuthPolicy {
@@ -75,6 +79,7 @@ impl Default for AuthPolicy {
     fn default() -> Self {
         Self {
             credentials: Vec::new(),
+            tokens_configured: false,
         }
     }
 }
@@ -191,11 +196,17 @@ impl AuthPolicy {
                 .all(|credential| digests.insert(credential.digest)),
             "auth bearer token values must be unique"
         );
-        Ok(Self { credentials })
+        Ok(Self {
+            credentials,
+            tokens_configured: !config.auth.tokens.is_empty(),
+        })
     }
 
+    /// Whether requests must present a bearer token. True whenever tokens are
+    /// configured, even if every principal is disabled, so an emergency
+    /// disable denies instead of opening tokenless local admin access.
     pub fn requires_token(&self) -> bool {
-        !self.credentials.is_empty()
+        self.tokens_configured || !self.credentials.is_empty()
     }
 
     pub fn authenticate(&self, token: &str) -> Option<Principal> {
@@ -375,5 +386,10 @@ mod tests {
         config.environment.remove("WORK_TOKEN");
         let disabled = AuthPolicy::from_config(&config).expect("disabled policy");
         assert!(disabled.authenticate("work-secret").is_none());
+        assert!(
+            disabled.requires_token(),
+            "disabling every principal must deny, not fall back to tokenless access"
+        );
+        assert!(!AuthPolicy::default().requires_token());
     }
 }

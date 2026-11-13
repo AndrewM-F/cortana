@@ -50,13 +50,9 @@ pub(crate) fn manage_identity(
             );
         }
         IdentityAction::Show => {
-            let registry = device_identity::load(store)?
-                .filter(|_| true)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "device identity is not initialized; run `cortana identity init`"
-                    )
-                })?;
+            let registry = device_identity::load(store)?.ok_or_else(|| {
+                anyhow::anyhow!("device identity is not initialized; run `cortana identity init`")
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({

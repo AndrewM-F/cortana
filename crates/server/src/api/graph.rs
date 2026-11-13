@@ -1,9 +1,19 @@
 use super::*;
 
+/// Runs on the blocking pool: the store calls below are synchronous SQLite
+/// reads and an audit write that must not stall Tokio's async workers.
 pub(super) async fn graph(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<GraphParams>,
+) -> Result<Json<GraphResponse>, ApiError> {
+    run_store(move || graph_blocking(&state, &principal, params)).await
+}
+
+fn graph_blocking(
+    state: &AppState,
+    principal: &Principal,
+    params: GraphParams,
 ) -> Result<Json<GraphResponse>, ApiError> {
     if params.include_derived && !principal.has_scope(MEMORY_SCOPE) {
         return Err(ApiError::new(
@@ -468,8 +478,8 @@ pub(super) async fn graph(
             }
             if params.include_derived {
                 let derived = derive_authorized_memories(
-                    &state,
-                    &principal,
+                    state,
+                    principal,
                     params.project.as_deref(),
                     params.limit,
                 )
@@ -709,8 +719,8 @@ pub(super) async fn graph(
                 });
             }
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "graph.read",
                 params.project.as_deref(),
                 params.source.as_deref(),
@@ -745,6 +755,7 @@ pub(super) async fn graph(
                     failures: Vec::new(),
                 },
             };
+            fit_graph_response(&mut response, MAX_GRAPH_RESPONSE_BYTES).map_err(internal_error)?;
             loop {
                 let response_bytes = graph_response_bytes(&mut response).map_err(internal_error)?;
                 if response_bytes <= MAX_GRAPH_RESPONSE_BYTES {
@@ -765,8 +776,8 @@ pub(super) async fn graph(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "graph.read",
                 params.project.as_deref(),
                 params.source.as_deref(),
@@ -774,7 +785,7 @@ pub(super) async fn graph(
                 None,
                 started,
             );
-            state.metrics.record(&principal, PrincipalMetric::Error);
+            state.metrics.record(principal, PrincipalMetric::Error);
             Err(internal_error(error).into())
         }
     }
@@ -791,7 +802,50 @@ pub(super) fn bounded_graph_label(value: &str) -> String {
     value[..end].to_string()
 }
 
-fn graph_response_bytes(response: &mut GraphResponse) -> Result<usize> {
+/// Trims edges, then nodes, from the end until the response fits `budget`,
+/// sizing each item once instead of re-serializing the whole response per
+/// popped item. The estimate is conservative (it assumes the widest
+/// `response_bytes` and `truncated` values), so the exact check that follows
+/// normally passes on its first iteration.
+pub(super) fn fit_graph_response(response: &mut GraphResponse, budget: usize) -> Result<()> {
+    fn json_array_bytes(sizes: &[usize]) -> usize {
+        sizes.iter().sum::<usize>() + sizes.len().saturating_sub(1)
+    }
+    let nodes = std::mem::take(&mut response.nodes);
+    let edges = std::mem::take(&mut response.edges);
+    let (truncated, response_bytes) = (response.truncated, response.response_bytes);
+    response.truncated = false;
+    response.response_bytes = usize::MAX;
+    let base = serde_json::to_vec(&*response).map(|encoded| encoded.len());
+    response.truncated = truncated;
+    response.response_bytes = response_bytes;
+    response.nodes = nodes;
+    response.edges = edges;
+    let base = base?;
+    let mut node_sizes = response
+        .nodes
+        .iter()
+        .map(|node| serde_json::to_vec(node).map(|encoded| encoded.len()))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let mut edge_sizes = response
+        .edges
+        .iter()
+        .map(|edge| serde_json::to_vec(edge).map(|encoded| encoded.len()))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let total =
+        |nodes: &[usize], edges: &[usize]| base + json_array_bytes(nodes) + json_array_bytes(edges);
+    if total(&node_sizes, &edge_sizes) <= budget {
+        return Ok(());
+    }
+    response.truncated = true;
+    while total(&node_sizes, &edge_sizes) > budget && edge_sizes.pop().is_some() {}
+    while total(&node_sizes, &edge_sizes) > budget && node_sizes.pop().is_some() {}
+    response.edges.truncate(edge_sizes.len());
+    response.nodes.truncate(node_sizes.len());
+    Ok(())
+}
+
+pub(super) fn graph_response_bytes(response: &mut GraphResponse) -> Result<usize> {
     for _ in 0..4 {
         let bytes = serde_json::to_vec(response)?.len();
         if response.response_bytes == bytes {

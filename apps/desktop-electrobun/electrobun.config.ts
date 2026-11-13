@@ -25,10 +25,12 @@ export default {
     // scripts/stage.ts fills build/client (the apps/web build), build/sidecars
     // (cortana-desktop-bridge and the cortana runtime),
     // build/cortana-connectors (the connector workspace) and
-    // build/update-helper.js (the framework's post-exit update helper) before
+    // build/update-helper.js (the framework's post-exit update helper) and
+    // build/CHANGELOG.md (recent release notes for the updater) before
     // packaging.
     copy: {
       'build/update-helper.js': UPDATE_HELPER,
+      'build/CHANGELOG.md': 'CHANGELOG.md',
       'build/client': 'client',
       'build/sidecars': 'sidecars',
       'build/cortana-connectors': 'cortana-connectors',

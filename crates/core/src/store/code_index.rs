@@ -18,9 +18,12 @@ impl Store {
         let reader = self.reader();
         // The scan-budget count and the scan read one snapshot.
         let connection = reader.unchecked_transaction()?;
+        let scope = document_scope_filter(project, source);
         let index_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
-             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
+            &format!(
+                "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
+                 WHERE {scope}"
+            ),
             params![project, source],
             |row| row.get(0),
         )?;
@@ -28,11 +31,11 @@ impl Store {
             usize::try_from(index_count).unwrap_or(usize::MAX) <= MAX_CODE_INDEX_SCAN,
             "code symbol index scan budget exceeded"
         );
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT ci.output_json,d.acl_json FROM code_indexes ci
              JOIN documents d ON d.id=ci.document_id
-             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
-        )?;
+             WHERE {scope}"
+        ))?;
         let rows = statement.query_map(params![project, source], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -121,22 +124,27 @@ impl Store {
         limit: usize,
     ) -> Result<RelationPage> {
         let limit = limit.clamp(1, crate::model::MAX_RESULT_LIMIT);
-        let connection = self.writer();
+        let reader = self.reader();
+        // The scan-budget count and the scan read one snapshot.
+        let connection = reader.unchecked_transaction()?;
+        let scope = document_scope_filter(project, None);
         let index_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
-             WHERE (?1 IS NULL OR d.project=?1)",
-            [project],
+            &format!(
+                "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
+                 WHERE {scope}"
+            ),
+            params![project, Option::<&str>::None],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
             usize::try_from(index_count).unwrap_or(usize::MAX) <= MAX_CODE_INDEX_SCAN,
             "code relation index scan budget exceeded"
         );
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT ci.output_json,d.acl_json FROM code_indexes ci
-             JOIN documents d ON d.id=ci.document_id WHERE (?1 IS NULL OR d.project=?1)",
-        )?;
-        let rows = statement.query_map([project], |row| {
+             JOIN documents d ON d.id=ci.document_id WHERE {scope}"
+        ))?;
+        let rows = statement.query_map(params![project, Option::<&str>::None], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut relations = Vec::<CodeRelation>::new();
@@ -289,22 +297,63 @@ pub(super) fn replace_code_index(
         .and_then(Value::as_str);
     let output_json = serde_json::to_string(&output)?;
     transaction.execute(
-        "INSERT INTO code_indexes(document_id,repository_id,revision,language,parser_version,content_hash,status,output_json)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO code_indexes(document_id,repository_id,revision,language,parser_version,content_hash,status,output_json,cache_key)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![document_id, repository_id, revision, output.language.as_str(), &output.parser_version,
-            &output.content_hash, format!("{:?}", output.status).to_ascii_lowercase(), output_json],
+            &output.content_hash, format!("{:?}", output.status).to_ascii_lowercase(), output_json,
+            &output.cache_key],
     )?;
     Ok(())
 }
 
-pub(super) fn code_index_current(document: &Document, output_json: Option<&str>) -> bool {
+/// Freshness columns of a stored code projection.
+pub(super) struct StoredCodeIndex {
+    pub(super) parser_version: String,
+    /// `None` for rows written before the column existed and not backfilled;
+    /// such a projection is rebuilt.
+    pub(super) cache_key: Option<String>,
+}
+
+/// Compare the stored projection's columns with the document's parser cache
+/// key, without parsing the stored projection JSON.
+pub(super) fn code_index_current(document: &Document, stored: Option<&StoredCodeIndex>) -> bool {
     if document.metadata.get("code").is_none() {
-        return output_json.is_none();
+        return stored.is_none();
     }
-    output_json
-        .and_then(|value| serde_json::from_str::<ParseOutput>(value).ok())
-        .is_some_and(|output| {
-            output.parser_version == crate::code_intelligence::BOUNDED_PARSER_VERSION
-                && output.cache_key == parser_cache_key(document, &ParseLimits::default())
-        })
+    stored.is_some_and(|stored| {
+        stored.parser_version == crate::code_intelligence::BOUNDED_PARSER_VERSION
+            && stored.cache_key.as_deref()
+                == Some(parser_cache_key(document, &ParseLimits::default()).as_str())
+    })
+}
+
+/// Fill `code_indexes.cache_key` from the stored projections once, so rows
+/// written before the column existed are not all rebuilt on the next sync.
+pub(super) fn backfill_code_index_cache_keys(connection: &mut Connection) -> Result<()> {
+    ensure_column(connection, "code_indexes", "cache_key", "TEXT")?;
+    let done = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key='code_index_cache_key_schema'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        == Some("1");
+    if done {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE code_indexes SET cache_key=json_extract(output_json,'$.cache_key')
+         WHERE cache_key IS NULL AND json_valid(output_json)",
+        [],
+    )?;
+    transaction.execute(
+        "INSERT INTO meta(key,value) VALUES('code_index_cache_key_schema','1')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )?;
+    transaction.commit()?;
+    Ok(())
 }

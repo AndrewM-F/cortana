@@ -218,21 +218,33 @@ async fn build_lane_bundle(
     } else {
         (Vec::new(), "memory-only".to_string(), None)
     };
-    let memories = if scope.include_memory {
-        state.store.recall_memories(
-            &scope.query,
-            Some(&scope.project),
-            None,
-            crate::memory::MAX_MEMORY_RECALL_LIMIT,
-            &scope.acl,
-        )?
-    } else {
-        Vec::new()
+    // Recall and revision reads are synchronous SQLite work: keep them off
+    // the request worker.
+    let (memories, memory_revision, corpus_revision) = {
+        let store = state.store.clone();
+        let include_memory = scope.include_memory;
+        let query = scope.query.clone();
+        let project = scope.project.clone();
+        let acl = scope.acl.clone();
+        super::run_store(move || -> anyhow::Result<_> {
+            let memories = if include_memory {
+                store.recall_memories(
+                    &query,
+                    Some(&project),
+                    None,
+                    crate::memory::MAX_MEMORY_RECALL_LIMIT,
+                    &acl,
+                )?
+            } else {
+                Vec::new()
+            };
+            let memory_revision = include_memory
+                .then(|| store.memory_revision())
+                .transpose()?;
+            Ok((memories, memory_revision, store.corpus_revision()?))
+        })
+        .await?
     };
-    let memory_revision = scope
-        .include_memory
-        .then(|| state.store.memory_revision())
-        .transpose()?;
     Ok(context_bundle::build_with_retrieval_and_memory(
         &scope.query,
         &evidence,
@@ -244,7 +256,7 @@ async fn build_lane_bundle(
     .with_metadata(context_bundle::metadata(
         context_bundle::ContextMetadataInput {
             token_budget: scope.maximum_tokens,
-            corpus_revision: state.store.corpus_revision()?,
+            corpus_revision,
             memory_revision,
             embedding_fingerprint: Some(state.embedder.fingerprint()),
             project: Some(&scope.project),
@@ -282,14 +294,52 @@ fn proposal_error(error: ProposalError) -> Response {
         .into_response()
 }
 
-/// Run one ledger transition under the ledger lock: load, mutate, persist.
-fn with_ledger(
-    state: &AppState,
-    transition: impl FnOnce(
-        &mut ProposalLedger,
-        &LocalLaneRegistry,
-    ) -> Result<ProposalRecord, ProposalError>,
-) -> Response {
+/// Who may act on one existing proposal. With a token policy that is the
+/// principal that submitted it, or an `integration_admin` of its mapping
+/// (the same rule as the review queue); an owner-trusted loopback server
+/// without tokens allows every caller. Anyone else gets `NotFound`, so a
+/// proposal ID never confirms that a proposal exists.
+fn proposal_access(
+    token_policy: bool,
+    caller: &Principal,
+    registry: &LocalLaneRegistry,
+    record: &ProposalRecord,
+) -> Result<(), ProposalError> {
+    if !token_policy || caller.is_owner() || record.proposal.principal_ref == caller.name {
+        return Ok(());
+    }
+    match registry.principal(&caller.name) {
+        Some(principal)
+            if principal.role == PrincipalRole::IntegrationAdmin
+                && principal.mapping_ref == record.proposal.mapping_ref =>
+        {
+            Ok(())
+        }
+        _ => Err(ProposalError::NotFound),
+    }
+}
+
+/// Like [`proposal_access`], for a transition on the proposal `id`.
+fn authorize_proposal(
+    ledger: &ProposalLedger,
+    registry: &LocalLaneRegistry,
+    token_policy: bool,
+    caller: &Principal,
+    id: &str,
+) -> Result<(), ProposalError> {
+    let record = ledger.get(id).ok_or(ProposalError::NotFound)?;
+    proposal_access(token_policy, caller, registry, record)
+}
+
+/// Run one ledger transition under the ledger lock on the blocking pool:
+/// load, mutate, and persist only when the transition changed the ledger, so
+/// a status read never rewrites (and fsyncs) the file.
+async fn with_ledger<F>(state: &AppState, transition: F) -> Response
+where
+    F: FnOnce(&mut ProposalLedger, &LocalLaneRegistry) -> Result<ProposalRecord, ProposalError>
+        + Send
+        + 'static,
+{
     let runtime = match lane_runtime(state) {
         Ok(runtime) => runtime,
         Err(response) => return *response,
@@ -300,6 +350,16 @@ fn with_ledger(
             "Cortana add-on is not active",
         );
     }
+    super::run_store(move || ledger_transition(&runtime, transition)).await
+}
+
+fn ledger_transition(
+    runtime: &AddonRuntime,
+    transition: impl FnOnce(
+        &mut ProposalLedger,
+        &LocalLaneRegistry,
+    ) -> Result<ProposalRecord, ProposalError>,
+) -> Response {
     let _guard = runtime
         .ledger_lock
         .lock()
@@ -313,11 +373,12 @@ fn with_ledger(
             "Cortana add-on state is unreadable",
         );
     };
+    let before = ledger.clone();
     let record = match transition(&mut ledger, &registry) {
         Ok(record) => record,
         Err(error) => return proposal_error(error),
     };
-    if ledger.save(&runtime.ledger_path()).is_err() {
+    if ledger != before && ledger.save(&runtime.ledger_path()).is_err() {
         return failure(
             ProviderOutcomeCode::Unavailable,
             "Cortana add-on state is unwritable",
@@ -334,7 +395,7 @@ async fn submit_proposal(
 ) -> Response {
     let now = Utc::now();
     let caller_ok = caller_matches(&state, &caller, &input.principal_ref);
-    with_ledger(&state, |ledger, registry| {
+    with_ledger(&state, move |ledger, registry| {
         if !caller_ok {
             return Err(ProposalError::Unauthorized);
         }
@@ -346,9 +407,10 @@ async fn submit_proposal(
             .ok_or(ProposalError::Unauthorized)?;
         ledger.submit(input, &binding.mapping, principal, now)
     })
+    .await
 }
 
-/// Agent HQ records its decision. The HTTP caller must be the bearer-
+/// Adea records its decision. The HTTP caller must be the bearer-
 /// authenticated approver principal itself: on loopback an agent process
 /// could otherwise post an approval in the owner's name, so decisions require
 /// a configured token policy.
@@ -360,7 +422,7 @@ async fn decide_proposal(
 ) -> Response {
     let now = Utc::now();
     let token_policy = state.auth_snapshot().policy.requires_token();
-    with_ledger(&state, |ledger, registry| {
+    with_ledger(&state, move |ledger, registry| {
         if id != approval.proposal_id || !token_policy || caller.name != approval.approver_ref {
             return Err(ProposalError::ApproverInvalid);
         }
@@ -369,37 +431,83 @@ async fn decide_proposal(
             .ok_or(ProposalError::ApproverInvalid)?;
         ledger.decide(&approval, approver, now)
     })
+    .await
 }
 
-async fn apply_proposal(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+/// Audits an apply or reconcile attempt with its HTTP outcome.
+fn audit_transition(
+    state: &AppState,
+    caller: &Principal,
+    action: &str,
+    response: &Response,
+    started: std::time::Instant,
+) {
+    let outcome = if response.status().is_success() {
+        "ok".to_string()
+    } else {
+        format!("error:{}", response.status().as_u16())
+    };
+    super::record_audit(state, caller, action, None, None, &outcome, None, started);
+}
+
+async fn apply_proposal(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let started = std::time::Instant::now();
     let now = Utc::now();
+    let token_policy = state.auth_snapshot().policy.requires_token();
     let store = state.store.clone();
-    with_ledger(&state, |ledger, _| {
+    let principal = caller.clone();
+    let response = with_ledger(&state, move |ledger, registry| {
+        authorize_proposal(ledger, registry, token_policy, &principal, &id)?;
         ledger.apply(&id, &StoreMemoryWriter::new(&store), now)
     })
+    .await;
+    audit_transition(&state, &caller, "memory_proposal_apply", &response, started);
+    response
 }
 
 async fn reconcile_proposal(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let started = std::time::Instant::now();
     let now = Utc::now();
+    let token_policy = state.auth_snapshot().policy.requires_token();
     let store = state.store.clone();
-    with_ledger(&state, |ledger, _| {
+    let principal = caller.clone();
+    let response = with_ledger(&state, move |ledger, registry| {
+        authorize_proposal(ledger, registry, token_policy, &principal, &id)?;
         ledger.reconcile(&id, &StoreMemoryWriter::new(&store), now)
     })
+    .await;
+    audit_transition(
+        &state,
+        &caller,
+        "memory_proposal_reconcile",
+        &response,
+        started,
+    );
+    response
 }
 
 async fn proposal_status(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    with_ledger(&state, |ledger, _| {
+    let token_policy = state.auth_snapshot().policy.requires_token();
+    with_ledger(&state, move |ledger, registry| {
+        authorize_proposal(ledger, registry, token_policy, &caller, &id)?;
         ledger.get(&id).cloned().ok_or(ProposalError::NotFound)
     })
+    .await
 }
 
-/// Agent HQ's review queue: every proposal on the mappings the caller
+/// Adea's review queue: every proposal on the mappings the caller
 /// approves for. With a token policy only an `integration_admin` principal
 /// may read it, and it sees its own mappings' proposals; an owner-trusted
 /// loopback server without tokens lists them all.
@@ -418,6 +526,14 @@ async fn list_proposals(
         );
     }
     let token_policy = state.auth_snapshot().policy.requires_token();
+    super::run_store(move || list_proposals_blocking(&runtime, token_policy, &caller)).await
+}
+
+fn list_proposals_blocking(
+    runtime: &AddonRuntime,
+    token_policy: bool,
+    caller: &Principal,
+) -> Response {
     let _guard = runtime
         .ledger_lock
         .lock()

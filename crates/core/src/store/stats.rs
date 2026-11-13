@@ -6,11 +6,17 @@ impl Store {
         // grouped full-corpus reads off the shared document-read connection
         // so a long retrieval cannot consume the readiness request deadline.
         let mut stats_connection = lock_recovering(&self.stats_connection, "store stats");
-        cached_stats_snapshot(
+        let mut stats = cached_stats_snapshot(
             &mut stats_connection,
             StatsCacheKey::Owner,
             Self::read_stats_from_connection,
-        )
+        )?;
+        drop(stats_connection);
+        // Hits this process counted but has not written yet.
+        let (embedding_hits, query_hits) = self.cache_hits.pending_hits();
+        stats.embedding_cache_hits += embedding_hits;
+        stats.query_cache_hits += query_hits;
+        Ok(stats)
     }
 
     pub(super) fn read_stats_from_connection(connection: &Connection) -> Result<StoreStats> {
@@ -106,9 +112,14 @@ impl Store {
     ) -> Result<StoreStats> {
         let key = scoped_stats_cache_key(principal_acl, allowed_sync_sources);
         let mut stats_connection = lock_recovering(&self.stats_connection, "store stats");
-        cached_stats_snapshot(&mut stats_connection, key, |connection| {
+        let mut stats = cached_stats_snapshot(&mut stats_connection, key, |connection| {
             Self::read_scoped_stats_from_connection(connection, principal_acl, allowed_sync_sources)
-        })
+        })?;
+        drop(stats_connection);
+        let (embedding_hits, query_hits) = self.cache_hits.pending_hits();
+        stats.embedding_cache_hits += embedding_hits;
+        stats.query_cache_hits += query_hits;
+        Ok(stats)
     }
 
     fn read_scoped_stats_from_connection(

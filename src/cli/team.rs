@@ -121,8 +121,9 @@ pub(crate) fn manage_tenant(action: &TenantAction) -> Result<()> {
         TenantAction::Purge {
             registry,
             tenant_id,
+            confirm,
         } => {
-            print_record(&control(registry)?.confirm_purge(tenant_id, tenant_id)?)?;
+            print_record(&control(registry)?.confirm_purge(tenant_id, confirm)?)?;
         }
         TenantAction::Status { registry } => {
             println!(
@@ -259,8 +260,9 @@ pub(crate) fn manage_team(action: &TeamAction) -> Result<()> {
             registry,
             workspace_id,
             actor,
+            confirm,
         } => {
-            print_record(&control(registry)?.confirm_delete(workspace_id, actor, workspace_id)?)?;
+            print_record(&control(registry)?.confirm_delete(workspace_id, actor, confirm)?)?;
         }
         TeamAction::Status { registry } => {
             println!(

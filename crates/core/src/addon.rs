@@ -62,7 +62,7 @@ pub enum AddonPermission {
     ContextRead,
     /// Accept bounded MemoryWriteProposals from mapped agents.
     MemoryPropose,
-    /// Apply proposals that Agent HQ approved.
+    /// Apply proposals that Adea approved.
     MemoryWriteApproved,
     /// Bind a loopback-only HTTP listener on this machine.
     LoopbackService,

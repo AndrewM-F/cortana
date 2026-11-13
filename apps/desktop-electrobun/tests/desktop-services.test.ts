@@ -79,7 +79,7 @@ describe('bridge services', () => {
       [
         'desktop_services_action_all',
         { action: 'restart', approved: true },
-        { timeoutMs: 11 * 60_000 },
+        { timeoutMs: 16 * 60_000 },
       ],
       ['desktop_info', {}, { timeoutMs: undefined }],
     ])

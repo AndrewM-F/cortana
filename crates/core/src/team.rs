@@ -9,14 +9,17 @@
 //! are never referenced: membership records carry account ids only.
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::store::Store;
+use crate::util::{DATA_PLANE_STORE_FILE, destroy_data_plane, hex_lower, prepare_data_plane_dir};
 
 pub const TEAM_CONTRACT: &str = "cortana.team.v1";
 const REGISTRY_META_KEY: &str = "team.workspaces";
+const INVITATIONS_META_KEY: &str = "team.invitations";
 const REGISTRY_WORKSPACE_LIMIT: usize = 500;
 const WORKSPACE_MARKER: &str = "team.workspace_id";
 const DENIED: &str = "access denied";
@@ -94,8 +97,40 @@ fn load_registry(store: &Store) -> Result<Vec<WorkspaceRecord>> {
     }
 }
 
-fn save_registry(store: &Store, registry: &[WorkspaceRecord]) -> Result<()> {
-    store.meta_set(REGISTRY_META_KEY, &serde_json::to_string(registry)?)
+fn read_meta(connection: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(connection
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+fn write_meta(connection: &Connection, key: &str, value: &str) -> Result<()> {
+    connection.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Registry and invitations as read inside one control-plane transaction.
+struct TeamState {
+    registry: Vec<WorkspaceRecord>,
+    invitations: Vec<Invitation>,
+}
+
+/// Validated, overflow-checked invitation expiry; the TTL must be positive.
+fn invitation_expiry(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl_seconds: i64,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    if ttl_seconds <= 0 {
+        bail!("invitation ttl must be a positive number of seconds");
+    }
+    chrono::Duration::try_seconds(ttl_seconds)
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .ok_or_else(|| anyhow::anyhow!("invitation ttl of {ttl_seconds} seconds is out of range"))
 }
 
 fn allows(role: MemberRole, operation: AccessOperation) -> bool {
@@ -137,6 +172,41 @@ impl TeamControlPlane {
         })
     }
 
+    /// Run one control-plane mutation as a single `IMMEDIATE` transaction:
+    /// the registry and invitations are read, changed, and written back
+    /// under the write lock, so concurrent mutations (other threads or other
+    /// processes on the same registry) cannot lose each other's updates. An
+    /// error from `apply` rolls everything back.
+    fn mutate<T>(&self, apply: impl FnOnce(&mut TeamState) -> Result<T>) -> Result<T> {
+        let mut connection = self.store.writer();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let registry_raw = read_meta(&transaction, REGISTRY_META_KEY)?;
+        let invitations_raw = read_meta(&transaction, INVITATIONS_META_KEY)?;
+        let mut state = TeamState {
+            registry: match &registry_raw {
+                Some(raw) => {
+                    serde_json::from_str(raw).context("team registry is not valid JSON")?
+                }
+                None => Vec::new(),
+            },
+            invitations: match &invitations_raw {
+                Some(raw) => serde_json::from_str(raw).context("invitations are not valid JSON")?,
+                None => Vec::new(),
+            },
+        };
+        let output = apply(&mut state)?;
+        let registry = serde_json::to_string(&state.registry)?;
+        if registry_raw.as_deref() != Some(registry.as_str()) {
+            write_meta(&transaction, REGISTRY_META_KEY, &registry)?;
+        }
+        let invitations = serde_json::to_string(&state.invitations)?;
+        if invitations_raw.as_deref() != Some(invitations.as_str()) {
+            write_meta(&transaction, INVITATIONS_META_KEY, &invitations)?;
+        }
+        transaction.commit()?;
+        Ok(output)
+    }
+
     /// Create a workspace with the creator as owner. Residency is pinned here
     /// and is immutable for the workspace's lifetime.
     pub fn create_workspace(&self, request: &CreateWorkspaceRequest) -> Result<WorkspaceRecord> {
@@ -146,49 +216,43 @@ impl TeamControlPlane {
         if request.owner_member_id.trim().is_empty() {
             bail!("owner member id cannot be empty");
         }
-        // A purge destroys the workspace directory recursively; refuse any
-        // placement that would contain the control-plane registry itself.
-        if self.registry_file.starts_with(&request.store_path) {
-            bail!("workspace data plane cannot contain the control-plane registry");
-        }
-        let mut registry = load_registry(&self.store)?;
-        if registry.len() >= REGISTRY_WORKSPACE_LIMIT {
-            bail!("workspace limit of {REGISTRY_WORKSPACE_LIMIT} reached");
-        }
-        if registry
-            .iter()
-            .any(|workspace| workspace.store_path == request.store_path.to_string_lossy())
-        {
-            bail!("store path is already registered to a workspace");
-        }
-        std::fs::create_dir_all(&request.store_path).with_context(|| {
-            format!(
-                "failed to create workspace data plane at {}",
-                request.store_path.display()
-            )
-        })?;
-        let store = Store::open(&request.store_path.join("store.sqlite3"))?;
-        let workspace_id = uuid::Uuid::new_v4().to_string();
-        store.meta_set(WORKSPACE_MARKER, &workspace_id)?;
-        let record = WorkspaceRecord {
-            workspace_id: workspace_id.clone(),
-            name: request.name.trim().to_string(),
-            residency: request.residency.trim().to_string(),
-            status: WorkspaceStatus::Active,
-            store_path: request.store_path.to_string_lossy().to_string(),
-            created_at: now_rfc3339(),
-            members: vec![MemberRecord {
-                member_id: request.owner_member_id.clone(),
-                role: MemberRole::Owner,
-                joined_at: now_rfc3339(),
-                removed_at: None,
-            }],
-            deleted_at: None,
-            purge_receipt_digest: None,
-        };
-        registry.push(record.clone());
-        save_registry(&self.store, &registry)?;
-        Ok(record)
+        self.mutate(|state| {
+            if state.registry.len() >= REGISTRY_WORKSPACE_LIMIT {
+                bail!("workspace limit of {REGISTRY_WORKSPACE_LIMIT} reached");
+            }
+            if state
+                .registry
+                .iter()
+                .any(|workspace| workspace.store_path == request.store_path.to_string_lossy())
+            {
+                bail!("store path is already registered to a workspace");
+            }
+            // Deletion removes the store files created here, so the data
+            // plane must start as a new or empty directory that does not
+            // contain the control-plane registry.
+            prepare_data_plane_dir(&request.store_path, &self.registry_file)?;
+            let store = Store::open(&request.store_path.join(DATA_PLANE_STORE_FILE))?;
+            let workspace_id = uuid::Uuid::new_v4().to_string();
+            store.meta_set(WORKSPACE_MARKER, &workspace_id)?;
+            let record = WorkspaceRecord {
+                workspace_id: workspace_id.clone(),
+                name: request.name.trim().to_string(),
+                residency: request.residency.trim().to_string(),
+                status: WorkspaceStatus::Active,
+                store_path: request.store_path.to_string_lossy().to_string(),
+                created_at: now_rfc3339(),
+                members: vec![MemberRecord {
+                    member_id: request.owner_member_id.clone(),
+                    role: MemberRole::Owner,
+                    joined_at: now_rfc3339(),
+                    removed_at: None,
+                }],
+                deleted_at: None,
+                purge_receipt_digest: None,
+            };
+            state.registry.push(record.clone());
+            Ok(record)
+        })
     }
 
     pub fn list(&self) -> Result<Vec<WorkspaceRecord>> {
@@ -294,121 +358,105 @@ impl TeamControlPlane {
         if role == MemberRole::Owner {
             bail!("owners are made at workspace creation, not by invitation");
         }
-        let mut registry = load_registry(&self.store)?;
-        let workspace = Self::workspace_mut(&mut registry, workspace_id)?;
-        Self::authorize_workspace(workspace, actor, AccessOperation::Invite)?;
-        if active_member(workspace, invitee).is_some() {
-            bail!("member {invitee} is already active");
-        }
         let now = chrono::Utc::now();
-        let invitation = Invitation {
-            invitation_id: uuid::Uuid::new_v4().to_string(),
-            workspace_id: workspace_id.to_string(),
-            invitee: invitee.to_string(),
-            role,
-            invited_by: actor.to_string(),
-            invited_at: now.to_rfc3339(),
-            expires_at: (now + chrono::Duration::seconds(ttl_seconds)).to_rfc3339(),
-            state: "pending".into(),
-        };
-        let mut pending = self.load_invitations()?;
-        if pending.iter().any(|existing| {
-            existing.workspace_id == workspace_id
-                && existing.invitee == invitee
-                && existing.state == "pending"
-        }) {
-            bail!("an invitation for {invitee} is already pending");
-        }
-        pending.push(invitation.clone());
-        self.save_invitations(&pending)?;
-        Ok(invitation)
-    }
-
-    fn load_invitations(&self) -> Result<Vec<Invitation>> {
-        match self.store.meta_get("team.invitations")? {
-            Some(raw) => serde_json::from_str(&raw).context("invitations are not valid JSON"),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    fn save_invitations(&self, invitations: &[Invitation]) -> Result<()> {
-        self.store
-            .meta_set("team.invitations", &serde_json::to_string(invitations)?)
+        let expires_at = invitation_expiry(now, ttl_seconds)?;
+        self.mutate(|state| {
+            let workspace = Self::workspace_mut(&mut state.registry, workspace_id)?;
+            Self::authorize_workspace(workspace, actor, AccessOperation::Invite)?;
+            if active_member(workspace, invitee).is_some() {
+                bail!("member {invitee} is already active");
+            }
+            if state.invitations.iter().any(|existing| {
+                existing.workspace_id == workspace_id
+                    && existing.invitee == invitee
+                    && existing.state == "pending"
+            }) {
+                bail!("an invitation for {invitee} is already pending");
+            }
+            let invitation = Invitation {
+                invitation_id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: workspace_id.to_string(),
+                invitee: invitee.to_string(),
+                role,
+                invited_by: actor.to_string(),
+                invited_at: now.to_rfc3339(),
+                expires_at: expires_at.to_rfc3339(),
+                state: "pending".into(),
+            };
+            state.invitations.push(invitation.clone());
+            Ok(invitation)
+        })
     }
 
     /// Accept an invitation as the invitee only; expired or non-pending
-    /// invitations are rejected. Membership takes effect immediately.
+    /// invitations are rejected. Membership takes effect immediately. Every
+    /// check runs before anything is written, so a failed acceptance (for
+    /// example, a workspace that is being deleted) leaves the invitation
+    /// pending; only an expired invitation is recorded as expired.
     pub fn accept_invitation(&self, invitation_id: &str, acceptor: &str) -> Result<MemberRecord> {
-        let mut invitations = self.load_invitations()?;
-        let invitation = invitations
-            .iter_mut()
-            .find(|invitation| invitation.invitation_id == invitation_id)
-            .ok_or_else(|| anyhow::anyhow!("unknown invitation {invitation_id}"))?;
-        if invitation.state != "pending" {
-            bail!("invitation is {}", invitation.state);
-        }
-        if invitation.invitee != acceptor {
-            bail!("{DENIED}");
-        }
-        let expires_at = chrono::DateTime::parse_from_rfc3339(&invitation.expires_at)
-            .context("invitation expiry is not a valid timestamp")?
-            .with_timezone(&chrono::Utc);
-        let expired = chrono::Utc::now() >= expires_at;
-        let (workspace_id, role) = (invitation.workspace_id.clone(), invitation.role);
-        let invitation = invitations
-            .iter_mut()
-            .find(|invitation| invitation.invitation_id == invitation_id)
-            .expect("invitation looked up above");
-        invitation.state = if expired {
-            "expired".into()
-        } else {
-            "accepted".into()
-        };
-        let expires_at = invitation.expires_at.clone();
-        self.save_invitations(&invitations)?;
-        if expired {
-            bail!("invitation expired at {expires_at}");
-        }
-
-        let mut registry = load_registry(&self.store)?;
-        let workspace = Self::workspace_mut(&mut registry, &workspace_id)?;
-        if workspace.status != WorkspaceStatus::Active {
-            bail!("workspace is not accepting members");
-        }
-        if active_member(workspace, acceptor).is_some() {
-            bail!("member {acceptor} is already active");
-        }
-        let member = MemberRecord {
-            member_id: acceptor.to_string(),
-            role,
-            joined_at: now_rfc3339(),
-            removed_at: None,
-        };
-        workspace.members.push(member.clone());
-        save_registry(&self.store, &registry)?;
-        Ok(member)
+        self.mutate(|state| {
+            let invitation = state
+                .invitations
+                .iter_mut()
+                .find(|invitation| invitation.invitation_id == invitation_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown invitation {invitation_id}"))?;
+            if invitation.state != "pending" {
+                bail!("invitation is {}", invitation.state);
+            }
+            if invitation.invitee != acceptor {
+                bail!("{DENIED}");
+            }
+            let expires_at = chrono::DateTime::parse_from_rfc3339(&invitation.expires_at)
+                .context("invitation expiry is not a valid timestamp")?
+                .with_timezone(&chrono::Utc);
+            if chrono::Utc::now() >= expires_at {
+                invitation.state = "expired".into();
+                // Commit the expiry, then report it.
+                return Ok(Err(anyhow::anyhow!(
+                    "invitation expired at {}",
+                    invitation.expires_at
+                )));
+            }
+            let (workspace_id, role) = (invitation.workspace_id.clone(), invitation.role);
+            let workspace = Self::workspace_mut(&mut state.registry, &workspace_id)?;
+            if workspace.status != WorkspaceStatus::Active {
+                bail!("workspace is not accepting members");
+            }
+            if active_member(workspace, acceptor).is_some() {
+                bail!("member {acceptor} is already active");
+            }
+            let member = MemberRecord {
+                member_id: acceptor.to_string(),
+                role,
+                joined_at: now_rfc3339(),
+                removed_at: None,
+            };
+            workspace.members.push(member.clone());
+            invitation.state = "accepted".into();
+            Ok(Ok(member))
+        })?
     }
 
     /// Revoke a pending invitation; admin or above.
     pub fn revoke_invitation(&self, invitation_id: &str, actor: &str) -> Result<Invitation> {
-        let mut invitations = self.load_invitations()?;
-        let invitation = invitations
-            .iter_mut()
-            .find(|invitation| invitation.invitation_id == invitation_id)
-            .ok_or_else(|| anyhow::anyhow!("unknown invitation {invitation_id}"))?;
-        let registry = load_registry(&self.store)?;
-        let workspace = registry
-            .iter()
-            .find(|workspace| workspace.workspace_id == invitation.workspace_id)
-            .ok_or_else(|| anyhow::anyhow!("unknown workspace"))?;
-        Self::authorize_workspace(workspace, actor, AccessOperation::Invite)?;
-        if invitation.state != "pending" {
-            bail!("invitation is {}", invitation.state);
-        }
-        invitation.state = "revoked".into();
-        let invitation = invitation.clone();
-        self.save_invitations(&invitations)?;
-        Ok(invitation)
+        self.mutate(|state| {
+            let invitation = state
+                .invitations
+                .iter_mut()
+                .find(|invitation| invitation.invitation_id == invitation_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown invitation {invitation_id}"))?;
+            let workspace = state
+                .registry
+                .iter()
+                .find(|workspace| workspace.workspace_id == invitation.workspace_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown workspace"))?;
+            Self::authorize_workspace(workspace, actor, AccessOperation::Invite)?;
+            if invitation.state != "pending" {
+                bail!("invitation is {}", invitation.state);
+            }
+            invitation.state = "revoked".into();
+            Ok(invitation.clone())
+        })
     }
 
     /// Remove a member (admin or above). Owners can only be removed through
@@ -420,49 +468,47 @@ impl TeamControlPlane {
         actor: &str,
         target: &str,
     ) -> Result<MemberRecord> {
-        let mut registry = load_registry(&self.store)?;
-        let workspace = Self::workspace_mut(&mut registry, workspace_id)?;
-        let actor_role =
-            Self::authorize_workspace(workspace, actor, AccessOperation::RemoveMember)?;
-        let Some(index) = workspace
-            .members
-            .iter()
-            .position(|member| member.member_id == target && member.removed_at.is_none())
-        else {
-            bail!("{DENIED}");
-        };
-        let member = &mut workspace.members[index];
-        if member.role == MemberRole::Owner {
-            bail!("owners are removed only through workspace deletion");
-        }
-        if actor_role != MemberRole::Owner && member.role >= actor_role {
-            bail!("{DENIED}");
-        }
-        member.removed_at = Some(now_rfc3339());
-        let member = member.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(member)
+        self.mutate(|state| {
+            let workspace = Self::workspace_mut(&mut state.registry, workspace_id)?;
+            let actor_role =
+                Self::authorize_workspace(workspace, actor, AccessOperation::RemoveMember)?;
+            let Some(index) = workspace
+                .members
+                .iter()
+                .position(|member| member.member_id == target && member.removed_at.is_none())
+            else {
+                bail!("{DENIED}");
+            };
+            let member = &mut workspace.members[index];
+            if member.role == MemberRole::Owner {
+                bail!("owners are removed only through workspace deletion");
+            }
+            if actor_role != MemberRole::Owner && member.role >= actor_role {
+                bail!("{DENIED}");
+            }
+            member.removed_at = Some(now_rfc3339());
+            Ok(member.clone())
+        })
     }
 
     /// Voluntary departure for non-owner members.
     pub fn leave(&self, workspace_id: &str, member_id: &str) -> Result<MemberRecord> {
-        let mut registry = load_registry(&self.store)?;
-        let workspace = Self::workspace_mut(&mut registry, workspace_id)?;
-        let Some(index) = workspace
-            .members
-            .iter()
-            .position(|member| member.member_id == member_id && member.removed_at.is_none())
-        else {
-            bail!("{DENIED}");
-        };
-        let member = &mut workspace.members[index];
-        if member.role == MemberRole::Owner {
-            bail!("the owner leaves only through workspace deletion");
-        }
-        member.removed_at = Some(now_rfc3339());
-        let member = member.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(member)
+        self.mutate(|state| {
+            let workspace = Self::workspace_mut(&mut state.registry, workspace_id)?;
+            let Some(index) = workspace
+                .members
+                .iter()
+                .position(|member| member.member_id == member_id && member.removed_at.is_none())
+            else {
+                bail!("{DENIED}");
+            };
+            let member = &mut workspace.members[index];
+            if member.role == MemberRole::Owner {
+                bail!("the owner leaves only through workspace deletion");
+            }
+            member.removed_at = Some(now_rfc3339());
+            Ok(member.clone())
+        })
     }
 
     /// Open a workspace data plane; requires Read and verifies the marker.
@@ -474,7 +520,7 @@ impl TeamControlPlane {
             .ok_or_else(|| anyhow::anyhow!("{DENIED}"))?;
         Self::authorize_workspace(workspace, member_id, AccessOperation::Read)?;
         let store =
-            Store::open(&std::path::Path::new(&workspace.store_path).join("store.sqlite3"))?;
+            Store::open(&std::path::Path::new(&workspace.store_path).join(DATA_PLANE_STORE_FILE))?;
         let marker = store.meta_get(WORKSPACE_MARKER)?;
         if marker.as_deref() != Some(workspace_id) {
             bail!("workspace data plane marker does not match the registry");
@@ -484,19 +530,19 @@ impl TeamControlPlane {
 
     /// Record deletion intent; owner only.
     pub fn request_delete(&self, workspace_id: &str, actor: &str) -> Result<WorkspaceRecord> {
-        let mut registry = load_registry(&self.store)?;
-        let workspace = Self::workspace_mut(&mut registry, workspace_id)?;
-        Self::authorize_workspace(workspace, actor, AccessOperation::DeleteWorkspace)?;
-        workspace.status = WorkspaceStatus::Deleting;
-        let workspace = workspace.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(workspace)
+        self.mutate(|state| {
+            let workspace = Self::workspace_mut(&mut state.registry, workspace_id)?;
+            Self::authorize_workspace(workspace, actor, AccessOperation::DeleteWorkspace)?;
+            workspace.status = WorkspaceStatus::Deleting;
+            Ok(workspace.clone())
+        })
     }
 
     /// Destroy the workspace data plane and retain a purge receipt. Owner
-    /// only; confirmation must repeat the workspace id exactly. Member
-    /// records stay in the registry for audit; personal stores are untouched
-    /// because this control plane never knows them.
+    /// only; confirmation must repeat the workspace id exactly. Only the
+    /// store files the control plane created are removed (never a recursive
+    /// delete). Member records stay in the registry for audit; personal
+    /// stores are untouched because this control plane never knows them.
     pub fn confirm_delete(
         &self,
         workspace_id: &str,
@@ -506,36 +552,27 @@ impl TeamControlPlane {
         if confirmation != workspace_id {
             bail!("deletion confirmation must repeat the workspace id exactly");
         }
-        let mut registry = load_registry(&self.store)?;
-        let workspace = Self::workspace_mut(&mut registry, workspace_id)?;
-        Self::authorize_workspace(workspace, actor, AccessOperation::DeleteWorkspace)?;
-        if workspace.status != WorkspaceStatus::Deleting {
-            bail!("workspace {workspace_id} has no recorded deletion intent");
-        }
-        let store_path = std::path::Path::new(&workspace.store_path);
-        if store_path.exists() {
-            std::fs::remove_dir_all(store_path).with_context(|| {
+        self.mutate(|state| {
+            let workspace = Self::workspace_mut(&mut state.registry, workspace_id)?;
+            Self::authorize_workspace(workspace, actor, AccessOperation::DeleteWorkspace)?;
+            if workspace.status != WorkspaceStatus::Deleting {
+                bail!("workspace {workspace_id} has no recorded deletion intent");
+            }
+            destroy_data_plane(std::path::Path::new(&workspace.store_path)).with_context(|| {
                 format!("failed to destroy data plane at {}", workspace.store_path)
             })?;
-        }
-        let deleted_at = now_rfc3339();
-        let mut hasher = Sha256::new();
-        hasher.update(b"cortana.team.workspace-delete.v1");
-        hasher.update(workspace_id.as_bytes());
-        hasher.update(deleted_at.as_bytes());
-        hasher.update(workspace.store_path.as_bytes());
-        let digest_bytes = hasher.finalize();
-        let mut digest = String::with_capacity(digest_bytes.len() * 2);
-        for byte in digest_bytes {
-            use std::fmt::Write as _;
-            write!(digest, "{byte:02x}").expect("formatting cannot fail");
-        }
-        workspace.status = WorkspaceStatus::Deleted;
-        workspace.deleted_at = Some(deleted_at);
-        workspace.purge_receipt_digest = Some(format!("sha256:{digest}"));
-        let workspace = workspace.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(workspace)
+            let deleted_at = now_rfc3339();
+            let mut hasher = Sha256::new();
+            hasher.update(b"cortana.team.workspace-delete.v1");
+            hasher.update(workspace_id.as_bytes());
+            hasher.update(deleted_at.as_bytes());
+            hasher.update(workspace.store_path.as_bytes());
+            let digest = hex_lower(&hasher.finalize());
+            workspace.status = WorkspaceStatus::Deleted;
+            workspace.deleted_at = Some(deleted_at);
+            workspace.purge_receipt_digest = Some(format!("sha256:{digest}"));
+            Ok(workspace.clone())
+        })
     }
 
     /// JSON snapshot of workspace lifecycle counts; content never appears.
@@ -812,6 +849,23 @@ mod tests {
             "accepted invitations cannot be replayed"
         );
 
+        // Zero, negative, and out-of-range TTLs are rejected without panicking.
+        for ttl in [0, -1, i64::MIN, i64::MAX] {
+            assert!(
+                fixture
+                    .control
+                    .invite(
+                        workspace_id,
+                        &fixture.owner,
+                        &fixture.member_c,
+                        MemberRole::Reader,
+                        ttl
+                    )
+                    .is_err(),
+                "ttl {ttl} must be rejected"
+            );
+        }
+
         // Expired invitations are rejected and marked.
         let expired = fixture
             .control
@@ -820,16 +874,164 @@ mod tests {
                 &fixture.owner,
                 &fixture.member_c,
                 MemberRole::Reader,
-                0,
+                3600,
             )
             .expect("invite");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut invitations: Vec<Invitation> = serde_json::from_str(
+            &fixture
+                .control
+                .store
+                .meta_get(INVITATIONS_META_KEY)
+                .expect("read")
+                .expect("invitations"),
+        )
+        .expect("json");
+        for invitation in &mut invitations {
+            if invitation.invitation_id == expired.invitation_id {
+                invitation.expires_at =
+                    (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+            }
+        }
+        fixture
+            .control
+            .store
+            .meta_set(
+                INVITATIONS_META_KEY,
+                &serde_json::to_string(&invitations).expect("json"),
+            )
+            .expect("write");
         assert!(
             fixture
                 .control
                 .accept_invitation(&expired.invitation_id, &fixture.member_c)
                 .is_err()
         );
+        let error = fixture
+            .control
+            .accept_invitation(&expired.invitation_id, &fixture.member_c)
+            .expect_err("still rejected");
+        assert!(
+            error.to_string().contains("invitation is expired"),
+            "expiry is recorded: {error}"
+        );
+    }
+
+    #[test]
+    fn failed_acceptance_leaves_the_invitation_pending() {
+        let fixture = control_plane();
+        let workspace_id = &fixture.workspace.workspace_id;
+        let invitation = fixture
+            .control
+            .invite(
+                workspace_id,
+                &fixture.owner,
+                &fixture.member_b,
+                MemberRole::Reader,
+                3600,
+            )
+            .expect("invite");
+        fixture
+            .control
+            .request_delete(workspace_id, &fixture.owner)
+            .expect("delete intent");
+        assert!(
+            fixture
+                .control
+                .accept_invitation(&invitation.invitation_id, &fixture.member_b)
+                .is_err()
+        );
+        let stored: Vec<Invitation> = serde_json::from_str(
+            &fixture
+                .control
+                .store
+                .meta_get(INVITATIONS_META_KEY)
+                .expect("read")
+                .expect("invitations"),
+        )
+        .expect("json");
+        let stored = stored
+            .iter()
+            .find(|stored| stored.invitation_id == invitation.invitation_id)
+            .expect("invitation");
+        assert_eq!(stored.state, "pending", "nothing is written on failure");
+    }
+
+    #[test]
+    fn concurrent_mutations_do_not_lose_updates() {
+        let fixture = control_plane();
+        let workspace_id = fixture.workspace.workspace_id.clone();
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let control = &fixture.control;
+                let workspace_id = &workspace_id;
+                let owner = &fixture.owner;
+                scope.spawn(move || {
+                    control
+                        .invite(
+                            workspace_id,
+                            owner,
+                            &format!("account-concurrent-{index}"),
+                            MemberRole::Reader,
+                            3600,
+                        )
+                        .expect("invite");
+                });
+            }
+        });
+        let stored: Vec<Invitation> = serde_json::from_str(
+            &fixture
+                .control
+                .store
+                .meta_get(INVITATIONS_META_KEY)
+                .expect("read")
+                .expect("invitations"),
+        )
+        .expect("json");
+        assert_eq!(stored.len(), 8);
+    }
+
+    #[test]
+    fn workspaces_require_an_empty_directory_and_deletion_spares_foreign_files() {
+        let fixture = control_plane();
+        let populated = fixture._guard.path().join("populated");
+        std::fs::create_dir_all(&populated).expect("dir");
+        std::fs::write(populated.join("notes.txt"), b"keep me").expect("file");
+        let request = |store_path: PathBuf| CreateWorkspaceRequest {
+            name: "other".into(),
+            residency: "eu-central".into(),
+            store_path,
+            owner_member_id: fixture.owner.clone(),
+        };
+        assert!(
+            fixture
+                .control
+                .create_workspace(&request(populated.clone()))
+                .is_err(),
+            "a populated directory is never adopted"
+        );
+        assert!(populated.join("notes.txt").exists());
+        // The control plane's own directory is refused.
+        assert!(
+            fixture
+                .control
+                .create_workspace(&request(fixture._guard.path().to_path_buf()))
+                .is_err()
+        );
+
+        // A file placed in the data plane after creation survives deletion.
+        let workspace_id = &fixture.workspace.workspace_id;
+        let plane = PathBuf::from(&fixture.workspace.store_path);
+        std::fs::write(plane.join("foreign.txt"), b"not ours").expect("foreign");
+        fixture
+            .control
+            .request_delete(workspace_id, &fixture.owner)
+            .expect("intent");
+        fixture
+            .control
+            .confirm_delete(workspace_id, &fixture.owner, workspace_id)
+            .expect("delete");
+        assert!(plane.join("foreign.txt").exists());
+        assert!(!plane.join(DATA_PLANE_STORE_FILE).exists());
     }
 
     #[test]

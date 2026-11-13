@@ -211,7 +211,6 @@ fn code_chunks(document: &Document, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
                 &document.content[*start..end],
                 policy,
                 ChunkStrategy::CodeSymbol,
-                |_| false,
             )
             .into_iter()
             .map(move |mut chunk| {
@@ -226,7 +225,7 @@ fn code_chunks(document: &Document, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
 }
 
 fn generic_chunks(content: &str, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
-    bounded_ranges(content, policy, ChunkStrategy::Generic, |_| false)
+    bounded_ranges(content, policy, ChunkStrategy::Generic)
 }
 
 fn section_chunks(
@@ -251,7 +250,7 @@ fn section_chunks(
         sections.push((start, content.len()));
     }
     if sections.is_empty() {
-        return bounded_ranges(content, policy, strategy, |_| false);
+        return bounded_ranges(content, policy, strategy);
     }
     sections
         .into_iter()
@@ -260,7 +259,7 @@ fn section_chunks(
                 "{CHUNKING_CONTRACT_VERSION}:{}:{start}:{end}",
                 strategy.as_str()
             ));
-            bounded_ranges(&content[start..end], policy, strategy, |_| false)
+            bounded_ranges(&content[start..end], policy, strategy)
                 .into_iter()
                 .map(move |mut chunk| {
                     chunk.start_byte += start;
@@ -295,24 +294,19 @@ fn message_chunks(content: &str, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
         records.push((start, content.len()));
     }
     if records.len() <= 1 {
-        return bounded_ranges(content, policy, ChunkStrategy::MessageThread, |_| false);
+        return bounded_ranges(content, policy, ChunkStrategy::MessageThread);
     }
     records
         .into_iter()
         .flat_map(|(start, end)| {
-            bounded_ranges(
-                &content[start..end],
-                policy,
-                ChunkStrategy::MessageThread,
-                |_| false,
-            )
-            .into_iter()
-            .map(move |mut chunk| {
-                chunk.start_byte += start;
-                chunk.end_byte += start;
-                chunk.parent_key = stable_hash(&format!("message:{start}:{end}"));
-                chunk
-            })
+            bounded_ranges(&content[start..end], policy, ChunkStrategy::MessageThread)
+                .into_iter()
+                .map(move |mut chunk| {
+                    chunk.start_byte += start;
+                    chunk.end_byte += start;
+                    chunk.parent_key = stable_hash(&format!("message:{start}:{end}"));
+                    chunk
+                })
         })
         .collect()
 }
@@ -341,12 +335,12 @@ fn structured_chunks(
         fields.push((start, content.len()));
     }
     if fields.len() <= 1 {
-        return bounded_ranges(content, policy, strategy, |_| false);
+        return bounded_ranges(content, policy, strategy);
     }
     fields
         .into_iter()
         .flat_map(|(start, end)| {
-            bounded_ranges(&content[start..end], policy, strategy, |_| false)
+            bounded_ranges(&content[start..end], policy, strategy)
                 .into_iter()
                 .map(move |mut chunk| {
                     chunk.start_byte += start;
@@ -362,7 +356,6 @@ fn bounded_ranges(
     content: &str,
     policy: ChunkingPolicy,
     strategy: ChunkStrategy,
-    _boundary: fn(&str) -> bool,
 ) -> Vec<ChunkSpec> {
     let target = policy.target_bytes.max(1);
     let overlap = policy.overlap_bytes.min(target.saturating_sub(1));
@@ -557,6 +550,25 @@ mod tests {
         );
         assert!(chunks[0].content.contains("first"));
         assert!(chunks[1].content.contains("second"));
+    }
+
+    #[test]
+    fn rust_lifetimes_and_comment_apostrophes_keep_symbol_chunks() {
+        let mut value = document(
+            "code",
+            "// Don't fall back.\nfn first<'a>(x: &'a str) -> &'a str { x }\nfn second() -> char { '}' }\n",
+            serde_json::json!({}),
+        );
+        value.source_id = "repo:src/lib.rs".into();
+        value.metadata = serde_json::json!({"extension": "rs", "code": {"repository_id": "repo", "revision": "abc:main:committed"}});
+        let chunks = chunk_document(&value);
+        assert!(!chunks.is_empty());
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.strategy == ChunkStrategy::CodeSymbol),
+            "lifetimes must not make the parse Partial and force generic chunks"
+        );
     }
 
     #[test]

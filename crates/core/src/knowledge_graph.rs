@@ -159,13 +159,6 @@ impl EdgeKind {
         Self::Calls,
         Self::Imports,
     ];
-
-    pub const fn is_directional(self) -> bool {
-        !matches!(
-            self,
-            Self::Nearby | Self::SemanticallyRelated | Self::Reinforces
-        )
-    }
 }
 
 #[derive(

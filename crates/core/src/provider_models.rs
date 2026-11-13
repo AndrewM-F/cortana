@@ -152,7 +152,7 @@ pub async fn list_provider_models(config: &Config, kind: ModelKind) -> Result<Pr
     let body = bounded_body(response).await?;
     let parsed: ApiModelList =
         serde_json::from_slice(&body).context("provider /models returned invalid JSON")?;
-    let truncated = parsed.data.len() >= MAX_MODELS;
+    let truncated = parsed.data.len() > MAX_MODELS;
     let mut models = Vec::new();
     for item in parsed.data.into_iter().take(MAX_MODELS) {
         models.push(ModelEntry {
@@ -433,6 +433,19 @@ mod tests {
                 "unexpected error for id {invalid:?}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_catalog_of_exactly_the_limit_is_not_truncated() {
+        let data = (0..MAX_MODELS)
+            .map(|index| json!({ "id": format!("model-{index}") }))
+            .collect::<Vec<_>>();
+        let base_url = serve(json_body(json!({ "data": data }))).await;
+        let list = list_provider_models(&config_with(&base_url), ModelKind::Embedding)
+            .await
+            .expect("full catalog");
+        assert_eq!(list.models.len(), MAX_MODELS);
+        assert!(!list.truncated);
     }
 
     #[tokio::test]

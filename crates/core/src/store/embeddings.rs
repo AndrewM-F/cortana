@@ -133,7 +133,7 @@ impl Store {
         after_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
-        let connection = self.writer();
+        let connection = self.reader();
         let mut statement = connection.prepare(
             "SELECT id,content FROM chunks
              WHERE (?1 IS NULL OR id>?1)
@@ -189,13 +189,19 @@ impl Store {
         );
         let total: i64 =
             transaction.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
-        let staged: i64 =
-            transaction.query_row("SELECT COUNT(*) FROM embedding_rebuild", [], |row| {
-                row.get(0)
-            })?;
+        // Count chunks without a staged vector. Comparing row counts is not
+        // enough: vectors staged for chunks deleted since would hide chunks
+        // added since, which the UPDATE below would then leave without a
+        // vector.
+        let unstaged: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM chunks c
+             WHERE NOT EXISTS(SELECT 1 FROM embedding_rebuild r WHERE r.chunk_id=c.id)",
+            [],
+            |row| row.get(0),
+        )?;
         anyhow::ensure!(
-            staged == total,
-            "embedding rebuild is incomplete: staged {staged} of {total} chunks"
+            unstaged == 0,
+            "embedding rebuild is incomplete: {unstaged} of {total} chunks are not staged"
         );
         let changed = transaction.execute(
             "UPDATE chunks SET embedding_json='[]',embedding_blob=(
@@ -231,6 +237,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn cached_embedding(&self, fingerprint: &str, content: &str) -> Result<Option<Vec<f32>>> {
         self.cached_embedding_with_dimension(fingerprint, content, None)
     }
@@ -249,8 +256,10 @@ impl Store {
             "expected embedding dimension must be greater than zero"
         );
         let hash = hex_digest(content.as_bytes());
-        let connection = self.writer();
-        let value: Option<(Option<Vec<u8>>, String)> = connection
+        // Hits read from the pool and are counted in memory; only a row that
+        // fails the dimension contract takes the writer, to evict it.
+        let value: Option<(Option<Vec<u8>>, String)> = self
+            .reader()
             .query_row(
                 "SELECT embedding_blob,embedding_json FROM embedding_cache
                  WHERE fingerprint=?1 AND content_hash=?2",
@@ -270,6 +279,7 @@ impl Store {
             _ => {
                 // Evict only the bytes we actually read: another process may
                 // have repaired this entry between the read and the delete.
+                let connection = self.writer();
                 evict_embedding_if_unchanged(
                     &connection,
                     fingerprint,
@@ -280,13 +290,7 @@ impl Store {
                 return Ok(None);
             }
         };
-        optional_write(&connection, || {
-            connection.execute(
-                "UPDATE embedding_cache SET hits=hits+1,last_used_at=?3
-                 WHERE fingerprint=?1 AND content_hash=?2",
-                params![fingerprint, hash, Utc::now().to_rfc3339()],
-            )
-        })?;
+        self.cache_hits.record_embedding(fingerprint, &hash);
         Ok(Some(vector))
     }
 
@@ -390,6 +394,7 @@ impl Store {
         cache_embedding_with_connection(&connection, fingerprint, content, embedding)
     }
 
+    #[cfg(test)]
     pub fn cache_embedding_if_available(
         &self,
         fingerprint: &str,
@@ -419,6 +424,8 @@ impl Store {
 
     pub fn prune_embedding_cache(&self, max_entries: usize) -> Result<usize> {
         let connection = self.writer();
+        // Recent hits decide which rows the LRU bound keeps.
+        let _ = self.cache_hits.flush_with(&connection);
         let count: i64 =
             connection.query_row("SELECT COUNT(*) FROM embedding_cache", [], |row| row.get(0))?;
         let maximum = i64::try_from(max_entries).unwrap_or(i64::MAX);

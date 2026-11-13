@@ -21,6 +21,11 @@
 //! id; team names are sanitized to printable, bounded text before they cross
 //! the process boundary.
 //!
+//! `team:read` is requested as a *user* scope (`user_scope`), so the Slack
+//! app must list it under OAuth & Permissions → User Token Scopes. The token
+//! exchange returns the user token under `authed_user`; any bot token Slack
+//! also returns is ignored and never stored.
+//!
 //! Slack requires the loopback redirect URI to be pre-registered exactly in
 //! the Slack app (OAuth & Permissions → Redirect URLs), so unlike providers
 //! with wildcard redirect support this flow binds one fixed loopback port:
@@ -29,7 +34,6 @@
 //! instead of silently using an unregisterable redirect URI.
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -37,14 +41,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::DateTime;
 use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 use crate::config::{Config, SourceConfig};
-use crate::oauth_common;
+use crate::oauth_common::{self, ClientCredentials as ClientFile, MAX_CREDENTIAL_BYTES};
 
 const AUTHORIZATION_ENDPOINT: &str = "https://slack.com/oauth/v2/authorize";
 const TOKEN_ENDPOINT: &str = "https://slack.com/api/oauth.v2.access";
@@ -56,17 +60,12 @@ const LOOPBACK_CALLBACK_PORT: u16 = 47521;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_TEAMS: usize = 100;
-const MAX_CLIENT_FILE_BYTES: u64 = 64 * 1024;
-const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
-const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
-const MAX_CLIENT_ID_CHARS: usize = 2048;
-const MAX_CLIENT_SECRET_CHARS: usize = 4096;
 const MAX_TEAM_ID_CHARS: usize = 12;
 const MAX_TEAM_NAME_CHARS: usize = 80;
 /// Slack user tokens are long-lived unless the app enables token rotation;
 /// without rotation no `expires_in` or `refresh_token` is returned, so the
 /// stored expiry falls back to this far-future horizon instead of failing.
-const LONG_LIVED_TOKEN_HORIZON_DAYS: i64 = 3650;
+const LONG_LIVED_TOKEN_HORIZON_SECONDS: u64 = 3650 * 24 * 60 * 60;
 const TEAM_READ_SCOPE: &str = "team:read";
 
 #[derive(Debug, Serialize)]
@@ -93,14 +92,14 @@ pub struct TeamSummary {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ClientFile {
-    client_id: String,
-    client_secret: Option<String>,
-}
-
 /// Slack Web API responses carry an `ok` flag; token exchanges and discovery
 /// fail with `{ "ok": false, "error": "..." }` instead of HTTP errors.
+///
+/// `oauth.v2.access` puts the *bot* token (`token_type: "bot"`) at the top
+/// level and the *user* token requested through `user_scope` under
+/// `authed_user` (`token_type: "user"`). A user-token refresh
+/// (`grant_type=refresh_token`) answers with the user token at the top level
+/// and `token_type: "user"`. Cortana only ever stores the user token.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     #[serde(default)]
@@ -112,7 +111,42 @@ struct TokenResponse {
     token_type: Option<String>,
     error: Option<String>,
     team: Option<ApiTeam>,
+    authed_user: Option<AuthedUser>,
 }
+
+#[derive(Debug, Deserialize)]
+struct AuthedUser {
+    access_token: Option<String>,
+    token_type: Option<String>,
+    scope: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+/// The user-token grant extracted from an `oauth.v2.access` response.
+#[derive(Debug)]
+struct UserGrant {
+    access_token: String,
+    refresh_token: Option<String>,
+    scope: Option<String>,
+    expires_in: Option<u64>,
+}
+
+/// A Slack Web API `ok: false` answer, kept typed so callers can recognise
+/// authentication failures without matching on rendered text.
+#[derive(Debug)]
+struct SlackApiError {
+    operation: &'static str,
+    code: String,
+}
+
+impl std::fmt::Display for SlackApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} failed ({})", self.operation, self.code)
+    }
+}
+
+impl std::error::Error for SlackApiError {}
 
 #[derive(Debug, Deserialize)]
 struct ApiTeam {
@@ -144,7 +178,12 @@ struct StoredToken {
 pub async fn authorize(config: &Config, selected: &str) -> Result<SlackAuthorizationOutcome> {
     let source = configured_slack_source(config, selected)?;
     let token_path = configured_token_path(config, source)?;
-    let client_path = required_secure_path(source, source.oauth_client.as_ref(), "OAuth client")?;
+    let client_path = oauth_common::required_secure_path(
+        "Slack",
+        source,
+        source.oauth_client.as_ref(),
+        "OAuth client",
+    )?;
     crate::oauth_common::ensure_outside_filesystem_roots("Slack", config, &token_path, "token")?;
     crate::oauth_common::ensure_outside_filesystem_roots(
         "Slack",
@@ -156,7 +195,7 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<SlackAuthoriza
         token_path.as_path() != client_path,
         "Slack token and OAuth client paths must be different"
     );
-    let client = read_client_file(client_path)?;
+    let client = oauth_common::read_client_credentials(client_path, "Slack")?;
     let scopes = vec![TEAM_READ_SCOPE.to_string()];
 
     let listener = bind_callback_listener().await?;
@@ -174,36 +213,23 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<SlackAuthoriza
     open::that_detached(authorization_url.as_str())
         .context("open Slack authorization in the system browser")?;
     let code = oauth_common::wait_for_callback(listener, &state, "Slack").await?;
-    let token = exchange_code(&client, &redirect_uri, &verifier, &code).await?;
-    let access_token = token.access_token.as_deref().context(
-        "Slack did not return a user access token; grant the `team:read` scope and authorize again",
-    )?;
-    verify_token_type(token.token_type.as_deref())?;
-    verify_granted_scopes(&scopes, token.scope.as_deref())?;
-    oauth_common::validate_credential("Slack access token", access_token, MAX_CREDENTIAL_BYTES)?;
-    let refresh_token = token.refresh_token.as_deref();
-    if let Some(refresh_token) = refresh_token {
-        oauth_common::validate_credential(
-            "Slack refresh token",
-            refresh_token,
-            MAX_CREDENTIAL_BYTES,
-        )?;
-    }
-
-    let team = match token.team {
+    let mut token = exchange_code(&client, &redirect_uri, &verifier, &code).await?;
+    let team = match token.team.take() {
         Some(team) => Some(TeamSummary {
             id: validate_team_id(&team.id, "team")?,
             name: sanitize_name(&team.name, "team")?,
         }),
         None => None,
     };
+    let grant = user_grant(token)?;
+    verify_granted_scopes(&scopes, grant.scope.as_deref())?;
 
     let stored = StoredToken {
-        access_token: token.access_token.expect("validated access token"),
+        access_token: grant.access_token,
         token_type: "Bearer".into(),
-        refresh_token: refresh_token.map(str::to_string),
-        scope: token.scope,
-        expiry: expiry_rfc3339(token.expires_in)?,
+        refresh_token: grant.refresh_token,
+        scope: grant.scope,
+        expiry: expiry_rfc3339(grant.expires_in)?,
     };
     persist_token(&token_path, &stored)?;
 
@@ -233,13 +259,13 @@ pub async fn list_workspaces(config: &Config, selected: &str) -> Result<Workspac
     let client = http_client()?;
 
     if token_expired(&stored) {
-        stored = refresh_stored_token(config, source, &client, &stored).await?;
+        stored = refresh_stored_token(config, source, &stored).await?;
         persist_token(&token_path, &stored)?;
     }
     let teams = match fetch_team(&client, &stored.access_token).await {
         Ok(teams) => teams,
         Err(error) if is_unauthorized_error(&error) && stored.refresh_token.is_some() => {
-            stored = refresh_stored_token(config, source, &client, &stored).await?;
+            stored = refresh_stored_token(config, source, &stored).await?;
             persist_token(&token_path, &stored)?;
             fetch_team(&client, &stored.access_token).await?
         }
@@ -268,6 +294,13 @@ async fn fetch_team(client: &Client, token: &str) -> Result<Vec<ApiTeam>> {
         .await
         .context("request Slack workspace discovery")?;
     let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(SlackApiError {
+            operation: "Slack workspace discovery",
+            code: "invalid_auth".into(),
+        }
+        .into());
+    }
     anyhow::ensure!(
         status.is_success(),
         "Slack workspace discovery failed with status {}",
@@ -275,11 +308,13 @@ async fn fetch_team(client: &Client, token: &str) -> Result<Vec<ApiTeam>> {
     );
     let info: TeamInfoResponse =
         oauth_common::bounded_json(response, MAX_RESPONSE_BYTES, "Slack").await?;
-    anyhow::ensure!(
-        info.ok,
-        "Slack workspace discovery failed ({})",
-        slack_error(&info.error)
-    );
+    if !info.ok {
+        return Err(SlackApiError {
+            operation: "Slack workspace discovery",
+            code: slack_error(&info.error),
+        }
+        .into());
+    }
     let team = info
         .team
         .context("Slack workspace discovery returned no team")?;
@@ -300,14 +335,60 @@ fn slack_error(error: &Option<String>) -> String {
         .unwrap_or_else(|| "unknown error".into())
 }
 
+/// Slack answers expired or revoked credentials with HTTP 200 and
+/// `ok: false` plus one of these codes, not with HTTP 401.
 fn is_unauthorized_error(error: &anyhow::Error) -> bool {
-    error.to_string().contains("failed with status 401")
+    error.downcast_ref::<SlackApiError>().is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "invalid_auth" | "not_authed" | "token_expired" | "token_revoked" | "account_inactive"
+        )
+    })
 }
 
-fn verify_token_type(token_type: Option<&str>) -> Result<()> {
+/// Pull the user token out of an `oauth.v2.access` response. The initial
+/// exchange carries it under `authed_user`; a user-token refresh carries it
+/// at the top level. Either way it must be a `user` token: a bot token
+/// (`token_type: "bot"`) is never accepted in its place.
+fn user_grant(token: TokenResponse) -> Result<UserGrant> {
+    let grant = match token.authed_user {
+        Some(user) if user.access_token.is_some() => {
+            verify_user_token_type(user.token_type.as_deref())?;
+            UserGrant {
+                access_token: user.access_token.unwrap_or_default(),
+                refresh_token: user.refresh_token,
+                scope: user.scope,
+                expires_in: user.expires_in,
+            }
+        }
+        _ => {
+            let access_token = token.access_token.context(
+                "Slack did not return a user access token; grant the `team:read` user scope and authorize again",
+            )?;
+            verify_user_token_type(token.token_type.as_deref())?;
+            UserGrant {
+                access_token,
+                refresh_token: token.refresh_token,
+                scope: token.scope,
+                expires_in: token.expires_in,
+            }
+        }
+    };
+    oauth_common::validate_credential(
+        "Slack access token",
+        &grant.access_token,
+        MAX_CREDENTIAL_BYTES,
+    )?;
+    if let Some(refresh) = grant.refresh_token.as_deref() {
+        oauth_common::validate_credential("Slack refresh token", refresh, MAX_CREDENTIAL_BYTES)?;
+    }
+    Ok(grant)
+}
+
+fn verify_user_token_type(token_type: Option<&str>) -> Result<()> {
     anyhow::ensure!(
-        token_type.is_some_and(|token_type| token_type.eq_ignore_ascii_case("bearer")),
-        "Slack returned an unsupported token type"
+        token_type.is_some_and(|token_type| token_type.eq_ignore_ascii_case("user")),
+        "Slack returned a non-user token; re-authorize this Slack source (the Slack app must list team:read under User Token Scopes)"
     );
     Ok(())
 }
@@ -326,25 +407,25 @@ fn token_expired(stored: &StoredToken) -> bool {
 async fn refresh_stored_token(
     config: &Config,
     source: &SourceConfig,
-    client: &Client,
     stored: &StoredToken,
 ) -> Result<StoredToken> {
-    let client_path = required_secure_path(source, source.oauth_client.as_ref(), "OAuth client")?;
+    let client_path = oauth_common::required_secure_path(
+        "Slack",
+        source,
+        source.oauth_client.as_ref(),
+        "OAuth client",
+    )?;
     crate::oauth_common::ensure_outside_filesystem_roots(
         "Slack",
         config,
         client_path,
         "OAuth client",
     )?;
-    let client_file = read_client_file(client_path)?;
-    refresh(client, &client_file, stored).await
+    let client_file = oauth_common::read_client_credentials(client_path, "Slack")?;
+    refresh(&client_file, stored).await
 }
 
-async fn refresh(
-    client: &Client,
-    client_file: &ClientFile,
-    stored: &StoredToken,
-) -> Result<StoredToken> {
+async fn refresh(client_file: &ClientFile, stored: &StoredToken) -> Result<StoredToken> {
     let refresh_token = stored.refresh_token.as_deref().context(
         "Slack authorization cannot be refreshed and its token has expired; run `cortana authorize-slack` again",
     )?;
@@ -356,53 +437,33 @@ async fn refresh(
     if let Some(secret) = client_file.client_secret.as_deref() {
         form.push(("client_secret", secret));
     }
-    let response = client
-        .post(TOKEN_ENDPOINT)
-        .form(&form)
-        .send()
-        .await
-        .context("refresh Slack authorization")?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "Slack token refresh failed with status {}",
-        response.status().as_u16()
-    );
     let token: TokenResponse =
-        oauth_common::bounded_json(response, oauth_common::MAX_TOKEN_RESPONSE_BYTES, "Slack")
-            .await?;
-    anyhow::ensure!(
-        token.ok,
-        "Slack token refresh failed ({})",
-        slack_error(&token.error)
-    );
-    let access_token = token
-        .access_token
-        .as_deref()
-        .context("Slack token refresh returned no access token")?;
-    verify_token_type(token.token_type.as_deref())?;
-    oauth_common::validate_credential("Slack access token", access_token, MAX_CREDENTIAL_BYTES)?;
-    let next = StoredToken {
-        access_token: access_token.to_string(),
-        token_type: "Bearer".into(),
-        refresh_token: token.refresh_token.or_else(|| stored.refresh_token.clone()),
-        scope: token.scope.or_else(|| stored.scope.clone()),
-        expiry: expiry_rfc3339(token.expires_in)?,
-    };
-    if let Some(refresh) = next.refresh_token.as_deref() {
-        oauth_common::validate_credential("Slack refresh token", refresh, MAX_CREDENTIAL_BYTES)?;
+        oauth_common::post_token_form(TOKEN_ENDPOINT, &form, "Slack", "token refresh").await?;
+    if !token.ok {
+        return Err(SlackApiError {
+            operation: "Slack token refresh",
+            code: slack_error(&token.error),
+        }
+        .into());
     }
-    Ok(next)
+    refreshed_token(token, stored)
+}
+
+/// Merge a refresh response into the stored token, keeping the previous
+/// refresh token and scope when Slack omits them.
+fn refreshed_token(token: TokenResponse, stored: &StoredToken) -> Result<StoredToken> {
+    let grant = user_grant(token)?;
+    Ok(StoredToken {
+        access_token: grant.access_token,
+        token_type: "Bearer".into(),
+        refresh_token: grant.refresh_token.or_else(|| stored.refresh_token.clone()),
+        scope: grant.scope.or_else(|| stored.scope.clone()),
+        expiry: expiry_rfc3339(grant.expires_in)?,
+    })
 }
 
 fn expiry_rfc3339(seconds: Option<u64>) -> Result<String> {
-    let duration = match seconds {
-        Some(seconds) => ChronoDuration::seconds(
-            i64::try_from(seconds)
-                .context("Slack token expires_in does not fit token expiry horizon")?,
-        ),
-        None => ChronoDuration::days(LONG_LIVED_TOKEN_HORIZON_DAYS),
-    };
-    Ok((Utc::now() + duration).to_rfc3339())
+    oauth_common::expiry_after_seconds(seconds.unwrap_or(LONG_LIVED_TOKEN_HORIZON_SECONDS), "Slack")
 }
 
 fn persist_token(path: &Path, stored: &StoredToken) -> Result<()> {
@@ -411,29 +472,21 @@ fn persist_token(path: &Path, stored: &StoredToken) -> Result<()> {
 }
 
 fn read_token(path: &Path, source_name: &str) -> Result<StoredToken> {
-    oauth_common::reject_symlink(path)?;
-    oauth_common::reject_symlink_components(path)?;
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!(
-                "Slack workspace discovery requires browser authorization; run `cortana authorize-slack {source_name}` first"
-            );
-        }
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(metadata.is_file(), "Slack token must be a regular file");
-    oauth_common::ensure_owner_only(&metadata, "Slack token")?;
-    anyhow::ensure!(
-        metadata.len() <= MAX_TOKEN_FILE_BYTES,
-        "Slack token file exceeds 64 KiB"
-    );
-    let body = fs::read(path).with_context(|| format!("read Slack token {}", path.display()))?;
-    let stored: StoredToken = serde_json::from_slice(&body).map_err(|_| {
+    let guidance = || {
         anyhow::anyhow!(
             "Slack workspace discovery requires browser authorization; run `cortana authorize-slack {source_name}` first"
         )
-    })?;
+    };
+    let body = match oauth_common::read_private_file(
+        path,
+        "Slack token",
+        oauth_common::MAX_TOKEN_FILE_BYTES,
+    ) {
+        Ok(body) => body,
+        Err(error) if oauth_common::is_not_found(&error) => return Err(guidance()),
+        Err(error) => return Err(error),
+    };
+    let stored: StoredToken = serde_json::from_slice(&body).map_err(|_| guidance())?;
     oauth_common::validate_credential(
         "Slack access token",
         &stored.access_token,
@@ -443,32 +496,6 @@ fn read_token(path: &Path, source_name: &str) -> Result<StoredToken> {
         oauth_common::validate_credential("Slack refresh token", refresh, MAX_CREDENTIAL_BYTES)?;
     }
     Ok(stored)
-}
-
-fn read_client_file(path: &Path) -> Result<ClientFile> {
-    oauth_common::reject_symlink(path)?;
-    oauth_common::reject_symlink_components(path)?;
-    let metadata = fs::metadata(path)
-        .with_context(|| format!("inspect Slack OAuth client {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "Slack OAuth client must be a regular file"
-    );
-    oauth_common::ensure_owner_only(&metadata, "Slack OAuth client")?;
-    anyhow::ensure!(
-        metadata.len() <= MAX_CLIENT_FILE_BYTES,
-        "Slack OAuth client file exceeds 64 KiB"
-    );
-    let body =
-        fs::read(path).with_context(|| format!("read Slack OAuth client {}", path.display()))?;
-    let client: ClientFile = serde_json::from_slice(&body).context(
-        "Slack OAuth client JSON must contain `client_id` and optionally `client_secret`",
-    )?;
-    oauth_common::validate_credential("Slack client ID", &client.client_id, MAX_CLIENT_ID_CHARS)?;
-    if let Some(secret) = client.client_secret.as_deref() {
-        oauth_common::validate_credential("Slack client secret", secret, MAX_CLIENT_SECRET_CHARS)?;
-    }
-    Ok(client)
 }
 
 /// Bind the fixed Slack loopback callback port. Slack rejects redirect URIs
@@ -485,43 +512,11 @@ async fn bind_callback_listener() -> Result<TcpListener> {
     }
 }
 
-fn required_secure_path<'a>(
-    source: &SourceConfig,
-    value: Option<&'a PathBuf>,
-    label: &str,
-) -> Result<&'a Path> {
-    let path = value
-        .map(PathBuf::as_path)
-        .with_context(|| format!("Slack source {} requires {label} path", source.name))?;
-    anyhow::ensure!(
-        path.is_absolute()
-            && path.parent().is_some()
-            && path
-                .parent()
-                .is_some_and(|parent| parent.parent().is_some())
-            && !path.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            }),
-        "Slack source {} {label} path must be absolute and outside the filesystem root",
-        source.name
-    );
-    Ok(path)
-}
-
 /// The Slack user token destination must be the explicit `token` path. The
 /// `token_env` field names the bot token environment variable, which is a
 /// credential, not a path, so it can never be reused as a token destination.
 fn configured_token_path(_config: &Config, source: &SourceConfig) -> Result<PathBuf> {
-    let path = source.token.as_ref().with_context(|| {
-        format!(
-            "Slack source {} requires a token file for browser authorization; configure a private token path first",
-            source.name
-        )
-    })?;
-    Ok(required_secure_path(source, Some(path), "token")?.to_path_buf())
+    oauth_common::explicit_token_path("Slack", source)
 }
 
 fn authorization_url(
@@ -534,7 +529,10 @@ fn authorization_url(
     url.query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
-        .append_pair("scope", TEAM_READ_SCOPE)
+        // `team:read` is requested as a *user* scope: `scope` would ask
+        // for a bot token, while discovery calls `team.info` with the user
+        // token stored under `authed_user`.
+        .append_pair("user_scope", TEAM_READ_SCOPE)
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256");
@@ -547,40 +545,23 @@ async fn exchange_code(
     verifier: &str,
     code: &str,
 ) -> Result<TokenResponse> {
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(HTTP_TIMEOUT)
-        .redirect(Policy::none())
-        .build()?;
-    let mut form = vec![
-        ("client_id", client.client_id.as_str()),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("grant_type", "authorization_code"),
-        ("redirect_uri", redirect_uri),
-    ];
-    if let Some(secret) = client.client_secret.as_deref() {
-        form.push(("client_secret", secret));
+    let token: TokenResponse = oauth_common::exchange_pkce_code(
+        TOKEN_ENDPOINT,
+        &client.client_id,
+        client.client_secret.as_deref(),
+        redirect_uri,
+        verifier,
+        code,
+        "Slack",
+    )
+    .await?;
+    if !token.ok {
+        return Err(SlackApiError {
+            operation: "Slack authorization",
+            code: slack_error(&token.error),
+        }
+        .into());
     }
-    let response = http
-        .post(TOKEN_ENDPOINT)
-        .form(&form)
-        .send()
-        .await
-        .context("exchange Slack authorization code")?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "Slack token exchange failed with status {}",
-        response.status().as_u16()
-    );
-    let token: TokenResponse =
-        oauth_common::bounded_json(response, oauth_common::MAX_TOKEN_RESPONSE_BYTES, "Slack")
-            .await?;
-    anyhow::ensure!(
-        token.ok,
-        "Slack authorization was not granted ({})",
-        slack_error(&token.error)
-    );
     Ok(token)
 }
 
@@ -638,36 +619,11 @@ pub(crate) fn sanitize_name(value: &str, label: &str) -> Result<String> {
     Ok(sanitized)
 }
 
-fn validate_source_name(value: &str) -> Result<()> {
-    anyhow::ensure!(
-        !value.is_empty() && value.len() <= 64,
-        "source name is invalid"
-    );
-    anyhow::ensure!(
-        value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-        "source name is invalid"
-    );
-    Ok(())
-}
-
 pub(crate) fn configured_slack_source<'a>(
     config: &'a Config,
     selected: &str,
 ) -> Result<&'a SourceConfig> {
-    validate_source_name(selected)?;
-    let source = config
-        .sources
-        .iter()
-        .find(|source| source.name == selected)
-        .with_context(|| format!("configured source {selected} was not found"))?;
-    anyhow::ensure!(
-        source.kind == "slack",
-        "source {} is not a Slack connector",
-        source.name
-    );
-    Ok(source)
+    oauth_common::configured_source(config, selected, "Slack", |kind| kind == "slack")
 }
 
 fn http_client() -> Result<Client> {
@@ -682,6 +638,7 @@ fn http_client() -> Result<Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn source(kind: &str, token: Option<PathBuf>, token_env: Option<&str>) -> SourceConfig {
         SourceConfig {
@@ -730,7 +687,11 @@ mod tests {
             .query_pairs()
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(query.get("client_id").unwrap(), "client-id");
-        assert_eq!(query.get("scope").unwrap(), "team:read");
+        assert_eq!(query.get("user_scope").unwrap(), "team:read");
+        assert!(
+            !query.contains_key("scope"),
+            "bot scopes must not be requested; Cortana stores only the user token"
+        );
         assert_eq!(query.get("state").unwrap(), "expected-state");
         assert_eq!(query.get("code_challenge_method").unwrap(), "S256");
         assert_eq!(
@@ -757,7 +718,7 @@ mod tests {
         assert!(!token_expired(&loaded), "a fresh token must not be expired");
 
         let expired = StoredToken {
-            expiry: (Utc::now() - ChronoDuration::seconds(60)).to_rfc3339(),
+            expiry: (chrono::Utc::now() - chrono::TimeDelta::seconds(60)).to_rfc3339(),
             ..stored.clone()
         };
         assert!(token_expired(&expired), "an old token must be expired");
@@ -809,8 +770,10 @@ mod tests {
 
     #[test]
     fn expiry_rfc3339_overflow_is_rejected_for_rotating_tokens() {
-        let error = expiry_rfc3339(Some(u64::MAX)).expect_err("an overflow should fail closed");
-        assert!(error.to_string().contains("does not fit"));
+        for bogus in [u64::MAX, i64::MAX as u64, i64::MAX as u64 / 1000 + 1] {
+            let error = expiry_rfc3339(Some(bogus)).expect_err("an overflow should fail closed");
+            assert!(error.to_string().contains("out of range"));
+        }
     }
 
     #[test]
@@ -842,7 +805,7 @@ mod tests {
         let client = directory.path().join("client.json");
         fs::write(&client, r#"{"client_id":"slack-client-id"}"#).unwrap();
         fs::set_permissions(&client, fs::Permissions::from_mode(0o644)).unwrap();
-        let error = read_client_file(&client)
+        let error = oauth_common::read_client_credentials(&client, "Slack")
             .expect_err("group-readable Slack OAuth client must be rejected");
         assert!(error.to_string().contains("must not be accessible"));
     }
@@ -854,7 +817,7 @@ mod tests {
         fs::write(&client, r#"{"client_secret":"secret-without-id"}"#).unwrap();
         #[cfg(unix)]
         oauth_common::set_owner_only(&client).unwrap();
-        let error = read_client_file(&client)
+        let error = oauth_common::read_client_credentials(&client, "Slack")
             .expect_err("a Slack OAuth client without client_id must be rejected");
         assert!(error.to_string().contains("client_id"));
     }
@@ -928,6 +891,110 @@ mod tests {
             "Slack scope lists are comma-separated"
         );
         assert!(verify_granted_scopes(&scopes, Some("channels:history")).is_err());
+    }
+
+    fn token_response(value: serde_json::Value) -> TokenResponse {
+        serde_json::from_value(value).expect("token response shape")
+    }
+
+    #[test]
+    fn exchange_reads_the_user_token_from_authed_user_not_the_bot_token() {
+        let bot = ["xoxb", "bot-secret"].join("-");
+        let user = ["xoxp", "user-secret"].join("-");
+        let response = token_response(serde_json::json!({
+            "ok": true,
+            "access_token": bot,
+            "token_type": "bot",
+            "scope": "commands",
+            "bot_user_id": "U0KRQLJ9H",
+            "app_id": "A0KRD7HC3",
+            "team": {"name": "Acme", "id": "T9TK3CUKW"},
+            "authed_user": {
+                "id": "U1234",
+                "scope": "team:read",
+                "access_token": user,
+                "token_type": "user"
+            }
+        }));
+        let grant = user_grant(response).expect("user grant");
+        assert_eq!(grant.access_token, user);
+        assert_eq!(grant.scope.as_deref(), Some("team:read"));
+        verify_granted_scopes(&["team:read".to_string()], grant.scope.as_deref()).unwrap();
+    }
+
+    #[test]
+    fn a_bot_only_grant_is_rejected() {
+        let bot = ["xoxb", "bot-secret"].join("-");
+        let error = user_grant(token_response(serde_json::json!({
+            "ok": true,
+            "access_token": bot,
+            "token_type": "bot",
+            "scope": "team:read",
+        })))
+        .expect_err("a bot token must never be stored as the user token");
+        assert!(error.to_string().contains("non-user token"));
+        assert!(
+            user_grant(token_response(serde_json::json!({"ok": true}))).is_err(),
+            "a response without any token must fail closed"
+        );
+    }
+
+    #[test]
+    fn rotated_user_token_refresh_reads_the_top_level_user_token() {
+        let previous = StoredToken {
+            access_token: "old-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: Some("old-refresh".into()),
+            scope: Some("team:read".into()),
+            expiry: expiry_rfc3339(Some(1)).unwrap(),
+        };
+        let fresh = ["xoxe.xoxp", "new"].join("-");
+        let next = refreshed_token(
+            token_response(serde_json::json!({
+                "ok": true,
+                "access_token": fresh,
+                "token_type": "user",
+                "expires_in": 43200
+            })),
+            &previous,
+        )
+        .expect("refresh");
+        assert_eq!(next.access_token, fresh);
+        assert_eq!(next.refresh_token.as_deref(), Some("old-refresh"));
+        assert_eq!(next.scope.as_deref(), Some("team:read"));
+        assert!(!token_expired(&next));
+    }
+
+    #[test]
+    fn slack_ok_false_auth_codes_trigger_refresh_but_other_errors_do_not() {
+        for code in [
+            "invalid_auth",
+            "token_expired",
+            "token_revoked",
+            "not_authed",
+        ] {
+            let error = anyhow::Error::from(SlackApiError {
+                operation: "Slack workspace discovery",
+                code: code.into(),
+            });
+            assert!(is_unauthorized_error(&error), "{code} must refresh");
+            assert!(error.to_string().contains(code));
+        }
+        let ratelimited = anyhow::Error::from(SlackApiError {
+            operation: "Slack workspace discovery",
+            code: "ratelimited".into(),
+        });
+        assert!(!is_unauthorized_error(&ratelimited));
+        assert!(!is_unauthorized_error(&anyhow::anyhow!(
+            "Slack workspace discovery failed with status 500"
+        )));
+        // Context added by callers must not hide the typed error.
+        let wrapped = anyhow::Error::from(SlackApiError {
+            operation: "Slack workspace discovery",
+            code: "invalid_auth".into(),
+        })
+        .context("list workspaces");
+        assert!(is_unauthorized_error(&wrapped));
     }
 
     #[test]

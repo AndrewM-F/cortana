@@ -335,7 +335,7 @@ pub(crate) fn validate_input(
     let kind = MemoryKind::parse(&input.kind)?;
     validate_text("project", &input.project, MAX_MEMORY_PROJECT_BYTES)?;
     validate_text("title", &input.title, MAX_MEMORY_TITLE_BYTES)?;
-    validate_text("content", &input.content, MAX_MEMORY_CONTENT_BYTES)?;
+    validate_multiline_text("content", &input.content, MAX_MEMORY_CONTENT_BYTES)?;
     validate_text("source", &input.source, MAX_MEMORY_SOURCE_BYTES)?;
     if !input.source_id.is_empty() {
         validate_text("source_id", &input.source_id, MAX_MEMORY_SOURCE_ID_BYTES)?;
@@ -404,11 +404,29 @@ pub(crate) fn normalize_acl(project: &str, acl: &[String]) -> Result<Vec<String>
     Ok(values)
 }
 
+/// Single-line fields (titles, ids, labels) reject every control character.
 fn validate_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
+    validate_text_allowing(name, value, max_bytes, &[])
+}
+
+/// Free-form content keeps line breaks and tabs but no other control
+/// characters.
+fn validate_multiline_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
+    validate_text_allowing(name, value, max_bytes, &['\n', '\r', '\t'])
+}
+
+fn validate_text_allowing(
+    name: &str,
+    value: &str,
+    max_bytes: usize,
+    allowed: &[char],
+) -> Result<()> {
     anyhow::ensure!(!value.trim().is_empty(), "{name} must not be empty");
     anyhow::ensure!(value.len() <= max_bytes, "{name} exceeds {max_bytes} bytes");
     anyhow::ensure!(
-        !value.chars().any(char::is_control),
+        !value
+            .chars()
+            .any(|character| character.is_control() && !allowed.contains(&character)),
         "{name} must not contain control characters"
     );
     Ok(())
@@ -531,6 +549,19 @@ mod tests {
             supersedes_id: None,
             valid_until: valid_until.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn content_keeps_line_breaks_but_single_line_fields_do_not() {
+        let mut memory = input(None);
+        memory.content = "Step one.\r\n\tStep two.".into();
+        assert!(validate_input(&memory).is_ok());
+        let mut memory = input(None);
+        memory.content = "nul\u{0}".into();
+        assert!(validate_input(&memory).is_err());
+        let mut memory = input(None);
+        memory.title = "two\nlines".into();
+        assert!(validate_input(&memory).is_err());
     }
 
     #[test]

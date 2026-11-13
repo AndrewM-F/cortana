@@ -64,19 +64,23 @@ const MINUTE = 60_000
 
 /**
  * Commands that run the bundled `cortana` runtime for minutes. Rust bounds
- * each run (five minutes per service command, one per core service for a
- * whole-app action, 330 seconds for the readiness report, 90 for an
- * embedding migration), so the host waits a minute longer than that bound
- * and its own timeout only catches a hung bridge. Other calls use the
- * bridge's default.
+ * each run: five minutes per `service` command, and an install or action
+ * runs its command(s) and then a status report (one more `service` run); a
+ * whole-app action runs one command per core service (at most two) plus that
+ * report. A readiness scan probes tool versions (15 seconds each, Python's
+ * candidates together, then uv's interpreter: 45 seconds at most) before the
+ * 330-second readiness report; an embedding migration runs for up to 90
+ * seconds. The host waits a minute longer than the sum, so its own timeout
+ * only catches a hung bridge. Other calls use the bridge's default.
  */
+const SERVICE_RUN_MS = 5 * MINUTE
 export const BRIDGE_CALL_TIMEOUT_MS: Readonly<Partial<Record<string, number>>> = {
-  desktop_services_status: 6 * MINUTE,
-  desktop_services_install: 6 * MINUTE,
-  desktop_services_install_sync: 6 * MINUTE,
-  desktop_service_action: 6 * MINUTE,
-  desktop_services_action_all: 11 * MINUTE,
-  desktop_readiness_scan: 330_000 + MINUTE,
+  desktop_services_status: SERVICE_RUN_MS + MINUTE,
+  desktop_services_install: 2 * SERVICE_RUN_MS + MINUTE,
+  desktop_services_install_sync: 2 * SERVICE_RUN_MS + MINUTE,
+  desktop_service_action: 2 * SERVICE_RUN_MS + MINUTE,
+  desktop_services_action_all: 3 * SERVICE_RUN_MS + MINUTE,
+  desktop_readiness_scan: 15_000 + 45_000 + 330_000 + MINUTE,
   desktop_embedding_generation_migrate: 90_000 + MINUTE,
 }
 

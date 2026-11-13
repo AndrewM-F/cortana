@@ -31,7 +31,9 @@ unit:
     UNIT_LANE_SKIP: eval web
 
 # The desktop bridge is its own Cargo workspace (excluded from the root one), so rust-test never ran
-# its tests.
+# its tests, lints or formatting. The tests that drive the real runtime (provider models, readiness,
+# services, source jobs) skip without a root `cortana` build, so build it first and point the tests
+# at it. This lane needs only Rust, so it installs only the pinned toolchain.
 desktop-core-test:
   extends: .adea-rust-test-lane
   stage: test
@@ -40,8 +42,12 @@ desktop-core-test:
     - exists: [apps/desktop/core/Cargo.toml]
   before_script:
     - !reference [.adea-linux-tmp, script]
-    - mise install --yes
+    - mise install --yes rust
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
   script:
+    - cargo fmt --manifest-path apps/desktop/core/Cargo.toml --check
+    - cargo build --locked --bin cortana
+    - export CORTANA_TEST_RUNTIME="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug/cortana"
+    - cargo clippy --manifest-path apps/desktop/core/Cargo.toml --locked --all-targets -- -D warnings
     - cargo test --manifest-path apps/desktop/core/Cargo.toml --locked

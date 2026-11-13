@@ -5,13 +5,13 @@
 //! variable names, tokens, and raw connector diagnostics.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, SourceConfig};
+use crate::oauth_common;
 use crate::source_validation::{self, SourceValidationStatus};
 
 /// Cap on how large an OAuth token file may be before it is treated as
@@ -267,23 +267,6 @@ pub(crate) fn is_google_source(kind: &str) -> bool {
     matches!(kind, "google-drive" | "gmail" | "google-calendar")
 }
 
-fn regular_file_ready(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| {
-        if !metadata.file_type().is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o077 == 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    })
-}
-
 fn google_token_env_ready(config: &Config, name: &str) -> bool {
     config
         .environment_value(name)
@@ -296,29 +279,19 @@ fn token_destination_value_ready(value: &str) -> bool {
     path.is_absolute() && secure_regular_file_ready(path)
 }
 
+/// Read a private token file (same symlink, mode, and size rules the OAuth
+/// flows use) and parse it as a JSON object; `None` when it is not ready.
+fn read_token_object(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let bytes = oauth_common::read_private_file(path, "token", MAX_TOKEN_FILE_BYTES as u64).ok()?;
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(token)) => Some(token),
+        _ => None,
+    }
+}
+
 fn google_token_file_ready(path: &Path) -> bool {
-    if !secure_regular_file_ready(path) {
+    let Some(token) = read_token_object(path) else {
         return false;
-    }
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => std::io::BufReader::new(file),
-        Err(_) => return false,
-    };
-    let mut bytes = Vec::new();
-    if file
-        .by_ref()
-        .take((MAX_TOKEN_FILE_BYTES as u64) + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return false;
-    }
-    if bytes.len() > MAX_TOKEN_FILE_BYTES {
-        return false;
-    }
-    let token = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(serde_json::Value::Object(token)) => token,
-        _ => return false,
     };
     let has_access_token = token
         .get("token")
@@ -337,48 +310,23 @@ fn google_token_file_ready(path: &Path) -> bool {
 }
 
 fn github_token_file_ready(path: &Path) -> bool {
-    if !secure_regular_file_ready(path) {
-        return false;
-    }
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => std::io::BufReader::new(file),
-        Err(_) => return false,
-    };
-    let mut bytes = Vec::new();
-    if file
-        .by_ref()
-        .take((MAX_TOKEN_FILE_BYTES as u64) + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > MAX_TOKEN_FILE_BYTES
-    {
-        return false;
-    }
-    let token = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(serde_json::Value::Object(token)) => token,
-        _ => return false,
-    };
-    token
-        .get("access_token")
-        .or_else(|| token.get("token"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(valid_github_bearer)
+    read_token_object(path).is_some_and(|token| {
+        token
+            .get("access_token")
+            .or_else(|| token.get("token"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(valid_bearer)
+    })
 }
 
 fn github_token_env_ready(config: &Config, name: &str) -> bool {
     config
         .environment_value(name)
-        .is_some_and(|value| valid_github_bearer(&value))
+        .is_some_and(|value| valid_bearer(&value))
 }
 
-fn valid_github_bearer(value: &str) -> bool {
-    let trimmed = value.trim();
-    value == trimmed
-        && !trimmed.is_empty()
-        && trimmed.len() <= 16 * 1024
-        && !trimmed
-            .chars()
-            .any(|character| character.is_control() || character.is_whitespace())
+fn valid_bearer(value: &str) -> bool {
+    oauth_common::validate_bearer_token("token", value, oauth_common::MAX_CREDENTIAL_BYTES).is_ok()
 }
 
 /// An owner-authorized OAuth token file is ready when it is a private regular
@@ -386,83 +334,16 @@ fn valid_github_bearer(value: &str) -> bool {
 /// authorization methods decide whether the token is a user token or RPC
 /// credential; this helper only validates the shared file contract.
 fn oauth_access_token_file_ready(path: &Path) -> bool {
-    if !secure_regular_file_ready(path) {
-        return false;
-    }
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => std::io::BufReader::new(file),
-        Err(_) => return false,
-    };
-    let mut bytes = Vec::new();
-    if file
-        .by_ref()
-        .take((MAX_TOKEN_FILE_BYTES as u64) + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > MAX_TOKEN_FILE_BYTES
-    {
-        return false;
-    }
-    let token = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(serde_json::Value::Object(token)) => token,
-        _ => return false,
-    };
-    token
-        .get("access_token")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(valid_github_bearer)
+    read_token_object(path).is_some_and(|token| {
+        token
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(valid_bearer)
+    })
 }
 
 fn secure_regular_file_ready(path: &Path) -> bool {
-    regular_file_ready(path) && private_path_components_ready(path)
-}
-
-fn private_path_components_ready(path: &Path) -> bool {
-    let mut current = path.to_path_buf();
-    loop {
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink() && !is_allowed_system_alias(&current) =>
-            {
-                return false;
-            }
-            Ok(metadata) if current == path => {
-                if !metadata.is_file() {
-                    return false;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return false;
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-            Err(_) => return false,
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    true
-}
-
-fn is_allowed_system_alias(path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        path == Path::new("/tmp") || path == Path::new("/var") || path == Path::new("/etc")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = path;
-        false
-    }
+    oauth_common::private_file_metadata(path, "file").is_ok()
 }
 
 /// Authorization readiness of a configured source, without ever revealing how
@@ -583,40 +464,12 @@ pub fn source_authorization_summary(
     }
 }
 
+/// A token destination is ready when its path has the shape every OAuth
+/// flow requires and no existing component is a symlink (the file itself
+/// may not exist yet).
 fn token_destination_ready(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path.parent().is_none()
-        || path.parent().is_none_or(|parent| parent.parent().is_none())
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return false;
-    }
-    let mut current = path.to_path_buf();
-    loop {
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink() && !is_allowed_system_alias(&current) =>
-            {
-                return false;
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return false,
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    true
+    oauth_common::is_secure_path_shape(path)
+        && oauth_common::reject_symlink_components(path).is_ok()
 }
 
 #[cfg(test)]

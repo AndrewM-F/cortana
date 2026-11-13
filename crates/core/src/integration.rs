@@ -50,10 +50,11 @@ impl ExternalWorkspaceMapping {
         capability_ref: &str,
         permitted_acl: Vec<String>,
     ) -> Result<Self> {
-        validate_opaque_id("consumer_id", consumer_id)?;
-        validate_opaque_id("external_workspace_id", external_workspace_id)?;
-        validate_opaque_id("cortana_project_id", cortana_project_id)?;
-        validate_opaque_id("capability_ref", capability_ref)?;
+        let consumer_id = validate_opaque_id("consumer_id", consumer_id)?;
+        let external_workspace_id =
+            validate_opaque_id("external_workspace_id", external_workspace_id)?;
+        let cortana_project_id = validate_opaque_id("cortana_project_id", cortana_project_id)?;
+        let capability_ref = validate_opaque_id("capability_ref", capability_ref)?;
         let permitted_acl = normalize_acl(permitted_acl)?;
         ensure!(
             permitted_acl
@@ -92,7 +93,7 @@ impl ExternalWorkspaceMapping {
             self.status == MappingStatus::PendingApproval,
             "only a pending mapping can be approved"
         );
-        validate_opaque_id("approving_principal", approving_principal)?;
+        let approving_principal = validate_opaque_id("approving_principal", approving_principal)?;
         self.status = MappingStatus::Active;
         self.approved_by = Some(approving_principal.into());
         self.advance_revision();
@@ -107,7 +108,7 @@ impl ExternalWorkspaceMapping {
             ),
             "mapping is already inactive"
         );
-        validate_opaque_id("revoking_principal", revoking_principal)?;
+        let revoking_principal = validate_opaque_id("revoking_principal", revoking_principal)?;
         self.status = MappingStatus::Revoked;
         self.revoked_by = Some(revoking_principal.into());
         self.advance_revision();
@@ -119,7 +120,7 @@ impl ExternalWorkspaceMapping {
             self.status == MappingStatus::Orphaned,
             "only an orphaned mapping can reconnect"
         );
-        validate_opaque_id("capability_ref", capability_ref)?;
+        let capability_ref = validate_opaque_id("capability_ref", capability_ref)?;
         self.capability_ref = capability_ref.into();
         self.status = MappingStatus::PendingApproval;
         self.approved_by = None;
@@ -177,8 +178,8 @@ impl IntegrationPrincipal {
         acl: Vec<String>,
         expires_at: Option<&str>,
     ) -> Result<Self> {
-        validate_opaque_id("principal_id", principal_id)?;
-        validate_opaque_id("mapping_ref", mapping_ref)?;
+        let principal_id = validate_opaque_id("principal_id", principal_id)?;
+        let mapping_ref = validate_opaque_id("mapping_ref", mapping_ref)?;
         let acl = normalize_acl(acl)?;
         ensure!(
             !acl.is_empty(),
@@ -231,7 +232,7 @@ impl IntegrationPrincipal {
             self.status == PrincipalStatus::Active,
             "principal is already inactive"
         );
-        validate_opaque_id("revoking_principal", revoking_principal)?;
+        let revoking_principal = validate_opaque_id("revoking_principal", revoking_principal)?;
         self.status = PrincipalStatus::Revoked;
         self.revoked_by = Some(revoking_principal.into());
         self.revision = self.revision.saturating_add(1);
@@ -255,17 +256,23 @@ impl PrincipalRole {
     }
 }
 
-fn normalize_acl(mut acl: Vec<String>) -> Result<Vec<String>> {
-    for label in &acl {
-        validate_opaque_id("acl label", label)?;
-        ensure!(label != "*", "reserved wildcard ACL is not permitted");
-    }
+fn normalize_acl(acl: Vec<String>) -> Result<Vec<String>> {
+    let mut acl = acl
+        .iter()
+        .map(|label| {
+            let label = validate_opaque_id("acl label", label)?;
+            ensure!(label != "*", "reserved wildcard ACL is not permitted");
+            Ok(label.to_string())
+        })
+        .collect::<Result<Vec<_>>>()?;
     acl.sort();
     acl.dedup();
     Ok(acl)
 }
 
-fn validate_opaque_id(name: &str, value: &str) -> Result<()> {
+/// Validate an opaque identifier and return it trimmed; callers store the
+/// returned value so what is persisted is exactly what was validated.
+fn validate_opaque_id<'a>(name: &str, value: &'a str) -> Result<&'a str> {
     let value = value.trim();
     ensure!(!value.is_empty(), "{name} must not be empty");
     ensure!(value.len() <= 256, "{name} exceeds 256 bytes");
@@ -282,7 +289,7 @@ fn validate_opaque_id(name: &str, value: &str) -> Result<()> {
         }),
         "{name} contains unsupported characters"
     );
-    Ok(())
+    Ok(value)
 }
 
 fn parse_time(value: &str) -> Result<DateTime<Utc>> {
@@ -293,4 +300,48 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>> {
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_are_stored_trimmed() {
+        let mapping = ExternalWorkspaceMapping::new(
+            " consumer ",
+            "\tworkspace-1",
+            "project-a ",
+            " capability ",
+            vec![" project-a".into(), "project-a".into()],
+        )
+        .expect("mapping");
+        assert_eq!(mapping.consumer_id, "consumer");
+        assert_eq!(mapping.external_workspace_id, "workspace-1");
+        assert_eq!(mapping.cortana_project_id, "project-a");
+        assert_eq!(mapping.capability_ref, "capability");
+        assert_eq!(mapping.permitted_acl, vec!["project-a"]);
+        let untrimmed = ExternalWorkspaceMapping::new(
+            "consumer",
+            "workspace-1",
+            "project-a",
+            "capability",
+            vec!["project-a".into()],
+        )
+        .expect("mapping");
+        assert_eq!(mapping.mapping_id, untrimmed.mapping_id);
+
+        let principal = IntegrationPrincipal::new(
+            " agent ",
+            PrincipalRole::QueryOnly,
+            " map-ref ",
+            vec![" work ".into()],
+            None,
+        )
+        .expect("principal");
+        assert_eq!(principal.principal_id, "agent");
+        assert_eq!(principal.mapping_ref, "map-ref");
+        assert_eq!(principal.credential_ref, "credential_ref_agent");
+        assert_eq!(principal.acl, vec!["work"]);
+    }
 }

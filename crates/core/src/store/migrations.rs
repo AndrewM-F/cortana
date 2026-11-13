@@ -17,32 +17,45 @@ impl Store {
     ///
     /// Maintenance-gated migrations are refused unless the gate is held, so
     /// the ledger cannot silently record a live-traffic migration that
-    /// promised a window.
+    /// promised a window. The gate check and the ledger read-modify-write
+    /// share one immediate writer transaction, so concurrent recorders and
+    /// gate changes cannot interleave between them.
     pub fn record_migration(
         &self,
         id: &str,
         maintenance_gated: bool,
         reversible: bool,
     ) -> Result<bool> {
-        if self.migration_applied(id)? {
+        let mut connection = self.writer();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut ledger: Vec<serde_json::Value> =
+            match meta_value(&transaction, "migrations.ledger")? {
+                Some(raw) => {
+                    serde_json::from_str(&raw).context("migration ledger is not valid JSON")?
+                }
+                None => Vec::new(),
+            };
+        if ledger
+            .iter()
+            .any(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+        {
             return Ok(false);
         }
-        if maintenance_gated && self.meta_get("migrations.maintenance_gate")?.is_none() {
+        if maintenance_gated && meta_value(&transaction, "migrations.maintenance_gate")?.is_none() {
             bail!("migration {id} is maintenance-gated; hold the gate first");
         }
-        let mut ledger: Vec<serde_json::Value> = match self.meta_get("migrations.ledger")? {
-            Some(raw) => {
-                serde_json::from_str(&raw).context("migration ledger is not valid JSON")?
-            }
-            None => Vec::new(),
-        };
         ledger.push(serde_json::json!({
             "id": id,
             "applied_at": chrono::Utc::now().to_rfc3339(),
             "maintenance_gated": maintenance_gated,
             "reversible": reversible,
         }));
-        self.meta_set("migrations.ledger", &serde_json::to_string(&ledger)?)?;
+        put_meta(
+            &transaction,
+            "migrations.ledger",
+            &serde_json::to_string(&ledger)?,
+        )?;
+        transaction.commit()?;
         Ok(true)
     }
 
@@ -59,31 +72,52 @@ impl Store {
         }
     }
 
-    /// Hold the maintenance gate for explicitly gated migrations.
+    /// Hold the maintenance gate for explicitly gated migrations. The check
+    /// and the claim are one immediate transaction: of two concurrent
+    /// callers, exactly one acquires the gate.
     pub fn acquire_maintenance_gate(&self, reason: &str) -> Result<()> {
-        if self.meta_get("migrations.maintenance_gate")?.is_some() {
+        let mut connection = self.writer();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if meta_value(&transaction, "migrations.maintenance_gate")?.is_some() {
             bail!("maintenance gate is already held");
         }
-        self.meta_set(
+        put_meta(
+            &transaction,
             "migrations.maintenance_gate",
             &serde_json::json!({ "reason": reason, "acquired_at": chrono::Utc::now().to_rfc3339() })
                 .to_string(),
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
     /// Release the maintenance gate.
     pub fn release_maintenance_gate(&self) -> Result<()> {
-        if self.meta_get("migrations.maintenance_gate")?.is_none() {
-            bail!("maintenance gate is not held");
-        }
         let connection = self.writer();
-        connection.execute(
+        let released = connection.execute(
             "DELETE FROM meta WHERE key = 'migrations.maintenance_gate'",
             [],
         )?;
+        anyhow::ensure!(released == 1, "maintenance gate is not held");
         Ok(())
     }
+}
+
+fn meta_value(connection: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(connection
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+fn put_meta(connection: &Connection, key: &str, value: &str) -> Result<()> {
+    connection.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 pub(super) fn migrate_embedding_blobs(connection: &mut Connection) -> Result<()> {
@@ -359,6 +393,79 @@ pub(super) fn migrate_memory_axes(connection: &mut Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_memories_axes
          ON memories(project,content_type,retention_tier,scope,status,updated_at DESC)",
         [],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Re-key `chunks_fts` and `memories_fts` so each FTS row's rowid equals its
+/// source row's rowid. Maintenance then deletes and updates FTS rows by rowid
+/// instead of scanning the UNINDEXED `chunk_id`/`memory_id` columns, which
+/// made every document replacement O(corpus). The indexed text is carried
+/// over unchanged; FTS rows whose chunk or memory no longer exists are
+/// dropped. The FTS tables are dropped and recreated inside one immediate
+/// transaction, so a crash leaves either the old or the re-keyed index.
+pub(super) fn migrate_fts_rowids(connection: &mut Connection) -> Result<()> {
+    const MARKER: &str = "fts_rowids_schema";
+    let complete = |connection: &Connection| -> Result<bool> {
+        Ok(connection
+            .query_row("SELECT value FROM meta WHERE key=?1", [MARKER], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .as_deref()
+            == Some("1"))
+    };
+    // An older binary (still running during an upgrade, or after a rollback)
+    // inserts FTS rows under fresh rowids. Re-key again when the newest FTS
+    // row does not belong to the source row with its rowid; the probes are
+    // rowid lookups, so this costs nothing on a healthy store.
+    let aligned = |connection: &Connection| -> Result<bool> {
+        Ok(connection.query_row(
+            "SELECT (SELECT chunk_id FROM chunks_fts ORDER BY rowid DESC LIMIT 1)
+                    IS (SELECT id FROM chunks
+                        WHERE rowid=(SELECT max(rowid) FROM chunks_fts))
+                AND (SELECT memory_id FROM memories_fts ORDER BY rowid DESC LIMIT 1)
+                    IS (SELECT id FROM memories
+                        WHERE rowid=(SELECT max(rowid) FROM memories_fts))",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    if complete(connection)? && aligned(connection)? {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Another process may have finished the migration while this one waited.
+    if complete(&transaction)? && aligned(&transaction)? {
+        return Ok(());
+    }
+    transaction.execute_batch(
+        "CREATE TEMP TABLE fts_rowid_rebuild(
+           source_rowid INTEGER PRIMARY KEY, object_id TEXT, title TEXT, content TEXT);
+         INSERT OR IGNORE INTO temp.fts_rowid_rebuild
+           SELECT c.rowid,f.chunk_id,f.title,f.content
+           FROM chunks_fts f JOIN chunks c ON c.id=f.chunk_id;
+         DROP TABLE chunks_fts;
+         CREATE VIRTUAL TABLE chunks_fts USING fts5(
+           chunk_id UNINDEXED, title, content, tokenize='unicode61');
+         INSERT INTO chunks_fts(rowid,chunk_id,title,content)
+           SELECT source_rowid,object_id,title,content FROM temp.fts_rowid_rebuild;
+         DELETE FROM temp.fts_rowid_rebuild;
+         INSERT OR IGNORE INTO temp.fts_rowid_rebuild
+           SELECT m.rowid,f.memory_id,f.title,f.content
+           FROM memories_fts f JOIN memories m ON m.id=f.memory_id;
+         DROP TABLE memories_fts;
+         CREATE VIRTUAL TABLE memories_fts USING fts5(
+           memory_id UNINDEXED, title, content, tokenize='unicode61');
+         INSERT INTO memories_fts(rowid,memory_id,title,content)
+           SELECT source_rowid,object_id,title,content FROM temp.fts_rowid_rebuild;
+         DROP TABLE temp.fts_rowid_rebuild;",
+    )?;
+    transaction.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,'1')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [MARKER],
     )?;
     transaction.commit()?;
     Ok(())

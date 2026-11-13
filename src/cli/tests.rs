@@ -1984,3 +1984,119 @@ fn addon_parent_guard_takes_only_a_plain_pid_above_one() {
     }
     assert_eq!(super::addon_parent_pid(Some("99999999999")), None);
 }
+
+#[tokio::test]
+async fn doctor_probes_the_store_without_loading_the_corpus() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("cortana.sqlite3")).expect("store");
+    let embedder = DeterministicEmbedder::new(16);
+    super::doctor(&store, &embedder).await.expect("healthy");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_pull_keeps_going_past_a_bad_bundle_and_leaves_it_on_the_relay() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("cortana.sqlite3")).expect("store");
+    let identity = cortana::device_identity::initialize(&store, "laptop", 1_000).expect("identity");
+    let self_device = store
+        .sync_self_device()
+        .expect("self device")
+        .expect("initialized device");
+    let relay =
+        cortana::relay::RelayServer::open(&directory.path().join("relay"), None).expect("relay");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let relay_url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { relay.serve(listener).await });
+    for payload in [
+        b"not a sealed bundle".as_slice(),
+        b"also garbage".as_slice(),
+    ] {
+        cortana::relay::push_bundle(&relay_url, &self_device, None, payload)
+            .await
+            .expect("push");
+    }
+    let recovery_env = "CORTANA_TEST_PULL_RECOVERY_KEY";
+    // SAFETY: the variable name is unique to this test and only read below.
+    unsafe {
+        std::env::set_var(recovery_env, identity.recovery_key.expose());
+    }
+
+    let error = super::manage_sync(
+        &Config::default(),
+        &store,
+        &SyncBundleAction::Pull {
+            relay_url: relay_url.clone(),
+            recovery_key_env: recovery_env.into(),
+            token_env: "CORTANA_TEST_PULL_NO_TOKEN".into(),
+        },
+    )
+    .await
+    .expect_err("bad bundles are reported");
+    assert!(
+        error
+            .to_string()
+            .contains("2 of 2 bundles left on the relay"),
+        "{error:#}"
+    );
+    let remaining = cortana::relay::list_remote_bundles(&relay_url, &self_device, None)
+        .await
+        .expect("list");
+    assert_eq!(remaining.len(), 2);
+}
+
+#[test]
+fn destructive_tenant_and_team_commands_require_a_typed_confirmation() {
+    for arguments in [
+        vec![
+            "cortana",
+            "tenant",
+            "purge",
+            "--registry",
+            "r",
+            "--tenant-id",
+            "acme",
+        ],
+        vec![
+            "cortana",
+            "team",
+            "delete",
+            "--registry",
+            "r",
+            "--workspace-id",
+            "w",
+            "--actor",
+            "a",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&arguments).is_err(),
+            "{arguments:?} must require --confirm"
+        );
+        let mut confirmed = arguments.clone();
+        confirmed.extend(["--confirm", "typed"]);
+        Cli::try_parse_from(&confirmed).expect("confirmation accepted by the parser");
+    }
+
+    // The typed value, not the target ID, is what the control plane checks.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let registry = directory.path().join("tenants");
+    let cli = Cli::try_parse_from([
+        "cortana",
+        "tenant",
+        "purge",
+        "--registry",
+        registry.to_str().expect("utf-8 path"),
+        "--tenant-id",
+        "acme",
+        "--confirm",
+        "acne",
+    ])
+    .expect("parse");
+    let Some(Command::Tenant { action }) = cli.command else {
+        panic!("tenant command");
+    };
+    let error = super::manage_tenant(&action).expect_err("mismatched confirmation");
+    assert!(format!("{error:#}").contains("confirmation"), "{error:#}");
+}

@@ -8,11 +8,13 @@
 //! path falls back to a local user store.
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::store::Store;
+use crate::util::{DATA_PLANE_STORE_FILE, destroy_data_plane, hex_lower, prepare_data_plane_dir};
 
 pub const TENANT_CONTRACT: &str = "cortana.tenant.v1";
 const REGISTRY_META_KEY: &str = "tenants.registry";
@@ -22,7 +24,6 @@ const DATA_PLANE_MARKER: &str = "tenant.tenant_id";
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TenantStatus {
-    Provisioning,
     Active,
     Suspended,
     Purging,
@@ -59,8 +60,37 @@ fn load_registry(store: &Store) -> Result<Vec<TenantRecord>> {
     }
 }
 
-fn save_registry(store: &Store, registry: &[TenantRecord]) -> Result<()> {
-    store.meta_set(REGISTRY_META_KEY, &serde_json::to_string(registry)?)
+/// Run one registry mutation as a single `IMMEDIATE` transaction so that
+/// concurrent mutations cannot lose each other's updates; an error from
+/// `apply` rolls the registry back.
+fn mutate_registry<T>(
+    store: &Store,
+    apply: impl FnOnce(&mut Vec<TenantRecord>) -> Result<T>,
+) -> Result<T> {
+    let mut connection = store.writer();
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let raw: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [REGISTRY_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut registry: Vec<TenantRecord> = match &raw {
+        Some(raw) => serde_json::from_str(raw).context("tenant registry is not valid JSON")?,
+        None => Vec::new(),
+    };
+    let output = apply(&mut registry)?;
+    let serialized = serde_json::to_string(&registry)?;
+    if raw.as_deref() != Some(serialized.as_str()) {
+        transaction.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![REGISTRY_META_KEY, serialized],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(output)
 }
 
 fn record_mut<'a>(
@@ -112,56 +142,49 @@ impl TenantControlPlane {
         ) {
             bail!("source of truth must be local, cloud, or hybrid");
         }
-        // A purge destroys the data-plane directory recursively; refuse any
-        // placement that would contain the control-plane registry itself.
-        if self.registry_file.starts_with(&request.store_path) {
-            bail!("tenant data plane cannot contain the control-plane registry");
-        }
-        let mut registry = load_registry(&self.store)?;
-        if registry.len() >= REGISTRY_TENANT_LIMIT {
-            bail!("tenant limit of {REGISTRY_TENANT_LIMIT} reached");
-        }
-        if registry
-            .iter()
-            .any(|record| record.store_path == request.store_path.to_string_lossy())
-        {
-            bail!("store path is already registered to a tenant");
-        }
-        std::fs::create_dir_all(&request.store_path).with_context(|| {
-            format!(
-                "failed to create data plane at {}",
-                request.store_path.display()
-            )
-        })?;
-        let store = Store::open(&request.store_path.join("store.sqlite3"))?;
-        let tenant_id = uuid::Uuid::new_v4().to_string();
-        store.meta_set(DATA_PLANE_MARKER, &tenant_id)?;
-        store.meta_set("tenant.max_documents", &request.max_documents.to_string())?;
-        store.meta_set(
-            "tenant.storage_quota_bytes",
-            &request.storage_quota_bytes.to_string(),
-        )?;
-        // The data plane is created and stamped above, so provisioning
-        // completes within this call.
-        let record = TenantRecord {
-            tenant_id,
-            name: request.name.trim().to_string(),
-            residency: request.residency.trim().to_string(),
-            source_of_truth: request.source_of_truth.clone(),
-            status: TenantStatus::Active,
-            store_path: request.store_path.to_string_lossy().to_string(),
-            max_documents: request.max_documents,
-            storage_quota_bytes: request.storage_quota_bytes,
-            retention_days: request.retention_days,
-            created_at: now_rfc3339(),
-            suspended_at: None,
-            purge_requested_at: None,
-            purged_at: None,
-            purge_receipt_digest: None,
-        };
-        registry.push(record.clone());
-        save_registry(&self.store, &registry)?;
-        Ok(record)
+        mutate_registry(&self.store, |registry| {
+            if registry.len() >= REGISTRY_TENANT_LIMIT {
+                bail!("tenant limit of {REGISTRY_TENANT_LIMIT} reached");
+            }
+            if registry
+                .iter()
+                .any(|record| record.store_path == request.store_path.to_string_lossy())
+            {
+                bail!("store path is already registered to a tenant");
+            }
+            // A purge removes the store files created here, so the data plane
+            // must start as a new or empty directory that does not contain the
+            // control-plane registry.
+            prepare_data_plane_dir(&request.store_path, &self.registry_file)?;
+            let store = Store::open(&request.store_path.join(DATA_PLANE_STORE_FILE))?;
+            let tenant_id = uuid::Uuid::new_v4().to_string();
+            store.meta_set(DATA_PLANE_MARKER, &tenant_id)?;
+            store.meta_set("tenant.max_documents", &request.max_documents.to_string())?;
+            store.meta_set(
+                "tenant.storage_quota_bytes",
+                &request.storage_quota_bytes.to_string(),
+            )?;
+            // The data plane is created and stamped above, so provisioning
+            // completes within this call.
+            let record = TenantRecord {
+                tenant_id,
+                name: request.name.trim().to_string(),
+                residency: request.residency.trim().to_string(),
+                source_of_truth: request.source_of_truth.clone(),
+                status: TenantStatus::Active,
+                store_path: request.store_path.to_string_lossy().to_string(),
+                max_documents: request.max_documents,
+                storage_quota_bytes: request.storage_quota_bytes,
+                retention_days: request.retention_days,
+                created_at: now_rfc3339(),
+                suspended_at: None,
+                purge_requested_at: None,
+                purged_at: None,
+                purge_receipt_digest: None,
+            };
+            registry.push(record.clone());
+            Ok(record)
+        })
     }
 
     /// All tenant records, including purge receipts.
@@ -183,7 +206,8 @@ impl TenantControlPlane {
                 serde_json::to_value(record.status)?
             );
         }
-        let store = Store::open(&std::path::Path::new(&record.store_path).join("store.sqlite3"))?;
+        let store =
+            Store::open(&std::path::Path::new(&record.store_path).join(DATA_PLANE_STORE_FILE))?;
         let marker = store.meta_get(DATA_PLANE_MARKER)?;
         if marker.as_deref() != Some(tenant_id) {
             bail!("data plane identity marker does not match the registry");
@@ -194,88 +218,76 @@ impl TenantControlPlane {
     /// Suspend an active tenant: bytes are preserved; the data plane will not
     /// open until reinstatement.
     pub fn suspend(&self, tenant_id: &str) -> Result<TenantRecord> {
-        let mut registry = load_registry(&self.store)?;
-        let record = record_mut(&mut registry, tenant_id)?;
-        if record.status != TenantStatus::Active {
-            bail!("only active tenants can be suspended");
-        }
-        record.status = TenantStatus::Suspended;
-        record.suspended_at = Some(now_rfc3339());
-        let record = record.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(record)
+        mutate_registry(&self.store, |registry| {
+            let record = record_mut(registry, tenant_id)?;
+            if record.status != TenantStatus::Active {
+                bail!("only active tenants can be suspended");
+            }
+            record.status = TenantStatus::Suspended;
+            record.suspended_at = Some(now_rfc3339());
+            Ok(record.clone())
+        })
     }
 
     /// Reinstate a suspended tenant.
     pub fn activate(&self, tenant_id: &str) -> Result<TenantRecord> {
-        let mut registry = load_registry(&self.store)?;
-        let record = record_mut(&mut registry, tenant_id)?;
-        if record.status != TenantStatus::Suspended {
-            bail!("only suspended tenants can be reactivated");
-        }
-        record.status = TenantStatus::Active;
-        record.suspended_at = None;
-        let record = record.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(record)
+        mutate_registry(&self.store, |registry| {
+            let record = record_mut(registry, tenant_id)?;
+            if record.status != TenantStatus::Suspended {
+                bail!("only suspended tenants can be reactivated");
+            }
+            record.status = TenantStatus::Active;
+            record.suspended_at = None;
+            Ok(record.clone())
+        })
     }
 
     /// Record purge intent; destruction requires the separate confirmed call.
     pub fn request_purge(&self, tenant_id: &str) -> Result<TenantRecord> {
-        let mut registry = load_registry(&self.store)?;
-        let record = record_mut(&mut registry, tenant_id)?;
-        if !matches!(
-            record.status,
-            TenantStatus::Active | TenantStatus::Suspended
-        ) {
-            bail!("only active or suspended tenants can enter purging");
-        }
-        record.status = TenantStatus::Purging;
-        record.purge_requested_at = Some(now_rfc3339());
-        let record = record.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(record)
+        mutate_registry(&self.store, |registry| {
+            let record = record_mut(registry, tenant_id)?;
+            if !matches!(
+                record.status,
+                TenantStatus::Active | TenantStatus::Suspended
+            ) {
+                bail!("only active or suspended tenants can enter purging");
+            }
+            record.status = TenantStatus::Purging;
+            record.purge_requested_at = Some(now_rfc3339());
+            Ok(record.clone())
+        })
     }
 
     /// Destroy the tenant data plane and retain a purge receipt.
     ///
     /// Two-phase on purpose: `confirmation` must repeat the tenant id exactly,
     /// and the receipt digest is computed from destroyed-state metadata so the
-    /// deletion is auditable after the bytes are gone.
+    /// deletion is auditable after the bytes are gone. Only the store files
+    /// provisioning created are removed, never the directory recursively.
     pub fn confirm_purge(&self, tenant_id: &str, confirmation: &str) -> Result<TenantRecord> {
         if confirmation != tenant_id {
             bail!("purge confirmation must repeat the tenant id exactly");
         }
-        let mut registry = load_registry(&self.store)?;
-        let record = record_mut(&mut registry, tenant_id)?;
-        if record.status != TenantStatus::Purging {
-            bail!("tenant {tenant_id} has no recorded purge intent");
-        }
-        let store_path = std::path::Path::new(&record.store_path);
-        if store_path.exists() {
-            std::fs::remove_dir_all(store_path).with_context(|| {
+        mutate_registry(&self.store, |registry| {
+            let record = record_mut(registry, tenant_id)?;
+            if record.status != TenantStatus::Purging {
+                bail!("tenant {tenant_id} has no recorded purge intent");
+            }
+            destroy_data_plane(std::path::Path::new(&record.store_path)).with_context(|| {
                 format!("failed to destroy data plane at {}", record.store_path)
             })?;
-        }
-        let purged_at = now_rfc3339();
-        let mut hasher = Sha256::new();
-        hasher.update(b"cortana.tenant.purge.v1");
-        hasher.update(tenant_id.as_bytes());
-        hasher.update(purged_at.as_bytes());
-        hasher.update(record.store_path.as_bytes());
-        let digest_bytes = hasher.finalize();
-        let mut digest = String::with_capacity(digest_bytes.len() * 2);
-        for byte in digest_bytes {
-            use std::fmt::Write as _;
-            write!(digest, "{byte:02x}").expect("formatting cannot fail");
-        }
-        let digest = format!("sha256:{digest}");
-        record.status = TenantStatus::Purged;
-        record.purged_at = Some(purged_at.clone());
-        record.purge_receipt_digest = Some(digest);
-        let record = record.clone();
-        save_registry(&self.store, &registry)?;
-        Ok(record)
+            let purged_at = now_rfc3339();
+            let mut hasher = Sha256::new();
+            hasher.update(b"cortana.tenant.purge.v1");
+            hasher.update(tenant_id.as_bytes());
+            hasher.update(purged_at.as_bytes());
+            hasher.update(record.store_path.as_bytes());
+            let digest = format!("sha256:{}", hex_lower(&hasher.finalize()));
+            record.status = TenantStatus::Purged;
+            record.purged_at = Some(purged_at);
+            record.purge_receipt_digest = Some(digest);
+            Ok(record.clone())
+        })
     }
 
     /// JSON snapshot for operator surfaces; content never appears.
@@ -480,6 +492,38 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].status, TenantStatus::Purged);
         assert_eq!(listed[0].purge_receipt_digest, purged.purge_receipt_digest);
+    }
+
+    #[test]
+    fn provision_refuses_populated_directories_and_purge_spares_foreign_files() {
+        let fixture = control_plane();
+        let populated = fixture._guard.path().join("populated");
+        std::fs::create_dir_all(&populated).expect("dir");
+        std::fs::write(populated.join("notes.txt"), b"keep me").expect("file");
+        assert!(
+            fixture
+                .control
+                .provision(&provision_request(populated.clone()))
+                .is_err()
+        );
+        assert!(populated.join("notes.txt").exists());
+
+        let store_path = fixture._guard.path().join("tenants").join("acme");
+        let record = fixture
+            .control
+            .provision(&provision_request(store_path.clone()))
+            .expect("provision");
+        std::fs::write(store_path.join("foreign.txt"), b"not ours").expect("foreign");
+        fixture
+            .control
+            .request_purge(&record.tenant_id)
+            .expect("intent");
+        fixture
+            .control
+            .confirm_purge(&record.tenant_id, &record.tenant_id)
+            .expect("purge");
+        assert!(store_path.join("foreign.txt").exists());
+        assert!(!store_path.join(DATA_PLANE_STORE_FILE).exists());
     }
 
     #[test]

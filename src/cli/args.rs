@@ -738,6 +738,9 @@ pub(crate) enum TenantAction {
         registry: PathBuf,
         #[arg(long)]
         tenant_id: String,
+        /// Retype the tenant ID to confirm the irreversible purge.
+        #[arg(long, value_name = "TENANT_ID")]
+        confirm: String,
     },
     /// Control-plane lifecycle counts; no tenant content is shown.
     Status {
@@ -845,6 +848,9 @@ pub(crate) enum TeamAction {
         workspace_id: String,
         #[arg(long)]
         actor: String,
+        /// Retype the workspace ID to confirm the irreversible deletion.
+        #[arg(long, value_name = "WORKSPACE_ID")]
+        confirm: String,
     },
     /// Workspace lifecycle counts; no content is shown.
     Status {

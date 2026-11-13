@@ -9,7 +9,7 @@ import { sidecarReplyValue } from '@adea-ai/app-framework/sidecar-services'
  * `desktop_database_restore` and `desktop_vault_export_start`. They use the
  * framework's `shell.pick-folder` and `shell.pick-files` services, so the
  * framework validates every picked path, and the Rust bridge uses the chosen
- * settings file, snapshot or vault. Electrobun 2.0.5 has no save dialog: for
+ * settings file, snapshot or vault. Electrobun 2.0.6 has no save dialog: for
  * the kinds that choose where to write a file the user picks a folder and the
  * bridge names a new file in it (`desktop_save_path_in`), so a save never
  * replaces an existing file.
@@ -43,12 +43,14 @@ export const PICKER_BRIDGE_COMMANDS = [
 ] as const
 
 /**
- * A restore checks that every service is stopped (up to five minutes) and then
- * restores for up to two; the host waits a minute longer than both.
+ * Rust bounds a backup or restore run at two minutes plus two per GiB of the
+ * database or snapshot (at most 8 GiB, so 18 minutes), with five seconds to
+ * exit after SIGTERM. A restore first checks that every service is stopped
+ * (up to five minutes). The host waits a minute longer than the sum.
  */
-const RESTORE_TIMEOUT_MS = 8 * 60_000
-/** A backup runs for up to two minutes; the host waits a minute longer. */
-const BACKUP_TIMEOUT_MS = 3 * 60_000
+const SNAPSHOT_RUN_MS = 18 * 60_000 + 5_000
+const RESTORE_TIMEOUT_MS = 5 * 60_000 + SNAPSHOT_RUN_MS + 60_000
+const BACKUP_TIMEOUT_MS = SNAPSHOT_RUN_MS + 60_000
 
 type Services<Principal> = ReturnType<typeof createServiceRegistry<Principal>>
 

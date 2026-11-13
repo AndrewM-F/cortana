@@ -30,8 +30,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json, value::RawValue};
 use tokio::{sync::Semaphore, task::AbortHandle};
 
 use crate::{
@@ -373,7 +373,7 @@ pub async fn dispatch(
     context: Arc<BridgeContext>,
     command: String,
     args: Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Reply, String> {
     let BridgeContext {
         backend,
         cli,
@@ -383,39 +383,39 @@ pub async fn dispatch(
         installer,
         ..
     } = context.as_ref();
-    match command.as_str() {
+    let value = match command.as_str() {
         "brain_status" => {
             let NoArgs {} = parse_args(&command, args)?;
-            backend.status().await
+            return backend.status().await.map(Reply::Raw);
         }
         "brain_answer" => {
             let RequestArgs { request } =
                 parse_args::<RequestArgs<RetrievalRequest>>(&command, args)?;
-            backend.answer(request).await
+            return backend.answer(request).await.map(Reply::Raw);
         }
         "brain_context" => {
             let RequestArgs { request } =
                 parse_args::<RequestArgs<RetrievalRequest>>(&command, args)?;
-            backend.context(request).await
+            return backend.context(request).await.map(Reply::Raw);
         }
         "brain_reflect" => {
             let RequestArgs { request } = parse_args::<RequestArgs<Value>>(&command, args)?;
-            backend.reflect(request).await
+            return backend.reflect(request).await.map(Reply::Raw);
         }
         "brain_memory_candidates" => {
             let RequestArgs { request } =
                 parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
-            backend.memory_candidates(request).await
+            return backend.memory_candidates(request).await.map(Reply::Raw);
         }
         "brain_memory_derived" => {
             let RequestArgs { request } =
                 parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
-            backend.memory_derived(request).await
+            return backend.memory_derived(request).await.map(Reply::Raw);
         }
         "brain_memory_export" => {
             let RequestArgs { request } =
                 parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
-            backend.memory_export(request).await
+            return backend.memory_export(request).await.map(Reply::Raw);
         }
         "brain_memory_candidate_action" => {
             let CandidateActionArgs {
@@ -423,28 +423,34 @@ pub async fn dispatch(
                 action,
                 request,
             } = parse_args(&command, args)?;
-            backend.memory_candidate_action(id, action, request).await
+            return backend
+                .memory_candidate_action(id, action, request)
+                .await
+                .map(Reply::Raw);
         }
         "brain_memory_consolidation_control" => {
             let ActionArgs { action } = parse_args(&command, args)?;
-            backend.memory_consolidation_control(action).await
+            return backend
+                .memory_consolidation_control(action)
+                .await
+                .map(Reply::Raw);
         }
         "brain_documents" => {
             let RequestArgs { request } =
                 parse_args::<RequestArgs<DocumentListRequest>>(&command, args)?;
-            backend.documents(request).await
+            return backend.documents(request).await.map(Reply::Raw);
         }
         "brain_graph" => {
             let RequestArgs { request } = parse_args::<RequestArgs<GraphRequest>>(&command, args)?;
-            backend.graph(request).await
+            return backend.graph(request).await.map(Reply::Raw);
         }
         "brain_document" => {
             let IdArgs { id } = parse_args(&command, args)?;
-            backend.document(id).await
+            return backend.document(id).await.map(Reply::Raw);
         }
         "brain_audit" => {
             let LimitArgs { limit } = parse_args(&command, args)?;
-            backend.audit(limit).await
+            return backend.audit(limit).await.map(Reply::Raw);
         }
         "desktop_services_status" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -569,7 +575,8 @@ pub async fn dispatch(
                 .await
                 .map_err(|error| format!("desktop bridge command failed: {error}"))?
         }
-    }
+    };
+    value.map(Reply::Value)
 }
 
 /// Commands that touch local files, the OS credential store or other apps.
@@ -771,10 +778,39 @@ fn parse_request(line: &[u8]) -> Result<Request, Value> {
     Ok(request)
 }
 
-async fn respond(context: Arc<BridgeContext>, request: Request) -> Value {
+/// A command's successful result: a value built here, or a runtime response
+/// passed through verbatim so a large body is not parsed into a tree and
+/// re-encoded.
+#[derive(Debug)]
+pub enum Reply {
+    Value(Value),
+    Raw(Box<RawValue>),
+}
+
+impl Serialize for Reply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::Raw(raw) => raw.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Success {
+    id: u64,
+    ok: bool,
+    value: Reply,
+}
+
+async fn respond(context: Arc<BridgeContext>, request: Request) -> Result<Success, Value> {
     match dispatch(context, request.command, request.args.unwrap_or_default()).await {
-        Ok(value) => json!({ "id": request.id, "ok": true, "value": value }),
-        Err(error) => failure(Some(request.id), error),
+        Ok(value) => Ok(Success {
+            id: request.id,
+            ok: true,
+            value,
+        }),
+        Err(error) => Err(failure(Some(request.id), error)),
     }
 }
 
@@ -811,6 +847,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
                         None,
                         format!("desktop bridge request exceeded {MAX_REQUEST_BYTES} bytes"),
                     ),
+                    None,
                 )?;
                 continue;
             }
@@ -828,7 +865,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
         let request = match parse_request(line) {
             Ok(request) => request,
             Err(reply) => {
-                write_reply(&writer, &reply)?;
+                write_reply(&writer, &reply, reply_id(&reply))?;
                 continue;
             }
         };
@@ -859,8 +896,11 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
             // (the slot is released the same way).
             let _registration = registration;
             let _slot = slot;
-            let reply = respond(context, request).await;
-            if let Err(error) = write_reply(&writer, &reply) {
+            let written = match respond(context, request).await {
+                Ok(success) => write_reply(&writer, &success, Some(success.id)),
+                Err(reply) => write_reply(&writer, &reply, reply_id(&reply)),
+            };
+            if let Err(error) = written {
                 write_error
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -883,10 +923,17 @@ fn take(slot: &Mutex<Option<io::Error>>) -> Option<io::Error> {
         .take()
 }
 
-fn write_reply<W: Write>(writer: &Mutex<W>, reply: &Value) -> io::Result<()> {
+fn reply_id(reply: &Value) -> Option<u64> {
+    reply.get("id").and_then(Value::as_u64)
+}
+
+fn write_reply<W: Write>(
+    writer: &Mutex<W>,
+    reply: &impl Serialize,
+    id: Option<u64>,
+) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(reply).map_err(io::Error::other)?;
     if bytes.len() > MAX_RESPONSE_BYTES {
-        let id = reply.get("id").and_then(Value::as_u64);
         bytes = serde_json::to_vec(&failure(
             id,
             format!("desktop bridge reply exceeded {MAX_RESPONSE_BYTES} bytes"),
@@ -1211,10 +1258,27 @@ mod tests {
     }
 
     #[test]
+    fn runtime_replies_pass_through_verbatim() {
+        let output = Mutex::new(Vec::new());
+        let raw = RawValue::from_string(r#"{"b":1,"a":[2.50,"x"]}"#.into()).expect("raw JSON");
+        let success = Success {
+            id: 7,
+            ok: true,
+            value: Reply::Raw(raw),
+        };
+        write_reply(&output, &success, Some(success.id)).expect("write");
+        let output = String::from_utf8(output.into_inner().expect("output")).expect("UTF-8");
+        assert_eq!(
+            output, "{\"id\":7,\"ok\":true,\"value\":{\"b\":1,\"a\":[2.50,\"x\"]}}\n",
+            "the runtime body is forwarded byte for byte, not re-encoded"
+        );
+    }
+
+    #[test]
     fn oversized_replies_become_errors() {
         let output = Mutex::new(Vec::new());
         let reply = json!({ "id": 3, "ok": true, "value": "x".repeat(MAX_RESPONSE_BYTES) });
-        write_reply(&output, &reply).expect("write");
+        write_reply(&output, &reply, reply_id(&reply)).expect("write");
         let output = output.into_inner().expect("output");
         let written: Value = serde_json::from_slice(&output).expect("JSON");
         assert_eq!(written["id"], 3);

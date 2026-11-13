@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::store::{DocumentCursor, DocumentDetail, Store};
+use crate::util::{hex_lower, sha256_hex};
 
 const MANIFEST_NAME: &str = ".cortana-vault.json";
 const MANIFEST_VERSION: u32 = 1;
@@ -279,8 +280,49 @@ fn render_documents(store: &Store, options: &VaultExportOptions) -> Result<Vec<R
             });
         }
     }
-    rendered.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    rendered.sort_by(|left, right| {
+        left.relative_path
+            .cmp(&right.relative_path)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    disambiguate_paths(&mut rendered);
     Ok(rendered)
+}
+
+/// Give every document a path that is unique even on case-insensitive file
+/// systems. The first document (in sorted order) keeps its natural name;
+/// later collisions get a stable suffix derived from the document id, so one
+/// colliding pair never fails the whole export.
+fn disambiguate_paths(rendered: &mut [RenderedDocument]) {
+    let mut taken = std::collections::HashSet::new();
+    for document in rendered.iter_mut() {
+        if taken.insert(path_string(&document.relative_path).to_lowercase()) {
+            continue;
+        }
+        let stem = document
+            .relative_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let digest = sha256_hex(document.id.as_bytes());
+        let mut attempt = 0usize;
+        loop {
+            let suffix = if attempt == 0 {
+                digest[..12].to_string()
+            } else {
+                format!("{}-{attempt}", &digest[..12])
+            };
+            let candidate = document
+                .relative_path
+                .with_file_name(format!("{stem}-{suffix}.md"));
+            if taken.insert(path_string(&candidate).to_lowercase()) {
+                document.relative_path = candidate;
+                break;
+            }
+            attempt += 1;
+        }
+    }
+    rendered.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
 }
 
 fn render_document(detail: &DocumentDetail) -> RenderedDocument {
@@ -341,7 +383,7 @@ fn render_document(detail: &DocumentDetail) -> RenderedDocument {
         markdown.push('\n');
     }
     let markdown = markdown.into_bytes();
-    let content_sha256 = hex_digest(&markdown);
+    let content_sha256 = sha256_hex(&markdown);
     RenderedDocument {
         id: summary.id.clone(),
         relative_path,
@@ -466,11 +508,7 @@ fn validate_managed_files(
             }
             hasher.update(&buffer[..count]);
         }
-        let digest: String = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = hex_lower(&hasher.finalize());
         if digest != entry.content_sha256 {
             if allow_missing {
                 bail!(
@@ -652,8 +690,12 @@ fn path_component(value: &str) -> String {
     if encoded.is_empty() {
         encoded.push_str("unnamed");
     }
+    if encoded.bytes().all(|byte| byte == b'.') {
+        // "." and ".." would escape or alias the directory structure.
+        encoded = encoded.replace('.', "_2E");
+    }
     if encoded.len() > 96 {
-        let digest = hex_digest(value.as_bytes());
+        let digest = sha256_hex(value.as_bytes());
         encoded.truncate(80);
         encoded.push('-');
         encoded.push_str(&digest[..15]);
@@ -663,13 +705,6 @@ fn path_component(value: &str) -> String {
 
 fn yaml_string(value: &str) -> String {
     serde_json::to_string(value).expect("serializing a string cannot fail")
-}
-
-fn hex_digest(value: &[u8]) -> String {
-    Sha256::digest(value)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn path_string(path: &Path) -> String {
@@ -704,5 +739,58 @@ fn emit_progress(
             documents_completed,
             files_written,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_components_cannot_escape_the_vault() {
+        assert_eq!(path_component("."), "_2E");
+        assert_eq!(path_component(".."), "_2E_2E");
+        assert_eq!(path_component("a.b"), "a.b");
+        assert_eq!(path_component(""), "unnamed");
+    }
+
+    #[test]
+    fn case_insensitive_collisions_are_disambiguated() {
+        let document = |id: &str, path: &str| RenderedDocument {
+            id: id.into(),
+            relative_path: PathBuf::from(path),
+            markdown: Vec::new(),
+            content_sha256: String::new(),
+            canonical_revision: String::new(),
+        };
+        let mut rendered = vec![
+            document("doc-a", "work/notes/Readme.md"),
+            document("doc-b", "work/notes/README.md"),
+            document("doc-c", "Work/notes/readme.md"),
+            document("doc-d", "work/notes/other.md"),
+        ];
+        rendered.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        disambiguate_paths(&mut rendered);
+        let lowered = rendered
+            .iter()
+            .map(|document| path_string(&document.relative_path).to_lowercase())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(lowered.len(), rendered.len(), "paths: {lowered:?}");
+        let other = rendered
+            .iter()
+            .find(|document| document.id == "doc-d")
+            .expect("doc-d");
+        assert_eq!(other.relative_path, PathBuf::from("work/notes/other.md"));
+        // Exactly one of the colliding documents keeps its natural name.
+        let natural = rendered
+            .iter()
+            .filter(|document| {
+                document
+                    .relative_path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("readme.md"))
+            })
+            .count();
+        assert_eq!(natural, 1);
     }
 }

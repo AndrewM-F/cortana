@@ -5,7 +5,6 @@
 //! private filesystem paths.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const ENTITY_CONTRACT_VERSION: &str = "cortana.entity.v1";
 pub const CONTEXT_CONTRACT_VERSION: &str = "cortana.context.v1";
@@ -93,8 +92,7 @@ pub fn privacy_scope_digest(project: Option<&str>, source: Option<&str>, acl: &[
 
 pub fn stable_json_digest<T: Serialize>(value: &T) -> String {
     let bytes = serde_json::to_vec(value).expect("contract values must be serializable");
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::util::sha256_hex(bytes)
 }
 
 #[cfg(test)]

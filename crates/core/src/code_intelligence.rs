@@ -5,8 +5,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Component, Path},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -87,8 +88,22 @@ pub fn inspect_repository(root: &Path) -> Result<RepositoryIdentity> {
         .and_then(|value| value.to_str())
         .unwrap_or("repository")
         .to_string();
-    let inside = git(repo_root, &["rev-parse", "--is-inside-work-tree"])
-        .is_some_and(|value| value == "true");
+    // One rev-parse answers four questions; it fails outright outside Git.
+    let probe = git(
+        repo_root,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--is-shallow-repository",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    );
+    let probe_lines = probe
+        .as_deref()
+        .map(|value| value.lines().map(str::to_string).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let inside = probe_lines.len() == 4 && probe_lines[0] == "true";
     if !inside {
         return Ok(RepositoryIdentity {
             // The absolute path is hashed, never emitted. This distinguishes
@@ -111,36 +126,10 @@ pub fn inspect_repository(root: &Path) -> Result<RepositoryIdentity> {
     let remote =
         git(repo_root, &["remote", "get-url", "origin"]).and_then(|value| sanitize_remote(&value));
     let branch = git(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let commit_sha = git(repo_root, &["rev-parse", "HEAD"]);
-    let common_dir = git(repo_root, &["rev-parse", "--git-common-dir"]);
-    let git_dir = git(repo_root, &["rev-parse", "--git-dir"]);
-    let default_branch = git(
-        repo_root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-    )
-    .and_then(|value| value.strip_prefix("origin/").map(str::to_string))
-    .or_else(|| {
-        ["main", "master"]
-            .into_iter()
-            .find(|name| {
-                git(
-                    repo_root,
-                    &[
-                        "show-ref",
-                        "--verify",
-                        "--quiet",
-                        &format!("refs/heads/{name}"),
-                    ],
-                )
-                .is_some()
-            })
-            .map(str::to_string)
-    });
+    let commit_sha = git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+    let shallow = probe_lines[1] == "true";
+    let worktree = probe_lines[2] != probe_lines[3];
+    let default_branch = default_branch(repo_root);
     let local_identity = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf())
@@ -160,29 +149,121 @@ pub fn inspect_repository(root: &Path) -> Result<RepositoryIdentity> {
         )
         .is_some_and(|value| !value.is_empty()),
         detached: branch.is_none(),
-        shallow: git(repo_root, &["rev-parse", "--is-shallow-repository"])
-            .is_some_and(|value| value == "true"),
-        worktree: common_dir
-            .zip(git_dir)
-            .is_some_and(|(common, local)| common != local),
+        shallow,
+        worktree,
         submodule: repo_root.join(".git").is_file(),
         git_available: true,
         observed_at: Utc::now(),
     })
 }
 
+/// The remote default branch (`origin/HEAD`), else a local `main`, else a
+/// local `master`, resolved with one `for-each-ref` instead of up to three
+/// probes.
+fn default_branch(repo_root: &Path) -> Option<String> {
+    let refs = git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(symref:short)",
+            "refs/remotes/origin/HEAD",
+            "refs/heads/main",
+            "refs/heads/master",
+        ],
+    )?;
+    let mut remote_head = None;
+    let mut has_main = false;
+    let mut has_master = false;
+    for line in refs.lines() {
+        let (name, target) = line.split_once(' ').unwrap_or((line, ""));
+        match name {
+            "refs/remotes/origin/HEAD" => {
+                remote_head = target.strip_prefix("origin/").map(str::to_string);
+            }
+            "refs/heads/main" => has_main = true,
+            "refs/heads/master" => has_master = true,
+            _ => {}
+        }
+    }
+    remote_head
+        .or_else(|| has_main.then(|| "main".to_string()))
+        .or_else(|| has_master.then(|| "master".to_string()))
+}
+
+/// Wall-clock budget for one Git subprocess against an untrusted repository.
+/// Generous because `git status` on a large or cold repository (network
+/// drives, antivirus scanning) can take many seconds; a timeout reads as
+/// "not a repository" and would change the code index identity.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Output beyond this is never needed (identity values are one line; a
+/// dirty check only needs to know the status is non-empty).
+const MAX_GIT_OUTPUT_BYTES: u64 = 64 * 1024;
+
+/// Run read-only Git against an untrusted repository. Repository config can
+/// name programs that Git would execute (`core.fsmonitor`, hooks), so those
+/// are disabled on the command line, which overrides repository config.
+/// The process gets no stdin, no terminal prompts, a bounded output read,
+/// and is killed at [`GIT_TIMEOUT`].
 fn git(root: &Path, arguments: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
+    let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-optional-locks",
+            "-C",
+        ])
         .arg(root)
         .args(arguments)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
+        .env("GIT_TERMINAL_PROMPT", "0");
+    run_bounded(command, GIT_TIMEOUT)
+}
+
+/// Run `command`, returning its trimmed stdout on success. Output larger than
+/// [`MAX_GIT_OUTPUT_BYTES`] is truncated and returned even though the child
+/// then dies of a closed pipe, so "non-empty" checks stay correct. Returns
+/// `None` on spawn failure, non-zero exit, or timeout (the child is killed).
+fn run_bounded(mut command: Command, timeout: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout
+            .take(MAX_GIT_OUTPUT_BYTES + 1)
+            .read_to_end(&mut output);
+        output
+    });
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = reader.join().ok()?;
+    let status = status?;
+    let truncated = output.len() as u64 > MAX_GIT_OUTPUT_BYTES;
+    (status.success() || truncated).then(|| {
+        let end = output.len().min(MAX_GIT_OUTPUT_BYTES as usize);
+        String::from_utf8_lossy(&output[..end]).trim().to_string()
+    })
 }
 
 fn sanitize_remote(value: &str) -> Option<String> {
@@ -570,7 +651,12 @@ impl CodeParser for BoundedSyntaxParser {
 }
 
 pub fn parser_cache_key(document: &Document, limits: &ParseLimits) -> String {
-    let hash = stable_hash(&document.content);
+    cache_key_for_hash(&stable_hash(&document.content), document, limits)
+}
+
+/// Cache key from an already computed content hash, so parsing hashes the
+/// (up to 2 MB) content once instead of twice.
+fn cache_key_for_hash(hash: &str, document: &Document, limits: &ParseLimits) -> String {
     let language = detect_language(&document.source_id);
     let repo = code_value(document, "repository_id");
     let revision = code_value(document, "revision");
@@ -596,7 +682,7 @@ pub fn parse_document(
     let hash = stable_hash(&document.content);
     let repo = code_value(document, "repository_id");
     let revision = code_value(document, "revision");
-    let cache_key = parser_cache_key(document, limits);
+    let cache_key = cache_key_for_hash(&hash, document, limits);
     let mut output = ParseOutput {
         contract_version: CODE_INDEX_CONTRACT_VERSION.into(),
         parser_version: BOUNDED_PARSER_VERSION.into(),
@@ -636,7 +722,7 @@ pub fn parse_document(
         output.status = ParseStatus::Unsupported;
         return output;
     }
-    if !delimiters_balanced(&document.content) {
+    if !delimiters_balanced(&document.content, language) {
         output.status = ParseStatus::Partial;
         output
             .diagnostics
@@ -844,6 +930,14 @@ pub fn parse_document(
         }
         offset += line.len();
     }
+    // First symbol per qualified name, matching the previous linear `find`,
+    // built once instead of scanning every symbol for every symbol.
+    let mut by_qualified_name = std::collections::HashMap::<&str, &str>::new();
+    for symbol in &output.symbols {
+        by_qualified_name
+            .entry(symbol.qualified_name.as_str())
+            .or_insert(symbol.id.as_str());
+    }
     for symbol in &output.symbols {
         if output.relations.len() >= max_relations {
             output.status = ParseStatus::Partial;
@@ -853,10 +947,7 @@ pub fn parse_document(
         let Some(container) = symbol.container.as_deref() else {
             continue;
         };
-        let parent = output
-            .symbols
-            .iter()
-            .find(|candidate| candidate.qualified_name == container);
+        let parent = by_qualified_name.get(container).copied();
         output.relations.push(relation(
             document,
             repo.clone(),
@@ -864,7 +955,7 @@ pub fn parse_document(
             RelationKind::Containment,
             Some(symbol.id.clone()),
             &symbol.name,
-            parent.map(|candidate| candidate.id.clone()),
+            parent.map(str::to_string),
             container.to_string(),
             symbol.span.clone(),
             1.0,
@@ -958,6 +1049,15 @@ pub fn parse_document(
         }
     }
     // Resolve only exact, unique identifier calls. Unknown and duplicate targets stay explicit.
+    // Symbols are emitted in source order, so the owner of a line (the last
+    // symbol starting at or before it) is found by binary search instead of
+    // a reverse scan of every symbol per line.
+    let symbol_starts = output
+        .symbols
+        .iter()
+        .map(|symbol| symbol.span.start_byte)
+        .collect::<Vec<_>>();
+    debug_assert!(symbol_starts.is_sorted());
     let mut line_offset = 0usize;
     'relation_lines: for (line_index, line) in document.content.split_inclusive('\n').enumerate() {
         if output.relations.len() >= max_relations {
@@ -965,11 +1065,23 @@ pub fn parse_document(
             output.diagnostics.push("relation budget exhausted".into());
             break 'relation_lines;
         }
-        let owner = output
-            .symbols
-            .iter()
-            .rev()
-            .find(|symbol| symbol.span.start_byte <= line_offset);
+        if cancelled.load(Ordering::Relaxed) {
+            output.status = ParseStatus::Cancelled;
+            break 'relation_lines;
+        }
+        if started.elapsed() > limits.timeout {
+            if output.status != ParseStatus::TimedOut {
+                output.status = ParseStatus::TimedOut;
+                output
+                    .diagnostics
+                    .push("parser time budget exceeded".into());
+            }
+            break 'relation_lines;
+        }
+        let owner = symbol_starts
+            .partition_point(|start| *start <= line_offset)
+            .checked_sub(1)
+            .map(|index| &output.symbols[index]);
         for token in call_tokens(line) {
             if output.relations.len() >= max_relations {
                 output.status = ParseStatus::Partial;
@@ -1208,34 +1320,231 @@ fn exported_name(line: &str, language: Language) -> Option<String> {
         .or_else(|| declaration(line, language).map(|(name, _, _, _)| name))
 }
 
-fn delimiters_balanced(content: &str) -> bool {
+/// Lexical rules the delimiter check needs for one language.
+#[derive(Clone, Copy)]
+struct LexRules {
+    /// `//` line and `/* */` block comments.
+    c_comments: bool,
+    /// Block comments nest (Rust, Swift).
+    nested_block_comments: bool,
+    /// `#` starts a line comment (Python, Ruby).
+    hash_comments: bool,
+    /// `'` delimits a string (Python, Ruby, JavaScript, TypeScript).
+    single_quote_string: bool,
+    /// `'` starts a character literal only when one closes within a short
+    /// char-literal form; otherwise it is a Rust lifetime/label or a C++
+    /// digit separator and is ignored.
+    char_literals: bool,
+    /// `` ` `` delimits a template or raw string (JS/TS, Go).
+    backtick_string: bool,
+    /// `"""` (and `'''` where `'` is a string quote) triple-quoted strings.
+    triple_quotes: bool,
+    /// Rust raw strings `r"…"`, `r#"…"#`, `br"…"`.
+    rust_raw_strings: bool,
+}
+
+impl LexRules {
+    fn for_language(language: Language) -> Self {
+        let mut rules = Self {
+            c_comments: true,
+            nested_block_comments: false,
+            hash_comments: false,
+            single_quote_string: false,
+            char_literals: false,
+            backtick_string: false,
+            triple_quotes: false,
+            rust_raw_strings: false,
+        };
+        match language {
+            Language::Rust => {
+                rules.nested_block_comments = true;
+                rules.char_literals = true;
+                rules.rust_raw_strings = true;
+            }
+            Language::Python => {
+                rules.c_comments = false;
+                rules.hash_comments = true;
+                rules.single_quote_string = true;
+                rules.triple_quotes = true;
+            }
+            Language::Ruby => {
+                rules.c_comments = false;
+                rules.hash_comments = true;
+                rules.single_quote_string = true;
+            }
+            Language::TypeScript | Language::JavaScript => {
+                rules.single_quote_string = true;
+                rules.backtick_string = true;
+            }
+            Language::Go => {
+                rules.char_literals = true;
+                rules.backtick_string = true;
+            }
+            Language::Java => {
+                rules.char_literals = true;
+                rules.triple_quotes = true;
+            }
+            Language::Cpp => {
+                rules.char_literals = true;
+            }
+            Language::Swift => {
+                rules.nested_block_comments = true;
+                rules.triple_quotes = true;
+            }
+            Language::Unknown => {
+                rules.c_comments = false;
+                rules.single_quote_string = true;
+                rules.backtick_string = true;
+            }
+        }
+        rules
+    }
+}
+
+/// Byte length of a quoted literal starting at `start` (the opening quote),
+/// including both quotes, or `None` when it never closes. Backslash escapes
+/// apply unless `raw`.
+fn quoted_len(bytes: &[u8], start: usize, quote: &[u8], raw: bool) -> Option<usize> {
+    let mut index = start + quote.len();
+    while index < bytes.len() {
+        if !raw && bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index..].starts_with(quote) {
+            return Some(index + quote.len() - start);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Length of a char literal at `start` (`'x'`, `'\n'`, `'\u{1F600}'`,
+/// `'é'`), or `None` when the quote is a lifetime, label, or separator.
+fn char_literal_len(bytes: &[u8], start: usize) -> Option<usize> {
+    let next = *bytes.get(start + 1)?;
+    if next == b'\\' {
+        // The longest escape is `\u{10FFFF}`: at most 10 bytes after the quote.
+        let window = bytes.get(start + 3..bytes.len().min(start + 13))?;
+        return window
+            .iter()
+            .position(|byte| *byte == b'\'')
+            .map(|offset| offset + 4);
+    }
+    if next == b'\'' || next == b'\n' {
+        return None;
+    }
+    let width = match next {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    (bytes.get(start + 1 + width) == Some(&b'\'')).then_some(width + 2)
+}
+
+/// Whether brackets balance once the comments, strings, and char literals of
+/// `language` are skipped. Apostrophes in comments, Rust lifetimes and
+/// labels, and C++ digit separators must not read as unterminated quotes.
+fn delimiters_balanced(content: &str, language: Language) -> bool {
+    let rules = LexRules::for_language(language);
+    let bytes = content.as_bytes();
     let mut stack = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for character in content.chars() {
-        if let Some(active) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == active {
-                quote = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let rest = &bytes[index..];
+        if (rules.c_comments && rest.starts_with(b"//")) || (rules.hash_comments && byte == b'#') {
+            index = rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| index + offset);
+            continue;
+        }
+        if rules.c_comments && rest.starts_with(b"/*") {
+            let mut depth = 1usize;
+            index += 2;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index..].starts_with(b"*/") {
+                    depth -= 1;
+                    index += 2;
+                } else if rules.nested_block_comments && bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            if depth > 0 {
+                return false;
             }
             continue;
         }
-        if matches!(character, '\'' | '"' | '`') {
-            quote = Some(character);
+        if rules.rust_raw_strings
+            && (byte == b'r' || rest.starts_with(b"br"))
+            && (index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
+        {
+            let open = index + if byte == b'b' { 2 } else { 1 };
+            let hashes = bytes[open..]
+                .iter()
+                .take_while(|byte| **byte == b'#')
+                .count();
+            if bytes.get(open + hashes) == Some(&b'"') {
+                let mut closing = vec![b'"'];
+                closing.extend(std::iter::repeat_n(b'#', hashes));
+                let body_start = open + hashes + 1;
+                let Some(body) = bytes[body_start..]
+                    .windows(closing.len())
+                    .position(|window| window == closing.as_slice())
+                else {
+                    return false;
+                };
+                index = body_start + body + closing.len();
+                continue;
+            }
+        }
+        if rules.triple_quotes {
+            let triple: &[u8] = if rest.starts_with(b"\"\"\"") {
+                b"\"\"\""
+            } else if rules.single_quote_string && rest.starts_with(b"'''") {
+                b"'''"
+            } else {
+                b""
+            };
+            if !triple.is_empty() {
+                let Some(length) = quoted_len(bytes, index, triple, false) else {
+                    return false;
+                };
+                index += length;
+                continue;
+            }
+        }
+        let string_quote = byte == b'"'
+            || (byte == b'\'' && rules.single_quote_string)
+            || (byte == b'`' && rules.backtick_string);
+        if string_quote {
+            let raw = byte == b'`' && language == Language::Go;
+            let Some(length) = quoted_len(bytes, index, &[byte], raw) else {
+                return false;
+            };
+            index += length;
             continue;
         }
-        match character {
-            '(' | '[' | '{' => stack.push(character),
-            ')' if stack.pop() != Some('(') => return false,
-            ']' if stack.pop() != Some('[') => return false,
-            '}' if stack.pop() != Some('{') => return false,
+        if byte == b'\'' && rules.char_literals {
+            index += char_literal_len(bytes, index).unwrap_or(1);
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => stack.push(byte),
+            b')' if stack.pop() != Some(b'(') => return false,
+            b']' if stack.pop() != Some(b'[') => return false,
+            b'}' if stack.pop() != Some(b'{') => return false,
             _ => {}
         }
+        index += 1;
     }
-    stack.is_empty() && quote.is_none()
+    stack.is_empty()
 }
 
 fn call_tokens(line: &str) -> BTreeSet<String> {
@@ -1365,11 +1674,13 @@ fn symbol_id(
 }
 
 fn stable_hash(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(value.as_bytes());
     let mut output = String::with_capacity(71);
     output.push_str("sha256:");
     for byte in digest {
-        output.push_str(&format!("{byte:02x}"));
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     output
 }
@@ -1663,6 +1974,109 @@ mod tests {
         assert_eq!(detached.branch, None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn repository_inspection_never_runs_repository_configured_programs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().expect("repository");
+        let marker = directory.path().join("fsmonitor-ran");
+        let script = directory.path().join("monitor.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let repository = directory.path().join("repo");
+        std::fs::create_dir(&repository).expect("repo dir");
+        let run = |arguments: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(arguments)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {arguments:?}");
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(repository.join("lib.rs"), "fn one() {}\n").expect("source");
+        run(&[
+            "config",
+            "core.fsmonitor",
+            script.to_str().expect("utf8 path"),
+        ]);
+
+        let identity = inspect_repository(&repository).expect("identity");
+        assert!(identity.git_available);
+        assert!(identity.dirty, "the untracked file is still reported");
+        assert!(
+            !marker.exists(),
+            "core.fsmonitor from an untrusted repository must never execute"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_subprocesses_are_killed_at_the_deadline() {
+        let started = Instant::now();
+        let mut command = Command::new("sleep");
+        command.arg("10");
+        assert_eq!(run_bounded(command, Duration::from_millis(100)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_output_is_truncated_but_still_reported_non_empty() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "yes dirty | head -c 1000000"]);
+        let output = run_bounded(command, Duration::from_secs(5)).expect("output");
+        assert!(!output.is_empty());
+        assert!(output.len() as u64 <= MAX_GIT_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn default_branch_prefers_origin_head_then_main_then_master() {
+        let directory = tempdir().expect("repository");
+        let run = |arguments: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(directory.path())
+                .args(arguments)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {arguments:?}");
+        };
+        run(&["init", "-b", "master"]);
+        assert_eq!(default_branch(directory.path()), None, "unborn branch");
+        std::fs::write(directory.path().join("lib.rs"), "fn one() {}\n").expect("source");
+        run(&["add", "lib.rs"]);
+        run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "fixture",
+        ]);
+        assert_eq!(default_branch(directory.path()).as_deref(), Some("master"));
+        run(&["branch", "main"]);
+        assert_eq!(default_branch(directory.path()).as_deref(), Some("main"));
+        run(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ]);
+        assert_eq!(default_branch(directory.path()).as_deref(), Some("trunk"));
+        let identity = inspect_repository(directory.path()).expect("identity");
+        assert_eq!(identity.default_branch.as_deref(), Some("trunk"));
+        assert!(!identity.shallow);
+        assert!(!identity.worktree);
+    }
+
     #[test]
     fn plain_directories_receive_distinct_explicit_no_git_identities() {
         let first = tempdir().expect("first root");
@@ -1718,6 +2132,161 @@ mod tests {
         assert_eq!(
             is_generated_or_vendor(Path::new(".worktrees/topic/src/lib.rs")),
             (true, false)
+        );
+    }
+
+    #[test]
+    fn delimiter_check_ignores_lifetimes_char_literals_and_comment_apostrophes() {
+        let balanced = [
+            (Language::Rust, "fn f<'a>(x: &'a str) -> &'a str { x }"),
+            (
+                Language::Rust,
+                "// don't panic\nfn f() { let c = '{'; let q = '\\''; }",
+            ),
+            (Language::Rust, "fn f() { 'outer: loop { break 'outer; } }"),
+            (
+                Language::Rust,
+                "fn f() { let e = '\\u{1F600}'; let b = b'('; let u = 'é'; }",
+            ),
+            (Language::Rust, "/* it's /* nested */ ( */ fn f() {}"),
+            (Language::Rust, "fn f() { let s = r#\"a \" ( { \"#; }"),
+            (Language::Rust, "fn f() { let s = \"(\"; }"),
+            (
+                Language::Python,
+                "# it's fine\ndef f():\n    return {'a': (1, 2)}\n",
+            ),
+            (
+                Language::Python,
+                "def f():\n    \"\"\"Don't ( parse \"quotes\".\"\"\"\n    return []\n",
+            ),
+            (Language::Ruby, "# it's ok\ndef f\n  [1, 2]\nend\n"),
+            (
+                Language::Cpp,
+                "int x = 1'000'000; // can't\nint f() { return '}'; }",
+            ),
+            (Language::Go, "// it's\nfunc f() { r := '{'; s := `(` }"),
+            (
+                Language::TypeScript,
+                "// don't\nconst f = () => { return `${a}(`; };",
+            ),
+            (
+                Language::Java,
+                "// it's\nclass A { char c = '('; String s = \"\"\"\n ) \"quoted\" \n\"\"\"; }",
+            ),
+            (Language::Swift, "// it's\nfunc f() { let s = \"(\" }"),
+        ];
+        for (language, source) in balanced {
+            assert!(
+                delimiters_balanced(source, language),
+                "{language:?} must be balanced: {source}"
+            );
+        }
+        let unbalanced = [
+            (Language::Rust, "fn broken() {\n"),
+            (Language::Rust, "fn f() { let s = \"unterminated; }"),
+            (Language::Rust, "/* unterminated ( */ /* "),
+            (Language::Python, "def f(:\n    pass)\n]"),
+            (Language::Cpp, "int f() { return ']'; ]"),
+        ];
+        for (language, source) in unbalanced {
+            assert!(
+                !delimiters_balanced(source, language),
+                "{language:?} must be unbalanced: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_files_with_lifetimes_parse_completely_and_chunk_by_symbol() {
+        let source = "// Don't split me.\npub fn first<'a>(value: &'a str) -> &'a str {\n    value\n}\n\npub fn second() -> char {\n    '{'\n}\n";
+        let parsed = parse_document(
+            &document("src/lib.rs", source),
+            &ParseLimits::default(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(
+            parsed.status,
+            ParseStatus::Complete,
+            "{:?}",
+            parsed.diagnostics
+        );
+        assert!(parsed.symbols.iter().any(|symbol| symbol.name == "second"));
+    }
+
+    #[test]
+    fn stable_hash_is_lowercase_hex_sha256() {
+        assert_eq!(
+            stable_hash(""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let document = document("src/lib.rs", "fn one() {}\n");
+        let parsed = parse_document(&document, &ParseLimits::default(), &AtomicBool::new(false));
+        assert_eq!(parsed.content_hash, stable_hash(&document.content));
+        assert_eq!(
+            parsed.cache_key,
+            parser_cache_key(&document, &ParseLimits::default())
+        );
+    }
+
+    #[test]
+    fn call_owners_and_containers_resolve_by_source_order() {
+        let source = "struct Outer {}\nstruct Outer {}\nfn first() {\n    helper();\n}\nfn helper() {}\nfn second() {\n    first();\n}\n";
+        let parsed = parse_document(
+            &document("src/lib.rs", source),
+            &ParseLimits::default(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(parsed.status, ParseStatus::Complete);
+        let id_of = |name: &str| {
+            parsed
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .map(|symbol| symbol.id.clone())
+        };
+        let calls = parsed
+            .relations
+            .iter()
+            .filter(|relation| relation.kind == RelationKind::Call)
+            .collect::<Vec<_>>();
+        let helper_call = calls
+            .iter()
+            .find(|relation| relation.to_name == "helper")
+            .expect("helper call");
+        assert_eq!(helper_call.from_symbol_id, id_of("first"));
+        let first_call = calls
+            .iter()
+            .find(|relation| relation.to_name == "first")
+            .expect("first call");
+        assert_eq!(first_call.from_symbol_id, id_of("second"));
+    }
+
+    #[test]
+    fn the_relation_pass_honours_the_time_budget() {
+        let limits = ParseLimits {
+            timeout: Duration::ZERO,
+            ..ParseLimits::default()
+        };
+        let parsed = parse_document(
+            &document("src/lib.rs", "fn one() { two(); }\nfn two() { one(); }\n"),
+            &limits,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(parsed.status, ParseStatus::TimedOut);
+        assert!(
+            !parsed
+                .relations
+                .iter()
+                .any(|relation| relation.kind == RelationKind::Call),
+            "a timed-out parse must not keep scanning for calls"
+        );
+        assert_eq!(
+            parsed
+                .diagnostics
+                .iter()
+                .filter(|value| value.contains("time budget"))
+                .count(),
+            1
         );
     }
 

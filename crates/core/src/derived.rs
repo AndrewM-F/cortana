@@ -403,9 +403,13 @@ fn derive_relations(
         );
     }
 
-    for (index, left) in active.iter().enumerate() {
+    'pairs: for (index, left) in active.iter().enumerate() {
         for right in active.iter().skip(index + 1) {
-            if output.len() >= MAX_DERIVED_RELATIONS || left.project != right.project {
+            if output.len() >= MAX_DERIVED_RELATIONS {
+                // The output is full; no later pair can be recorded.
+                break 'pairs;
+            }
+            if left.project != right.project {
                 continue;
             }
             let left_signature = &signatures[left.id.as_str()];
@@ -593,8 +597,10 @@ fn normalized_words(value: &str) -> Vec<String> {
     value
         .split_whitespace()
         .map(|word| {
-            word.trim_matches(|character: char| !character.is_ascii_alphanumeric())
-                .to_ascii_lowercase()
+            // Unicode-aware so CJK and accented words are kept instead of
+            // being trimmed away (which made unrelated memories identical).
+            word.trim_matches(|character: char| !character.is_alphanumeric())
+                .to_lowercase()
                 .chars()
                 .take(32)
                 .collect::<String>()
@@ -762,6 +768,16 @@ mod tests {
                 .iter()
                 .all(|item| { item.supporting_memory_ids.len() == 1 || !item.acl.is_empty() })
         );
+    }
+
+    #[test]
+    fn normalized_words_keep_non_ascii_words() {
+        assert_eq!(normalized_words("東京 会議"), vec!["東京", "会議"]);
+        assert_eq!(
+            normalized_words("«Réunion» à Zürich!"),
+            vec!["réunion", "à", "zürich"]
+        );
+        assert_ne!(normalized_words("東京 会議"), normalized_words("大阪 出張"));
     }
 
     #[test]

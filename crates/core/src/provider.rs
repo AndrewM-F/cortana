@@ -132,14 +132,11 @@ impl ProviderRequest {
         limits: ProviderRequestLimits,
         idempotency_key: Option<&str>,
     ) -> Result<Self> {
-        for (name, value) in [
-            ("request_id", request_id),
-            ("mapping_ref", mapping_ref),
-            ("principal_ref", principal_ref),
-            ("project_ref", project_ref),
-        ] {
-            validate_opaque(name, value)?;
-        }
+        // Store exactly what was validated: the trimmed references.
+        let request_id = validate_opaque("request_id", request_id)?;
+        let mapping_ref = validate_opaque("mapping_ref", mapping_ref)?;
+        let principal_ref = validate_opaque("principal_ref", principal_ref)?;
+        let project_ref = validate_opaque("project_ref", project_ref)?;
         ensure!(
             privacy_scope_digest.len() == 64
                 && privacy_scope_digest
@@ -147,9 +144,9 @@ impl ProviderRequest {
                     .all(|character| character.is_ascii_hexdigit()),
             "privacy_scope_digest must be a SHA-256 hex digest"
         );
-        if let Some(key) = idempotency_key {
-            validate_opaque("idempotency_key", key)?;
-        }
+        let idempotency_key = idempotency_key
+            .map(|key| validate_opaque("idempotency_key", key))
+            .transpose()?;
         let request = Self {
             contract_version: PROVIDER_CONTRACT_VERSION.into(),
             request_id: request_id.into(),
@@ -213,7 +210,7 @@ impl BrokerEnvelope {
         request: ProviderRequest,
         payload_digest: String,
     ) -> Result<Self> {
-        validate_opaque("connection_ref", connection_ref)?;
+        let connection_ref = validate_opaque("connection_ref", connection_ref)?;
         validate_digest("payload_digest", &payload_digest)?;
         request.validate(&CapabilityDescriptor::current())?;
         Ok(Self {
@@ -467,7 +464,7 @@ impl ReplayGuard {
     }
 
     pub fn accept(&mut self, key: &str, operation: ProviderOperation) -> Result<bool> {
-        validate_opaque("replay key", key)?;
+        let key = validate_opaque("replay key", key)?;
         if let Some(previous) = self.operations.get(key) {
             ensure!(
                 !previous.is_write() && !operation.is_write(),
@@ -508,7 +505,9 @@ pub struct MemoryWriteEffect {
     pub provenance_digest: String,
 }
 
-fn validate_opaque(name: &str, value: &str) -> Result<()> {
+/// Validate an opaque reference and return it trimmed, so callers persist
+/// exactly the value that was validated.
+fn validate_opaque<'a>(name: &str, value: &'a str) -> Result<&'a str> {
     let value = value.trim();
     ensure!(!value.is_empty(), "{name} must not be empty");
     ensure!(value.len() <= 256, "{name} exceeds 256 bytes");
@@ -519,7 +518,7 @@ fn validate_opaque(name: &str, value: &str) -> Result<()> {
             && !value.to_ascii_lowercase().starts_with("bearer "),
         "{name} must be an opaque public reference"
     );
-    Ok(())
+    Ok(value)
 }
 
 fn validate_digest(name: &str, value: &str) -> Result<()> {
@@ -542,5 +541,25 @@ fn safe_message(message: &str) -> String {
         "provider request failed".into()
     } else {
         message.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_keys_are_stored_trimmed() {
+        let mut guard = ReplayGuard::new(4);
+        assert!(
+            guard
+                .accept("  key-1 ", ProviderOperation::Context)
+                .unwrap()
+        );
+        assert!(
+            !guard.accept("key-1", ProviderOperation::Context).unwrap(),
+            "the trimmed key must be recognized as a replay"
+        );
+        assert_eq!(guard.order.front().map(String::as_str), Some("key-1"));
     }
 }

@@ -2449,7 +2449,7 @@ fn status_stats_cache_keys_isolate_acl_and_allowed_sync_sources() {
 }
 
 #[test]
-fn status_stats_does_not_cache_a_snapshot_when_database_revision_moves() {
+fn status_stats_snapshot_stays_consistent_when_database_revision_moves() {
     let directory = tempdir().expect("temporary directory");
     let path = directory.path().join("store.sqlite3");
     let store = Store::open(&path).expect("store");
@@ -2468,13 +2468,11 @@ fn status_stats_does_not_cache_a_snapshot_when_database_revision_moves() {
         )?;
         Ok(snapshot)
     });
-    let error = result.expect_err("moving database revision must fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("database changed while collecting")
-    );
-    assert_eq!(stats_connection.cached_stats.len(), 0);
+    // The read transaction is a snapshot taken before the external commit,
+    // so the result is consistent and is cached under that snapshot's version.
+    let snapshot = result.expect("a commit during collection does not fail the read");
+    assert_eq!(snapshot.documents, 0);
+    assert_eq!(stats_connection.cached_stats.len(), 1);
     drop(stats_connection);
 
     let refreshed = store.stats().expect("stats after moving revision");
@@ -3783,7 +3781,11 @@ fn embedding_rebuild_stages_vectors_and_commits_atomically() {
     let incomplete = store
         .commit_embedding_rebuild("old:model:2", "new:model:2")
         .expect_err("incomplete rebuild must not commit");
-    assert!(incomplete.to_string().contains("staged 1 of 2"));
+    assert!(
+        incomplete
+            .to_string()
+            .contains("1 of 2 chunks are not staged")
+    );
     assert_eq!(
         store
             .stats()
@@ -6854,6 +6856,8 @@ fn terminal_candidate_without_a_job_gets_idempotent_lifecycle_history() {
         .expect("idempotent terminal outcome");
     assert_eq!(first.status, "dead-letter");
     assert_eq!(retry.status, "dead-letter");
+    // Audit rows are buffered; write them before counting table rows.
+    store.flush_audit().expect("flush audit");
     let connection = store.connection.lock().expect("store lock");
     let count: i64 = connection
         .query_row(
@@ -7186,6 +7190,15 @@ fn reads_do_not_wait_for_the_writer_and_see_its_commits() {
             .document_scoped(&stable_id("test", "committed"), &["*".into()], 1_000)
             .expect("read while the writer is busy")
             .expect("document");
+        // Every search, graph and answer request reads the corpus revision
+        // and the caches first; readiness reads the public ACL summary.
+        reading.corpus_revision().expect("revision");
+        reading.cached_query("absent", 60).expect("answer cache");
+        reading
+            .cached_embedding("model", "absent")
+            .expect("embedding cache");
+        reading.public_acl_summary().expect("acl summary");
+        reading.meta_get("absent").expect("meta");
         let _ = sent.send(detail.summary.title);
     });
     let title = received
@@ -7204,4 +7217,739 @@ fn reads_do_not_wait_for_the_writer_and_see_its_commits() {
     let first = store.reader();
     let second = store.reader();
     assert!(!std::ptr::eq(&*first, &*second));
+}
+
+#[test]
+fn cache_hits_are_buffered_off_the_write_path_and_flushed_on_drop() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    store
+        .cache_embedding("model", "text", &[0.5, 0.5])
+        .expect("cache embedding");
+    store.cache_query("key", "answer", 8).expect("cache query");
+    let data_version = |store: &Store| -> i64 {
+        store
+            .reader()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("data version")
+    };
+    let stored_hits = |store: &Store| -> (i64, i64) {
+        let connection = store.reader();
+        (
+            connection
+                .query_row("SELECT hits FROM embedding_cache", [], |row| row.get(0))
+                .expect("embedding hits"),
+            connection
+                .query_row("SELECT hits FROM query_cache", [], |row| row.get(0))
+                .expect("query hits"),
+        )
+    };
+    let before = data_version(&store);
+    for _ in 0..3 {
+        assert!(
+            store
+                .cached_embedding("model", "text")
+                .expect("hit")
+                .is_some()
+        );
+        assert!(store.cached_query("key", 60).expect("hit").is_some());
+    }
+    // Hits neither commit nor invalidate other connections' snapshots, but
+    // this process still reports them.
+    assert_eq!(data_version(&store), before);
+    assert_eq!(stored_hits(&store), (0, 0));
+    let stats = store.stats().expect("stats");
+    assert_eq!((stats.embedding_cache_hits, stats.query_cache_hits), (3, 3));
+
+    let clone = store.clone();
+    drop(store);
+    assert_eq!(stored_hits(&clone), (0, 0), "a live clone keeps the buffer");
+    drop(clone);
+    let reopened = Store::open(&path).expect("reopen store");
+    assert_eq!(stored_hits(&reopened), (3, 3));
+    let stats = reopened.stats().expect("stats");
+    assert_eq!((stats.embedding_cache_hits, stats.query_cache_hits), (3, 3));
+}
+
+#[test]
+fn buffered_hits_reach_the_lru_before_a_prune() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store
+        .cache_embedding("model", "old", &[1.0])
+        .expect("cache old");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store
+        .cache_embedding("model", "new", &[1.0])
+        .expect("cache new");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // The older entry is used again, so the prune must evict the other one.
+    assert!(
+        store
+            .cached_embedding("model", "old")
+            .expect("hit")
+            .is_some()
+    );
+    assert_eq!(store.prune_embedding_cache(1).expect("prune"), 1);
+    assert!(
+        store
+            .cached_embedding("model", "old")
+            .expect("kept")
+            .is_some()
+    );
+    assert!(
+        store
+            .cached_embedding("model", "new")
+            .expect("evicted")
+            .is_none()
+    );
+}
+
+fn fts_memory_input(title: &str, content: &str, dedupe_key: &str) -> crate::memory::MemoryInput {
+    crate::memory::MemoryInput {
+        kind: "preference".into(),
+        project: "work".into(),
+        title: title.into(),
+        content: content.into(),
+        source: "agent".into(),
+        source_id: "session-fts".into(),
+        dedupe_key: Some(dedupe_key.into()),
+        confidence: 0.9,
+        importance: 0.8,
+        acl: vec!["work".into()],
+        provenance: serde_json::json!({}),
+        supersedes_id: None,
+        valid_until: None,
+    }
+}
+
+/// (FTS rows, FTS rows whose rowid does not name the same chunk, chunks).
+fn chunk_fts_alignment(connection: &Connection) -> (i64, i64, i64) {
+    connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM chunks_fts),
+                    (SELECT count(*) FROM chunks_fts f
+                     WHERE NOT EXISTS(SELECT 1 FROM chunks c
+                                      WHERE c.rowid=f.rowid AND c.id=f.chunk_id)),
+                    (SELECT count(*) FROM chunks)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("chunk FTS alignment")
+}
+
+/// (FTS rows, FTS rows whose rowid does not name the same memory).
+fn memory_fts_alignment(connection: &Connection) -> (i64, i64) {
+    connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM memories_fts),
+                    (SELECT count(*) FROM memories_fts f
+                     WHERE NOT EXISTS(SELECT 1 FROM memories m
+                                      WHERE m.rowid=f.rowid AND m.id=f.memory_id))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("memory FTS alignment")
+}
+
+#[test]
+fn chunk_fts_rows_share_chunk_rowids_through_replace_and_reconcile() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let three = vec![
+        ("alpha first".to_string(), vec![0.1, 0.2]),
+        ("alpha second".to_string(), vec![0.2, 0.1]),
+        ("alpha third".to_string(), vec![0.3, 0.1]),
+    ];
+    store
+        .upsert(&document("a", "alpha"), &three)
+        .expect("upsert a");
+    store
+        .upsert(
+            &document("b", "beta"),
+            &[("beta only".to_string(), vec![0.1, 0.1])],
+        )
+        .expect("upsert b");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (4, 0, 4));
+
+    // Replacing a document's chunks removes exactly its old FTS rows.
+    store
+        .upsert(
+            &document("a", "alpha revised"),
+            &[("gamma replacement".to_string(), vec![0.1, 0.2])],
+        )
+        .expect("replace a");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (2, 0, 2));
+    let stale: i64 = store
+        .writer()
+        .query_row(
+            "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'alpha'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("stale rows");
+    assert_eq!(stale, 0);
+
+    // Structured upserts and reconcile deletions keep the same invariant.
+    let specs = crate::chunking::chunk_document(&document("b", "beta structured text"));
+    let structured = specs
+        .into_iter()
+        .map(|spec| (spec, vec![0.1, 0.1]))
+        .collect::<Vec<_>>();
+    store
+        .upsert_structured(&document("b", "beta structured text"), &structured)
+        .expect("structured b");
+    let (fts, misaligned, chunks) = chunk_fts_alignment(&store.writer());
+    assert_eq!((fts, misaligned), (chunks, 0));
+    store
+        .reconcile("test", "demo", &["a".to_string()])
+        .expect("reconcile");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (1, 0, 1));
+
+    // The delete is a rowid lookup, not a scan of the UNINDEXED chunk_id.
+    let plan = store
+        .writer()
+        .prepare(
+            "EXPLAIN QUERY PLAN DELETE FROM chunks_fts WHERE rowid IN
+             (SELECT rowid FROM chunks WHERE document_id=?1)",
+        )
+        .expect("plan")
+        .query_map(["x"], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("plan rows");
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("chunks_fts VIRTUAL TABLE INDEX 0:=")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn memory_fts_rows_follow_memory_rowids_through_update_and_retraction() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let first = store
+        .remember(&fts_memory_input("Release", "ship notes weekly", "fts-a"))
+        .expect("remember a");
+    store
+        .remember(&fts_memory_input("Other", "keep other memory", "fts-b"))
+        .expect("remember b");
+    // Same dedupe key: the memory is updated in place and re-indexed.
+    let updated = store
+        .remember(&fts_memory_input("Release", "ship notes monthly", "fts-a"))
+        .expect("update a");
+    assert_eq!(first.id, updated.id);
+    assert_eq!(memory_fts_alignment(&store.writer()), (2, 0));
+    let weekly: i64 = store
+        .writer()
+        .query_row(
+            "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'weekly'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("stale memory text");
+    assert_eq!(weekly, 0);
+    assert!(store.forget_memory(&first.id).expect("retract"));
+    assert_eq!(memory_fts_alignment(&store.writer()), (1, 0));
+}
+
+#[test]
+fn fts_rowid_migration_rekeys_legacy_rows_and_drops_orphans() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    store
+        .upsert(
+            &document("a", "alpha"),
+            &[
+                ("alpha one".to_string(), vec![0.1, 0.2]),
+                ("alpha two".to_string(), vec![0.2, 0.1]),
+            ],
+        )
+        .expect("upsert a");
+    store
+        .upsert(
+            &document("b", "beta"),
+            &[("beta one".to_string(), vec![0.1, 0.1])],
+        )
+        .expect("upsert b");
+    let memory = store
+        .remember(&fts_memory_input(
+            "Legacy",
+            "legacy memory text",
+            "fts-legacy",
+        ))
+        .expect("remember");
+    drop(store);
+
+    // Rebuild both indexes the way older binaries wrote them: rowids chosen
+    // by FTS5, unrelated to the source rows, plus an orphaned row.
+    let connection = Connection::open(&path).expect("raw connection");
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE saved_chunks AS SELECT chunk_id,title,content FROM chunks_fts;
+             CREATE TEMP TABLE saved_memories AS SELECT memory_id,title,content FROM memories_fts;
+             DELETE FROM chunks_fts;
+             DELETE FROM memories_fts;
+             INSERT INTO chunks_fts(rowid,chunk_id,title,content) VALUES(900,'orphan:0','x','orphan text');
+             INSERT INTO chunks_fts(chunk_id,title,content) SELECT * FROM saved_chunks ORDER BY chunk_id DESC;
+             INSERT INTO memories_fts(rowid,memory_id,title,content) VALUES(700,'gone','x','orphan memory');
+             INSERT INTO memories_fts(memory_id,title,content) SELECT * FROM saved_memories;
+             DELETE FROM meta WHERE key='fts_rowids_schema';",
+        )
+        .expect("simulate legacy FTS rowids");
+    let (fts, misaligned, _) = chunk_fts_alignment(&connection);
+    assert_eq!(fts, 4);
+    assert!(misaligned > 0);
+    drop(connection);
+
+    let store = Store::open(&path).expect("migrate");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (3, 0, 3));
+    assert_eq!(memory_fts_alignment(&store.writer()), (1, 0));
+    let hits = store
+        .lexical_ids_scoped("alpha", Some("demo"), None, 10, &["*".into()])
+        .expect("lexical search after migration");
+    assert_eq!(hits.len(), 2);
+
+    // Rowid-based maintenance now removes the migrated rows.
+    store
+        .upsert(
+            &document("a", "alpha new"),
+            &[("delta".to_string(), vec![0.1, 0.2])],
+        )
+        .expect("replace a");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (2, 0, 2));
+    assert!(store.forget_memory(&memory.id).expect("retract"));
+    assert_eq!(memory_fts_alignment(&store.writer()), (0, 0));
+    drop(store);
+
+    // The migration is recorded and does not run again.
+    let store = Store::open(&path).expect("reopen");
+    assert_eq!(
+        store
+            .meta_get("fts_rowids_schema")
+            .expect("marker")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(chunk_fts_alignment(&store.writer()), (2, 0, 2));
+    drop(store);
+
+    // An older binary appends an FTS row under a fresh rowid after the
+    // migration ran: the next open notices and re-keys again.
+    let connection = Connection::open(&path).expect("raw connection");
+    connection
+        .execute_batch(
+            "DELETE FROM chunks_fts;
+             INSERT INTO chunks_fts(rowid,chunk_id,title,content)
+               SELECT rowid+1000,id,'alpha new',content FROM chunks;",
+        )
+        .expect("simulate an older binary's insert");
+    drop(connection);
+    let store = Store::open(&path).expect("re-key");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (2, 0, 2));
+}
+
+#[test]
+fn audit_rows_are_buffered_off_the_writer_and_flushed_for_reads_and_drop() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    let stored_rows = || -> i64 {
+        Connection::open(&path)
+            .expect("raw connection")
+            .query_row("SELECT count(*) FROM audit_events", [], |row| row.get(0))
+            .expect("count audit rows")
+    };
+    // The writer is busy (held here), yet recording does not block or fail.
+    {
+        let _writer = store.writer();
+        for index in 0..5 {
+            assert!(
+                store
+                    .record_audit("agent", "search", None, None, "ok", Some(index), 1, 3)
+                    .expect("record audit")
+            );
+        }
+    }
+    assert_eq!(stored_rows(), 0, "a request must not commit its audit row");
+    // Only the newest `max_events` rows are kept while queued.
+    assert_eq!(store.audit.pending_len(), 3);
+
+    let events = store.audit_events(10).expect("audit events");
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.result_count)
+            .collect::<Vec<_>>(),
+        vec![Some(4), Some(3), Some(2)]
+    );
+    assert_eq!(stored_rows(), 3);
+
+    // Rows queued after a read reach the export and survive drop.
+    store
+        .record_audit("agent", "answer", None, None, "ok", Some(9), 1, 3)
+        .expect("record audit");
+    let export = store.audit_events_for_export(10).expect("export");
+    assert_eq!(export.last().and_then(|event| event.result_count), Some(9));
+    assert_eq!(export.len(), 3);
+    store
+        .record_audit("agent", "answer", None, None, "ok", Some(10), 1, 3)
+        .expect("record audit");
+    drop(store);
+    assert_eq!(stored_rows(), 3);
+    let reopened = Store::open(&path).expect("reopen");
+    assert_eq!(
+        reopened.audit_events(1).expect("events")[0].result_count,
+        Some(10)
+    );
+}
+
+#[test]
+fn audit_rows_do_not_invalidate_status_statistics_per_request() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store.stats().expect("prime stats");
+    let computations = stats_computations(&store);
+    for _ in 0..10 {
+        store
+            .record_audit("agent", "search", None, None, "ok", None, 1, 1_000)
+            .expect("record audit");
+        store.stats().expect("cached stats");
+    }
+    assert_eq!(stats_computations(&store), computations);
+}
+
+#[test]
+fn pure_reads_do_not_need_the_writer_connection() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let doc = document("reads", "reader pool content");
+    store
+        .upsert(&doc, &[("reader pool content".to_string(), vec![0.1, 0.2])])
+        .expect("upsert");
+    store
+        .record_audit("agent", "search", None, None, "ok", None, 1, 10)
+        .expect("record audit");
+    store.audit_events(1).expect("flush audit");
+    // Holding the writer here would deadlock any read that still used it.
+    let _writer = store.writer();
+    assert!(!store.needs_update(&doc).expect("needs_update"));
+    assert!(
+        store
+            .needs_structured_update(&doc)
+            .expect("needs_structured_update")
+    );
+    assert_eq!(
+        store
+            .all_chunks(Some("demo"), None)
+            .expect("all chunks")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .embedding_rebuild_chunks(None, 10)
+            .expect("rebuild page")
+            .len(),
+        1
+    );
+    store
+        .code_relations(
+            "missing",
+            Some("demo"),
+            &["*".into()],
+            RelationQuery::Neighborhood,
+            1,
+            None,
+            10,
+        )
+        .expect("code relations");
+    assert_eq!(store.audit_events_for_export(10).expect("export").len(), 1);
+    store.integrity_check().expect("integrity check");
+    let backup = directory.path().join("backup.sqlite3");
+    store.backup(&backup).expect("backup from a reader");
+    Store::verify(&backup).expect("verify backup");
+}
+
+#[test]
+fn tenant_byte_accounting_counts_utf8_bytes_on_update_and_delete() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store.meta_set("tenant.max_documents", "10").expect("quota");
+    store
+        .meta_set("tenant.storage_quota_bytes", "10000")
+        .expect("quota");
+    let used = || -> u64 {
+        store
+            .meta_get("tenant.bytes_used")
+            .expect("bytes meta")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    };
+    // 100 three-byte characters: 300 bytes, 100 SQLite characters.
+    let wide = "\u{20ac}".repeat(100);
+    store.upsert(&document("wide", &wide), &[]).expect("upsert");
+    assert_eq!(used(), 300);
+    // Replacing it must release all 300 bytes, not 100 characters.
+    store
+        .upsert(&document("wide", "ascii"), &[])
+        .expect("update");
+    assert_eq!(used(), 5);
+    store.upsert(&document("wide", &wide), &[]).expect("update");
+    store.reconcile("test", "demo", &[]).expect("reconcile");
+    assert_eq!(used(), 0);
+}
+
+#[test]
+fn embedding_rebuild_refuses_unstaged_chunks_even_when_counts_match() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store
+        .ensure_fingerprint("old:model:2")
+        .expect("fingerprint");
+    for name in ["one", "two"] {
+        store
+            .upsert(&document(name, name), &[(name.into(), vec![1.0, 0.0])])
+            .expect("insert");
+    }
+    store
+        .begin_embedding_rebuild("old:model:2", "new:model:2")
+        .expect("begin rebuild");
+    let page = store.embedding_rebuild_chunks(None, 10).expect("page");
+    store
+        .stage_embedding_rebuild(
+            &page
+                .iter()
+                .map(|(id, _)| (id.clone(), vec![0.5, 0.5]))
+                .collect::<Vec<_>>(),
+        )
+        .expect("stage all");
+    // One staged chunk disappears and an unstaged one arrives: two staged
+    // rows, two chunks, but one chunk has no replacement vector.
+    store
+        .reconcile("test", "demo", &["one".to_string()])
+        .expect("remove two");
+    store
+        .upsert(
+            &document("three", "three"),
+            &[("three".into(), vec![1.0, 0.0])],
+        )
+        .expect("insert three");
+    let error = store
+        .commit_embedding_rebuild("old:model:2", "new:model:2")
+        .expect_err("unstaged chunk must block the commit");
+    assert!(
+        error.to_string().contains("1 of 2 chunks are not staged"),
+        "{error}"
+    );
+}
+
+#[test]
+fn semantic_top_k_keeps_the_same_ties_as_the_full_ranking() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    for name in ["c", "a", "d", "b"] {
+        store
+            .upsert(&document(name, name), &[(name.into(), vec![1.0, 0.0])])
+            .expect("insert");
+    }
+    let all = store
+        .semantic_ids(&[1.0, 0.0], None, None, 10)
+        .expect("full ranking");
+    for limit in 1..=4 {
+        let top = store
+            .semantic_ids(&[1.0, 0.0], Some("demo"), None, limit)
+            .expect("top k");
+        assert_eq!(top, all[..limit], "limit {limit}");
+    }
+    // Candidate chunks for ranking carry no vector.
+    let chunks = store
+        .chunks_by_ids_scoped(&[all[0].0.clone()], &["*".into()])
+        .expect("chunks");
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].embedding.is_empty());
+}
+
+#[test]
+fn code_index_freshness_uses_backfilled_cache_key_column() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    let mut code = document("repo:src/lib.rs", "pub fn stable_symbol() {}");
+    code.source = "code".into();
+    code.metadata = serde_json::json!({"code": {"repository_id": "repo", "revision": "aaa"}});
+    store
+        .upsert(&code, &[(code.content.clone(), vec![1.0])])
+        .expect("index");
+    assert!(!store.needs_update(&code).expect("fresh"));
+    drop(store);
+    // A database written before the column existed: no key, no marker.
+    Connection::open(&path)
+        .expect("raw")
+        .execute_batch(
+            "UPDATE code_indexes SET cache_key=NULL;
+             DELETE FROM meta WHERE key='code_index_cache_key_schema';",
+        )
+        .expect("simulate legacy rows");
+    let store = Store::open(&path).expect("reopen");
+    assert!(!store.needs_update(&code).expect("backfilled key is fresh"));
+    // Freshness reads the columns, not the stored projection JSON.
+    store
+        .writer()
+        .execute("UPDATE code_indexes SET output_json='{}'", [])
+        .expect("projection body");
+    assert!(!store.needs_update(&code).expect("columns decide"));
+    store
+        .writer()
+        .execute("UPDATE code_indexes SET cache_key='stale'", [])
+        .expect("stale key");
+    assert!(store.needs_update(&code).expect("stale key forces rebuild"));
+}
+
+#[test]
+fn document_detail_lists_time_nearest_neighbours_from_both_sides() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let base: DateTime<Utc> = "2026-01-10T00:00:00Z".parse().expect("time");
+    // Hours from the anchor document (0): nearest first should be
+    // +1, -2, +3, -4, ... and an equal distance prefers the newer one.
+    for (name, hours) in [
+        ("anchor", 0),
+        ("plus1", 1),
+        ("minus2", -2),
+        ("plus3", 3),
+        ("minus3", -3),
+        ("minus10", -10),
+        ("plus20", 20),
+    ] {
+        let mut item = document(name, name);
+        item.updated_at = base + Duration::hours(hours);
+        store.upsert(&item, &[]).expect("insert");
+    }
+    let mut other_source = document("elsewhere", "elsewhere");
+    other_source.source = "other".into();
+    other_source.updated_at = base;
+    store
+        .upsert(&other_source, &[])
+        .expect("insert other source");
+
+    let detail = store
+        .document_scoped(&stable_id("test", "anchor"), &["*".into()], 1024)
+        .expect("detail")
+        .expect("visible");
+    assert_eq!(
+        detail
+            .surrounding
+            .iter()
+            .map(|reference| reference.source_id.as_str())
+            .collect::<Vec<_>>(),
+        ["plus1", "minus2", "plus3", "minus3", "minus10", "plus20"]
+    );
+}
+
+#[test]
+fn maintenance_gate_and_ledger_are_claimed_atomically_across_stores() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let stores = (0..4)
+        .map(|_| Store::open(&path).expect("open store"))
+        .collect::<Vec<_>>();
+    let barrier = std::sync::Barrier::new(stores.len());
+    let (gates, records): (Vec<bool>, Vec<bool>) = std::thread::scope(|scope| {
+        let handles = stores
+            .iter()
+            .map(|store| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let gate = store.acquire_maintenance_gate("race").is_ok();
+                    let record = store
+                        .record_migration("003-once", false, true)
+                        .expect("record migration");
+                    (gate, record)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .unzip()
+    });
+    assert_eq!(gates.iter().filter(|held| **held).count(), 1);
+    assert_eq!(records.iter().filter(|recorded| **recorded).count(), 1);
+    assert_eq!(stores[0].list_migrations().expect("ledger").len(), 1);
+    stores[0].release_maintenance_gate().expect("release");
+    assert!(stores[1].release_maintenance_gate().is_err());
+}
+
+#[test]
+fn future_expiry_guard_tolerates_malformed_memory_acl() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut input = fts_memory_input("Expiring", "expiring memory", "expiring");
+    input.valid_until = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+    store.remember(&input).expect("remember");
+    store
+        .writer()
+        .execute("UPDATE memories SET acl_json='not json'", [])
+        .expect("corrupt acl");
+    assert!(
+        !store
+            .has_visible_future_memory_expiry(&["work".into()], false)
+            .expect("malformed ACL is not visible, not an error")
+    );
+}
+
+#[test]
+fn consolidation_dead_letters_a_canonical_write_the_policy_refuses() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    // A retired memory owns the dedupe key, so remember() refuses it.
+    let retired = store
+        .remember(&fts_memory_input(
+            "Retired",
+            "retired memory",
+            "retired-key",
+        ))
+        .expect("remember");
+    assert!(store.forget_memory(&retired.id).expect("retract"));
+    let mut input = candidate_input("work", Some("retired-key"));
+    input.retention_tier = "durable".into();
+    let candidate = store
+        .propose_memory_candidate(&input, "agent-a", &["work".into()], false)
+        .expect("candidate");
+    store.configure_audit_limit(7);
+    let policy = crate::consolidation::ConsolidationPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let outcome = store
+        .consolidate_memory_candidate(
+            &candidate.id,
+            &policy,
+            "agent-a",
+            &["work".into()],
+            false,
+            true,
+        )
+        .expect("consolidation outcome");
+    assert_eq!(outcome.status, "dead-letter");
+    assert_eq!(outcome.memory_id, None);
+    let last_error: String = store
+        .writer()
+        .query_row(
+            "SELECT last_error FROM memory_consolidation_jobs WHERE candidate_id=?1",
+            [&candidate.id],
+            |row| row.get(0),
+        )
+        .expect("job");
+    assert!(
+        last_error
+            .starts_with("canonical-write-rejected: memory dedupe key belongs to a retired memory"),
+        "{last_error}"
+    );
+    assert_eq!(store.audit_max_events(), 7);
 }

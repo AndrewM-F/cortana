@@ -309,12 +309,13 @@ test('desktop feedback opens the prefilled Cortana feedback form', async () => {
   await waitFor(() => expect(state.openUrlCalls).toHaveLength(1))
   const feedback = new URL(state.openUrlCalls[0])
   expect(`${feedback.origin}${feedback.pathname}`).toBe(
-    'https://github.com/adea-ai/cortana/issues/new'
+    'https://gitlab.com/adea-ai/ade/cortana/-/issues/new'
   )
-  expect(feedback.searchParams.get('template')).toBe('feedback.yml')
-  expect(feedback.searchParams.get('context')).toContain('App: Cortana')
-  expect(feedback.searchParams.get('context')).toContain(`Version: ${desktopInfo.desktop_version}`)
-  expect(feedback.searchParams.get('context')).toContain('Platform: desktop')
+  const description = feedback.searchParams.get('issue[description]')
+  expect(description).toContain('App: Cortana')
+  expect(description).toContain(`Version: ${desktopInfo.desktop_version}`)
+  expect(description).toContain('Platform: desktop')
+  expect(description).toContain('## Feedback')
 })
 test('desktop feedback shows a retryable shared error and clears it after retry succeeds', async () => {
   state.openUrlError = new Error('browser unavailable')

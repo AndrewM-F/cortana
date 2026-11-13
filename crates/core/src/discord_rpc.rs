@@ -6,35 +6,38 @@
 //! `rpc`, `identify`, and `messages.read` scopes. RPC exposes only the guilds,
 //! channels, and messages the signed-in client can access.
 
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use reqwest::{Client, redirect::Policy};
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     config::{Config, SourceConfig},
-    oauth_common,
+    oauth_common::{self, ClientCredentials as ClientFile, MAX_CREDENTIAL_BYTES},
 };
 
 const RPC_VERSION: u32 = 1;
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CLIENT_FILE_BYTES: u64 = 64 * 1024;
-const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
-const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_SNOWFLAKE_CHARS: usize = 20;
 const MAX_GUILDS: usize = 100;
 const MAX_CHANNELS_PER_GUILD: usize = 100;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// `AUTHORIZE` waits while the operator reads and accepts Discord's consent
+/// prompt, so it gets the same five minute window as browser OAuth instead
+/// of the 30 second deadline for machine-answered RPC commands.
+const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Discord access tokens last seven days when `expires_in` is omitted.
+const DEFAULT_TOKEN_LIFETIME_SECONDS: u64 = 604_800;
 const TOKEN_ENDPOINT: &str = "https://discord.com/api/oauth2/token";
 /// Discord requires the redirect URI used by the token exchange to match one
 /// registered on the application. The desktop RPC flow returns the code over
@@ -85,13 +88,6 @@ pub struct ChannelSummary {
     pub id: String,
     pub name: String,
     pub kind: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ClientFile {
-    client_id: String,
-    #[serde(default)]
-    client_secret: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,7 +146,12 @@ struct RpcChannel {
 pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationOutcome> {
     let source = configured_source(config, selected)?;
     let token_path = configured_token_path(source)?;
-    let client_path = required_secure_path(source, source.oauth_client.as_ref(), "OAuth client")?;
+    let client_path = oauth_common::required_secure_path(
+        "Discord",
+        source,
+        source.oauth_client.as_ref(),
+        "OAuth client",
+    )?;
     crate::oauth_common::ensure_outside_filesystem_roots("Discord", config, &token_path, "token")?;
     crate::oauth_common::ensure_outside_filesystem_roots(
         "Discord",
@@ -162,7 +163,7 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
         token_path != client_path,
         "Discord token and OAuth client paths must differ"
     );
-    let client = read_client_file(client_path)?;
+    let client = oauth_common::read_client_credentials(client_path, "Discord")?;
 
     let mut rpc = RpcClient::connect(&client.client_id).await?;
     let scopes = vec![
@@ -200,11 +201,7 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
 pub async fn list_servers(config: &Config, selected: &str) -> Result<ServerList> {
     let source = configured_source(config, selected)?;
     let token_path = configured_token_path(source)?;
-    let client = read_client_file(required_secure_path(
-        source,
-        source.oauth_client.as_ref(),
-        "OAuth client",
-    )?)?;
+    let client = read_client_file(source)?;
     let token = read_authorized_token(config, &client, &token_path).await?;
     let mut rpc = RpcClient::connect(&client.client_id).await?;
     rpc.authenticate(&token.access_token).await?;
@@ -217,11 +214,7 @@ pub async fn list_servers(config: &Config, selected: &str) -> Result<ServerList>
 pub async fn list_channels(config: &Config, selected: &str) -> Result<ChannelList> {
     let source = configured_source(config, selected)?;
     let token_path = configured_token_path(source)?;
-    let client = read_client_file(required_secure_path(
-        source,
-        source.oauth_client.as_ref(),
-        "OAuth client",
-    )?)?;
+    let client = read_client_file(source)?;
     let token = read_authorized_token(config, &client, &token_path).await?;
     let mut rpc = RpcClient::connect(&client.client_id).await?;
     rpc.authenticate(&token.access_token).await?;
@@ -293,12 +286,6 @@ fn parse_guilds(value: &serde_json::Value) -> Result<ServerList> {
 }
 
 async fn exchange_code(client: &ClientFile, code: &str) -> Result<StoredToken> {
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(RPC_TIMEOUT)
-        .redirect(Policy::none())
-        .build()
-        .context("build Discord OAuth client")?;
     let client_secret = client.client_secret.as_deref().context(
         "Discord OAuth client JSON must include client_secret for the authorization-code exchange",
     )?;
@@ -309,19 +296,8 @@ async fn exchange_code(client: &ClientFile, code: &str) -> Result<StoredToken> {
         ("redirect_uri", REDIRECT_URI),
         ("client_secret", client_secret),
     ];
-    let response = http
-        .post(TOKEN_ENDPOINT)
-        .form(&form)
-        .send()
-        .await
-        .context("exchange Discord RPC authorization code")?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "Discord RPC token exchange failed with status {}",
-        response.status().as_u16()
-    );
     let token: TokenResponse =
-        oauth_common::bounded_json(response, MAX_TOKEN_FILE_BYTES as usize, "Discord").await?;
+        oauth_common::post_token_form(TOKEN_ENDPOINT, &form, "Discord", "token exchange").await?;
     oauth_common::validate_credential(
         "Discord access token",
         &token.access_token,
@@ -330,14 +306,13 @@ async fn exchange_code(client: &ClientFile, code: &str) -> Result<StoredToken> {
     if let Some(refresh) = token.refresh_token.as_deref() {
         oauth_common::validate_credential("Discord refresh token", refresh, MAX_CREDENTIAL_BYTES)?;
     }
-    let expires = token.expires_in.unwrap_or(604_800);
+    let expires = token.expires_in.unwrap_or(DEFAULT_TOKEN_LIFETIME_SECONDS);
     Ok(StoredToken {
         access_token: token.access_token,
         token_type: token.token_type,
         refresh_token: token.refresh_token,
         scope: token.scope,
-        expiry: (Utc::now() + ChronoDuration::seconds(i64::try_from(expires).unwrap_or(604_800)))
-            .to_rfc3339(),
+        expiry: oauth_common::expiry_after_seconds(expires, "Discord")?,
     })
 }
 
@@ -354,12 +329,6 @@ async fn read_authorized_token(
     let refresh_token = token.refresh_token.as_deref().context(
         "Discord authorization cannot be refreshed and its token has expired; run `cortana authorize-discord` again",
     )?;
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(RPC_TIMEOUT)
-        .redirect(Policy::none())
-        .build()
-        .context("build Discord OAuth refresh client")?;
     let mut form = vec![
         ("client_id", client.client_id.as_str()),
         ("refresh_token", refresh_token),
@@ -368,19 +337,8 @@ async fn read_authorized_token(
     if let Some(secret) = client.client_secret.as_deref() {
         form.push(("client_secret", secret));
     }
-    let response = http
-        .post(TOKEN_ENDPOINT)
-        .form(&form)
-        .send()
-        .await
-        .context("refresh Discord authorization")?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "Discord token refresh failed with status {}",
-        response.status().as_u16()
-    );
     let refreshed: TokenResponse =
-        oauth_common::bounded_json(response, MAX_TOKEN_FILE_BYTES as usize, "Discord").await?;
+        oauth_common::post_token_form(TOKEN_ENDPOINT, &form, "Discord", "token refresh").await?;
     oauth_common::validate_credential(
         "Discord access token",
         &refreshed.access_token,
@@ -395,11 +353,12 @@ async fn read_authorized_token(
         .refresh_token
         .or_else(|| token.refresh_token.clone());
     token.scope = refreshed.scope.or_else(|| token.scope.clone());
-    token.expiry = (Utc::now()
-        + ChronoDuration::seconds(
-            i64::try_from(refreshed.expires_in.unwrap_or(604_800)).unwrap_or(604_800),
-        ))
-    .to_rfc3339();
+    token.expiry = oauth_common::expiry_after_seconds(
+        refreshed
+            .expires_in
+            .unwrap_or(DEFAULT_TOKEN_LIFETIME_SECONDS),
+        "Discord",
+    )?;
     persist_token(token_path, &token)?;
     Ok(token)
 }
@@ -427,20 +386,12 @@ fn persist_token(path: &Path, token: &StoredToken) -> Result<()> {
 }
 
 fn read_token(path: &Path) -> Result<StoredToken> {
-    oauth_common::reject_symlink(path)?;
-    oauth_common::reject_symlink_components(path)?;
-    let metadata =
-        fs::metadata(path).with_context(|| format!("inspect Discord token {}", path.display()))?;
-    oauth_common::ensure_owner_only(&metadata, "Discord RPC token")?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "Discord RPC token must be a regular file"
-    );
-    anyhow::ensure!(
-        metadata.len() <= MAX_TOKEN_FILE_BYTES,
-        "Discord RPC token exceeds 64 KiB"
-    );
-    let token: StoredToken = serde_json::from_slice(&fs::read(path)?)
+    let body = oauth_common::read_private_file(
+        path,
+        "Discord RPC token",
+        oauth_common::MAX_TOKEN_FILE_BYTES,
+    )?;
+    let token: StoredToken = serde_json::from_slice(&body)
         .context("Discord RPC token JSON is invalid; authorize Discord again")?;
     oauth_common::validate_credential(
         "Discord access token",
@@ -450,44 +401,19 @@ fn read_token(path: &Path) -> Result<StoredToken> {
     Ok(token)
 }
 
-fn read_client_file(path: &Path) -> Result<ClientFile> {
-    oauth_common::reject_symlink(path)?;
-    oauth_common::reject_symlink_components(path)?;
-    let metadata = fs::metadata(path)
-        .with_context(|| format!("inspect Discord OAuth client {}", path.display()))?;
-    oauth_common::ensure_owner_only(&metadata, "Discord OAuth client")?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "Discord OAuth client must be a regular file"
-    );
-    anyhow::ensure!(
-        metadata.len() <= MAX_CLIENT_FILE_BYTES,
-        "Discord OAuth client exceeds 64 KiB"
-    );
-    let client: ClientFile = serde_json::from_slice(&fs::read(path)?)
-        .context("Discord OAuth client JSON must contain client_id and optional client_secret")?;
-    oauth_common::validate_credential("Discord client id", &client.client_id, 2048)?;
-    if let Some(secret) = client.client_secret.as_deref() {
-        oauth_common::validate_credential("Discord client secret", secret, 4096)?;
-    }
-    Ok(client)
+fn read_client_file(source: &SourceConfig) -> Result<ClientFile> {
+    let path = oauth_common::required_secure_path(
+        "Discord",
+        source,
+        source.oauth_client.as_ref(),
+        "OAuth client",
+    )?;
+    oauth_common::read_client_credentials(path, "Discord")
 }
 
 fn configured_source<'a>(config: &'a Config, selected: &str) -> Result<&'a SourceConfig> {
-    anyhow::ensure!(
-        !selected.is_empty() && selected.len() <= 64,
-        "source name is invalid"
-    );
-    let source = config
-        .sources
-        .iter()
-        .find(|source| source.name == selected)
-        .with_context(|| format!("configured source {selected} was not found"))?;
-    anyhow::ensure!(
-        source.kind == "discord",
-        "source {} is not a Discord connector",
-        source.name
-    );
+    let source =
+        oauth_common::configured_source(config, selected, "Discord", |kind| kind == "discord")?;
     anyhow::ensure!(
         source.token.is_some() && source.oauth_client.is_some(),
         "source `{}` requires a Discord RPC token file and OAuth client path",
@@ -496,38 +422,8 @@ fn configured_source<'a>(config: &'a Config, selected: &str) -> Result<&'a Sourc
     Ok(source)
 }
 
-fn configured_token_path(source: &SourceConfig) -> Result<PathBuf> {
-    let path = source.token.as_ref().with_context(|| {
-        format!(
-            "Discord source {} requires a private token path",
-            source.name
-        )
-    })?;
-    required_secure_path(source, Some(path), "token").map(Path::to_path_buf)
-}
-
-fn required_secure_path<'a>(
-    source: &SourceConfig,
-    value: Option<&'a PathBuf>,
-    label: &str,
-) -> Result<&'a Path> {
-    let path = value
-        .map(PathBuf::as_path)
-        .with_context(|| format!("Discord source {} requires {label} path", source.name))?;
-    anyhow::ensure!(
-        path.is_absolute()
-            && path.parent().is_some()
-            && path
-                .parent()
-                .is_some_and(|parent| parent.parent().is_some())
-            && !path.components().any(|component| matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )),
-        "Discord source {} {label} path must be absolute and outside the filesystem root",
-        source.name
-    );
-    Ok(path)
+fn configured_token_path(source: &SourceConfig) -> Result<std::path::PathBuf> {
+    oauth_common::explicit_token_path("Discord", source)
 }
 
 fn validate_snowflake(value: &str, label: &str) -> Result<String> {
@@ -572,6 +468,17 @@ fn channel_kind(channel_type: u64) -> &'static str {
         15 => "forum",
         16 => "media",
         _ => "other",
+    }
+}
+
+/// Response deadline for one RPC command: interactive consent gets the long
+/// window, everything else the short machine deadline.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn command_timeout(cmd: &str) -> Duration {
+    if cmd == "AUTHORIZE" {
+        AUTHORIZE_TIMEOUT
+    } else {
+        RPC_TIMEOUT
     }
 }
 
@@ -642,7 +549,8 @@ impl RpcClient {
     }
 
     async fn command(&mut self, cmd: &str, args: serde_json::Value) -> Result<RpcResponse> {
-        self.command_with_timeout(cmd, args, RPC_TIMEOUT).await
+        self.command_with_timeout(cmd, args, command_timeout(cmd))
+            .await
     }
 
     async fn command_with_timeout(
@@ -748,7 +656,19 @@ fn socket_paths() -> Vec<PathBuf> {
 mod tests {
     use std::time::Duration;
 
-    use super::{StoredToken, parse_guilds, sanitize_name, token_expired, validate_snowflake};
+    use super::{
+        AUTHORIZE_TIMEOUT, RPC_TIMEOUT, StoredToken, command_timeout, parse_guilds, sanitize_name,
+        token_expired, validate_snowflake,
+    };
+
+    #[test]
+    fn interactive_authorize_waits_for_consent_but_other_commands_stay_short() {
+        assert!(AUTHORIZE_TIMEOUT >= Duration::from_secs(5 * 60));
+        assert_eq!(command_timeout("AUTHORIZE"), AUTHORIZE_TIMEOUT);
+        for cmd in ["AUTHENTICATE", "GET_GUILDS", "GET_CHANNELS"] {
+            assert_eq!(command_timeout(cmd), RPC_TIMEOUT);
+        }
+    }
 
     #[test]
     fn guild_payloads_are_bounded_and_sanitized() {

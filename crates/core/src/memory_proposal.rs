@@ -1,7 +1,7 @@
 //! Bounded MemoryWriteProposal flow (`cortana.memory-proposal.v1`).
 //!
 //! An agent working through the co-located lane may *propose* a memory. The
-//! proposal becomes provider memory only after Agent HQ (Octy) records an
+//! proposal becomes provider memory only after Adea (Octy) records an
 //! approval that binds the exact proposal digest, and only through an
 //! idempotent write keyed by the proposal's idempotency key. A write whose
 //! outcome is unknown moves the proposal to `reconciliation_required`;
@@ -112,8 +112,8 @@ pub enum ApprovalDecision {
     Rejected,
 }
 
-/// The Agent HQ decision. `approver_ref` names an `integration_admin`
-/// principal bound to the same mapping: the owner's Agent HQ host, never the
+/// The Adea approval decision. `approver_ref` names an `integration_admin`
+/// principal bound to the same mapping: the owner's Adea host, never the
 /// proposing agent.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +122,7 @@ pub struct ProposalApproval {
     pub proposal_digest: String,
     pub decision: ApprovalDecision,
     pub approver_ref: String,
-    /// Agent HQ's own approval record ID, for the audit join.
+    /// Adea's own approval record ID, for the audit join.
     pub approval_ref: String,
 }
 
@@ -380,7 +380,7 @@ impl ProposalLedger {
         Ok(record)
     }
 
-    /// Record Agent HQ's decision. The approval must echo the proposal digest
+    /// Record Adea's decision. The approval must echo the proposal digest
     /// and come from an integration-admin principal on the same mapping that
     /// is not the proposer.
     pub fn decide(
@@ -660,9 +660,26 @@ impl MemoryEffectWriter for StoreMemoryWriter<'_> {
     }
 }
 
+/// Store errors raised after the memory transaction committed. The write
+/// landed (or may have), so these are never terminal refusals.
+const POST_COMMIT_ERRORS: &[&str] = &["memory disappeared after commit"];
+
+/// A refusal is a validation error the store raises before its transaction
+/// commits. Anything carrying a SQLite or I/O error anywhere in its chain,
+/// and the known post-commit errors, may or may not have landed and must be
+/// reconciled as ambiguous instead.
 fn is_validation_refusal(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<rusqlite::Error>().is_none()
-        && error.downcast_ref::<std::io::Error>().is_none()
+    let storage_failure = error.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some()
+            || cause.downcast_ref::<std::io::Error>().is_some()
+    });
+    if storage_failure {
+        return false;
+    }
+    let message = error.to_string();
+    !POST_COMMIT_ERRORS
+        .iter()
+        .any(|post_commit| message.contains(post_commit))
 }
 
 fn validate_input(
@@ -795,7 +812,7 @@ mod tests {
         )
         .unwrap();
         let approver = IntegrationPrincipal::new(
-            "octy-hq",
+            "octy-host",
             PrincipalRole::IntegrationAdmin,
             &mapping.mapping_id,
             vec!["proj-a".into()],
@@ -864,7 +881,7 @@ mod tests {
         );
         // The approver role cannot propose: proposer and approver stay distinct.
         let mut by_admin = input(&mapping);
-        by_admin.principal_ref = "octy-hq".into();
+        by_admin.principal_ref = "octy-host".into();
         assert_eq!(
             ledger.submit(by_admin, &mapping, &approver, at()),
             Err(ProposalError::Unauthorized)
@@ -908,7 +925,7 @@ mod tests {
             proposal_id: record.proposal.proposal_id.clone(),
             proposal_digest: "0".repeat(64),
             decision: ApprovalDecision::Approved,
-            approver_ref: "octy-hq".into(),
+            approver_ref: "octy-host".into(),
             approval_ref: "approval-1".into(),
         };
         assert_eq!(
@@ -937,7 +954,7 @@ mod tests {
                     proposal_id: record.proposal.proposal_id.clone(),
                     proposal_digest: record.proposal.proposal_digest.clone(),
                     decision: ApprovalDecision::Rejected,
-                    approver_ref: "octy-hq".into(),
+                    approver_ref: "octy-host".into(),
                     approval_ref: "approval-2".into(),
                 },
                 &approver,
@@ -961,7 +978,7 @@ mod tests {
                     proposal_id: pending.proposal.proposal_id.clone(),
                     proposal_digest: pending.proposal.proposal_digest.clone(),
                     decision: ApprovalDecision::Approved,
-                    approver_ref: "octy-hq".into(),
+                    approver_ref: "octy-host".into(),
                     approval_ref: "approval-3".into(),
                 },
                 &approver,
@@ -1009,7 +1026,7 @@ mod tests {
         let effect = ledger.effect(&id).unwrap();
         assert_eq!(effect.status, EffectStatus::Applied);
         assert_eq!(effect.target_revision, Some(7));
-        assert_eq!(effect.approving_principal_ref, "octy-hq");
+        assert_eq!(effect.approving_principal_ref, "octy-host");
         // Applying an applied proposal is a no-op.
         assert_eq!(ledger.apply(&id, &writer, at()).unwrap(), applied);
         assert_eq!(*writer.writes.borrow(), 1);
@@ -1087,5 +1104,21 @@ mod tests {
         let path = directory.path().join("ledger.json");
         ledger.save(&path).unwrap();
         assert_eq!(ProposalLedger::load(&path).unwrap(), ledger);
+    }
+
+    #[test]
+    fn only_pre_commit_validation_errors_are_refusals() {
+        assert!(is_validation_refusal(&anyhow::anyhow!(
+            "content must not be empty"
+        )));
+        assert!(!is_validation_refusal(&anyhow::anyhow!(
+            "memory disappeared after commit"
+        )));
+        let wrapped_sqlite = anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows)
+            .context("failed to apply memory write");
+        assert!(!is_validation_refusal(&wrapped_sqlite));
+        let wrapped_io = anyhow::Error::from(std::io::Error::other("disk"))
+            .context("failed to apply memory write");
+        assert!(!is_validation_refusal(&wrapped_io));
     }
 }

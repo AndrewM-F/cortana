@@ -177,7 +177,7 @@ fn validate_provider_url(provider: &str) -> Result<(), String> {
     {
         return Err("provider model discovery returned an unsafe provider URL".into());
     }
-    let url = reqwest::Url::parse(provider)
+    let url = url::Url::parse(provider)
         .map_err(|_| "provider model discovery returned an invalid provider URL".to_string())?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -188,7 +188,7 @@ fn validate_provider_url(provider: &str) -> Result<(), String> {
     {
         return Err("provider model discovery returned an unsafe provider URL".into());
     }
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    let loopback = crate::settings::is_loopback_url(&url);
     if url.scheme() == "http" && !loopback {
         return Err("provider model discovery returned an unsafe provider URL".into());
     }
@@ -201,6 +201,12 @@ mod tests {
 
     use super::*;
     use crate::cli::test_support;
+
+    #[test]
+    fn provider_url_accepts_http_on_ipv6_loopback() {
+        assert!(validate_provider_url("http://[::1]:6999/v1").is_ok());
+        assert!(validate_provider_url("http://[::2]:6999/v1").is_err());
+    }
 
     #[test]
     fn payload_validation_accepts_a_sanitized_catalog() {

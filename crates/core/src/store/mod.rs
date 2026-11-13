@@ -33,6 +33,7 @@ use crate::observation::{self, ObservationCandidate, ObservationCandidateInput};
 
 mod audit;
 mod backup;
+mod cache_hits;
 mod code_index;
 mod documents;
 mod embeddings;
@@ -44,15 +45,21 @@ mod search;
 mod stats;
 mod sync_state;
 
+pub use self::audit::DEFAULT_AUDIT_MAX_EVENTS;
 pub use self::locking::{RecoverAfterPanic, lock_recovering};
 
 use self::audit::record_audit_in_transaction;
-use self::code_index::{code_index_current, replace_code_index};
+use self::code_index::{
+    StoredCodeIndex, backfill_code_index_cache_keys, code_index_current, replace_code_index,
+};
 use self::documents::backfill_document_links;
+pub(crate) use self::documents::delete_document_chunk_fts;
 use self::locking::{ReadPool, read_pool_size};
+pub(crate) use self::memories::{delete_memory_fts, index_memory_fts};
 use self::migrations::{
     column_exists, ensure_column, ensure_document_content_column, migrate_embedding_blobs,
-    migrate_memory_axes, migrate_memory_candidates, migrate_memory_dedupe_scope,
+    migrate_fts_rowids, migrate_memory_axes, migrate_memory_candidates,
+    migrate_memory_dedupe_scope,
 };
 #[cfg(test)]
 use self::{
@@ -153,18 +160,23 @@ pub struct Store {
     /// each other and with the writer instead of queueing behind sync writes.
     readers: Arc<ReadPool>,
     /// Dedicated connection for readiness and metrics statistics. These
-    /// grouped full-corpus queries must not queue behind document retrievals
-    /// sharing `read_connection` and exhaust the HTTP readiness deadline.
+    /// grouped full-corpus queries must not occupy a pooled reader that
+    /// document retrievals are waiting for, nor exhaust the HTTP readiness
+    /// deadline behind them.
     stats_connection: Arc<Mutex<StatsConnection>>,
     /// Dedicated connection for memory lifecycle counts so they do not queue
-    /// behind paged document reads on `read_connection`.
+    /// behind paged document reads on the reader pool.
     memory_stats_connection: Arc<Mutex<Connection>>,
     /// A dedicated control-plane connection keeps liveness/readiness probes
-    /// independent from the shared read connection used by document and
-    /// status queries. A slow full-corpus read must not make the service look
+    /// independent from the reader pool used by document and status
+    /// queries. A slow full-corpus read must not make the service look
     /// unavailable when the database itself is still responsive.
     probe_connection: Arc<Mutex<Connection>>,
     memory_max_active: Arc<AtomicUsize>,
+    /// Cache hits counted in memory and written in batches; see `cache_hits`.
+    cache_hits: Arc<cache_hits::HitLedger>,
+    /// Audit rows queued in memory and written in batches; see `audit`.
+    audit: Arc<audit::AuditLedger>,
 }
 
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
@@ -283,8 +295,8 @@ fn cached_stats_snapshot(
     key: StatsCacheKey,
     query: impl FnOnce(&Connection) -> Result<StoreStats>,
 ) -> Result<StoreStats> {
-    let data_version_before = stats_connection.data_version()?;
-    if let Some(stats) = stats_connection.cached(&key, data_version_before) {
+    let current_data_version = stats_connection.data_version()?;
+    if let Some(stats) = stats_connection.cached(&key, current_data_version) {
         return Ok(stats);
     }
 
@@ -293,15 +305,15 @@ fn cached_stats_snapshot(
         stats_connection.full_stats_computations += 1;
     }
 
+    // A read transaction is one snapshot. `PRAGMA data_version` opens it, so
+    // the version read here is the one the statistics describe; a commit by
+    // another connection meanwhile only makes the next call recompute.
     let transaction = stats_connection.connection.transaction()?;
+    let data_version: i64 = transaction.query_row("PRAGMA data_version", [], |row| row.get(0))?;
     let stats = query(&transaction)?;
     transaction.commit()?;
-    let data_version_after = stats_connection.data_version()?;
-    if data_version_before != data_version_after {
-        bail!("database changed while collecting status statistics");
-    }
 
-    stats_connection.insert(key, data_version_after, stats.clone());
+    stats_connection.insert(key, data_version, stats.clone());
     Ok(stats)
 }
 
@@ -558,7 +570,7 @@ impl Store {
                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
                repository_id TEXT, revision TEXT, language TEXT NOT NULL,
                parser_version TEXT NOT NULL, content_hash TEXT NOT NULL,
-               status TEXT NOT NULL, output_json TEXT NOT NULL);
+               status TEXT NOT NULL, output_json TEXT NOT NULL, cache_key TEXT);
              CREATE TABLE IF NOT EXISTS embedding_cache(
                fingerprint TEXT NOT NULL, content_hash TEXT NOT NULL,
                embedding_json TEXT NOT NULL, embedding_blob BLOB, hits INTEGER NOT NULL DEFAULT 0,
@@ -714,7 +726,9 @@ impl Store {
                memory_id UNINDEXED, title, content, tokenize='unicode61');
              CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                chunk_id UNINDEXED, title, content, tokenize='unicode61');
-             CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents(project, source);
+             CREATE INDEX IF NOT EXISTS idx_documents_scope_updated
+               ON documents(project, source, updated_at, id);
+             DROP INDEX IF EXISTS idx_documents_scope;
              CREATE INDEX IF NOT EXISTS idx_documents_browse
                ON documents(updated_at DESC,id DESC);
              CREATE INDEX IF NOT EXISTS idx_document_links_target
@@ -725,8 +739,7 @@ impl Store {
                ON chunks(document_id,ordinal);
              CREATE INDEX IF NOT EXISTS idx_sync_runs_source
                ON sync_runs(source,project,started_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
-               ON audit_events(timestamp DESC);
+             DROP INDEX IF EXISTS idx_audit_events_timestamp;
              CREATE INDEX IF NOT EXISTS idx_memories_scope
                ON memories(project,kind,status,updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_memories_status
@@ -809,6 +822,8 @@ impl Store {
         migrate_memory_axes(&mut connection)?;
         migrate_memory_dedupe_scope(&mut connection)?;
         migrate_memory_candidates(&mut connection)?;
+        migrate_fts_rowids(&mut connection)?;
+        backfill_code_index_cache_keys(&mut connection)?;
         ensure_column(
             &connection,
             "memory_consolidation_jobs",
@@ -835,7 +850,16 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_memories_axes
                ON memories(project,content_type,retention_tier,scope,status,updated_at DESC);
              CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_project_dedupe
-               ON memories(project,dedupe_key) WHERE dedupe_key IS NOT NULL",
+               ON memories(project,dedupe_key) WHERE dedupe_key IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_documents_source_id ON documents(source_id);
+             CREATE INDEX IF NOT EXISTS idx_documents_project_browse
+               ON documents(project,updated_at DESC,id DESC);
+             CREATE INDEX IF NOT EXISTS idx_memory_candidates_creator_recent
+               ON memory_candidates(created_by,created_at);
+             CREATE INDEX IF NOT EXISTS idx_embedding_cache_last_used
+               ON embedding_cache(last_used_at,created_at);
+             CREATE INDEX IF NOT EXISTS idx_query_cache_last_used
+               ON query_cache(last_used_at);",
         )?;
         secure_database_files(path)?;
         let readers = (0..read_pool_size())
@@ -858,8 +882,11 @@ impl Store {
         memory_stats_connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
         let probe_connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         probe_connection.busy_timeout(Duration::from_millis(250))?;
+        let connection = Arc::new(Mutex::new(connection));
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            cache_hits: Arc::new(cache_hits::HitLedger::new(Arc::clone(&connection))),
+            audit: Arc::new(audit::AuditLedger::new(Arc::clone(&connection))),
+            connection,
             readers: Arc::new(ReadPool::new(readers)),
             stats_connection: Arc::new(Mutex::new(StatsConnection::new(stats_connection))),
             memory_stats_connection: Arc::new(Mutex::new(memory_stats_connection)),
@@ -881,8 +908,8 @@ impl Store {
         self.readers.acquire()
     }
 
-    /// Run a cheap control-plane probe without contending with the shared
-    /// read connection. This verifies that schema metadata is available while
+    /// Run a cheap control-plane probe without contending with the reader
+    /// pool. This verifies that schema metadata is available while
     /// avoiding expensive document/grouped-statistics queries.
     pub fn probe(&self) -> Result<()> {
         let connection = lock_recovering(&self.probe_connection, "store probe");
@@ -910,7 +937,7 @@ impl Store {
     }
 
     pub fn corpus_revision(&self) -> Result<u64> {
-        let connection = self.writer();
+        let connection = self.reader();
         let value: String = connection.query_row(
             "SELECT value FROM meta WHERE key='corpus_revision'",
             [],
@@ -933,8 +960,10 @@ impl Store {
         if ttl_seconds == 0 {
             return Ok(None);
         }
-        let connection = self.writer();
-        let value: Option<(String, String)> = connection
+        // Hits read from the pool and are counted in memory; only an expired
+        // or unreadable row takes the writer, to delete it.
+        let value: Option<(String, String)> = self
+            .reader()
             .query_row(
                 "SELECT response_json,created_at FROM query_cache WHERE cache_key=?1",
                 [cache_key],
@@ -944,27 +973,23 @@ impl Store {
         let Some((response, created_at)) = value else {
             return Ok(None);
         };
-        let created_at = match DateTime::parse_from_rfc3339(&created_at) {
-            Ok(created_at) => created_at.with_timezone(&Utc),
-            Err(_) => {
-                let _ = optional_write(&connection, || {
-                    connection.execute("DELETE FROM query_cache WHERE cache_key=?1", [cache_key])
-                });
-                return Ok(None);
-            }
-        };
-        if (Utc::now() - created_at).num_seconds() > ttl_seconds as i64 {
+        let fresh = DateTime::parse_from_rfc3339(&created_at).is_ok_and(|created_at| {
+            (Utc::now() - created_at.with_timezone(&Utc)).num_seconds() <= ttl_seconds as i64
+        });
+        if !fresh {
+            // Delete only the row read here: another request may have cached
+            // a fresh answer under this key since.
+            self.cache_hits.forget_query(cache_key);
+            let connection = self.writer();
             optional_write(&connection, || {
-                connection.execute("DELETE FROM query_cache WHERE cache_key=?1", [cache_key])
+                connection.execute(
+                    "DELETE FROM query_cache WHERE cache_key=?1 AND created_at=?2",
+                    params![cache_key, created_at],
+                )
             })?;
             return Ok(None);
         }
-        optional_write(&connection, || {
-            connection.execute(
-                "UPDATE query_cache SET hits=hits+1,last_used_at=?2 WHERE cache_key=?1",
-                params![cache_key, Utc::now().to_rfc3339()],
-            )
-        })?;
+        self.cache_hits.record_query(cache_key);
         Ok(Some(response))
     }
 
@@ -973,6 +998,7 @@ impl Store {
     /// best-effort, just like hit counters, so a busy writer must not turn a
     /// valid retrieval into an error.
     pub fn invalidate_cached_query(&self, cache_key: &str) -> Result<()> {
+        self.cache_hits.forget_query(cache_key);
         let connection = self.writer();
         optional_write(&connection, || {
             connection.execute("DELETE FROM query_cache WHERE cache_key=?1", [cache_key])
@@ -994,6 +1020,8 @@ impl Store {
                last_used_at=excluded.last_used_at",
             params![cache_key, response, now],
         )?;
+        // Recent hits decide which rows the LRU bound keeps.
+        let _ = self.cache_hits.flush_with(&connection);
         connection.execute(
             "DELETE FROM query_cache WHERE cache_key IN (
                SELECT cache_key FROM query_cache
@@ -1007,7 +1035,7 @@ impl Store {
 
     /// Read one bounded metadata value from the key-value meta table.
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
-        let connection = self.writer();
+        let connection = self.reader();
         let mut statement = connection.prepare("SELECT value FROM meta WHERE key = ?1")?;
         let mut rows = statement.query([key])?;
         match rows.next()? {
@@ -1016,18 +1044,30 @@ impl Store {
         }
     }
 
-    /// Write one bounded metadata value into the key-value meta table.
+    /// Write one bounded metadata value into the key-value meta table,
+    /// waiting up to the normal busy timeout for another writer.
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         let connection = self.writer();
-        optional_write(&connection, || {
-            connection.execute(
-                "INSERT INTO meta(key, value) VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )
-        })?
-        .map(|_| ())
-        .ok_or_else(|| anyhow::anyhow!("meta write skipped while the store was busy"))
+        connection.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+/// `WHERE` terms for optional project (`?1`) and source (`?2`) filters on
+/// documents aliased `d`. `(?1 IS NULL OR d.project=?1)` hides the filter
+/// from the planner, which then scans instead of using the documents
+/// indexes, so each combination gets its own statement. Unused parameters
+/// stay bound (`?n IS NULL`) so callers pass both values unconditionally.
+fn document_scope_filter(project: Option<&str>, source: Option<&str>) -> &'static str {
+    match (project.is_some(), source.is_some()) {
+        (true, true) => "d.project=?1 AND d.source=?2",
+        (true, false) => "d.project=?1 AND ?2 IS NULL",
+        (false, true) => "?1 IS NULL AND d.source=?2",
+        (false, false) => "?1 IS NULL AND ?2 IS NULL",
     }
 }
 
@@ -1245,10 +1285,7 @@ fn secure_database_files(database: &Path) -> Result<()> {
 }
 
 fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
-    let acl_json: String = row.get(6)?;
-    let acl = serde_json::from_str(&acl_json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(6, Type::Text, Box::new(error))
-    })?;
+    let mut chunk = row_to_chunk_without_embedding(row)?;
     let embedding_blob: Option<Vec<u8>> = row.get(7)?;
     let embedding_json: String = row.get(8)?;
     let embedding = embedding_blob.map_or_else(
@@ -1263,6 +1300,17 @@ fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
             })
         },
     )?;
+    chunk.embedding = embedding;
+    Ok(chunk)
+}
+
+/// Read a chunk row (same column layout as `row_to_chunk`) without touching
+/// columns 7 and 8, the stored vector.
+fn row_to_chunk_without_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
+    let acl_json: String = row.get(6)?;
+    let acl = serde_json::from_str(&acl_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(6, Type::Text, Box::new(error))
+    })?;
     let updated_at: String = row.get(9)?;
     Ok(StoredChunk {
         id: row.get(0)?,
@@ -1272,7 +1320,7 @@ fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
         uri: row.get(4)?,
         content: row.get(5)?,
         acl,
-        embedding,
+        embedding: Vec::new(),
         updated_at: DateTime::parse_from_rfc3339(&updated_at)
             .map(|value| value.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
@@ -1418,10 +1466,14 @@ pub(crate) fn stable_id(source: &str, source_id: &str) -> String {
 }
 
 fn hex_digest(value: &[u8]) -> String {
-    Sha256::digest(value)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(value);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    hex
 }
 
 fn document_hash(document: &Document) -> Result<String> {

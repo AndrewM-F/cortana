@@ -20,13 +20,15 @@ path = "src/bin/cortana-desktop-bridge.rs"
 [dependencies]
 auto-launch = "0.5"
 cortana-process-job = { path = "../../../crates/process-job" }
-dirs = "6.0"
+dirs = "7.0"
 fs2 = "0.4"
 keyring = "4.1.6"
 open = "5.4"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# Every request goes to the fixed loopback runtime over plain HTTP
+# (`info::BACKEND_ORIGIN`), so no TLS stack is compiled in.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 tokio = { version = "1.47", features = [
   "io-util",
   "macros",
@@ -35,7 +37,7 @@ tokio = { version = "1.47", features = [
   "sync",
   "time",
 ] }
-toml = "0.9"
+toml = "1.1"
 url = "2.5"
 
 [target.'cfg(unix)'.dependencies]
@@ -48,10 +50,24 @@ tempfile = "3.20"
 # apart from the root `cortana` workspace.
 [workspace]
 
-# Mirror the root dev-profile tuning: optimized dependencies, debuggable
-# application code, smaller debug artifacts.
+# Mirror the root dev-profile tuning: debuggable application code, smaller
+# debug artifacts, and only the hot runtime dependencies (HTTP and the async
+# runtime) optimized. Everything else compiles at the default dev opt-level so a
+# cold build stays tractable. Keep this a subset of the root list.
 [profile.dev]
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
+[profile.dev.package.hyper]
 opt-level = 2
+[profile.dev.package.hyper-util]
+opt-level = 2
+[profile.dev.package.reqwest]
+opt-level = 2
+[profile.dev.package.tokio]
+opt-level = 2
+
+# Match the root release profile.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

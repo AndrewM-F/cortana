@@ -37,6 +37,8 @@ const PARENT_LIVENESS_FD_ENV: &str = "CORTANA_DESKTOP_PARENT_LIVENESS_FD";
 const STARTUP_GATE_ENV: &str = "CORTANA_DESKTOP_STARTUP_GATE";
 
 static GROUP_REGISTRY_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+const GROUP_REGISTRY_PREFIX: &str = "cortana-groups-";
 
 struct ProcessGroupRegistry {
     path: PathBuf,
@@ -56,16 +58,15 @@ impl ProcessGroupRegistry {
         let parent_liveness_write = duplicate_above_standard_streams(parent_liveness_write)?;
         let parent = std::env::temp_dir();
         let pid = std::process::id();
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| remove_stale_group_registries(&parent));
         loop {
             let id = GROUP_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!("cortana-groups-{pid}-{id}"));
-            #[cfg(unix)]
+            let path = parent.join(format!("{GROUP_REGISTRY_PREFIX}{pid}-{id}"));
             let result = {
                 use std::os::unix::fs::DirBuilderExt;
                 std::fs::DirBuilder::new().mode(0o700).create(&path)
             };
-            #[cfg(not(unix))]
-            let result = std::fs::create_dir(&path);
             match result {
                 Ok(()) => {
                     return Ok(Self {
@@ -140,6 +141,48 @@ impl Drop for ProcessGroupRegistry {
             #[cfg(unix)]
             kill_registered_groups_until_clear(&self.path);
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Remove the registries a desktop process that did not exit cleanly (and so
+/// never ran [`ProcessGroupRegistry`]'s drop) left in `parent`: directories
+/// named `cortana-groups-<pid>-<n>`, owned by this user, whose pid is gone.
+#[cfg(unix)]
+fn remove_stale_group_registries(parent: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let Some(owner) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(GROUP_REGISTRY_PREFIX))
+            .and_then(|rest| rest.split_once('-'))
+            .filter(|(_, id)| id.parse::<u64>().is_ok())
+            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid > 0)
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.uid() != uid {
+            continue;
+        }
+        // SAFETY: signal 0 only checks whether the pid exists.
+        let alive = unsafe { libc::kill(owner, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        // Only the directory is removed: the group ids recorded in a dead
+        // process's registry may since have been reused, so they are never
+        // signalled.
+        if !alive {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
@@ -287,21 +330,17 @@ impl CortanaCli {
                 });
             }
         }
-        #[cfg(not(unix))]
-        {
-            #[cfg(windows)]
-            command.stdin(Stdio::piped()).env(STARTUP_GATE_ENV, "1");
-            #[cfg(not(windows))]
-            command.stdin(Stdio::null());
-        }
         #[cfg(windows)]
         {
             // Never flash a console window from a GUI app.
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command
+                .stdin(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
                 .env(STARTUP_GATE_ENV, "1");
         }
+        #[cfg(all(not(unix), not(windows)))]
+        command.stdin(Stdio::null());
         Ok((command, registry))
     }
 
@@ -331,11 +370,10 @@ impl CortanaCli {
             let process = child.raw_handle().ok_or_else(|| {
                 "bundled Cortana runtime exited before job assignment".to_string()
             })?;
-            let release_gate = registry.job.assign_before_release(
-                process,
-                release_startup_gate(&mut child),
-            )
-            .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?;
+            let release_gate = registry
+                .job
+                .assign_before_release(process, release_startup_gate(&mut child))
+                .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?;
             release_gate
                 .await
                 .map_err(|error| format!("release bundled Cortana startup gate: {error}"))?;
@@ -347,7 +385,7 @@ impl CortanaCli {
                 status.map_err(|error| format!("run bundled Cortana runtime: {error}"))?
             }
             Err(_) => {
-                kill_group(&mut child, &registry).await;
+                terminate_group(&mut child, &registry).await;
                 stdout.abort();
                 stderr.abort();
                 return Err(format!(
@@ -386,11 +424,10 @@ impl CortanaCli {
                 "bundled Cortana runtime exited before job assignment".to_string()
             })?;
             let startup_gate = child.stdin.take();
-            registry.job.assign_before_release(
-                process,
-                release_startup_gate_writer(startup_gate),
-            )
-            .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?
+            registry
+                .job
+                .assign_before_release(process, release_startup_gate_writer(startup_gate))
+                .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?
         };
         let pid = child.id();
         let (sender, receiver) = mpsc::channel(64);
@@ -518,7 +555,10 @@ fn file_name() -> String {
 
 /// Wait briefly for the output readers after the process exits. A helper
 /// that inherited the pipes and outlived the CLI must not hold the result.
-async fn drain<T>(stdout: JoinHandle<T>, stderr: JoinHandle<T>) -> (Option<T>, Option<T>) {
+pub(crate) async fn drain<T>(
+    stdout: JoinHandle<T>,
+    stderr: JoinHandle<T>,
+) -> (Option<T>, Option<T>) {
     let aborts = [stdout.abort_handle(), stderr.abort_handle()];
     match tokio::time::timeout(OUTPUT_DRAIN, async { tokio::join!(stdout, stderr) }).await {
         Ok((stdout, stderr)) => (stdout.ok(), stderr.ok()),
@@ -559,6 +599,29 @@ async fn read_bounded<R: AsyncRead + Unpin>(reader: Option<R>, maximum: usize) -
         append_bounded(&mut bytes, &chunk[..read], maximum);
     }
     bytes
+}
+
+/// How long a timed-out command gets to exit after SIGTERM before SIGKILL.
+const TERMINATE_GRACE: Duration = Duration::from_secs(5);
+
+/// Ask the CLI's process group to stop (SIGTERM) so it can remove staging
+/// files and close its database, then kill everything that is left.
+async fn terminate_group(child: &mut Child, registry: &ProcessGroupRegistry) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
+        let group = -(pid as libc::pid_t);
+        // SAFETY: kill(2) with a negative pid signals that process group.
+        if unsafe { libc::kill(group, libc::SIGTERM) } == 0 {
+            let _ = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await;
+            // The wait may have reaped the leader, after which `kill_group`
+            // no longer knows its pid; kill the rest of the group here.
+            // SAFETY: as above.
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+        }
+    }
+    kill_group(child, registry).await;
 }
 
 /// Kill each registered connector group, then the CLI's process group.
@@ -645,27 +708,70 @@ pub fn sanitize_log(value: &str, maximum_chars: usize) -> String {
 pub(crate) mod test_support {
     //! The real bundled runtime for tests that drive it end to end.
 
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::CortanaCli;
 
-    /// The `cortana` binary beside the test executable, copied there from the
-    /// root workspace's cargo build (`cargo build --bin cortana`) when missing.
-    /// `None` when neither exists or the copy is not a real executable, so the
-    /// caller can skip.
+    /// The `cortana` binary beside the test executable, refreshed from the
+    /// root workspace's cargo build (`cargo build --bin cortana`) whenever
+    /// that build is newer or differs in size. The source is
+    /// `CORTANA_TEST_RUNTIME` when set, else `debug`/`release` under
+    /// `CARGO_TARGET_DIR` or the root `target/`. `None` when no usable
+    /// runtime exists, so the caller can skip.
     pub fn bundled_cli() -> Option<CortanaCli> {
         let cli = CortanaCli::beside_current_exe().ok()?;
+        let destination = cli.executable().to_path_buf();
+        let name = destination.file_name()?.to_owned();
         let usable = |path: &Path| path.metadata().is_ok_and(|metadata| metadata.len() > 0);
-        if !usable(cli.executable()) {
-            let name = cli.executable().file_name()?.to_owned();
-            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target");
-            let candidate = ["debug", "release"]
-                .iter()
-                .map(|profile| target.join(profile).join(&name))
-                .find(|path| usable(path))?;
-            std::fs::copy(candidate, cli.executable()).ok()?;
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(explicit) = std::env::var_os("CORTANA_TEST_RUNTIME") {
+            candidates.push(PathBuf::from(explicit));
         }
-        Some(cli)
+        let roots = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target")]);
+        for root in roots {
+            candidates.extend(["debug", "release"].map(|profile| root.join(profile).join(&name)));
+        }
+        let source = candidates.into_iter().find(|path| usable(path));
+        if let Some(source) = source
+            && needs_refresh(&source, &destination)
+        {
+            // Copy beside the destination, then rename, so a test running
+            // concurrently never executes a half-written binary.
+            let staging = destination.with_extension(format!(
+                "{}-{}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos())
+            ));
+            let copied = std::fs::copy(&source, &staging)
+                .and_then(|_| std::fs::rename(&staging, &destination));
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&staging);
+            }
+        }
+        usable(&destination).then_some(cli)
+    }
+
+    /// Whether `destination` is missing, or a different size from or older
+    /// than `source`. A source that is the destination itself never is.
+    fn needs_refresh(source: &Path, destination: &Path) -> bool {
+        if let (Ok(source), Ok(destination)) = (source.canonicalize(), destination.canonicalize())
+            && source == destination
+        {
+            return false;
+        }
+        let (Ok(source), Ok(destination)) = (source.metadata(), destination.metadata()) else {
+            return true;
+        };
+        source.len() != destination.len()
+            || matches!(
+                (source.modified(), destination.modified()),
+                (Ok(source), Ok(destination)) if source > destination
+            )
     }
 
     /// Print why a test that needs the real runtime did nothing.
@@ -674,6 +780,25 @@ pub(crate) mod test_support {
             "SKIP {test}: no bundled `cortana` next to the test executable; \
              run `cargo build --bin cortana` at the repository root first"
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::needs_refresh;
+
+        #[test]
+        fn a_stale_or_resized_copy_is_refreshed() {
+            let temp = tempfile::tempdir().expect("temp directory");
+            let source = temp.path().join("source");
+            let destination = temp.path().join("destination");
+            std::fs::write(&source, b"new runtime").expect("source");
+            assert!(needs_refresh(&source, &destination), "missing copy");
+            std::fs::write(&destination, b"old").expect("destination");
+            assert!(needs_refresh(&source, &destination), "different size");
+            std::fs::copy(&source, &destination).expect("copy");
+            assert!(!needs_refresh(&source, &destination), "fresh copy");
+            assert!(!needs_refresh(&source, &source), "the same file");
+        }
     }
 }
 
@@ -744,6 +869,47 @@ mod tests {
         assert!(
             missing.starts_with("run bundled Cortana runtime: "),
             "{missing}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_group_registries_of_dead_processes_are_removed() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        // pid_max is far below i32::MAX, so this pid cannot be running.
+        let stale = temp
+            .path()
+            .join(format!("{GROUP_REGISTRY_PREFIX}2147483646-0"));
+        let live = temp
+            .path()
+            .join(format!("{GROUP_REGISTRY_PREFIX}{}-0", std::process::id()));
+        let unrelated = temp.path().join(format!("{GROUP_REGISTRY_PREFIX}notes"));
+        for path in [&stale, &live, &unrelated] {
+            std::fs::create_dir(path).expect("registry fixture");
+        }
+        remove_stale_group_registries(temp.path());
+        assert!(!stale.exists());
+        assert!(live.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_run_gets_sigterm_before_sigkill() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let marker = temp.path().join("terminated");
+        let script = format!(
+            "trap 'printf term > \"{}\"; exit 0' TERM; sleep 30 & wait",
+            marker.display()
+        );
+        let error = CortanaCli::new("/bin/sh")
+            .run(["-c", script.as_str()], 64, Duration::from_millis(300))
+            .await
+            .expect_err("timeout");
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("the command saw SIGTERM"),
+            "term"
         );
     }
 

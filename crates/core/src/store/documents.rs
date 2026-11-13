@@ -8,6 +8,7 @@ impl Store {
     /// Insert or update a pre-embedded document without moving an existing
     /// identity to a different project. Chunk state is compared by ordered
     /// text and vector; the check and write share a SQLite write transaction.
+    #[cfg(test)]
     pub fn upsert_preserving_project(
         &self,
         document: &Document,
@@ -36,53 +37,24 @@ impl Store {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
         let mut connection = self.writer();
-        let previous: Option<(String, bool, bool, Option<String>)> = connection
-            .query_row(
-                "SELECT content_hash,length(content)>0,
-                        EXISTS(SELECT 1 FROM chunks WHERE document_id=documents.id),
-                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
-                 FROM documents WHERE id=?1",
-                [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        if previous
-            .as_ref()
-            .is_some_and(|(previous_hash, has_content, has_chunks, code_index)| {
-                previous_hash == &hash
-                    && *has_content
-                    && (chunks.is_empty() || *has_chunks)
-                    && code_index_current(document, code_index.as_deref())
-            })
-        {
+        if StoredDocumentState::load(&connection, &id)?.is_some_and(|stored| {
+            stored.is_current(&hash, document) && (chunks.is_empty() || stored.has_chunks)
+        }) {
             return Ok(false);
         }
         let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
-        transaction.execute(
-            "DELETE FROM chunks_fts WHERE chunk_id IN
-             (SELECT id FROM chunks WHERE document_id=?1)",
-            [&id],
-        )?;
+        delete_document_chunk_fts(&transaction, &id)?;
         transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
-            let chunk_id = format!("{id}:{ordinal}");
-            transaction.execute(
-                "INSERT INTO chunks(
-                   id,document_id,ordinal,content,embedding_json,embedding_blob
-                 ) VALUES(?1,?2,?3,?4,'[]',?5)",
-                params![
-                    chunk_id,
-                    id,
-                    ordinal as i64,
-                    content,
-                    encode_embedding(embedding)
-                ],
-            )?;
-            transaction.execute(
-                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
-                params![chunk_id, document.title, content],
+            insert_ordinal_chunk(
+                &transaction,
+                &id,
+                ordinal,
+                &document.title,
+                content,
+                embedding,
             )?;
         }
         replace_code_index(&transaction, &id, document)?;
@@ -154,8 +126,9 @@ impl Store {
             write_document_and_links(&transaction, &id, &hash, document)?;
             if previous_title != document.title {
                 transaction.execute(
-                    "UPDATE chunks_fts SET title=?2 WHERE chunk_id IN
-                     (SELECT id FROM chunks WHERE document_id=?1)",
+                    "UPDATE chunks_fts SET title=?2 WHERE rowid IN
+                     (SELECT rowid FROM chunks WHERE document_id=?1)
+                     AND chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
                     params![id, document.title],
                 )?;
             }
@@ -180,30 +153,17 @@ impl Store {
         // A content, order, or count mismatch has no safe stable-ID mapping in
         // this import contract, so replace the complete derived chunk set.
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
-        transaction.execute(
-            "DELETE FROM chunks_fts WHERE chunk_id IN
-             (SELECT id FROM chunks WHERE document_id=?1)",
-            [&id],
-        )?;
+        delete_document_chunk_fts(&transaction, &id)?;
         transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
-            let chunk_id = format!("{id}:{ordinal}");
-            transaction.execute(
-                "INSERT INTO chunks(
-                   id,document_id,ordinal,content,embedding_json,embedding_blob
-                 ) VALUES(?1,?2,?3,?4,'[]',?5)",
-                params![
-                    chunk_id,
-                    id,
-                    ordinal as i64,
-                    content,
-                    encode_embedding(embedding)
-                ],
-            )?;
-            transaction.execute(
-                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
-                params![chunk_id, document.title, content],
+            insert_ordinal_chunk(
+                &transaction,
+                &id,
+                ordinal,
+                &document.title,
+                content,
+                embedding,
             )?;
             if let Some(fingerprint) = embedding_fingerprint {
                 cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
@@ -223,21 +183,8 @@ impl Store {
         document: &Document,
         chunks: &[(String, Vec<f32>)],
     ) -> Result<bool> {
-        let previous: Option<(String, bool, Option<String>)> = connection
-            .query_row(
-                "SELECT content_hash,length(content)>0,
-                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
-                 FROM documents WHERE id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((previous_hash, has_content, code_index)) = previous else {
-            return Ok(false);
-        };
-        if previous_hash != hash
-            || !has_content
-            || !code_index_current(document, code_index.as_deref())
+        if !StoredDocumentState::load(connection, id)?
+            .is_some_and(|stored| stored.is_current(hash, document))
         {
             return Ok(false);
         }
@@ -299,16 +246,13 @@ impl Store {
                     params![id, target],
                 )?;
             }
-            let chunk_id = format!("{id}:0");
-            transaction.execute(
-                "INSERT INTO chunks(
-                   id,document_id,ordinal,content,embedding_json,embedding_blob
-                 ) VALUES(?1,?2,0,?3,'[]',?4)",
-                params![chunk_id, id, document.content, encode_embedding(embedding)],
-            )?;
-            transaction.execute(
-                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
-                params![chunk_id, document.title, document.content],
+            insert_ordinal_chunk(
+                &transaction,
+                &id,
+                0,
+                &document.title,
+                &document.content,
+                embedding,
             )?;
             replace_code_index(&transaction, &id, document)?;
             bump_corpus_revision(&transaction)?;
@@ -329,34 +273,15 @@ impl Store {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
         let mut connection = self.writer();
-        let previous: Option<(String, bool, Option<String>, Option<String>)> = connection
-            .query_row(
-                "SELECT d.content_hash,length(d.content)>0,
-                        (SELECT c.policy_version FROM chunks c
-                         WHERE c.document_id=d.id ORDER BY c.ordinal LIMIT 1),
-                        (SELECT output_json FROM code_indexes WHERE document_id=d.id)
-                 FROM documents d WHERE d.id=?1",
-                [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        if previous
-            .as_ref()
-            .is_some_and(|(previous_hash, has_content, policy, code_index)| {
-                previous_hash == &hash
-                    && *has_content
-                    && policy.as_deref() == Some(CHUNKING_CONTRACT_VERSION)
-                    && code_index_current(document, code_index.as_deref())
-            })
-        {
+        if StoredDocumentState::load(&connection, &id)?.is_some_and(|stored| {
+            stored.is_current(&hash, document)
+                && stored.chunk_policy.as_deref() == Some(CHUNKING_CONTRACT_VERSION)
+        }) {
             return Ok(false);
         }
         let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
-        transaction.execute(
-            "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
-            [&id],
-        )?;
+        delete_document_chunk_fts(&transaction, &id)?;
         transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
         transaction.execute(
             "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
@@ -399,10 +324,7 @@ impl Store {
                     spec.policy_version,
                 ],
             )?;
-            transaction.execute(
-                "INSERT INTO chunks_fts(chunk_id,title,content) VALUES(?1,?2,?3)",
-                params![chunk_id, document.title, &spec.content],
-            )?;
+            index_inserted_chunk(&transaction, &chunk_id, &document.title, &spec.content)?;
         }
         replace_code_index(&transaction, &id, document)?;
         crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
@@ -414,43 +336,26 @@ impl Store {
     pub fn needs_update(&self, document: &Document) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
-        let connection = self.writer();
-        let previous: Option<(String, bool, Option<String>)> = connection
-            .query_row(
-                "SELECT content_hash,length(content)>0,
-                        (SELECT output_json FROM code_indexes WHERE document_id=documents.id)
-                 FROM documents WHERE id=?1",
-                [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        Ok(!previous
-            .as_ref()
-            .is_some_and(|(previous_hash, has_content, code_index)| {
-                previous_hash == &hash
-                    && *has_content
-                    && code_index_current(document, code_index.as_deref())
-            }))
+        // Ingest calls this outside any write transaction; the upsert that
+        // follows re-checks the stored hash under the writer.
+        let connection = self.reader();
+        Ok(!StoredDocumentState::load(&connection, &id)?
+            .is_some_and(|stored| stored.is_current(&hash, document)))
     }
 
     /// Structured chunking is a derived-index revision. A document with the
     /// same canonical hash still needs one rebuild when its chunks were
     /// created by the legacy ordinal-only policy.
     pub fn needs_structured_update(&self, document: &Document) -> Result<bool> {
-        if self.needs_update(document)? {
-            return Ok(true);
-        }
         let id = stable_id(&document.source, &document.source_id);
-        let connection = self.writer();
-        let policy: Option<String> = connection
-            .query_row(
-                "SELECT c.policy_version FROM chunks c
-                 WHERE c.document_id=?1 ORDER BY c.ordinal LIMIT 1",
-                [&id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(policy.as_deref() != Some(CHUNKING_CONTRACT_VERSION))
+        let hash = document_hash(document)?;
+        let connection = self.reader();
+        Ok(
+            !StoredDocumentState::load(&connection, &id)?.is_some_and(|stored| {
+                stored.is_current(&hash, document)
+                    && stored.chunk_policy.as_deref() == Some(CHUNKING_CONTRACT_VERSION)
+            }),
+        )
     }
 
     pub fn refresh_timestamp(&self, document: &Document) -> Result<()> {
@@ -503,11 +408,7 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for id in &stale {
-            transaction.execute(
-                "DELETE FROM chunks_fts WHERE chunk_id IN
-                 (SELECT id FROM chunks WHERE document_id=?1)",
-                [id],
-            )?;
+            delete_document_chunk_fts(&transaction, id)?;
             Self::release_tenant_bytes(&transaction, id)?;
             transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
             crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
@@ -534,11 +435,10 @@ impl Store {
         // expensive on large corpora, so compute them only after ACL filtering
         // has identified the rows that will be returned. The read transaction
         // keeps candidate metadata and summaries on one database snapshot.
-        let mut statement = transaction.prepare(
+        let mut statement = transaction.prepare(&format!(
             "WITH page AS MATERIALIZED (
-               SELECT id FROM documents
-               WHERE (?1 IS NULL OR project=?1)
-                 AND (?2 IS NULL OR source=?2)
+               SELECT d.id FROM documents d
+               WHERE {}
                  AND (?3 IS NULL OR instr(lower(title),lower(?3))>0
                       OR instr(lower(source),lower(?3))>0
                       OR instr(lower(source_id),lower(?3))>0)
@@ -549,7 +449,8 @@ impl Store {
              SELECT d.id,d.updated_at,d.acl_json
              FROM page JOIN documents d ON d.id=page.id
              ORDER BY d.updated_at DESC,d.id DESC",
-        )?;
+            document_scope_filter(project, source)
+        ))?;
         let page_size = limit.clamp(1, 100);
         let mut scan_cursor = cursor.cloned();
         let mut candidates = Vec::with_capacity(page_size.saturating_add(1));
@@ -1098,21 +999,22 @@ impl Store {
         project: Option<&str>,
         source: Option<&str>,
     ) -> Result<Vec<StoredChunk>> {
-        let connection = self.writer();
-        let mut statement = connection.prepare(
+        let connection = self.reader();
+        let mut statement = connection.prepare(&format!(
             "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
                     c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,
                     c.parent_key,c.previous_key,c.next_key,d.metadata_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
-             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
-        )?;
+             WHERE {}",
+            document_scope_filter(project, source)
+        ))?;
         let rows = statement.query_map(params![project, source], row_to_chunk)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
 
     pub fn public_acl_summary(&self) -> Result<Vec<PublicAclSummary>> {
-        let connection = self.writer();
+        let connection = self.reader();
         let mut statement = connection.prepare(
             "SELECT project,COUNT(*) FROM documents
              WHERE acl_json='[]' GROUP BY project ORDER BY project",
@@ -1245,33 +1147,77 @@ fn surrounding_documents(
     project: &str,
     principal_acl: &[String],
 ) -> Result<Vec<DocumentReference>> {
-    let mut statement = connection.prepare(
+    const CANDIDATES: usize = 64;
+    let Some(anchor) = connection
+        .query_row(
+            "SELECT updated_at FROM documents WHERE id=?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    // The nearest documents in time are the nearest on either side, so two
+    // range scans on (project, source, updated_at) replace sorting the whole
+    // source by distance. Each side is bounded by the overall candidate cap.
+    let mut candidates = Vec::with_capacity(CANDIDATES * 2);
+    for sql in [
         "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json
          FROM documents d
-         WHERE d.id<>?1 AND d.source=?2 AND d.project=?3
-         ORDER BY abs(julianday(d.updated_at)-julianday(
-             (SELECT updated_at FROM documents WHERE id=?1)
-         )),d.updated_at DESC,d.id DESC
-         LIMIT 64",
-    )?;
-    let rows = statement
-        .query_map(params![id, source, project], |row| {
-            Ok((
-                DocumentReference {
-                    id: row.get(0)?,
-                    source: row.get(1)?,
-                    source_id: row.get(2)?,
-                    title: row.get(3)?,
-                    uri: row.get(4)?,
-                    updated_at: row.get(5)?,
-                    project: row.get(6)?,
-                },
-                row.get::<_, String>(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+         WHERE d.project=?3 AND d.source=?2 AND d.updated_at>=?4 AND d.id<>?1
+         ORDER BY d.updated_at ASC,d.id ASC LIMIT ?5",
+        "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json
+         FROM documents d
+         WHERE d.project=?3 AND d.source=?2 AND d.updated_at<=?4 AND d.id<>?1
+         ORDER BY d.updated_at DESC,d.id DESC LIMIT ?5",
+    ] {
+        let mut statement = connection.prepare_cached(sql)?;
+        let rows = statement.query_map(
+            params![id, source, project, anchor, CANDIDATES as i64],
+            |row| {
+                Ok((
+                    DocumentReference {
+                        id: row.get(0)?,
+                        source: row.get(1)?,
+                        source_id: row.get(2)?,
+                        title: row.get(3)?,
+                        uri: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        project: row.get(6)?,
+                    },
+                    row.get::<_, String>(7)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            candidates.push(row?);
+        }
+    }
+    // Documents stamped exactly at the anchor time come back from both scans.
+    let mut seen = HashSet::new();
+    candidates.retain(|(reference, _)| seen.insert(reference.id.clone()));
+    let anchor_time = DateTime::parse_from_rfc3339(&anchor).ok();
+    let distance = |updated_at: &str| -> i64 {
+        match (anchor_time, DateTime::parse_from_rfc3339(updated_at)) {
+            (Some(anchor), Ok(time)) => (time - anchor)
+                .num_milliseconds()
+                .unsigned_abs()
+                .try_into()
+                .unwrap_or(i64::MAX),
+            _ => i64::MAX,
+        }
+    };
+    // Closest first; ties newest first, as the previous single query did.
+    candidates.sort_by(|(left, _), (right, _)| {
+        distance(&left.updated_at)
+            .cmp(&distance(&right.updated_at))
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    candidates.truncate(CANDIDATES);
     let mut references = Vec::with_capacity(8);
-    for (reference, acl_json) in rows {
+    for (reference, acl_json) in candidates {
         let acl: Vec<String> = serde_json::from_str(&acl_json)?;
         if acl_allows(&acl, principal_acl) {
             references.push(reference);
@@ -1281,4 +1227,120 @@ fn surrounding_documents(
         }
     }
     Ok(references)
+}
+
+/// Remove the FTS rows of one document's chunks.
+///
+/// The `chunk_id` guard never matches a row an older binary stored under a
+/// different rowid, so a mis-keyed index loses no other chunk's row.
+///
+/// Every `chunks_fts` row is stored under its chunk's rowid, so this is one
+/// rowid lookup per chunk. Matching on the UNINDEXED `chunk_id` column instead
+/// scans the whole FTS corpus for every replaced document. The implicit
+/// `chunks` rowid is stable: the table has a primary-key index, and SQLite's
+/// VACUUM and VACUUM INTO keep the rowids of indexed tables.
+pub(crate) fn delete_document_chunk_fts(connection: &Connection, document_id: &str) -> Result<()> {
+    connection
+        .prepare_cached(
+            "DELETE FROM chunks_fts WHERE rowid IN
+             (SELECT rowid FROM chunks WHERE document_id=?1)
+             AND chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
+        )?
+        .execute([document_id])?;
+    Ok(())
+}
+
+/// Index the chunk row this connection inserted last under the same rowid.
+/// `OR REPLACE` overwrites an orphaned FTS row that a damaged index might
+/// still hold for a reused rowid instead of failing the ingest.
+fn index_inserted_chunk(
+    connection: &Connection,
+    chunk_id: &str,
+    title: &str,
+    content: &str,
+) -> Result<()> {
+    let rowid = connection.last_insert_rowid();
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO chunks_fts(rowid,chunk_id,title,content)
+             VALUES(?1,?2,?3,?4)",
+        )?
+        .execute(params![rowid, chunk_id, title, content])?;
+    Ok(())
+}
+
+/// Insert one ordinal-keyed chunk (`{document_id}:{ordinal}`) and its FTS row.
+fn insert_ordinal_chunk(
+    connection: &Connection,
+    document_id: &str,
+    ordinal: usize,
+    title: &str,
+    content: &str,
+    embedding: &[f32],
+) -> Result<()> {
+    let chunk_id = format!("{document_id}:{ordinal}");
+    connection
+        .prepare_cached(
+            "INSERT INTO chunks(
+               id,document_id,ordinal,content,embedding_json,embedding_blob
+             ) VALUES(?1,?2,?3,?4,'[]',?5)",
+        )?
+        .execute(params![
+            chunk_id,
+            document_id,
+            i64::try_from(ordinal).unwrap_or(i64::MAX),
+            content,
+            encode_embedding(embedding)
+        ])?;
+    index_inserted_chunk(connection, &chunk_id, title, content)
+}
+
+/// The stored facts every "is this document unchanged?" check reads. Body
+/// presence uses `octet_length`, which SQLite answers from the record header
+/// without loading the body.
+pub(super) struct StoredDocumentState {
+    hash: String,
+    has_content: bool,
+    has_chunks: bool,
+    chunk_policy: Option<String>,
+    code_index: Option<StoredCodeIndex>,
+}
+
+impl StoredDocumentState {
+    pub(super) fn load(connection: &Connection, id: &str) -> Result<Option<Self>> {
+        Ok(connection
+            .prepare_cached(
+                "SELECT d.content_hash,octet_length(d.content)>0,
+                        EXISTS(SELECT 1 FROM chunks WHERE document_id=d.id),
+                        (SELECT c.policy_version FROM chunks c
+                         WHERE c.document_id=d.id ORDER BY c.ordinal LIMIT 1),
+                        ci.document_id IS NOT NULL,ci.parser_version,ci.cache_key
+                 FROM documents d LEFT JOIN code_indexes ci ON ci.document_id=d.id
+                 WHERE d.id=?1",
+            )?
+            .query_row([id], |row| {
+                Ok(Self {
+                    hash: row.get(0)?,
+                    has_content: row.get(1)?,
+                    has_chunks: row.get(2)?,
+                    chunk_policy: row.get(3)?,
+                    code_index: if row.get::<_, bool>(4)? {
+                        Some(StoredCodeIndex {
+                            parser_version: row.get(5)?,
+                            cache_key: row.get(6)?,
+                        })
+                    } else {
+                        None
+                    },
+                })
+            })
+            .optional()?)
+    }
+
+    /// Same canonical hash, a stored body, and a current code projection.
+    fn is_current(&self, hash: &str, document: &Document) -> bool {
+        self.hash == hash
+            && self.has_content
+            && code_index_current(document, self.code_index.as_ref())
+    }
 }

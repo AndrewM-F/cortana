@@ -85,6 +85,8 @@ pub struct CachedEmbedder {
     store: Store,
     max_entries: usize,
     inflight: Arc<SyncMutex<HashMap<String, Arc<InflightEntry>>>>,
+    /// Rows written since the last LRU prune; see [`CachedEmbedder::store_vectors`].
+    unpruned: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct InflightEntry {
@@ -116,6 +118,13 @@ impl Drop for InflightLeader {
 enum InflightRegistration {
     Leader(InflightLeader),
     Waiter(watch::Receiver<bool>),
+}
+
+/// New cache rows allowed between LRU prunes: a 250k-row cache prunes every
+/// 256 inserts (overshooting its bound by at most that), a tiny cache every
+/// insert.
+fn prune_interval(max_entries: usize) -> usize {
+    (max_entries / 1024).clamp(1, 256)
 }
 
 fn acquire_inflight(
@@ -151,7 +160,66 @@ impl CachedEmbedder {
             store,
             max_entries,
             inflight: Arc::new(SyncMutex::new(HashMap::new())),
+            unpruned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// Look texts up in the cache on the blocking pool: these are synchronous
+    /// SQLite reads and must not stall the async worker serving the query.
+    async fn cached_vectors(
+        &self,
+        fingerprint: &str,
+        texts: Vec<String>,
+        expected_dimension: Option<usize>,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let store = self.store.clone();
+        let fingerprint = fingerprint.to_string();
+        crate::retrieval::run_blocking(move || {
+            texts
+                .iter()
+                .map(|text| {
+                    store.cached_embedding_with_dimension(&fingerprint, text, expected_dimension)
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Cache a provider batch on the blocking pool and return the vectors the
+    /// cache selected, or `None` when another writer held SQLite's lock. The
+    /// LRU bound is enforced every `prune_interval` new rows rather than after
+    /// every miss: each prune counts the whole cache table.
+    async fn store_vectors(
+        &self,
+        fingerprint: &str,
+        pairs: Vec<(String, Vec<f32>)>,
+        expected_dimension: Option<usize>,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        let store = self.store.clone();
+        let fingerprint = fingerprint.to_string();
+        let max_entries = self.max_entries;
+        let unpruned = self.unpruned.clone();
+        crate::retrieval::run_blocking(move || {
+            let input = pairs
+                .iter()
+                .map(|(text, vector)| (text.as_str(), vector.as_slice()))
+                .collect::<Vec<_>>();
+            let selected = store.cache_embeddings_if_available_with_dimension(
+                &fingerprint,
+                &input,
+                expected_dimension,
+            )?;
+            if selected.is_some() {
+                let written = unpruned.fetch_add(pairs.len(), std::sync::atomic::Ordering::Relaxed)
+                    + pairs.len();
+                if written >= prune_interval(max_entries) {
+                    unpruned.store(0, std::sync::atomic::Ordering::Relaxed);
+                    store.prune_embedding_cache(max_entries)?;
+                }
+            }
+            Ok(selected)
+        })
+        .await
     }
 
     async fn embed_single_cached(&self, text: &str) -> Result<Vec<f32>> {
@@ -160,11 +228,12 @@ impl CachedEmbedder {
         let fingerprint = self.fingerprint();
         let key = format!("{fingerprint}\u{0}{text}");
         loop {
-            if let Some(vector) = self.store.cached_embedding_with_dimension(
-                &fingerprint,
-                text,
-                expected_dimension,
-            )? {
+            if let Some(vector) = self
+                .cached_vectors(&fingerprint, vec![text.to_string()], expected_dimension)
+                .await?
+                .pop()
+                .flatten()
+            {
                 return Ok(vector);
             }
 
@@ -186,14 +255,16 @@ impl CachedEmbedder {
                 )?;
                 let mut vector = vectors.into_iter().next().context("validated vector")?;
                 if self.max_entries > 0 {
-                    match self.store.cache_embeddings_if_available_with_dimension(
-                        &fingerprint,
-                        &[(text, vector.as_slice())],
-                        expected_dimension,
-                    )? {
+                    match self
+                        .store_vectors(
+                            &fingerprint,
+                            vec![(text.to_string(), vector.clone())],
+                            expected_dimension,
+                        )
+                        .await?
+                    {
                         Some(mut selected) => {
                             vector = selected.pop().context("cache write returned no vector")?;
-                            self.store.prune_embedding_cache(self.max_entries)?;
                         }
                         None => {
                             tracing::warn!(
@@ -220,14 +291,25 @@ impl CachedEmbedder {
 
         loop {
             let mut missing = HashMap::<String, Vec<usize>>::new();
+            let lookups = input
+                .iter()
+                .filter(|text| !resolved.contains_key(*text))
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let looked_up = lookups
+                .clone()
+                .into_iter()
+                .zip(
+                    self.cached_vectors(&fingerprint, lookups, expected_dimension)
+                        .await?,
+                )
+                .collect::<HashMap<_, _>>();
             for (index, text) in input.iter().enumerate() {
                 let vector = match resolved.get(text) {
                     Some(vector) => Some(vector.clone()),
-                    None => self.store.cached_embedding_with_dimension(
-                        &fingerprint,
-                        text,
-                        expected_dimension,
-                    )?,
+                    None => looked_up.get(text).cloned().flatten(),
                 };
                 if let Some(vector) = vector {
                     output[index] = Some(vector);
@@ -289,20 +371,14 @@ impl CachedEmbedder {
                             .zip(vectors)
                             .collect::<Vec<_>>();
                         if self.max_entries > 0 {
-                            let cache_input = pairs
-                                .iter()
-                                .map(|(text, vector)| (text.as_str(), vector.as_slice()))
-                                .collect::<Vec<_>>();
-                            match self.store.cache_embeddings_if_available_with_dimension(
-                                &fingerprint,
-                                &cache_input,
-                                expected_dimension,
-                            )? {
+                            match self
+                                .store_vectors(&fingerprint, pairs.clone(), expected_dimension)
+                                .await?
+                            {
                                 Some(selected) => {
                                     for ((_, vector), cached) in pairs.iter_mut().zip(selected) {
                                         *vector = cached;
                                     }
-                                    self.store.prune_embedding_cache(self.max_entries)?;
                                 }
                                 None => {
                                     tracing::warn!(
@@ -863,7 +939,9 @@ mod tests {
         assert_eq!(inner.texts.load(Ordering::SeqCst), 2);
         let stats = store.stats().expect("cache stats");
         assert_eq!(stats.embedding_cache_entries, 2);
-        assert_eq!(stats.embedding_cache_hits, 3);
+        // A batch looks each distinct text up once, so the repeated text
+        // counts one hit.
+        assert_eq!(stats.embedding_cache_hits, 2);
     }
 
     fn contract_embedder(

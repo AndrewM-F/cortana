@@ -209,6 +209,14 @@ async fn main() -> Result<()> {
         anyhow::ensure!(report.passed, "model-backed evaluation thresholds failed");
         return Ok(());
     }
+    // Status/start/stop/restart/uninstall only talk to the service manager:
+    // run them before loading the configuration so a broken config can still
+    // stop services and status polls stay cheap.
+    if let Some(Command::Service { action }) = cli.command.as_ref()
+        && !matches!(action, ServiceAction::Install { .. })
+    {
+        return manage_installed_service(action);
+    }
     let config_path = cli.config.clone().unwrap_or_else(default_config_path);
     let mut config = Config::load(Some(&config_path))?;
     config.load_environment()?;
@@ -397,33 +405,9 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
-    // Store::open may run schema/backfill migrations and ensure_fingerprint
-    // below may write metadata. Acquire the same process-wide lock before
-    // opening the store for commands that mutate the index so startup work
-    // cannot overlap another sync, backup, or restore.
-    let startup_lock = if command_requires_sync_lock(cli.command.as_ref()) {
-        Some(SyncLock::acquire(&config.data_dir.join("sync.lock"))?)
-    } else {
-        None
-    };
-    let store = Store::open(&config.database_path())?;
-    store.configure_memory_limit(config.memory.max_active)?;
-    if let Some(Command::Memory { action }) = cli.command.as_ref() {
-        return manage_memory(&config, &store, action);
-    }
-    if let Some(Command::Acl { action }) = cli.command.as_ref() {
-        let _lock = startup_lock.as_ref();
-        if matches!(action, AclAction::Apply { .. }) {
-            anyhow::ensure!(_lock.is_some(), "missing startup sync lock for ACL apply");
-        }
-        return manage_acl(&config, &store, action);
-    }
-    if let Some(Command::Audit { action }) = cli.command.as_ref() {
-        return manage_audit(&config, &store, action);
-    }
-    if let Some(Command::Identity { action }) = cli.command.as_ref() {
-        return manage_identity(&config, &store, action);
-    }
+    // The relay and the tenant/team control planes keep their own state and
+    // never touch the local store: dispatch them before opening it (and so
+    // before its migrations and locks).
     if let Some(Command::Relay {
         bind,
         data_dir,
@@ -458,17 +442,44 @@ async fn main() -> Result<()> {
         );
         return relay.serve(listener).await;
     }
-    if let Some(Command::SyncBundle { action }) = cli.command.as_ref() {
-        return manage_sync(&config, &store, action).await;
-    }
-    if let Some(Command::Fleet { action }) = cli.command.as_ref() {
-        return manage_fleet(&config, &store, action);
-    }
     if let Some(Command::Tenant { action }) = cli.command.as_ref() {
         return manage_tenant(action);
     }
     if let Some(Command::Team { action }) = cli.command.as_ref() {
         return manage_team(action);
+    }
+    // Store::open may run schema/backfill migrations and ensure_fingerprint
+    // below may write metadata. Acquire the same process-wide lock before
+    // opening the store for commands that mutate the index so startup work
+    // cannot overlap another sync, backup, or restore.
+    let startup_lock = if command_requires_sync_lock(cli.command.as_ref()) {
+        Some(SyncLock::acquire(&config.data_dir.join("sync.lock"))?)
+    } else {
+        None
+    };
+    let store = Store::open(&config.database_path())?;
+    store.configure_memory_limit(config.memory.max_active)?;
+    if let Some(Command::Memory { action }) = cli.command.as_ref() {
+        return manage_memory(&config, &store, action);
+    }
+    if let Some(Command::Acl { action }) = cli.command.as_ref() {
+        let _lock = startup_lock.as_ref();
+        if matches!(action, AclAction::Apply { .. }) {
+            anyhow::ensure!(_lock.is_some(), "missing startup sync lock for ACL apply");
+        }
+        return manage_acl(&config, &store, action);
+    }
+    if let Some(Command::Audit { action }) = cli.command.as_ref() {
+        return manage_audit(&config, &store, action);
+    }
+    if let Some(Command::Identity { action }) = cli.command.as_ref() {
+        return manage_identity(&config, &store, action);
+    }
+    if let Some(Command::SyncBundle { action }) = cli.command.as_ref() {
+        return manage_sync(&config, &store, action).await;
+    }
+    if let Some(Command::Fleet { action }) = cli.command.as_ref() {
+        return manage_fleet(&config, &store, action);
     }
     if let Some(Command::Migrations { action }) = cli.command.as_ref() {
         return manage_migrations(&store, action);

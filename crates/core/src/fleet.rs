@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD as BASE64;
 use chacha20poly1305::{
-    ChaCha20Poly1305, Nonce,
+    ChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
 use ed25519_dalek::{Signer, Verifier, VerifyingKey};
@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::device_identity::{
-    DeviceStatus, Registry, expand_key, fingerprint, random_bytes, storage_seal_key,
-    unseal_self_secrets,
+    DeviceStatus, Registry, agreement_key_from_slice, expand_key, fingerprint, nonce_from_slice,
+    random_bytes, storage_seal_key, unseal_self_secrets,
 };
 use crate::store::Store;
 use x25519_dalek::PublicKey as AgreementPublic;
@@ -131,6 +131,17 @@ pub fn issue_task_grant(
     let secrets = unseal_self_secrets(&seal_key, registry, &issuer)?;
 
     let now = chrono::Utc::now();
+    if request.ttl_seconds <= 0 {
+        bail!("grant ttl must be a positive number of seconds");
+    }
+    let expires_at = chrono::Duration::try_seconds(request.ttl_seconds)
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "grant ttl of {} seconds is out of range",
+                request.ttl_seconds
+            )
+        })?;
     let claims = json!(TaskGrantClaims {
         token_id: uuid::Uuid::new_v4().to_string(),
         job_id: request.job_id.clone(),
@@ -141,7 +152,7 @@ pub fn issue_task_grant(
         max_documents: request.max_documents,
         max_bytes: request.max_bytes,
         issued_at: now.to_rfc3339(),
-        expires_at: (now + chrono::Duration::seconds(request.ttl_seconds)).to_rfc3339(),
+        expires_at: expires_at.to_rfc3339(),
         audience: request.audience.clone(),
     });
     let claims_bytes = serde_json::to_vec(&claims)?;
@@ -218,8 +229,7 @@ pub fn seal_result(
     let owner_agreement = BASE64
         .decode(&owner_entry.summary.agreement_public)
         .context("owner agreement key is not valid base64")?;
-    let mut owner_key = [0u8; 32];
-    owner_key.copy_from_slice(&owner_agreement);
+    let owner_key = agreement_key_from_slice(&owner_agreement, "owner agreement key")?;
 
     let seal_key = storage_seal_key(recovery_key, &BASE64.decode(&registry.salt)?)?;
     let secrets = unseal_self_secrets(&seal_key, registry, &executor)?;
@@ -231,7 +241,7 @@ pub fn seal_result(
     let hkdf = Hkdf::<Sha256>::new(Some(&nonce_bytes), shared.as_bytes());
     let envelope_key = expand_key(&hkdf, b"cortana.fleet.v1/result")?;
     let cipher = ChaCha20Poly1305::new_from_slice(&envelope_key)?;
-    let nonce = &Nonce::try_from(&nonce_bytes[..]).expect("nonce is 12 bytes");
+    let nonce = &nonce_from_slice(&nonce_bytes)?;
 
     let header = json!({
         "format": FLEET_CONTRACT,
@@ -352,8 +362,7 @@ pub fn open_result(
     let executor_agreement = BASE64
         .decode(&executor_entry.summary.agreement_public)
         .context("executor agreement key is not valid base64")?;
-    let mut executor_key = [0u8; 32];
-    executor_key.copy_from_slice(&executor_agreement);
+    let executor_key = agreement_key_from_slice(&executor_agreement, "executor agreement key")?;
 
     let seal_key = storage_seal_key(recovery_key, &BASE64.decode(&registry.salt)?)?;
     let secrets = unseal_self_secrets(&seal_key, registry, &owner)?;
@@ -363,7 +372,7 @@ pub fn open_result(
     let hkdf = Hkdf::<Sha256>::new(Some(&nonce_bytes), shared.as_bytes());
     let envelope_key = expand_key(&hkdf, b"cortana.fleet.v1/result")?;
     let cipher = ChaCha20Poly1305::new_from_slice(&envelope_key)?;
-    let nonce = &Nonce::try_from(&nonce_bytes[..]).expect("nonce is 12 bytes");
+    let nonce = &nonce_from_slice(&nonce_bytes)?;
     let payload = cipher
         .decrypt(
             nonce,
@@ -465,12 +474,24 @@ mod tests {
         let registry = device_identity::load(&store_a)
             .expect("load")
             .expect("registry");
-        let token = issue_task_grant(&store_a, &registry, &recovery, &grant_request(&device_b, 0))
+        for ttl in [0, -1, i64::MIN, i64::MAX] {
+            assert!(
+                issue_task_grant(
+                    &store_a,
+                    &registry,
+                    &recovery,
+                    &grant_request(&device_b, ttl)
+                )
+                .is_err(),
+                "ttl {ttl} must be rejected without panicking"
+            );
+        }
+        let token = issue_task_grant(&store_a, &registry, &recovery, &grant_request(&device_b, 1))
             .expect("issue");
         let worker_registry = device_identity::load(&store_b)
             .expect("load")
             .expect("registry");
-        let later = chrono::Utc::now() + chrono::Duration::seconds(1);
+        let later = chrono::Utc::now() + chrono::Duration::seconds(2);
         assert!(verify_task_grant(&store_b, &worker_registry, &token, later).is_err());
 
         // The owner device is not the audience.

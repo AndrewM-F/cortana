@@ -108,6 +108,25 @@ struct ConnectorProcessGuard {
     completed: bool,
 }
 
+/// Terminates a connector's Job Object and waits (up to 5 s) for it to
+/// empty, polling with an async sleep so the wait never blocks a runtime
+/// worker thread.
+#[cfg(windows)]
+async fn terminate_job(job: &JobObject) -> bool {
+    if job.terminate_members().is_err() {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match job.active_processes() {
+            Ok(0) => return true,
+            Err(_) => return false,
+            Ok(_) if tokio::time::Instant::now() >= deadline => return false,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
 impl Drop for ConnectorProcessGuard {
     fn drop(&mut self) {
         if self.completed {
@@ -237,7 +256,10 @@ impl ConnectorProcessGuard {
         #[cfg(unix)]
         let group_cleaned = self.kill_owned_group();
         #[cfg(windows)]
-        let group_cleaned = self.job.as_ref().is_some_and(|job| job.terminate().is_ok());
+        let group_cleaned = match self.job.as_ref() {
+            Some(job) => terminate_job(job).await,
+            None => false,
+        };
         #[cfg(all(not(unix), not(windows)))]
         let group_cleaned = false;
 

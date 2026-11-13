@@ -172,7 +172,10 @@ async fn upload_bundle(
     if recipient.trim().is_empty() || recipient.len() > 128 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if body.is_empty() || body.len() > BUNDLE_BYTE_LIMIT {
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if body.len() > BUNDLE_BYTE_LIMIT {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let connection = lock_recovering(&state.connection, "relay");
@@ -593,6 +596,13 @@ mod tests {
         let payload = vec![0u8; BUNDLE_BYTE_LIMIT + 1];
         let response = upload(app, "device-b", &payload).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn empty_bundles_are_bad_requests_not_oversize() {
+        let (_guard, app) = test_relay(None);
+        let response = upload(app, "device-b", b"").await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::embed::Embedder;
 use crate::service;
 use crate::source_validation;
-use crate::store::Store;
+use crate::store::{Store, StoreStats};
 
 const READINESS_EMBEDDING_TIMEOUT_MIN_SECONDS: u64 = 15;
 const READINESS_EMBEDDING_TIMEOUT_MAX_SECONDS: u64 = 300;
@@ -46,8 +46,10 @@ pub async fn run(
     storage_timeout_seconds: u64,
     allow_sync_service: bool,
 ) -> ReadinessReport {
-    let embedding_generation = embedding_generation_status(store, embedder);
-    let embedding_index = embedding_index_check(store, embedder);
+    // One stats read feeds both the generation summary and the index check.
+    let stats = store.stats();
+    let embedding_generation = embedding_generation_status(stats.as_ref(), embedder);
+    let embedding_index = embedding_index_check(stats.as_ref(), embedder);
     let acl = public_acl_check(config, store);
     let sync = sync_check(allow_sync_service);
     let validation = source_validation_check(config, allow_sync_service);
@@ -184,10 +186,13 @@ async fn database_check(store: &Store, timeout: Duration) -> ReadinessCheck {
     .await
 }
 
-fn embedding_index_check(store: &Store, embedder: &dyn Embedder) -> ReadinessCheck {
+fn embedding_index_check(
+    stats: Result<&StoreStats, &anyhow::Error>,
+    embedder: &dyn Embedder,
+) -> ReadinessCheck {
     let configured_fingerprint = embedder.fingerprint();
-    match store.stats() {
-        Ok(stats) => match stats.embedding_fingerprint {
+    match stats {
+        Ok(stats) => match stats.embedding_fingerprint.clone() {
             None => ReadinessCheck {
                 name: "embedding-index".into(),
                 passed: true,
@@ -217,12 +222,14 @@ fn embedding_index_check(store: &Store, embedder: &dyn Embedder) -> ReadinessChe
     }
 }
 
-fn embedding_generation_status(store: &Store, embedder: &dyn Embedder) -> EmbeddingGeneration {
+fn embedding_generation_status(
+    stats: Result<&StoreStats, &anyhow::Error>,
+    embedder: &dyn Embedder,
+) -> EmbeddingGeneration {
     EmbeddingGeneration {
-        stored: store
-            .stats()
+        stored: stats
             .ok()
-            .and_then(|stats| stats.embedding_fingerprint),
+            .and_then(|stats| stats.embedding_fingerprint.clone()),
         configured: embedder.fingerprint(),
     }
 }
@@ -909,7 +916,7 @@ mod tests {
             .expect("fingerprint");
         let embedder = crate::embed::DeterministicEmbedder::new(32);
 
-        let check = embedding_index_check(&store, &embedder);
+        let check = embedding_index_check(store.stats().as_ref(), &embedder);
         assert!(!check.passed);
         assert_eq!(check.name, "embedding-index");
         assert!(check.detail.contains("deterministic:16"));

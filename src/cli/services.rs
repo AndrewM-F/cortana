@@ -83,6 +83,20 @@ pub(crate) fn manage_service(
                 },
             )
         }
+        _ => manage_installed_service(action),
+    }
+}
+
+/// Service actions that never read the Cortana configuration: status,
+/// start, stop, restart and uninstall talk only to the service manager, so
+/// they run before the configuration is loaded and still work (for example,
+/// to stop services) when the configuration is broken. Only `install` needs
+/// it.
+pub(crate) fn manage_installed_service(action: &ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Install { .. } => {
+            anyhow::bail!("service install requires the Cortana configuration")
+        }
         ServiceAction::Status { json } => {
             let report = service::status()?;
             if *json {

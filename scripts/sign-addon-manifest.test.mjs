@@ -4,12 +4,48 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { zstdCompressSync } from 'node:zlib'
 import {
   SIGNING_KEY_CONFIG,
   addonAssetNames,
   assertSigningConfigured,
   stageAddon,
+  tarEntries,
 } from './sign-addon-manifest.mjs'
+
+/** A minimal ustar archive of `[name, contents]` files; names over 100 bytes use a pax header. */
+function tar(files) {
+  const blocks = []
+  const entry = (name, body, type) => {
+    const header = Buffer.alloc(512)
+    header.write(name.slice(0, 100), 0)
+    header.write('0000644\0', 100)
+    header.write(`${body.length.toString(8).padStart(11, '0')}\0`, 124)
+    header.write(type, 156)
+    header.write('ustar\0', 257)
+    blocks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512))
+  }
+  for (const [name, contents] of files) {
+    const body = Buffer.from(contents)
+    if (name.length > 100) {
+      const record = ` path=${name}\n`
+      let length = record.length
+      length += String(length + String(length).length).length
+      entry('PaxHeader', Buffer.from(`${length}${record}`), 'x')
+    }
+    entry(name, body, '0')
+  }
+  blocks.push(Buffer.alloc(1024))
+  return Buffer.concat(blocks)
+}
+const appArchive = (runtime) =>
+  zstdCompressSync(
+    tar([
+      ['Cortana/Resources/version.json', '{}'],
+      ['Cortana/Resources/app/sidecars/cortana-desktop-bridge', 'bridge'],
+      ['Cortana/Resources/app/sidecars/cortana', runtime],
+    ])
+  )
 
 const immutable = 'public, max-age=31536000, immutable'
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -41,6 +77,10 @@ function fixture(t, publicKey = 'AAAA') {
   const out = join(root, 'out')
   mkdirSync(join(out, 'cortana/v1.2.0'), { recursive: true })
   mkdirSync(join(out, 'cortana/channels'), { recursive: true })
+  writeFileSync(
+    join(out, 'cortana/v1.2.0/Cortana-v1.2.0-linux-x64.tar.zst'),
+    appArchive('cortana runtime')
+  )
   writeFileSync(join(out, 'cortana/v1.2.0/release.json'), releaseDocument('v1.2.0', 'daily'))
   writeFileSync(join(out, 'cortana/channels/daily.json'), releaseDocument('v1.2.0', 'daily'))
   writeFileSync(join(out, 'cortana/channels/dev.json'), releaseDocument('v1.3.0-dev.1', 'dev'))
@@ -182,5 +222,51 @@ test('a failed signature leaves the upload plan unchanged and a staged artifact 
   assert.throws(
     () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: () => {} }),
     /EEXIST/
+  )
+})
+
+test('tar entries resolve ustar prefixes and pax long names', () => {
+  const long = `Cortana.app/Contents/Resources/${'nested/'.repeat(14)}app/sidecars/cortana`
+  const entries = [
+    ...tarEntries(
+      tar([
+        ['short', 'a'],
+        [long, 'runtime'],
+      ])
+    ),
+  ]
+  assert.deepEqual(
+    entries.map(([name, bytes]) => [name, bytes.toString()]),
+    [
+      ['short', 'a'],
+      [long, 'runtime'],
+    ]
+  )
+})
+
+test('a runtime that is not the one in the staged app payload is never signed', (t) => {
+  const { root, out } = fixture(t)
+  writeFileSync(join(root, 'apps/desktop-electrobun/build/sidecars/cortana'), 'stale runtime')
+  const before = readFileSync(join(out, 'upload-plan.json'), 'utf8')
+  assert.throws(
+    () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
+    /is not the runtime packaged in the staged app payload/
+  )
+  assert.equal(readFileSync(join(out, 'upload-plan.json'), 'utf8'), before)
+  assert.throws(
+    () => readFileSync(join(out, 'cortana/v1.2.0/cortana-addon-v1.2.0-linux-x64')),
+    /ENOENT/
+  )
+})
+
+test('signing refuses when no staged app archive packages a runtime', (t) => {
+  const { root, out } = fixture(t)
+  writeFileSync(
+    join(out, 'cortana/v1.2.0/Cortana-v1.2.0-linux-x64.tar.zst'),
+    zstdCompressSync(tar([['Cortana/Resources/version.json', '{}']]))
+  )
+  assert.throws(
+    () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
+    /no staged cortana\/v1\.2\.0 app archive packages a cortana runtime/
   )
 })

@@ -88,10 +88,16 @@ impl Store {
             active_count < observation::MAX_CANDIDATES_PER_PROJECT as i64,
             "candidate limit reached for project; review, cancel, or expire pending observations"
         );
+        // The text range uses idx_memory_candidates_creator_recent; it starts
+        // a minute early so rows written with another RFC 3339 precision are
+        // not missed, and julianday() keeps the exact one-hour boundary.
+        let recent_floor = (Utc::now() - chrono::Duration::minutes(61))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let recent_count: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM memory_candidates
-             WHERE created_by=?1 AND julianday(created_at)>=julianday(?2,'-1 hour')",
-            params![principal_id, now],
+             WHERE created_by=?1 AND created_at>=?3
+               AND julianday(created_at)>=julianday(?2,'-1 hour')",
+            params![principal_id, now, recent_floor],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
@@ -485,6 +491,18 @@ impl Store {
         let candidate = self
             .memory_candidate(id)?
             .ok_or_else(|| anyhow::anyhow!("memory candidate not found"))?;
+        self.classify_loaded_memory_candidate(&candidate, principal_id, principal_acl, owner)
+    }
+
+    /// Classify a candidate the caller has already loaded (after expiring
+    /// stale candidates), so consolidation does not repeat both steps.
+    fn classify_loaded_memory_candidate(
+        &self,
+        candidate: &ObservationCandidate,
+        principal_id: &str,
+        principal_acl: &[String],
+        owner: bool,
+    ) -> Result<CandidateClassification> {
         anyhow::ensure!(
             owner || acl_allows(&candidate.acl, principal_acl),
             "candidate ACL denied"
@@ -526,7 +544,7 @@ impl Store {
                 principal_acl,
             )?
         };
-        Ok(classification::classify(&candidate, &memories))
+        Ok(classification::classify(candidate, &memories))
     }
 
     /// Evaluate and, when permitted, atomically promote a pending candidate.
@@ -607,7 +625,7 @@ impl Store {
             "owner-global candidate scope requires owner authorization"
         );
         let classification =
-            self.classify_memory_candidate(id, principal_id, principal_acl, owner)?;
+            self.classify_loaded_memory_candidate(&candidate, principal_id, principal_acl, owner)?;
         let mut report = consolidation::evaluate(
             &candidate,
             &classification,
@@ -671,7 +689,7 @@ impl Store {
                 Some("candidate"),
                 "cancelled",
                 Some(stale_jobs),
-                10_000,
+                self.audit_max_events(),
             );
         }
         let legacy_terminal: Option<(String, i64, Option<String>)> = transaction
@@ -713,7 +731,7 @@ impl Store {
                     &status,
                     Some(1),
                     0,
-                    10_000,
+                    self.audit_max_events(),
                 )?;
                 return Ok(ConsolidationOutcome {
                     candidate_id: id.into(),
@@ -723,40 +741,8 @@ impl Store {
                     attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
                 });
             }
-            let reconciled = transaction.execute(
-                "UPDATE memory_consolidation_jobs
-                 SET status=?3,last_error=?4,updated_at=?5
-                 WHERE candidate_id=?1 AND policy_version=?2
-                   AND status IN ('queued','running','retry','paused')",
-                params![
-                    id,
-                    policy_identity,
-                    reconciled_status,
-                    format!("candidate-terminal:{}", candidate.status),
-                    now
-                ],
-            )?;
-            if reconciled > 0 {
-                transaction.commit()?;
-                drop(connection);
-                self.record_audit(
-                    "system",
-                    "memory.consolidation.reconcile",
-                    Some(&candidate.project),
-                    Some("candidate"),
-                    reconciled_status,
-                    Some(1),
-                    0,
-                    10_000,
-                )?;
-                return Ok(ConsolidationOutcome {
-                    candidate_id: id.into(),
-                    status: reconciled_status.into(),
-                    decision: report,
-                    memory_id: None,
-                    attempts: 0,
-                });
-            }
+            // Jobs the UPDATE above just reconciled are terminal now and are
+            // reported (with their attempts and memory id) by this lookup.
             let current_terminal: Option<(String, i64, Option<String>)> = transaction
                 .query_row(
                     "SELECT status,attempts,memory_id FROM memory_consolidation_jobs
@@ -777,7 +763,7 @@ impl Store {
                     &status,
                     Some(1),
                     0,
-                    10_000,
+                    self.audit_max_events(),
                 )?;
                 return Ok(ConsolidationOutcome {
                     candidate_id: id.into(),
@@ -817,7 +803,7 @@ impl Store {
                 reconciled_status,
                 Some(1),
                 0,
-                10_000,
+                self.audit_max_events(),
             )?;
             return Ok(ConsolidationOutcome {
                 candidate_id: id.into(),
@@ -980,7 +966,7 @@ impl Store {
                 "review",
                 Some(1),
                 0,
-                10_000,
+                self.audit_max_events(),
             )?;
             return Ok(ConsolidationOutcome {
                 candidate_id: id.into(),
@@ -1066,18 +1052,30 @@ impl Store {
                     axes,
                 ) {
                     Ok(id) => id,
-                    Err(_) => {
+                    Err(error) => {
                         transaction.rollback()?;
-                        let retry_status = if next_attempt > i64::from(policy.max_retries) {
-                            "dead-letter"
+                        // Storage errors may clear on retry. Anything else is
+                        // the canonical write refusing the record (ACL,
+                        // scope, active-memory limit, supersession target),
+                        // which a retry repeats: dead-letter it with the reason.
+                        let transient = error.downcast_ref::<rusqlite::Error>().is_some();
+                        let (retry_status, last_error) = if !transient {
+                            let reason = error.to_string();
+                            let reason = reason
+                                .char_indices()
+                                .nth(200)
+                                .map_or(reason.as_str(), |(end, _)| &reason[..end]);
+                            ("dead-letter", format!("canonical-write-rejected: {reason}"))
+                        } else if next_attempt > i64::from(policy.max_retries) {
+                            ("dead-letter", "canonical-write-failed".to_string())
                         } else {
-                            "retry"
+                            ("retry", "canonical-write-failed".to_string())
                         };
                         connection.execute(
                             "UPDATE memory_consolidation_jobs
-                             SET status=?2,last_error='canonical-write-failed',updated_at=?3
+                             SET status=?2,last_error=?4,updated_at=?3
                              WHERE id=?1",
-                            params![job_id, retry_status, memory::now()],
+                            params![job_id, retry_status, memory::now(), last_error],
                         )?;
                         drop(connection);
                         self.record_audit(
@@ -1088,7 +1086,7 @@ impl Store {
                             retry_status,
                             Some(1),
                             0,
-                            10_000,
+                            self.audit_max_events(),
                         )?;
                         return Ok(ConsolidationOutcome {
                             candidate_id: id.into(),
@@ -1141,7 +1139,7 @@ impl Store {
             status,
             Some(1),
             0,
-            10_000,
+            self.audit_max_events(),
         )?;
         Ok(ConsolidationOutcome {
             candidate_id: id.into(),
@@ -1204,7 +1202,7 @@ impl Store {
                         "failed",
                         None,
                         0,
-                        10_000,
+                        self.audit_max_events(),
                     )?;
                     return Err(error);
                 }
@@ -1237,7 +1235,7 @@ impl Store {
             "paused",
             Some(changed),
             0,
-            10_000,
+            self.audit_max_events(),
         )?;
         Ok(changed)
     }
@@ -1276,7 +1274,7 @@ impl Store {
             "queued",
             Some(changed),
             0,
-            10_000,
+            self.audit_max_events(),
         )?;
         Ok(changed)
     }
@@ -1569,7 +1567,7 @@ impl Store {
                 "succeeded",
                 Some(changed),
                 0,
-                10_000,
+                self.audit_max_events(),
             )?;
         }
         Ok(changed)

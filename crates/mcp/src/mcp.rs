@@ -28,6 +28,10 @@ use crate::{
     store::Store,
 };
 
+/// Tool output: `Err` reaches the client as a result with `isError: true`, so
+/// agents can tell a failure apart from an empty or partial answer.
+type ToolResult = Result<String, String>;
+
 const MAX_SCOPE_BYTES: usize = 256;
 const STATS_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -257,7 +261,64 @@ enum PrincipalSource {
     Reloadable {
         config_path: PathBuf,
         token_env: String,
+        cache: Arc<std::sync::Mutex<Option<CachedPrincipal>>>,
     },
+}
+
+/// The principal resolved from the policy files as they were when it was read.
+/// Every tool call still checks the files, but parsing the config, reading the
+/// env file and rebuilding the auth policy only happen when one changed.
+struct CachedPrincipal {
+    env_file: Option<PathBuf>,
+    files: Vec<FileStamp>,
+    // The policy and token, not the resolved principal: authenticating on
+    // every call keeps credential expiry exact while the files are unchanged.
+    policy: AuthPolicy,
+    token: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+impl FileStamp {
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+            #[cfg(unix)]
+            mode: std::os::unix::fs::MetadataExt::mode(&metadata),
+        })
+    }
+}
+
+fn policy_stamps(
+    config_path: &std::path::Path,
+    env_file: Option<&std::path::Path>,
+) -> Vec<FileStamp> {
+    [Some(config_path), env_file]
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            FileStamp::of(path).unwrap_or(FileStamp {
+                len: u64::MAX,
+                modified: None,
+                #[cfg(unix)]
+                inode: 0,
+                #[cfg(unix)]
+                mode: 0,
+            })
+        })
+        .collect()
 }
 
 impl PrincipalSource {
@@ -267,7 +328,22 @@ impl PrincipalSource {
             Self::Reloadable {
                 config_path,
                 token_env,
+                cache,
             } => {
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(cached) = cache.as_ref()
+                    && cached.files == policy_stamps(config_path, cached.env_file.as_deref())
+                {
+                    return cached.policy.authenticate(&cached.token).ok_or_else(|| {
+                        anyhow::anyhow!("MCP token does not match a configured principal")
+                    });
+                }
+                // Stamp before reading, so a write that lands during the read
+                // invalidates the entry on the next call.
+                *cache = None;
+                let before_config = FileStamp::of(config_path);
                 let mut config = Config::load(Some(config_path))?;
                 config.load_environment()?;
                 let token = config
@@ -276,11 +352,20 @@ impl PrincipalSource {
                     .cloned()
                     .or_else(|| std::env::var(token_env).ok())
                     .ok_or_else(|| anyhow::anyhow!("MCP token environment variable is not set"))?;
-                AuthPolicy::from_config_file_preferred(&config)?
-                    .authenticate(&token)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("MCP token does not match a configured principal")
-                    })
+                let policy = AuthPolicy::from_config_file_preferred(&config)?;
+                let principal = policy.authenticate(&token).ok_or_else(|| {
+                    anyhow::anyhow!("MCP token does not match a configured principal")
+                })?;
+                let files = policy_stamps(config_path, config.runtime.env_file.as_deref());
+                if before_config.is_some() && files.first() == before_config.as_ref() {
+                    *cache = Some(CachedPrincipal {
+                        env_file: config.runtime.env_file.clone(),
+                        files,
+                        policy,
+                        token,
+                    });
+                }
+                Ok(principal)
             }
         }
     }
@@ -334,6 +419,7 @@ impl BrainServer {
         self.principal = PrincipalSource::Reloadable {
             config_path: config_path.into(),
             token_env: token_env.into(),
+            cache: Arc::default(),
         };
         self
     }
@@ -365,7 +451,7 @@ impl BrainServer {
     #[tool(
         description = "Hybrid semantic and exact-term search across configured knowledge sources"
     )]
-    async fn search(&self, Parameters(params): Parameters<SearchParams>) -> String {
+    async fn search(&self, Parameters(params): Parameters<SearchParams>) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -379,7 +465,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(QUERY_SCOPE) {
@@ -392,7 +478,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: query scope required".into();
+            return Err("authorization error: query scope required".into());
         }
         if let Err(error) = validate_request(
             &params.query,
@@ -408,7 +494,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return format!("invalid request: {error}");
+            return Err(format!("invalid request: {error}"));
         }
         let acl = principal.visible_acl();
         match retrieval::retrieve_scoped_with_status_tuned(
@@ -443,7 +529,7 @@ impl BrainServer {
                     Some(retrieval.evidence.len()),
                     started,
                 );
-                serde_json::to_string(&retrieval.evidence).unwrap_or_else(|error| error.to_string())
+                json_output(&retrieval.evidence)
             }
             Err(error) => {
                 self.audit_principal(
@@ -455,7 +541,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("retrieval error: {error}")
+                Err(format!("retrieval error: {error}"))
             }
         }
     }
@@ -463,7 +549,7 @@ impl BrainServer {
     #[tool(
         description = "Build a token-bounded, citation-ready context bundle. Agents should prefer this tool before answering questions about the user or their work."
     )]
-    async fn context(&self, Parameters(params): Parameters<ContextParams>) -> String {
+    async fn context(&self, Parameters(params): Parameters<ContextParams>) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -477,7 +563,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(QUERY_SCOPE) {
@@ -490,7 +576,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: query scope required".into();
+            return Err("authorization error: query scope required".into());
         }
         if let Err(error) = validate_request(
             &params.query,
@@ -506,7 +592,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return format!("invalid request: {error}");
+            return Err(format!("invalid request: {error}"));
         }
         let acl = principal.visible_acl();
         match retrieval::retrieve_scoped_with_status_tuned(
@@ -574,12 +660,12 @@ impl BrainServer {
                 let max_tokens = params.max_tokens.unwrap_or(8_000);
                 let corpus_revision = match self.store.corpus_revision() {
                     Ok(revision) => revision,
-                    Err(error) => return format!("context contract error: {error}"),
+                    Err(error) => return Err(format!("context contract error: {error}")),
                 };
                 let memory_revision = if principal.has_scope(MEMORY_SCOPE) {
                     match self.store.memory_revision() {
                         Ok(revision) => Some(revision),
-                        Err(error) => return format!("context contract error: {error}"),
+                        Err(error) => return Err(format!("context contract error: {error}")),
                     }
                 } else {
                     None
@@ -602,7 +688,7 @@ impl BrainServer {
                     acl: &acl,
                     retrieval_warning: retrieval.warning.as_deref(),
                 }));
-                serde_json::to_string(&bundle).unwrap_or_else(|error| error.to_string())
+                json_output(&bundle)
             }
             Err(error) => {
                 self.audit_principal(
@@ -614,7 +700,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("retrieval error: {error}")
+                Err(format!("retrieval error: {error}"))
             }
         }
     }
@@ -622,7 +708,7 @@ impl BrainServer {
     #[tool(
         description = "Search configured code and filesystem indexes with hybrid retrieval and bounded neighboring context"
     )]
-    async fn search_code(&self, Parameters(params): Parameters<DomainSearchParams>) -> String {
+    async fn search_code(&self, Parameters(params): Parameters<DomainSearchParams>) -> ToolResult {
         self.domain_search("mcp.search_code", &self.code_sources, params)
             .await
     }
@@ -633,7 +719,7 @@ impl BrainServer {
     async fn lookup_symbol(
         &self,
         Parameters(CodeSymbolToolParams(raw)): Parameters<CodeSymbolToolParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) if principal.has_scope(QUERY_SCOPE) => principal,
@@ -647,7 +733,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return code_error("forbidden", "query scope required", false);
+                return Err(code_error("forbidden", "query scope required", false));
             }
             Err(error) => {
                 self.audit_as(
@@ -659,8 +745,8 @@ impl BrainServer {
                     None,
                     started,
                 );
-                let _ = error;
-                return code_error("unauthorized", "authorization required", false);
+                tracing::warn!(%error, "MCP code lookup authorization failed");
+                return Err(code_error("unauthorized", "authorization required", false));
             }
         };
         let params =
@@ -676,11 +762,11 @@ impl BrainServer {
                         None,
                         started,
                     );
-                    return code_error(
+                    return Err(code_error(
                         "invalid_request",
                         "tool arguments do not match the code symbol schema",
                         false,
-                    );
+                    ));
                 }
             };
         if let Err(error) = validate_request(&params.query, params.project.as_deref(), None) {
@@ -693,7 +779,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return code_error("invalid_request", &error.to_string(), false);
+            return Err(code_error("invalid_request", &error.to_string(), false));
         }
         for (name, value, max) in [
             ("repository_id", params.repository_id.as_deref(), 128),
@@ -711,7 +797,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return code_error("invalid_request", &error, false);
+                return Err(code_error("invalid_request", &error, false));
             }
         }
         let language = params.language.as_deref().and_then(Language::from_filter);
@@ -725,7 +811,11 @@ impl BrainServer {
                 None,
                 started,
             );
-            return code_error("invalid_request", "language is unsupported", false);
+            return Err(code_error(
+                "invalid_request",
+                "language is unsupported",
+                false,
+            ));
         }
         let filters = CodeSymbolFilters {
             repository_id: params.repository_id.clone(),
@@ -756,7 +846,7 @@ impl BrainServer {
                             None,
                             started,
                         );
-                        return code_error("index_unavailable", "query unavailable", true);
+                        return Err(code_error("index_unavailable", "query unavailable", true));
                     }
                 };
                 let result_count = results.len();
@@ -779,7 +869,7 @@ impl BrainServer {
                             None,
                             started,
                         );
-                        return code_error("response_budget", error, true);
+                        return Err(code_error("response_budget", error, true));
                     }
                 };
                 self.audit_principal(
@@ -791,7 +881,7 @@ impl BrainServer {
                     Some(result_count),
                     started,
                 );
-                encoded
+                Ok(encoded)
             }
             Err(error) => {
                 self.audit_principal(
@@ -803,8 +893,8 @@ impl BrainServer {
                     None,
                     started,
                 );
-                let _ = error;
-                code_error("index_unavailable", "query unavailable", true)
+                tracing::warn!(%error, "MCP code symbol lookup failed");
+                Err(code_error("index_unavailable", "query unavailable", true))
             }
         }
     }
@@ -815,7 +905,7 @@ impl BrainServer {
     async fn code_relations(
         &self,
         Parameters(CodeRelationToolParams(raw)): Parameters<CodeRelationToolParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) if principal.has_scope(QUERY_SCOPE) => principal,
@@ -829,7 +919,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return code_error("forbidden", "query scope required", false);
+                return Err(code_error("forbidden", "query scope required", false));
             }
             Err(error) => {
                 self.audit_as(
@@ -841,8 +931,8 @@ impl BrainServer {
                     None,
                     started,
                 );
-                let _ = error;
-                return code_error("unauthorized", "authorization required", false);
+                tracing::warn!(%error, "MCP code relations authorization failed");
+                return Err(code_error("unauthorized", "authorization required", false));
             }
         };
         let params =
@@ -858,11 +948,11 @@ impl BrainServer {
                         None,
                         started,
                     );
-                    return code_error(
+                    return Err(code_error(
                         "invalid_request",
                         "tool arguments do not match the code relation schema",
                         false,
-                    );
+                    ));
                 }
             };
         if params.symbol_id.trim().is_empty() || params.symbol_id.len() > 256 {
@@ -875,11 +965,11 @@ impl BrainServer {
                 None,
                 started,
             );
-            return code_error(
+            return Err(code_error(
                 "invalid_request",
                 "symbol_id must contain 1 to 256 bytes",
                 false,
-            );
+            ));
         }
         if let Err(error) = validate_scopes(params.project.as_deref(), None) {
             self.audit_principal(
@@ -891,7 +981,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return code_error("invalid_request", &error.to_string(), false);
+            return Err(code_error("invalid_request", &error.to_string(), false));
         }
         let query = params.query.unwrap_or_default();
         let depth = params.depth.unwrap_or(1);
@@ -907,7 +997,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return code_error("index_unavailable", "query unavailable", true);
+                return Err(code_error("index_unavailable", "query unavailable", true));
             }
         };
         let acl = principal.visible_acl();
@@ -932,7 +1022,7 @@ impl BrainServer {
                         None,
                         started,
                     );
-                    return code_error("invalid_cursor", &error.to_string(), false);
+                    return Err(code_error("invalid_cursor", &error.to_string(), false));
                 }
             },
             None => None,
@@ -968,7 +1058,7 @@ impl BrainServer {
                                 None,
                                 started,
                             );
-                            return code_error("index_unavailable", "query unavailable", true);
+                            return Err(code_error("index_unavailable", "query unavailable", true));
                         }
                     };
                 }
@@ -992,7 +1082,7 @@ impl BrainServer {
                             None,
                             started,
                         );
-                        return code_error("response_budget", error, true);
+                        return Err(code_error("response_budget", error, true));
                     }
                 };
                 self.audit_principal(
@@ -1004,7 +1094,7 @@ impl BrainServer {
                     Some(result_count),
                     started,
                 );
-                encoded
+                Ok(encoded)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1016,8 +1106,8 @@ impl BrainServer {
                     None,
                     started,
                 );
-                let _ = error;
-                code_error("index_unavailable", "query unavailable", true)
+                tracing::warn!(%error, "MCP code relations lookup failed");
+                Err(code_error("index_unavailable", "query unavailable", true))
             }
         }
     }
@@ -1025,7 +1115,10 @@ impl BrainServer {
     #[tool(
         description = "Search configured Buzz, Gmail, Slack, Discord, and other communication evidence without invoking a language model"
     )]
-    async fn search_messages(&self, Parameters(params): Parameters<DomainSearchParams>) -> String {
+    async fn search_messages(
+        &self,
+        Parameters(params): Parameters<DomainSearchParams>,
+    ) -> ToolResult {
         self.domain_search("mcp.search_messages", &self.message_sources, params)
             .await
     }
@@ -1033,7 +1126,7 @@ impl BrainServer {
     #[tool(
         description = "Find communication evidence about people who may know a subject; returns cited source records rather than inferred profiles"
     )]
-    async fn who_knows(&self, Parameters(params): Parameters<DomainSearchParams>) -> String {
+    async fn who_knows(&self, Parameters(params): Parameters<DomainSearchParams>) -> ToolResult {
         self.domain_search("mcp.who_knows", &self.message_sources, params)
             .await
     }
@@ -1041,7 +1134,7 @@ impl BrainServer {
     #[tool(
         description = "Write one explicit, provenance-bearing memory to Cortana's native memory store. Use this for durable facts, preferences, procedures, episodes, or short-lived working state; do not copy whole source documents."
     )]
-    async fn remember(&self, Parameters(params): Parameters<MemoryRememberParams>) -> String {
+    async fn remember(&self, Parameters(params): Parameters<MemoryRememberParams>) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -1055,7 +1148,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1068,7 +1161,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         let requested_acl = params.acl.unwrap_or_default();
         let visible_acl = principal.visible_acl();
@@ -1091,7 +1184,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory ACL exceeds principal visibility".into();
+            return Err("authorization error: memory ACL exceeds principal visibility".into());
         };
         let input = MemoryInput {
             kind: params.kind,
@@ -1120,7 +1213,7 @@ impl BrainServer {
             params.scope.as_deref(),
         ) {
             Ok(axes) => axes,
-            Err(error) => return format!("invalid memory axes: {error}"),
+            Err(error) => return Err(format!("invalid memory axes: {error}")),
         };
         match self
             .store
@@ -1136,7 +1229,7 @@ impl BrainServer {
                     Some(1),
                     started,
                 );
-                serde_json::to_string(&memory).unwrap_or_else(|error| error.to_string())
+                json_output(&memory)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1153,9 +1246,9 @@ impl BrainServer {
                     started,
                 );
                 if crate::memory::is_authorization_error(&error) {
-                    "authorization error: memory ACL denied".into()
+                    Err("authorization error: memory ACL denied".into())
                 } else {
-                    format!("memory error: {error}")
+                    Err(format!("memory error: {error}"))
                 }
             }
         }
@@ -1167,7 +1260,7 @@ impl BrainServer {
     async fn propose_memory_candidate(
         &self,
         Parameters(params): Parameters<MemoryCandidateParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -1181,7 +1274,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1194,7 +1287,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         let requested_acl = params.acl.unwrap_or_default();
         let visible_acl = principal.visible_acl();
@@ -1217,7 +1310,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: candidate ACL exceeds principal visibility".into();
+            return Err("authorization error: candidate ACL exceeds principal visibility".into());
         };
         let input = crate::observation::ObservationCandidateInput {
             observation_kind: params.observation_kind,
@@ -1253,7 +1346,7 @@ impl BrainServer {
                     Some(1),
                     started,
                 );
-                serde_json::to_string(&candidate).unwrap_or_else(|error| error.to_string())
+                json_output(&candidate)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1265,7 +1358,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("candidate rejected: {error}")
+                Err(format!("candidate rejected: {error}"))
             }
         }
     }
@@ -1276,14 +1369,14 @@ impl BrainServer {
     async fn list_memory_candidates(
         &self,
         Parameters(params): Parameters<MemoryCandidateListParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         match self.store.list_memory_candidates(
             params.project.as_deref(),
@@ -1304,7 +1397,7 @@ impl BrainServer {
                     Some(candidates.len()),
                     started,
                 );
-                serde_json::to_string(&candidates).unwrap_or_else(|error| error.to_string())
+                json_output(&candidates)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1316,7 +1409,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("candidate list error: {error}")
+                Err(format!("candidate list error: {error}"))
             }
         }
     }
@@ -1327,14 +1420,14 @@ impl BrainServer {
     async fn export_memory_candidates(
         &self,
         Parameters(params): Parameters<MemoryCandidateListParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         match self.store.export_memory_candidates(
             params.project.as_deref(),
@@ -1355,9 +1448,9 @@ impl BrainServer {
                     Some(candidates.len()),
                     started,
                 );
-                serde_json::to_string(&candidates).unwrap_or_else(|error| error.to_string())
+                json_output(&candidates)
             }
-            Err(error) => format!("candidate export error: {error}"),
+            Err(error) => Err(format!("candidate export error: {error}")),
         }
     }
 
@@ -1367,7 +1460,7 @@ impl BrainServer {
     async fn cancel_memory_candidate(
         &self,
         Parameters(params): Parameters<MemoryCandidateIdParams>,
-    ) -> String {
+    ) -> ToolResult {
         self.update_memory_candidate(params.id, false).await
     }
 
@@ -1377,7 +1470,7 @@ impl BrainServer {
     async fn redact_memory_candidate(
         &self,
         Parameters(params): Parameters<MemoryCandidateIdParams>,
-    ) -> String {
+    ) -> ToolResult {
         self.update_memory_candidate(params.id, true).await
     }
 
@@ -1387,14 +1480,14 @@ impl BrainServer {
     async fn classify_memory_candidate(
         &self,
         Parameters(params): Parameters<MemoryCandidateIdParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         match self.store.classify_memory_candidate(
             &params.id,
@@ -1412,7 +1505,7 @@ impl BrainServer {
                     Some(1),
                     started,
                 );
-                serde_json::to_string(&result).unwrap_or_else(|error| error.to_string())
+                json_output(&result)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1424,7 +1517,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("candidate classification error: {error}")
+                Err(format!("candidate classification error: {error}"))
             }
         }
     }
@@ -1435,14 +1528,14 @@ impl BrainServer {
     async fn reflect_memory(
         &self,
         Parameters(request): Parameters<crate::reflection::ReflectRequest>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         match crate::reflection::reflect_authorized(
             &self.store,
@@ -1463,7 +1556,7 @@ impl BrainServer {
                     Some(response.metrics.memories_included),
                     started,
                 );
-                serde_json::to_string(&response).unwrap_or_else(|error| error.to_string())
+                json_output(&response)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1475,7 +1568,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("memory reflection error: {error}")
+                Err(format!("memory reflection error: {error}"))
             }
         }
     }
@@ -1486,14 +1579,14 @@ impl BrainServer {
     async fn consolidate_memory_candidate(
         &self,
         Parameters(params): Parameters<MemoryConsolidationParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         let policy = crate::consolidation::ConsolidationPolicy {
             enabled: params.enabled,
@@ -1517,7 +1610,7 @@ impl BrainServer {
                     Some(1),
                     started,
                 );
-                serde_json::to_string(&outcome).unwrap_or_else(|error| error.to_string())
+                json_output(&outcome)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1529,19 +1622,19 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("candidate consolidation error: {error}")
+                Err(format!("candidate consolidation error: {error}"))
             }
         }
     }
 
-    async fn update_memory_candidate(&self, id: String, redact: bool) -> String {
+    async fn update_memory_candidate(&self, id: String, redact: bool) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         let action = if redact {
             "mcp.memory_candidate.redact"
@@ -1574,7 +1667,7 @@ impl BrainServer {
                     Some(1),
                     started,
                 );
-                serde_json::json!({"id": id, "updated": true}).to_string()
+                Ok(serde_json::json!({"id": id, "updated": true}).to_string())
             }
             Ok(false) => {
                 self.audit_principal(
@@ -1586,11 +1679,11 @@ impl BrainServer {
                     Some(0),
                     started,
                 );
-                "pending candidate not found".into()
+                Err("pending candidate not found".into())
             }
             Err(error) => {
                 self.audit_principal(&principal, action, None, None, "failed", None, started);
-                format!("candidate update error: {error}")
+                Err(format!("candidate update error: {error}"))
             }
         }
     }
@@ -1598,7 +1691,7 @@ impl BrainServer {
     #[tool(
         description = "Recall relevant active memories from Cortana's native store with project, type, confidence, provenance, and ACL filtering."
     )]
-    async fn recall(&self, Parameters(params): Parameters<MemoryRecallParams>) -> String {
+    async fn recall(&self, Parameters(params): Parameters<MemoryRecallParams>) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -1612,7 +1705,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1625,7 +1718,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         if let Err(error) = validate_request(&params.query, params.project.as_deref(), None) {
             self.audit_principal(
@@ -1637,7 +1730,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return format!("invalid request: {error}");
+            return Err(format!("invalid request: {error}"));
         }
         let recalled = if principal.is_owner() {
             self.store.recall_memories_with_axes_as_owner(
@@ -1672,7 +1765,7 @@ impl BrainServer {
                     Some(memories.len()),
                     started,
                 );
-                serde_json::to_string(&memories).unwrap_or_else(|error| error.to_string())
+                json_output(&memories)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1684,7 +1777,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("memory recall error: {error}")
+                Err(format!("memory recall error: {error}"))
             }
         }
     }
@@ -1692,7 +1785,7 @@ impl BrainServer {
     #[tool(
         description = "Redact one native memory while retaining a minimal tombstone for auditability."
     )]
-    async fn forget(&self, Parameters(params): Parameters<MemoryForgetParams>) -> String {
+    async fn forget(&self, Parameters(params): Parameters<MemoryForgetParams>) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -1706,7 +1799,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1719,7 +1812,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         let memory = match self.store.memory(&params.id) {
             Ok(Some(memory)) => memory,
@@ -1733,9 +1826,9 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return "memory not found".into();
+                return Err("memory not found".into());
             }
-            Err(error) => return format!("memory error: {error}"),
+            Err(error) => return Err(format!("memory error: {error}")),
         };
         if !principal.is_owner() && !acl_allows(&memory.acl, &principal.visible_acl()) {
             self.audit_principal(
@@ -1747,7 +1840,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory ACL denied".into();
+            return Err("authorization error: memory ACL denied".into());
         }
         match self.store.forget_memory_scoped(
             &params.id,
@@ -1764,7 +1857,7 @@ impl BrainServer {
                     Some(usize::from(forgotten)),
                     started,
                 );
-                serde_json::json!({"id": params.id, "forgotten": forgotten}).to_string()
+                Ok(serde_json::json!({"id": params.id, "forgotten": forgotten}).to_string())
             }
             Err(error) if crate::memory::is_authorization_error(&error) => {
                 self.audit_principal(
@@ -1776,16 +1869,19 @@ impl BrainServer {
                     None,
                     started,
                 );
-                "authorization error: memory ACL denied".into()
+                Err("authorization error: memory ACL denied".into())
             }
-            Err(error) => format!("memory error: {error}"),
+            Err(error) => Err(format!("memory error: {error}")),
         }
     }
 
     #[tool(
         description = "Export bounded native memory records visible to this principal, including redacted tombstones"
     )]
-    async fn export_memory(&self, Parameters(params): Parameters<MemoryExportParams>) -> String {
+    async fn export_memory(
+        &self,
+        Parameters(params): Parameters<MemoryExportParams>,
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -1799,7 +1895,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1812,7 +1908,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         let limit = params
             .limit
@@ -1849,7 +1945,7 @@ impl BrainServer {
                     Some(memories.len()),
                     started,
                 );
-                serde_json::to_string(&memories).unwrap_or_else(|error| error.to_string())
+                json_output(&memories)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1861,7 +1957,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("memory export error: {error}")
+                Err(format!("memory export error: {error}"))
             }
         }
     }
@@ -1872,17 +1968,17 @@ impl BrainServer {
     async fn inspect_memory_representations(
         &self,
         Parameters(params): Parameters<DerivedMemoryParams>,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
-            return "authorization error: memory scope required".into();
+            return Err("authorization error: memory scope required".into());
         }
         if let Err(error) = validate_scopes(params.project.as_deref(), None) {
-            return format!("invalid derived memory scope: {error}");
+            return Err(format!("invalid derived memory scope: {error}"));
         }
         let limit = params
             .limit
@@ -1906,7 +2002,7 @@ impl BrainServer {
                     Some(response.representations.len() + response.relations.len()),
                     started,
                 );
-                serde_json::to_string(&response).unwrap_or_else(|error| error.to_string())
+                json_output(&response)
             }
             Err(error) => {
                 self.audit_principal(
@@ -1918,7 +2014,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("derived memory error: {error}")
+                Err(format!("derived memory error: {error}"))
             }
         }
     }
@@ -1926,22 +2022,21 @@ impl BrainServer {
     #[tool(
         description = "Report the versioned Cortana provider operations, transport profiles, and limits without exposing endpoints or credentials"
     )]
-    async fn provider_capabilities(&self) -> String {
+    async fn provider_capabilities(&self) -> ToolResult {
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return format!("authorization error: {error}"),
+            Err(error) => return Err(format!("authorization error: {error}")),
         };
         if !principal.has_scope(STATUS_SCOPE) {
-            return "authorization error: status scope required".into();
+            return Err("authorization error: status scope required".into());
         }
-        serde_json::to_string(&crate::provider::CapabilityDescriptor::current())
-            .unwrap_or_else(|error| error.to_string())
+        json_output(&crate::provider::CapabilityDescriptor::current())
     }
 
     #[tool(
         description = "Report index health, configured source coverage, embedding identity, and persistent cache telemetry without exposing credentials"
     )]
-    async fn brain_status(&self) -> String {
+    async fn brain_status(&self) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -1955,7 +2050,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(STATUS_SCOPE) {
@@ -1968,7 +2063,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: status scope required".into();
+            return Err("authorization error: status scope required".into());
         }
         let acl = principal.visible_acl();
         match if principal.is_owner() {
@@ -2019,7 +2114,7 @@ impl BrainServer {
                             count,
                             started,
                         );
-                        payload
+                        Ok(payload)
                     }
                     Err(error) => {
                         self.audit_principal(
@@ -2031,7 +2126,7 @@ impl BrainServer {
                             None,
                             started,
                         );
-                        error.to_string()
+                        Err(error.to_string())
                     }
                 }
             }
@@ -2045,7 +2140,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("status error: {error}")
+                Err(format!("status error: {error}"))
             }
         }
     }
@@ -2094,7 +2189,7 @@ impl BrainServer {
         action: &str,
         sources: &[String],
         params: DomainSearchParams,
-    ) -> String {
+    ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
@@ -2108,7 +2203,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return format!("authorization error: {error}");
+                return Err(format!("authorization error: {error}"));
             }
         };
         if !principal.has_scope(QUERY_SCOPE) {
@@ -2121,7 +2216,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return "authorization error: query scope required".into();
+            return Err("authorization error: query scope required".into());
         }
         if let Err(error) = validate_request(&params.query, params.project.as_deref(), None) {
             self.audit_principal(
@@ -2133,7 +2228,7 @@ impl BrainServer {
                 None,
                 started,
             );
-            return format!("invalid request: {error}");
+            return Err(format!("invalid request: {error}"));
         }
         let acl = principal.visible_acl();
         match retrieval::retrieve_sources_scoped_with_status(
@@ -2144,6 +2239,7 @@ impl BrainServer {
             sources,
             params.limit.unwrap_or(10).clamp(1, 50),
             &acl,
+            self.retrieval_tuning,
         )
         .await
         {
@@ -2164,7 +2260,7 @@ impl BrainServer {
                     Some(retrieval.evidence.len()),
                     started,
                 );
-                serde_json::to_string(&retrieval.evidence).unwrap_or_else(|error| error.to_string())
+                json_output(&retrieval.evidence)
             }
             Err(error) => {
                 self.audit_principal(
@@ -2176,7 +2272,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                format!("retrieval error: {error}")
+                Err(format!("retrieval error: {error}"))
             }
         }
     }
@@ -2302,6 +2398,11 @@ fn bounded_code_json(value: &impl Serialize) -> Result<String, &'static str> {
     String::from_utf8(encoded).map_err(|_| "code index error: query unavailable")
 }
 
+/// Serialize a tool's success payload; a serialization failure is a tool error.
+fn json_output(value: &impl Serialize) -> ToolResult {
+    serde_json::to_string(value).map_err(|error| format!("serialization error: {error}"))
+}
+
 fn code_error(code: &str, message: &str, retryable: bool) -> String {
     serde_json::json!({
         "code": code,
@@ -2324,6 +2425,18 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// Tool text whether the call succeeded or not; tests that care which
+    /// assert on the `Result` directly.
+    trait ToolText {
+        fn text(self) -> String;
+    }
+
+    impl ToolText for ToolResult {
+        fn text(self) -> String {
+            self.unwrap_or_else(|error| error)
+        }
+    }
     use crate::auth::{ADMIN_SCOPE, AuthPolicy};
     use crate::config::{AuthTokenConfig, Config};
     use crate::embed::DeterministicEmbedder;
@@ -2413,18 +2526,29 @@ mod tests {
                 source: None,
                 limit: Some(10),
             }))
-            .await;
+            .await
+            .text();
         let rows: Vec<Evidence> = serde_json::from_str(&payload).expect("search rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_id, "work-note");
         assert_eq!(
             server.brain_status().await,
-            "authorization error: status scope required"
+            Err("authorization error: status scope required".to_string())
         );
         let audit = store.audit_events(10).expect("audit");
         assert_eq!(audit[0].principal, "work-agent");
         assert_eq!(audit[0].action, "mcp.brain_status");
         assert_eq!(audit[1].action, "mcp.search");
+        // A refused call reaches the client flagged as an error, not as text
+        // that looks like a successful answer.
+        let refused = rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+            server.brain_status().await,
+        )
+        .expect("tool result");
+        let rmcp::model::CallToolResponse::Complete(refused) = refused else {
+            panic!("expected a complete tool result");
+        };
+        assert_eq!(refused.is_error, Some(true));
     }
 
     #[tokio::test]
@@ -2455,7 +2579,13 @@ mod tests {
         let server = BrainServer::new(store.clone(), embedder)
             .with_reloadable_principal(&config_path, "MCP_TOKEN")
             .with_audit_limit(10);
-        assert!(server.brain_status().await.contains("configured_sources"));
+        assert!(
+            server
+                .brain_status()
+                .await
+                .text()
+                .contains("configured_sources")
+        );
         assert_eq!(
             store.audit_events(1).expect("audit")[0].principal,
             "old-agent"
@@ -2468,7 +2598,13 @@ mod tests {
         )
         .expect("rotate config");
         write_private_fixture(&secrets_path, "MCP_TOKEN=replacement-secret\n");
-        assert!(server.brain_status().await.contains("configured_sources"));
+        assert!(
+            server
+                .brain_status()
+                .await
+                .text()
+                .contains("configured_sources")
+        );
         assert_eq!(
             store.audit_events(1).expect("audit")[0].principal,
             "replacement-agent"
@@ -2479,7 +2615,7 @@ mod tests {
             server
                 .brain_status()
                 .await
-                .starts_with("authorization error:")
+                .is_err_and(|error| error.starts_with("authorization error:"))
         );
         assert_eq!(
             store.audit_events(1).expect("audit")[0].principal,
@@ -2575,7 +2711,8 @@ mod tests {
                     source: None,
                     limit: Some(10),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("work rows");
         assert_eq!(work_rows.len(), 1);
@@ -2589,7 +2726,8 @@ mod tests {
                     source: None,
                     limit: Some(10),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("admin rows");
         assert_eq!(admin_rows.len(), 2);
@@ -2609,7 +2747,8 @@ mod tests {
                     limit: Some(10),
                     max_tokens: Some(200),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("work context");
         assert_eq!(work_context["evidence"].as_array().map(Vec::len), Some(1));
@@ -2627,7 +2766,7 @@ mod tests {
                     limit: Some(10),
                 }))
                 .await,
-            "authorization error: memory scope required"
+            Err("authorization error: memory scope required".to_string())
         );
 
         let admin_context: serde_json::Value = serde_json::from_str(
@@ -2639,7 +2778,8 @@ mod tests {
                     limit: Some(10),
                     max_tokens: Some(200),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("admin context");
         assert_eq!(admin_context["evidence"].as_array().map(Vec::len), Some(2));
@@ -2656,7 +2796,8 @@ mod tests {
                     scope: None,
                     limit: Some(10),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("admin memory recall");
         assert_eq!(admin_memories.len(), 1);
@@ -2707,7 +2848,8 @@ mod tests {
                     project: Some("demo".into()),
                     limit: Some(10),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("code evidence");
         assert_eq!(code.len(), 1);
@@ -2720,7 +2862,8 @@ mod tests {
                     project: Some("demo".into()),
                     limit: Some(10),
                 }))
-                .await,
+                .await
+                .text(),
         )
         .expect("expertise evidence");
         assert_eq!(people.len(), 1);
@@ -2799,7 +2942,8 @@ mod tests {
                         "limit": 100,
                     }),
                 ))))
-                .await,
+                .await
+                .text(),
         )
         .expect("symbol results");
         assert_eq!(capped_value["contract_version"], API_CONTRACT_VERSION);
@@ -2822,7 +2966,8 @@ mod tests {
                         "limit": 10,
                     }),
                 ))))
-                .await,
+                .await
+                .text(),
         )
         .expect("target result");
         let target: Vec<crate::code_intelligence::SymbolSearchHit> =
@@ -2837,7 +2982,8 @@ mod tests {
                         "limit": 100,
                     }),
                 ))))
-                .await,
+                .await
+                .text(),
         )
         .expect("relation page");
         let page: crate::code_intelligence::RelationPage =
@@ -2864,7 +3010,8 @@ mod tests {
                         "unexpected": true,
                     }),
                 ))))
-                .await,
+                .await
+                .text(),
         )
         .expect("structured invalid tool response");
         assert_eq!(invalid["code"], "invalid_request");
@@ -2877,7 +3024,8 @@ mod tests {
                         "project": "x".repeat(MAX_SCOPE_BYTES + 1),
                     }),
                 ))))
-                .await,
+                .await
+                .text(),
         )
         .expect("structured oversized project response");
         assert_eq!(oversized_project["code"], "invalid_request");
@@ -2904,7 +3052,7 @@ mod tests {
             BrainServer::new(store, embedder).with_configured_sources(configured_sources(&config));
 
         let status: serde_json::Value =
-            serde_json::from_str(&server.brain_status().await).expect("status JSON");
+            serde_json::from_str(&server.brain_status().await.text()).expect("status JSON");
         assert_eq!(status["configured_sources"][0]["name"], "personal-gmail");
         assert_eq!(status["configured_sources"][0]["enabled"], false);
         assert_eq!(
@@ -3006,7 +3154,7 @@ mod tests {
             .with_configured_sources(configured_sources(&config));
 
         let status: serde_json::Value =
-            serde_json::from_str(&server.brain_status().await).expect("status JSON");
+            serde_json::from_str(&server.brain_status().await.text()).expect("status JSON");
         let names = status["configured_sources"]
             .as_array()
             .expect("configured sources")
@@ -3060,7 +3208,7 @@ mod tests {
             .with_configured_sources(configured_sources(&config));
 
         let status: serde_json::Value =
-            serde_json::from_str(&server.brain_status().await).expect("status JSON");
+            serde_json::from_str(&server.brain_status().await.text()).expect("status JSON");
         let names = status["configured_sources"]
             .as_array()
             .expect("configured sources")
@@ -3182,7 +3330,7 @@ mod tests {
 
         let server =
             BrainServer::new(store, embedder).with_configured_sources(configured_sources(&config));
-        let text = server.brain_status().await;
+        let text = server.brain_status().await.text();
         let status: serde_json::Value = serde_json::from_str(&text).expect("status JSON");
         let configured = status["configured_sources"].as_array().expect("sources");
 
@@ -3290,7 +3438,8 @@ mod tests {
             &BrainServer::new(store.clone(), embedder.clone())
                 .with_configured_sources(configured_sources(&config))
                 .brain_status()
-                .await,
+                .await
+                .text(),
         )
         .expect("status JSON");
         let validation = &status["configured_sources"][0]["validation"];
@@ -3325,7 +3474,8 @@ mod tests {
             &BrainServer::new(store.clone(), embedder.clone())
                 .with_configured_sources(configured_sources(&config))
                 .brain_status()
-                .await,
+                .await
+                .text(),
         )
         .expect("status JSON");
         assert_eq!(status["configured_sources"][0]["validation"]["fresh"], true);
@@ -3337,7 +3487,8 @@ mod tests {
             &BrainServer::new(store, embedder)
                 .with_configured_sources(configured_sources(&config))
                 .brain_status()
-                .await,
+                .await
+                .text(),
         )
         .expect("status JSON");
         assert!(status["configured_sources"][0]["validation"].is_null());

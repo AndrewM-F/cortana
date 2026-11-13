@@ -268,11 +268,7 @@ impl Store {
                 input.supersedes_id,
             ],
         )?;
-        transaction.execute("DELETE FROM memories_fts WHERE memory_id=?1", [&id])?;
-        transaction.execute(
-            "INSERT INTO memories_fts(memory_id,title,content) VALUES(?1,?2,?3)",
-            params![id, input.title, input.content],
-        )?;
+        index_memory_fts(transaction, &id, &input.title, &input.content)?;
         crate::sync_engine::journal_in_transaction(transaction, "memory", &id)?;
         bump_memory_revision(transaction)?;
         Ok(id)
@@ -418,7 +414,7 @@ impl Store {
             if index > 0 && results.len() >= result_limit {
                 break;
             }
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT m.id,m.kind,m.content_type,m.retention_tier,m.scope,m.project,m.title,
                         m.content,m.source,m.source_id,m.dedupe_key,m.confidence,m.importance,
                         m.status,m.acl_json,m.provenance_json,m.observed_at,m.valid_from,
@@ -581,7 +577,7 @@ impl Store {
             params![id, now],
         )?;
         if changed == 1 {
-            transaction.execute("DELETE FROM memories_fts WHERE memory_id=?1", [id])?;
+            delete_memory_fts(&transaction, id)?;
             crate::sync_engine::journal_in_transaction(&transaction, "memory", id)?;
             bump_memory_revision(&transaction)?;
         }
@@ -634,11 +630,12 @@ impl Store {
                      AND valid_until IS NOT NULL
                      AND julianday(valid_until)>julianday(?1)
                      AND (?2 OR scope<>'owner-global')
-                     AND (?2 OR json_array_length(acl_json)=0 OR EXISTS(
-                       SELECT 1 FROM json_each(?3) principal_acl
-                       WHERE principal_acl.value='*' OR EXISTS(
-                         SELECT 1 FROM json_each(acl_json) memory_acl
-                         WHERE memory_acl.value=principal_acl.value)))
+                     AND (?2 OR (json_valid(acl_json) AND (
+                       json_array_length(acl_json)=0 OR EXISTS(
+                         SELECT 1 FROM json_each(?3) principal_acl
+                         WHERE principal_acl.value='*' OR EXISTS(
+                           SELECT 1 FROM json_each(acl_json) memory_acl
+                           WHERE memory_acl.value=principal_acl.value)))))
                  )",
                 params![now, owner, principal_acl_json],
                 |row| row.get(0),
@@ -954,4 +951,33 @@ fn memory_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRec
         created_at: row.get(20)?,
         updated_at: row.get(21)?,
     })
+}
+
+/// Remove one memory's FTS row. `memories_fts` rows are stored under their
+/// memory's rowid, so this is a rowid lookup rather than a scan of the
+/// UNINDEXED `memory_id` column. `memories` keeps a primary-key index, so its
+/// implicit rowid survives VACUUM and upserts (`ON CONFLICT DO UPDATE`).
+pub(crate) fn delete_memory_fts(connection: &Connection, memory_id: &str) -> Result<()> {
+    connection
+        .prepare_cached(
+            "DELETE FROM memories_fts WHERE rowid=(SELECT rowid FROM memories WHERE id=?1) AND memory_id=?1",
+        )?
+        .execute([memory_id])?;
+    Ok(())
+}
+
+/// Write (or replace) one stored memory's FTS row under the memory's rowid.
+pub(crate) fn index_memory_fts(
+    connection: &Connection,
+    memory_id: &str,
+    title: &str,
+    content: &str,
+) -> Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO memories_fts(rowid,memory_id,title,content)
+             SELECT rowid,id,?2,?3 FROM memories WHERE id=?1",
+        )?
+        .execute(params![memory_id, title, content])?;
+    Ok(())
 }
