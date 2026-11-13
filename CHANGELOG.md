@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.1...v0.74.2) (2026-11-13)
+
+
+### Bug Fixes
+
+* **release:** pass CircleCI's build number as the release run id ([8c046eb](https://gitlab.com/adea-ai/ade/cortana/commit/8c046eb45b77c29b0de1f67ae4ccba35d6e45a39))
+
 ## [0.74.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.0...v0.74.1) (2026-11-12)
 
 
