@@ -10,7 +10,7 @@ exclude = ["apps/desktop/core"]
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/adea-ai/cortana"
+repository = "https://gitlab.com/adea-ai/ade/cortana"
 
 [workspace.dependencies]
 # Workspace member crates.
