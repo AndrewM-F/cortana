@@ -129,17 +129,17 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: SyncBundleAction,
     },
-    /// Issue and verify connector fleet task grants.
+    /// Experimental, parked: issue and verify connector fleet task grants (CLI only).
     Fleet {
         #[command(subcommand)]
         action: FleetAction,
     },
-    /// Manage the managed-mode tenant control plane.
+    /// Experimental, parked: manage the tenant control plane (CLI only).
     Tenant {
         #[command(subcommand)]
         action: TenantAction,
     },
-    /// Manage team brain workspaces, membership, and deletion.
+    /// Experimental, parked: manage team workspaces, membership, and deletion (CLI only).
     Team {
         #[command(subcommand)]
         action: TeamAction,
