@@ -81,6 +81,157 @@ fn test_state() -> (tempfile::TempDir, AppState) {
     (directory, AppState::new(store, embedder))
 }
 
+fn request_builder() -> axum::http::request::Builder {
+    Request::builder().header(header::HOST, "127.0.0.1")
+}
+
+#[tokio::test]
+async fn request_host_is_checked_before_bearer_authentication() {
+    let (_directory, state) = test_state();
+    let app = router(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/status")
+                .header(header::HOST, "rebind.test:7331")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("error body");
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("error JSON");
+    assert_eq!(error["code"], "misdirected_request");
+
+    let (_directory, state) = test_state();
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/v1/status")
+                .body(Body::empty())
+                .expect("hostless request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn host_policy_uses_explicit_remote_mode_instead_of_bind_address() {
+    let mut config = Config::default();
+    config
+        .environment
+        .insert("OWNER_TOKEN".into(), "owner-secret".into());
+    config.auth.tokens.push(AuthTokenConfig {
+        principal: "owner".into(),
+        token_env: "OWNER_TOKEN".into(),
+        scopes: vec![ADMIN_SCOPE.into()],
+        acl: Vec::new(),
+    });
+    config.auth.allowed_hosts = vec!["docs.example.test".into()];
+    let policy = AuthPolicy::from_config(&config).expect("auth policy");
+
+    let (_local_directory, local_state) = test_state();
+    let local = router(local_state.with_auth_policy_for_listener(policy.clone(), false));
+    let host_rejected = local
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "docs.example.test")
+                .header(header::AUTHORIZATION, "Bearer owner-secret")
+                .body(Body::empty())
+                .expect("loopback mode request"),
+        )
+        .await
+        .expect("loopback mode response");
+    assert_eq!(host_rejected.status(), StatusCode::MISDIRECTED_REQUEST);
+    let local_alias = local
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "localhost:7331")
+                .body(Body::empty())
+                .expect("loopback alias request"),
+        )
+        .await
+        .expect("loopback alias response");
+    assert_eq!(local_alias.status(), StatusCode::OK);
+
+    let (_remote_directory, remote_state) = test_state();
+    let remote = router(remote_state.with_auth_policy_for_listener(policy, true));
+    let remote_alias = remote
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, "Bearer owner-secret")
+                .body(Body::empty())
+                .expect("remote mode alias request"),
+        )
+        .await
+        .expect("remote mode alias response");
+    assert_eq!(remote_alias.status(), StatusCode::MISDIRECTED_REQUEST);
+    let allowed = remote
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "docs.example.test")
+                .header(header::AUTHORIZATION, "Bearer owner-secret")
+                .body(Body::empty())
+                .expect("allowlisted remote request"),
+        )
+        .await
+        .expect("allowlisted remote response");
+    assert_eq!(allowed.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn http_rate_limit_returns_retry_after_and_retryable_contract_error() {
+    let (_directory, state) = test_state();
+    let mut config = Config::default();
+    config
+        .environment
+        .insert("AGENT_TOKEN".into(), "secret".into());
+    config.auth.tokens.push(AuthTokenConfig {
+        principal: "query-agent".into(),
+        token_env: "AGENT_TOKEN".into(),
+        scopes: vec![QUERY_SCOPE.into(), STATUS_SCOPE.into()],
+        acl: Vec::new(),
+    });
+    config.auth.rate_limit.burst = 1;
+    config.auth.rate_limit.requests_per_minute = 60;
+    let policy = AuthPolicy::from_config(&config).expect("policy");
+    let app = router(state.with_auth_policy(policy));
+
+    let request = || {
+        request_builder()
+            .uri("/v1/provider/capabilities")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .expect("request")
+    };
+    let first = app
+        .clone()
+        .oneshot(request())
+        .await
+        .expect("first response");
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = app.oneshot(request()).await.expect("second response");
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second.headers()[header::RETRY_AFTER], "1");
+    let body = to_bytes(second.into_body(), 64 * 1024)
+        .await
+        .expect("rate-limit body");
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("error JSON");
+    assert_eq!(error["code"], "rate_limited");
+    assert_eq!(error["retryable"], true);
+}
+
 #[tokio::test]
 async fn sync_endpoints_require_admin_and_surface_status() {
     let (_directory, state) = test_state();
@@ -110,7 +261,7 @@ async fn sync_endpoints_require_admin_and_surface_status() {
     let query_response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("GET")
                 .uri("/v1/sync/status")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -124,7 +275,7 @@ async fn sync_endpoints_require_admin_and_surface_status() {
     let status_response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("GET")
                 .uri("/v1/sync/status")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
@@ -144,7 +295,7 @@ async fn sync_endpoints_require_admin_and_surface_status() {
     let conflicts_response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("GET")
                 .uri("/v1/sync/conflicts")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
@@ -163,7 +314,7 @@ async fn sync_endpoints_require_admin_and_surface_status() {
 
     let resolve_response = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/sync/conflicts/999/resolve")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
@@ -229,7 +380,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -257,7 +408,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -285,7 +436,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -308,7 +459,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -323,7 +474,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -345,7 +496,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -362,7 +513,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/code/relations?symbol_id={symbol_id}&project=work&limit=100"
                 ))
@@ -393,7 +544,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let response = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/code/symbols")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -840,7 +991,7 @@ async fn health_is_public_but_api_and_metrics_require_configured_token() {
     let health = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/healthz")
                 .body(Body::empty())
                 .expect("request"),
@@ -852,7 +1003,7 @@ async fn health_is_public_but_api_and_metrics_require_configured_token() {
     let denied = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .body(Body::empty())
                 .expect("request"),
@@ -863,7 +1014,7 @@ async fn health_is_public_but_api_and_metrics_require_configured_token() {
 
     let authorized = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/metrics")
                 .header(header::AUTHORIZATION, "Bearer secret")
                 .body(Body::empty())
@@ -879,7 +1030,7 @@ async fn health_is_public_but_api_and_metrics_require_configured_token() {
             .with_auth_policy(AuthPolicy::from_config(&config).expect("policy")),
     )
     .oneshot(
-        Request::builder()
+        request_builder()
             .method("POST")
             .uri("/v1/memory/recall")
             .header(header::AUTHORIZATION, "Bearer secret")
@@ -896,7 +1047,7 @@ async fn health_is_public_but_api_and_metrics_require_configured_token() {
             .with_auth_policy(AuthPolicy::from_config(&config).expect("policy")),
     )
     .oneshot(
-        Request::builder()
+        request_builder()
             .method("POST")
             .uri("/v1/memory/candidates/hidden/consolidate")
             .header(header::AUTHORIZATION, "Bearer secret")
@@ -931,7 +1082,7 @@ async fn reflection_route_accepts_a_memory_scoped_principal_without_query_scope(
 
     let response = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/memory/reflect")
                 .header(header::AUTHORIZATION, "Bearer memory-secret")
@@ -1000,7 +1151,7 @@ async fn memory_scoped_principal_can_read_control_state_but_cannot_bypass_supers
     let status = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/memory/consolidation/status")
                 .header(header::AUTHORIZATION, "Bearer memory-secret")
                 .body(Body::empty())
@@ -1023,7 +1174,7 @@ async fn memory_scoped_principal_can_read_control_state_but_cannot_bypass_supers
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request_builder()
                     .uri(path)
                     .header(header::AUTHORIZATION, "Bearer memory-secret")
                     .body(Body::empty())
@@ -1042,7 +1193,7 @@ async fn memory_scoped_principal_can_read_control_state_but_cannot_bypass_supers
 
     let supersede = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/memory/candidates/missing/consolidate")
                 .header(header::AUTHORIZATION, "Bearer memory-secret")
@@ -1121,7 +1272,7 @@ async fn derived_memory_is_acl_scoped_non_mutating_and_inspectable_from_graph_an
     let derived = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/memory/derived?project=work&limit=20")
                 .header(header::AUTHORIZATION, "Bearer memory-secret")
                 .body(Body::empty())
@@ -1148,7 +1299,7 @@ async fn derived_memory_is_acl_scoped_non_mutating_and_inspectable_from_graph_an
     let graph = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=work&limit=20&include_derived=true")
                 .header(header::AUTHORIZATION, "Bearer memory-secret")
                 .body(Body::empty())
@@ -1202,7 +1353,7 @@ async fn derived_memory_is_acl_scoped_non_mutating_and_inspectable_from_graph_an
     );
     let denied_graph = query_only_app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=work&include_derived=true")
                 .header(header::AUTHORIZATION, "Bearer query-secret")
                 .body(Body::empty())
@@ -1214,7 +1365,7 @@ async fn derived_memory_is_acl_scoped_non_mutating_and_inspectable_from_graph_an
 
     let reflection = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/memory/reflect")
                 .header(header::AUTHORIZATION, "Bearer memory-secret")
@@ -1256,13 +1407,14 @@ async fn remote_readiness_requires_bearer_but_liveness_stays_public() {
         scopes: vec![QUERY_SCOPE.into(), STATUS_SCOPE.into()],
         acl: Vec::new(),
     }];
+    config.auth.allowed_hosts = vec!["127.0.0.1".into()];
     let policy = AuthPolicy::from_config(&config).expect("auth policy");
     let app = router(state.with_auth_policy_for_listener(policy, true));
 
     let health = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/healthz")
                 .body(Body::empty())
                 .expect("health request"),
@@ -1274,7 +1426,7 @@ async fn remote_readiness_requires_bearer_but_liveness_stays_public() {
     let denied = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/readyz")
                 .body(Body::empty())
                 .expect("readiness request"),
@@ -1285,7 +1437,7 @@ async fn remote_readiness_requires_bearer_but_liveness_stays_public() {
 
     let authorized = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/readyz")
                 .header(header::AUTHORIZATION, "Bearer remote-secret")
                 .body(Body::empty())
@@ -1316,7 +1468,7 @@ async fn auth_reload_rotates_http_tokens_and_revokes_the_old_value() {
     let before = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer old-secret")
                 .body(Body::empty())
@@ -1333,7 +1485,7 @@ async fn auth_reload_rotates_http_tokens_and_revokes_the_old_value() {
     let reloaded = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/auth/reload")
                 .header(header::AUTHORIZATION, "Bearer old-secret")
@@ -1347,7 +1499,7 @@ async fn auth_reload_rotates_http_tokens_and_revokes_the_old_value() {
     let revoked = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer old-secret")
                 .body(Body::empty())
@@ -1358,7 +1510,7 @@ async fn auth_reload_rotates_http_tokens_and_revokes_the_old_value() {
     assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
     let current = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer new-secret")
                 .body(Body::empty())
@@ -1367,6 +1519,51 @@ async fn auth_reload_rotates_http_tokens_and_revokes_the_old_value() {
         .await
         .expect("current response");
     assert_eq!(current.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn auth_reload_does_not_reset_admin_principal_rate_limit_buckets() {
+    let (directory, state) = test_state();
+    let config_path = write_auth_reload_fixture(
+        directory.path(),
+        "CORTANA_TOKEN",
+        "admin-secret",
+        "rate_limit.requests_per_minute = 60\nrate_limit.burst = 1\n\n[[auth.tokens]]\nprincipal = \"admin-agent\"\ntoken_env = \"CORTANA_TOKEN\"\nscopes = [\"query\", \"status\", \"admin\"]\n",
+    );
+    let mut config = Config::load(Some(&config_path)).expect("config");
+    config.load_environment().expect("environment");
+    let policy = AuthPolicy::from_config(&config).expect("policy");
+    let state = state
+        .with_auth_policy(policy)
+        .with_auth_config_path(&config_path);
+    let app = router(state);
+
+    let reload = app
+        .clone()
+        .oneshot(
+            request_builder()
+                .method("POST")
+                .uri("/v1/auth/reload")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .expect("reload request"),
+        )
+        .await
+        .expect("reload response");
+    assert_eq!(reload.status(), StatusCode::OK);
+
+    let status = app
+        .oneshot(
+            request_builder()
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .expect("status request"),
+        )
+        .await
+        .expect("status response");
+    assert_eq!(status.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status.headers()[header::RETRY_AFTER], "1");
 }
 
 #[tokio::test]
@@ -1390,7 +1587,7 @@ async fn auth_reload_preserves_last_good_policy_on_invalid_config() {
     let failed = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/auth/reload")
                 .header(header::AUTHORIZATION, "Bearer stable-secret")
@@ -1402,7 +1599,7 @@ async fn auth_reload_preserves_last_good_policy_on_invalid_config() {
     assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let still_valid = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer stable-secret")
                 .body(Body::empty())
@@ -1434,6 +1631,7 @@ fn remote_listener_cannot_be_deauthenticated_by_reload() {
         scopes: vec![QUERY_SCOPE.into(), STATUS_SCOPE.into(), ADMIN_SCOPE.into()],
         acl: Vec::new(),
     });
+    config.auth.allowed_hosts = vec!["127.0.0.1".into()];
     let policy = AuthPolicy::from_config(&config).expect("policy");
     let state = state.with_auth_policy_for_listener(policy, true);
     assert!(state.replace_auth_policy(AuthPolicy::default()).is_err());
@@ -1489,7 +1687,7 @@ async fn remote_bind_requires_a_configured_bearer_token() {
     assert!(
         error
             .to_string()
-            .contains("--allow-remote and a bearer token")
+            .contains("--allow-remote requires a bearer token and auth.allowed_hosts")
     );
 }
 
@@ -1498,7 +1696,7 @@ async fn context_rejects_oversized_bodies() {
     let (_directory, state) = test_state();
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/context")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1519,7 +1717,7 @@ async fn search_rejects_oversized_queries_before_embedding() {
     .expect("request JSON");
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1541,7 +1739,7 @@ async fn retrieval_rejects_oversized_scope_filters() {
     .expect("request JSON");
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1563,7 +1761,7 @@ async fn retrieval_rejects_control_characters_in_scope_filters() {
     .expect("request JSON");
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1580,7 +1778,7 @@ async fn document_errors_render_the_contract_envelope() {
     let (_directory, state) = test_state();
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents/deadbeefdeadbeefdeadbeefdeadbeef")
                 .body(Body::empty())
                 .expect("request"),
@@ -1663,7 +1861,7 @@ async fn status_reports_safe_ingestion_mode_and_configured_sources() {
     .expect("validation state");
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .body(Body::empty())
                 .expect("request"),
@@ -1890,7 +2088,7 @@ async fn scoped_status_includes_sync_runs_for_acl_visible_sources_without_docume
     let work_status = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -1918,7 +2116,7 @@ async fn scoped_status_includes_sync_runs_for_acl_visible_sources_without_docume
     let personal_status = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer personal-secret")
                 .body(Body::empty())
@@ -1942,7 +2140,7 @@ async fn scoped_status_includes_sync_runs_for_acl_visible_sources_without_docume
 
     let admin_status = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
@@ -2317,7 +2515,7 @@ async fn status_reports_source_authorization_readiness_for_google_and_token_back
 
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .body(Body::empty())
                 .expect("request"),
@@ -2382,7 +2580,7 @@ async fn status_does_not_leak_google_token_values() {
 
     let response = router(state.with_config(&config, false))
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .body(Body::empty())
                 .expect("request"),
@@ -2413,7 +2611,7 @@ async fn answer_returns_a_bounded_extractive_fallback_without_a_model() {
     let (_directory, state) = test_state();
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/answer")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -2467,7 +2665,7 @@ async fn search_surfaces_lexical_fallback_without_changing_the_json_shape() {
     let state = AppState::new(store, Arc::new(UnavailableEmbedder));
     let response = router(state)
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -2556,7 +2754,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let first = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents?project=demo&limit=1")
                 .body(Body::empty())
                 .expect("list request"),
@@ -2578,7 +2776,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let second = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/documents?project=demo&limit=1&cursor={cursor}"
                 ))
@@ -2591,7 +2789,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let detail = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!("/v1/documents/{id}"))
                 .body(Body::empty())
                 .expect("detail request"),
@@ -2617,7 +2815,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let filtered = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents?project=demo&query=Note%201&limit=10")
                 .body(Body::empty())
                 .expect("filtered request"),
@@ -2638,7 +2836,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let blank_filter = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents?project=demo&query=%20%20&limit=10")
                 .body(Body::empty())
                 .expect("blank filter request"),
@@ -2651,7 +2849,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let padded_filter = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/documents?project=demo&query={padded_filter_query}&limit=10"
                 ))
@@ -2665,7 +2863,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let control_filter = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents?project=demo&query=%00&limit=10")
                 .body(Body::empty())
                 .expect("control filter request"),
@@ -2677,7 +2875,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let graph = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=demo&limit=10")
                 .body(Body::empty())
                 .expect("graph request"),
@@ -2757,7 +2955,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let focused_graph = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?focus_document_id={id}&edge_kind=references&limit=10"
                 ))
@@ -2781,7 +2979,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let invalid_focus = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?focus_document_id=not-a-document")
                 .body(Body::empty())
                 .expect("invalid graph focus request"),
@@ -2793,7 +2991,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let graph_page = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=demo&limit=1")
                 .body(Body::empty())
                 .expect("paged graph request"),
@@ -2813,7 +3011,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let next_graph_page = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?project=demo&limit=1&cursor={graph_cursor}"
                 ))
@@ -2880,7 +3078,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
     let stale_graph_page = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?project=demo&limit=1&cursor={graph_cursor}"
                 ))
@@ -2893,7 +3091,7 @@ async fn document_routes_page_content_and_reject_invalid_cursors() {
 
     let invalid = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents?cursor=not-valid-base64")
                 .body(Body::empty())
                 .expect("invalid request"),
@@ -2939,7 +3137,7 @@ async fn graph_routes_page_filtered_overview_and_reject_scope_mismatch() {
     let first = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(
                     "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=explicit&limit=1",
                 )
@@ -2985,7 +3183,7 @@ async fn graph_routes_page_filtered_overview_and_reject_scope_mismatch() {
     let mismatched_scope = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=inferred&limit=1&cursor={cursor}"
                 ))
@@ -2999,7 +3197,7 @@ async fn graph_routes_page_filtered_overview_and_reject_scope_mismatch() {
     let second = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=explicit&limit=1&cursor={cursor}"
                 ))
@@ -3035,7 +3233,7 @@ async fn graph_routes_page_filtered_overview_and_reject_scope_mismatch() {
     let changed_config_app = router(state.with_config(&changed_derivation, false));
     let stale_derivation_cursor = changed_config_app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?project=demo&source=notes&query=Graph%20contract&edge_kind=contains&origin=explicit&limit=1&cursor={cursor}"
                 ))
@@ -3048,7 +3246,7 @@ async fn graph_routes_page_filtered_overview_and_reject_scope_mismatch() {
 
     let focused_query = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!(
                     "/v1/graph?focus_document_id={document_id}&query=Graph%20contract"
                 ))
@@ -3182,7 +3380,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
     let graph = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=demo&limit=10")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -3207,7 +3405,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
     let search = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -3230,7 +3428,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
     let status = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -3255,7 +3453,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
     let personal_search = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::AUTHORIZATION, "Bearer personal-secret")
@@ -3272,7 +3470,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
     let work_status_after_personal_request = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/status")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -3290,7 +3488,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
     let forbidden = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/audit")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -3302,7 +3500,7 @@ async fn scoped_tokens_filter_evidence_and_admin_only_audit_omits_queries() {
 
     let audit = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/audit?limit=10")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
@@ -3421,7 +3619,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let work_search = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -3446,7 +3644,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let admin_search = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/search")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
@@ -3476,7 +3674,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let work_graph = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=demo&limit=20")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -3501,7 +3699,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let admin_graph = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/graph?project=demo&limit=20")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
@@ -3527,7 +3725,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let work_context = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/context")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -3579,7 +3777,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let admin_context = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/context")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
@@ -3606,7 +3804,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let work_answer = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/answer")
                 .header(header::AUTHORIZATION, "Bearer work-secret")
@@ -3632,7 +3830,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let admin_answer = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .method("POST")
                 .uri("/v1/answer")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
@@ -3661,7 +3859,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let admin_list = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents?project=demo&source=notes&limit=10")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
@@ -3689,7 +3887,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     let work_personal_read = app
         .clone()
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!("/v1/documents/{personal_id}"))
                 .header(header::AUTHORIZATION, "Bearer work-secret")
                 .body(Body::empty())
@@ -3701,7 +3899,7 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
 
     let admin_personal_read = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri(format!("/v1/documents/{personal_id}"))
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
@@ -3750,7 +3948,7 @@ async fn memory_agent_call(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder()
+    let mut builder = request_builder()
         .method(method)
         .uri(uri)
         .header(header::AUTHORIZATION, "Bearer memory-secret");
@@ -4078,7 +4276,7 @@ async fn provider_capabilities_serve_the_current_descriptor() {
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request_builder()
                     .uri("/v1/provider/capabilities")
                     .body(Body::empty())
                     .expect("request"),
@@ -4130,7 +4328,7 @@ async fn framework_rejections_render_the_contract_envelope() {
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request_builder()
                     .method(method)
                     .uri(uri)
                     .header(header::CONTENT_TYPE, "application/json")
@@ -4168,7 +4366,7 @@ async fn framework_rejections_render_the_contract_envelope() {
     let app = router(state.with_auth_policy(AuthPolicy::from_config(&config).expect("policy")));
     let response = app
         .oneshot(
-            Request::builder()
+            request_builder()
                 .uri("/v1/documents")
                 .body(Body::empty())
                 .expect("request"),

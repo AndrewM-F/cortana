@@ -342,6 +342,7 @@ pub(crate) fn init(
     std::fs::create_dir_all(&config.data_dir)?;
     let body = toml::to_string_pretty(&config)?;
     std::fs::write(&path, body)?;
+    cortana_core::auth::ensure_default_owner_auth(&path, &config)?;
     println!("created {}", path.display());
     Ok(())
 }

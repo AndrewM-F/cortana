@@ -22,7 +22,9 @@ async fn request(
     body: Option<Value>,
     token: Option<&str>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder().uri(path);
+    let mut builder = Request::builder()
+        .uri(path)
+        .header(header::HOST, "127.0.0.1");
     if let Some(token) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
@@ -70,6 +72,7 @@ fn scoped_http_app(path: &std::path::Path, token: &str) -> Router {
         ],
         acl: Vec::new(),
     }];
+    config.auth.allowed_hosts = vec!["127.0.0.1".into()];
     let auth = AuthPolicy::from_config(&config).unwrap();
     api::router(
         AppState::new(

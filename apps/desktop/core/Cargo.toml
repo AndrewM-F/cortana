@@ -19,9 +19,11 @@ path = "src/bin/cortana-desktop-bridge.rs"
 
 [dependencies]
 auto-launch = "0.5"
+base64 = "0.23.1"
 cortana-process-job = { path = "../../../crates/process-job" }
 dirs = "7.0"
 fs2 = "0.4"
+getrandom = "0.4.3"
 keyring = "4.1.6"
 open = "5.4"
 # Every request goes to the fixed loopback runtime over plain HTTP
@@ -39,6 +41,8 @@ tokio = { version = "1.47", features = [
 ] }
 toml = "1.1"
 url = "2.5"
+uuid = { version = "1.18", features = ["v4"] }
+zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

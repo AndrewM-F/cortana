@@ -41,6 +41,10 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     let config_path = settings::default_config_path();
+    if let Err(error) = settings::ensure_desktop_owner_auth(&config_path) {
+        eprintln!("cortana-desktop-bridge: configure the Desktop owner credential: {error}");
+        return ExitCode::FAILURE;
+    }
     let backend = match BackendClient::new(config_path.clone()) {
         Ok(backend) => backend,
         Err(error) => {

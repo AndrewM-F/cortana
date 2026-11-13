@@ -50,6 +50,8 @@ pub struct Config {
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
+    pub desktop: DesktopConfig,
+    #[serde(default)]
     pub connectors: ConnectorConfig,
     #[serde(default)]
     pub runtime: RuntimeConfig,
@@ -248,6 +250,45 @@ pub struct AuthConfig {
     /// Optional RFC3339 expiry keyed by principal name.
     #[serde(default)]
     pub principal_expiry: HashMap<String, String>,
+    /// Host names accepted by non-loopback HTTP listeners. Loopback listeners
+    /// also accept localhost, 127.0.0.1, and [::1]. Ports are ignored.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Unsafe compatibility escape hatch for unauthenticated loopback HTTP.
+    /// Remote listeners always require bearer authentication.
+    #[serde(default)]
+    pub allow_unauthenticated_loopback: bool,
+    /// Read the owner credential from the Desktop keychain, regardless of
+    /// the storage policy for connector and provider credentials.
+    #[serde(default)]
+    pub owner_token_native: bool,
+    /// Opaque per-install account suffix for the Desktop owner credential.
+    #[serde(default)]
+    pub owner_keychain_id: Option<String>,
+    /// Set only when Cortana generated the owner credential. Desktop uses
+    /// this marker to migrate that one token without moving other secrets.
+    #[serde(default)]
+    pub owner_token_managed: bool,
+    #[serde(default)]
+    pub rate_limit: AuthRateLimitConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct AuthRateLimitConfig {
+    #[serde(default = "default_auth_rate_limit_per_minute")]
+    pub requests_per_minute: u32,
+    #[serde(default = "default_auth_rate_limit_burst")]
+    pub burst: u32,
+    #[serde(default = "default_auth_owner_unlimited")]
+    pub owner_unlimited: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct DesktopConfig {
+    /// Desktop-managed credentials use the OS keychain only when this is
+    /// `native`; headless CLI installs keep using their private env file.
+    #[serde(default = "default_secret_storage_backend")]
+    pub secret_storage: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -509,6 +550,30 @@ impl Default for AuthConfig {
             tokens: Vec::new(),
             disabled_principals: Vec::new(),
             principal_expiry: HashMap::new(),
+            allowed_hosts: Vec::new(),
+            allow_unauthenticated_loopback: false,
+            owner_token_native: false,
+            owner_keychain_id: None,
+            owner_token_managed: false,
+            rate_limit: AuthRateLimitConfig::default(),
+        }
+    }
+}
+
+impl Default for AuthRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_minute: default_auth_rate_limit_per_minute(),
+            burst: default_auth_rate_limit_burst(),
+            owner_unlimited: default_auth_owner_unlimited(),
+        }
+    }
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            secret_storage: default_secret_storage_backend(),
         }
     }
 }
@@ -523,6 +588,7 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             knowledge_graph: KnowledgeGraphConfig::default(),
             auth: AuthConfig::default(),
+            desktop: DesktopConfig::default(),
             connectors: ConnectorConfig::default(),
             runtime: RuntimeConfig::default(),
             workspaces: Vec::new(),
@@ -1062,6 +1128,22 @@ const fn default_memory_importance() -> f32 {
 
 const fn default_audit_max_events() -> usize {
     10_000
+}
+
+const fn default_auth_rate_limit_per_minute() -> u32 {
+    120
+}
+
+const fn default_auth_rate_limit_burst() -> u32 {
+    30
+}
+
+const fn default_auth_owner_unlimited() -> bool {
+    true
+}
+
+fn default_secret_storage_backend() -> String {
+    "file".into()
 }
 
 fn default_auth_scopes() -> Vec<String> {

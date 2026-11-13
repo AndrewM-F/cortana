@@ -595,6 +595,11 @@ fn evaluation_config(fixture: &KnowledgeEvaluationFixture) -> Config {
         scopes: vec!["query".into(), "status".into()],
         acl: vec!["workspace-00".into()],
     }];
+    // This synthetic benchmark exercises many in-process requests in a short
+    // interval; keep it under the normal validator ceilings without limiting
+    // the measured request path at production defaults.
+    config.auth.rate_limit.requests_per_minute = 60_000;
+    config.auth.rate_limit.burst = 10_000;
     config
 }
 
@@ -746,6 +751,7 @@ async fn request_allow_status(app: &Router, spec: &RequestSpec) -> Result<Respon
     let mut builder = Request::builder()
         .method(spec.method.clone())
         .uri(&spec.uri)
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
     if spec.body.is_some() {
         builder = builder.header(header::CONTENT_TYPE, "application/json");

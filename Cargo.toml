@@ -37,6 +37,7 @@ fs2 = "0.4"
 futures-util = "0.3"
 ignore = "0.4"
 httpdate = "1.0"
+keyring = "4.1.6"
 open = "5.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
 rmcp = { version = "3.0", features = ["client", "macros", "server", "transport-io"] }

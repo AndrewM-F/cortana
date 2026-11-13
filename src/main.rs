@@ -819,6 +819,13 @@ async fn run(cli: Cli) -> Result<()> {
             allow_remote,
             addon_root,
         }) => {
+            if cortana::auth::ensure_default_owner_auth(&config_path, &config)? {
+                config = Config::load(Some(&config_path))?;
+                config.load_environment()?;
+                tracing::info!(
+                    "configured the per-install owner bearer token in private auth storage"
+                );
+            }
             if let Some(root) = addon_root.as_deref() {
                 let host = cortana::addon::AddonHost::new(root);
                 anyhow::ensure!(
@@ -920,6 +927,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let server = mcp::BrainServer::new(store, embedder)
                 .with_principal(principal)
+                .with_rate_limit(config.auth.rate_limit.clone())?
                 .with_audit_limit(config.auth.audit_max_events)
                 .with_memory_defaults(
                     config.memory.default_confidence,
