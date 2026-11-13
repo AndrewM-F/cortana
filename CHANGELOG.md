@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.2...v0.74.3) (2026-11-13)
+
+
+### Performance
+
+* Cortana audit — instant Knowledge navigation, bridge validation, desktop and store hot paths ([08bb6f5](https://gitlab.com/adea-ai/ade/cortana/commit/08bb6f5bf2f89c36fbf769c7dd731e11cb90249c))
+
 ## [0.74.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.1...v0.74.2) (2026-11-13)
 
 
