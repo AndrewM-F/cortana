@@ -5,10 +5,7 @@ impl Store {
         // Status and readiness are control-plane endpoints. Keep their
         // grouped full-corpus reads off the shared document-read connection
         // so a long retrieval cannot consume the readiness request deadline.
-        let mut stats_connection = self
-            .stats_connection
-            .lock()
-            .expect("read connection lock poisoned");
+        let mut stats_connection = lock_recovering(&self.stats_connection, "store stats");
         cached_stats_snapshot(
             &mut stats_connection,
             StatsCacheKey::Owner,
@@ -108,10 +105,7 @@ impl Store {
         allowed_sync_sources: &HashSet<(String, String)>,
     ) -> Result<StoreStats> {
         let key = scoped_stats_cache_key(principal_acl, allowed_sync_sources);
-        let mut stats_connection = self
-            .stats_connection
-            .lock()
-            .expect("read connection lock poisoned");
+        let mut stats_connection = lock_recovering(&self.stats_connection, "store stats");
         cached_stats_snapshot(&mut stats_connection, key, |connection| {
             Self::read_scoped_stats_from_connection(connection, principal_acl, allowed_sync_sources)
         })

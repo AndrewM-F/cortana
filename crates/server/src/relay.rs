@@ -22,6 +22,8 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Mutex;
 
+use cortana_core::store::lock_recovering;
+
 pub const RELAY_CONTRACT: &str = "cortana.relay.v1";
 const DB_FILE: &str = "relay.sqlite3";
 /// Per-recipient mailbox bound: oldest acknowledged-or-swept, newest kept.
@@ -173,7 +175,7 @@ async fn upload_bundle(
     if body.is_empty() || body.len() > BUNDLE_BYTE_LIMIT {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let connection = state.connection.lock().expect("relay lock poisoned");
+    let connection = lock_recovering(&state.connection, "relay");
     sweep_expired(&connection).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     enforce_mailbox_bound(&connection, &recipient)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -205,7 +207,7 @@ async fn list_bundles(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let connection = state.connection.lock().expect("relay lock poisoned");
+    let connection = lock_recovering(&state.connection, "relay");
     sweep_expired(&connection).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut statement = connection
         .prepare(
@@ -235,7 +237,7 @@ async fn fetch_bundle(
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     authorize(&state, &headers)?;
-    let connection = state.connection.lock().expect("relay lock poisoned");
+    let connection = lock_recovering(&state.connection, "relay");
     let result: Result<Vec<u8>, rusqlite::Error> = connection.query_row(
         "SELECT ciphertext FROM relay_bundles WHERE recipient = ?1 AND id = ?2",
         rusqlite::params![recipient, id],
@@ -257,7 +259,7 @@ async fn delete_bundle(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let connection = state.connection.lock().expect("relay lock poisoned");
+    let connection = lock_recovering(&state.connection, "relay");
     let removed = connection
         .execute(
             "DELETE FROM relay_bundles WHERE recipient = ?1 AND id = ?2",

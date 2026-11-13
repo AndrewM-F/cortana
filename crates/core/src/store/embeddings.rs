@@ -2,7 +2,7 @@ use super::*;
 
 impl Store {
     pub fn ensure_fingerprint(&self, fingerprint: &str) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let current: Option<String> = connection
             .query_row(
                 "SELECT value FROM meta WHERE key='embedding_fingerprint'",
@@ -43,7 +43,7 @@ impl Store {
             "source and target embedding generations are identical"
         );
 
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let current: Option<String> = transaction
             .query_row(
@@ -95,7 +95,7 @@ impl Store {
             "source and target embedding generations are identical"
         );
 
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let current: Option<String> = transaction
             .query_row(
@@ -133,7 +133,7 @@ impl Store {
         after_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT id,content FROM chunks
              WHERE (?1 IS NULL OR id>?1)
@@ -149,7 +149,7 @@ impl Store {
 
     /// Stage replacement vectors without changing the live index.
     pub fn stage_embedding_rebuild(&self, vectors: &[(String, Vec<f32>)]) -> Result<()> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         for (chunk_id, embedding) in vectors {
             anyhow::ensure!(
@@ -174,7 +174,7 @@ impl Store {
 
     /// Atomically install staged vectors and adopt the target generation.
     pub fn commit_embedding_rebuild(&self, from: &str, to: &str) -> Result<usize> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let current: Option<String> = transaction
             .query_row(
@@ -226,7 +226,7 @@ impl Store {
 
     /// Remove a staged rebuild after a provider or validation failure.
     pub fn discard_embedding_rebuild(&self) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         connection.execute("DROP TABLE IF EXISTS embedding_rebuild", [])?;
         Ok(())
     }
@@ -249,7 +249,7 @@ impl Store {
             "expected embedding dimension must be greater than zero"
         );
         let hash = hex_digest(content.as_bytes());
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let value: Option<(Option<Vec<u8>>, String)> = connection
             .query_row(
                 "SELECT embedding_blob,embedding_json FROM embedding_cache
@@ -314,7 +314,7 @@ impl Store {
             return Ok(Some(Vec::new()));
         }
 
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         connection.busy_timeout(Duration::ZERO)?;
         let result = (|| -> rusqlite::Result<Vec<Vec<f32>>> {
             let transaction =
@@ -386,7 +386,7 @@ impl Store {
         content: &str,
         embedding: &[f32],
     ) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         cache_embedding_with_connection(&connection, fingerprint, content, embedding)
     }
 
@@ -397,7 +397,7 @@ impl Store {
         embedding: &[f32],
     ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         optional_write(&connection, || {
             connection.execute(
                 "INSERT INTO embedding_cache(
@@ -418,7 +418,7 @@ impl Store {
     }
 
     pub fn prune_embedding_cache(&self, max_entries: usize) -> Result<usize> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let count: i64 =
             connection.query_row("SELECT COUNT(*) FROM embedding_cache", [], |row| row.get(0))?;
         let maximum = i64::try_from(max_entries).unwrap_or(i64::MAX);

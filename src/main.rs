@@ -801,6 +801,21 @@ async fn main() -> Result<()> {
                     "add-on data_dir must live under {} so removal leaves no residue",
                     host.addon_root().display()
                 );
+                // Refuse to serve a release whose signed manifest, binary and
+                // install record do not all agree (the host checks the same
+                // before it launches us; this covers any other launcher).
+                // Debug builds are never release-signed, so they only warn.
+                let executable = std::env::current_exe()?;
+                if let Err(error) = host
+                    .verify_installed_release(&cortana::addon::release_trusted_keys(), &executable)
+                {
+                    anyhow::ensure!(
+                        cfg!(debug_assertions),
+                        "the installed add-on release failed verification ({error}); \
+                         reinstall it from the App Library"
+                    );
+                    tracing::warn!(%error, "debug build: serving an unverified add-on release");
+                }
                 #[cfg(unix)]
                 if let Some(parent) =
                     addon_parent_pid(std::env::var("CORTANA_ADDON_PARENT_PID").ok().as_deref())

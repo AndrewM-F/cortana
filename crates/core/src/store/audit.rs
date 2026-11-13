@@ -16,7 +16,7 @@ impl Store {
         if max_events == 0 {
             return Ok(false);
         }
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         // One transaction, so a request's audit row costs one commit (one WAL
         // sync) instead of two, and the retention trim is a range delete on
         // the AUTOINCREMENT key rather than an OFFSET walk over every
@@ -46,7 +46,7 @@ impl Store {
     }
 
     pub fn audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms
              FROM audit_events ORDER BY id DESC LIMIT ?1",
@@ -74,7 +74,7 @@ impl Store {
     /// need to preserve the configured retention window instead, so the CLI
     /// applies its own explicit upper bound before calling this method.
     pub fn audit_events_for_export(&self, limit: usize) -> Result<Vec<AuditEvent>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms
              FROM audit_events ORDER BY id DESC LIMIT ?1",

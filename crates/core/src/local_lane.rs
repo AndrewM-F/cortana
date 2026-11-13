@@ -129,10 +129,9 @@ impl Default for LocalLaneRegistry {
 
 impl LocalLaneRegistry {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(registry) = crate::addon::read_json_optional::<Self>(path)? else {
             return Ok(Self::default());
-        }
-        let registry: Self = crate::addon::read_json(path)?;
+        };
         anyhow::ensure!(
             registry.contract_version == LOCAL_LANE_CONTRACT_VERSION,
             "incompatible local lane registry"

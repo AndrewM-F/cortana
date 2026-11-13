@@ -620,10 +620,7 @@ impl Store {
         peer_device: &str,
         limit: usize,
     ) -> Result<(Vec<SyncEntry>, i64)> {
-        let mut connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let generation: i64 = sync_meta_i64(&transaction, SYNC_GENERATION_META)?.unwrap_or(0);
         ensure!(
@@ -642,10 +639,7 @@ impl Store {
     /// and what it has imported from the peer. Everything is read in one
     /// transaction so the ack and the entries describe the same moment.
     pub fn sync_export_bundle(&self, peer_device: &str, limit: usize) -> Result<SyncExport> {
-        let mut connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let mut connection = self.writer();
         // Creating the incarnation on first use writes, so this is a write
         // transaction even though most calls only read.
         let transaction = connection.transaction()?;
@@ -772,10 +766,7 @@ impl Store {
             entries: entries.len(),
             up_to_journal_id: up_to,
         };
-        let mut connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let self_device = self_device_in_transaction(&transaction)?;
         let (own_incarnation, own_generation) = ensure_incarnation(&transaction)?;
@@ -1206,10 +1197,7 @@ impl Store {
     /// acknowledged. The latest entry per object always stays: conflict
     /// detection and catch-up decisions read it.
     pub fn sync_compact(&self) -> Result<usize> {
-        let connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let connection = self.writer();
         let deleted = connection.execute(
             "DELETE FROM sync_journal
              WHERE journal_id <= COALESCE((SELECT MIN(acked_watermark) FROM sync_watermarks), 0)
@@ -1224,10 +1212,7 @@ impl Store {
     /// What this store has imported from the peer so far, used as the ack a
     /// bundle back to that peer should carry.
     pub fn sync_imported_watermark(&self, peer_device: &str) -> Result<i64> {
-        let connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let connection = self.writer();
         Ok(connection
             .query_row(
                 "SELECT imported_watermark FROM sync_watermarks WHERE peer_device=?1",
@@ -1242,10 +1227,7 @@ impl Store {
     ///
     /// Only advances: an out-of-order or replayed ack cannot shrink exports.
     pub fn sync_acknowledge_peer(&self, peer_device: &str, ack: i64) -> Result<()> {
-        let mut connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         transaction.execute(
             "INSERT INTO sync_watermarks(peer_device,acked_watermark,updated_at) VALUES(?1,?2,?3)
@@ -1264,10 +1246,7 @@ impl Store {
         let self_device = self.meta_get(SYNC_SELF_DEVICE_META)?;
         let incarnation = self.meta_get(SYNC_INCARNATION_META)?;
         let generation = self.meta_get(SYNC_GENERATION_META)?;
-        let connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let connection = self.writer();
         let journal_entries: i64 =
             connection.query_row("SELECT COUNT(*) FROM sync_journal", [], |row| row.get(0))?;
         let open_conflicts: i64 = connection.query_row(
@@ -1311,10 +1290,7 @@ impl Store {
     /// List quarantined bundles newest-first, with their decoded fence and
     /// entries, so the owner can inspect or salvage what they carry.
     pub fn sync_list_quarantine(&self, limit: usize) -> Result<Vec<Value>> {
-        let connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT quarantine_id, peer_device, reason, fence_json, entries_json,
                     up_to_journal_id, created_at
@@ -1351,10 +1327,7 @@ impl Store {
 
     /// List conflicts newest-first, including unresolved ones.
     pub fn sync_list_conflicts(&self, limit: usize) -> Result<Vec<SyncConflictRecord>> {
-        let connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT conflict_id, object_kind, object_id, local_revision, remote_revision,
                     local_origin, remote_origin, resolution, remote_tombstone, created_at, resolved_at
@@ -1382,10 +1355,7 @@ impl Store {
 
     /// Resolve a conflict: accept the preserved remote payload or keep local.
     pub fn sync_resolve_conflict(&self, conflict_id: i64, accept_remote: bool) -> Result<()> {
-        let mut connection = self
-            .sync_write_connection()
-            .lock()
-            .expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let PendingSyncConflict {
             kind,

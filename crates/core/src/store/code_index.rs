@@ -15,7 +15,9 @@ impl Store {
         let limit = limit.clamp(1, crate::model::MAX_RESULT_LIMIT);
         let query = query.trim().to_ascii_lowercase();
         anyhow::ensure!(!query.is_empty(), "code symbol query is empty");
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let reader = self.reader();
+        // The scan-budget count and the scan read one snapshot.
+        let connection = reader.unchecked_transaction()?;
         let index_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
              WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
@@ -119,7 +121,7 @@ impl Store {
         limit: usize,
     ) -> Result<RelationPage> {
         let limit = limit.clamp(1, crate::model::MAX_RESULT_LIMIT);
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let index_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
              WHERE (?1 IS NULL OR d.project=?1)",

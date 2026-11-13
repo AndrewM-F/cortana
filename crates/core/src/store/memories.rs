@@ -46,7 +46,7 @@ impl Store {
             ),
             "session and principal memory scopes require an identity binding and are not yet supported"
         );
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let id = self.remember_in_transaction(&transaction, input, principal_acl, owner, axes)?;
         transaction.commit()?;
@@ -408,7 +408,7 @@ impl Store {
         if normalized_scope.as_deref() == Some("owner-global") && !owner {
             bail!("owner-global memory scope requires owner authorization");
         }
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let candidate_limit = i64::try_from(result_limit * 4).unwrap_or(i64::MAX);
         let now = memory::now();
         let principal_acl_json = serde_json::to_string(principal_acl)?;
@@ -500,7 +500,7 @@ impl Store {
     }
 
     pub fn memory(&self, id: &str) -> Result<Option<MemoryRecord>> {
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         connection
             .query_row(
                 "SELECT id,kind,content_type,retention_tier,scope,project,title,content,
@@ -522,7 +522,7 @@ impl Store {
         project: &str,
         dedupe_key: &str,
     ) -> Result<Option<MemoryRecord>> {
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         connection
             .query_row(
                 "SELECT id,kind,content_type,retention_tier,scope,project,title,content,
@@ -553,7 +553,7 @@ impl Store {
         owner: bool,
     ) -> Result<bool> {
         let now = memory::now();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let access: Option<(String, String)> = transaction
             .query_row(
@@ -590,10 +590,7 @@ impl Store {
     }
 
     pub fn memory_stats(&self) -> Result<MemoryStats> {
-        let connection = self
-            .memory_stats_connection
-            .lock()
-            .expect("memory stats connection lock poisoned");
+        let connection = lock_recovering(&self.memory_stats_connection, "store memory stats");
         let now = memory::now();
         let (active, expired, retracted, superseded): (i64, i64, i64, i64) = connection.query_row(
             "SELECT
@@ -626,7 +623,7 @@ impl Store {
         principal_acl: &[String],
         owner: bool,
     ) -> Result<bool> {
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let now = memory::now();
         let principal_acl_json = serde_json::to_string(principal_acl)?;
         connection
@@ -653,10 +650,7 @@ impl Store {
     /// must not reveal the existence of another workspace's memories even
     /// though they contain no record content.
     pub fn memory_stats_scoped(&self, principal_acl: &[String]) -> Result<MemoryStats> {
-        let connection = self
-            .memory_stats_connection
-            .lock()
-            .expect("memory stats connection lock poisoned");
+        let connection = lock_recovering(&self.memory_stats_connection, "store memory stats");
         let now = memory::now();
         let principal_acl_json = serde_json::to_string(principal_acl)?;
         let (active, expired, retracted, superseded): (i64, i64, i64, i64) = connection
@@ -802,7 +796,7 @@ impl Store {
             bail!("owner-global memory scope requires owner authorization");
         }
         let limit = limit.clamp(1, memory::MAX_MEMORY_EXPORT_LIMIT);
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let principal_acl_json = serde_json::to_string(principal_acl)?;
         let mut statement = connection.prepare(
             "SELECT id,kind,content_type,retention_tier,scope,project,title,content,
