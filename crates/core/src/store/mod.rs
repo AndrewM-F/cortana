@@ -35,6 +35,7 @@ mod audit;
 mod backup;
 mod cache_hits;
 mod code_index;
+mod doctor;
 mod documents;
 mod embeddings;
 mod locking;

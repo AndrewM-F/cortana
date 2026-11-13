@@ -3041,7 +3041,7 @@ mod tests {
                     project: Some("demo".into()),
                     source: None,
                     limit: Some(10),
-                    max_tokens: Some(200),
+                    max_tokens: Some(1024),
                 }))
                 .await
                 .text(),
@@ -3072,7 +3072,7 @@ mod tests {
                     project: Some("demo".into()),
                     source: None,
                     limit: Some(10),
-                    max_tokens: Some(200),
+                    max_tokens: Some(1024),
                 }))
                 .await
                 .text(),

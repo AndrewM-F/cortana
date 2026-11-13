@@ -803,6 +803,7 @@
   "ContextBundle": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "ContextBundle",
+    "description": "A cited, budgeted context payload for an agent.\n\nThe `context` text is the prompt-facing contract: its fixed header takes\nprecedence over the question, retrieved evidence and memory. Each of those\ndata sections is enclosed in `<|cortana-untrusted-data|>` and\n`<|/cortana-untrusted-data|>` markers. Embedded marker delimiters are escaped\nbefore budgeting, so source text cannot end its own boundary.\nFormatting, escaping and fences count toward the estimated token budget.\n\nStructured `query`, `evidence` and `memories` fields retain source data for\nprovenance and UI use. Consumers constructing their own prompt from those\nfields must apply equivalent untrusted-data boundaries and instruction\nprecedence; serialization alone does not make retrieved instructions safe.",
     "type": "object",
     "properties": {
       "canonical_digest": {

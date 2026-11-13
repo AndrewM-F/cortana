@@ -355,13 +355,24 @@ pub(crate) async fn doctor(store: &Store, embedder: &dyn Embedder) -> Result<()>
         !vector.is_empty(),
         "embedding provider returned an empty vector"
     );
-    // A metadata probe proves the store is readable; loading every chunk
-    // (and its vector) made doctor scale with the corpus.
-    store.probe()?;
+    let expected_dimension = embedder.expected_dimension();
+    if let Some(expected) = expected_dimension {
+        anyhow::ensure!(
+            vector.len() == expected,
+            "embedding provider returned dimension {}, expected {expected}",
+            vector.len()
+        );
+    }
+    anyhow::ensure!(
+        vector.iter().all(|value| value.is_finite()),
+        "embedding provider returned a non-finite vector"
+    );
+    let sampled_chunks = store.doctor_check(expected_dimension)?;
     println!(
-        "cortana: healthy (embedding={}, dimension={})",
+        "cortana: healthy (embedding={}, dimension={}, sampled_chunks={})",
         embedder.fingerprint(),
-        vector.len()
+        vector.len(),
+        sampled_chunks
     );
     Ok(())
 }
