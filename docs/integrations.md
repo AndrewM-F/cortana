@@ -29,7 +29,7 @@ credentials, authorize a source, enable recurring sync, or change client configu
 ```
 
 It installs only the skill files (`SKILL.md` plus `agents/openai.yaml`). MCP client configuration
-remains an explicit, one-time setting per client — the script never edits client configuration.
+remains an explicit, one-time setting per client, the script never edits client configuration.
 Hermes and OpenCode roots are legacy integrations and are never modified implicitly; add them
 explicitly to `CORTANA_SKILL_ROOTS` when those clients are intentionally in scope.
 The same install runs automatically when `install-local.sh` is invoked with
@@ -128,7 +128,7 @@ Without it, `context` still returns source evidence but omits the native-memory 
 query-only agents from receiving operational memory by accident.
 
 The token value lives only in the agent process environment or the private `[runtime].env_file`
-(see below) — never in the TOML. How principals are presented per interface:
+(see below), never in the TOML. How principals are presented per interface:
 
 - **MCP:** pass `--token-env CORTANA_SHARED_AGENT_TOKEN`; the value is read from that environment
   variable and matched against a configured principal. Without `--token-env`, the server runs as
@@ -324,15 +324,15 @@ live configuration or index and never contacts a provider.
 
 ## Health and status
 
-| Check               | What it verifies                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cortana doctor`    | Configuration, storage, and the configured embedding provider                                                                                                                                                                                                                                                                                                              |
-| `cortana readiness` | Read-only production gate: database integrity, embedding availability, embedding/index generation compatibility, backup freshness, query mode, recurring-sync state; when synthesis is enabled it performs a minimal grounded completion and fails closed on endpoint or citation-contract failures                                                                        |
-| `GET /healthz`      | Public liveness (`{"status":"ok"}`), no token required                                                                                                                                                                                                                                                                                                                     |
-| `GET /readyz`       | Loopback readiness without a token; remote listeners require a bearer principal. It performs a bounded control-plane database probe on a dedicated read connection and an embedding provider probe, returning `503` when either dependency is unavailable                                                                                                                  |
-| `GET /v1/status`    | Bounded index and ingestion status counters, filtered to the principal's ACL when scoped; requires the `status` scope                                                                                                                                                                                                                                                      |
-| `GET /metrics`      | Low-cardinality Prometheus metrics using the same bounded database-stats probe; requires the `admin` scope                                                                                                                                                                                                                                                                 |
-| MCP `brain_status`  | Configured source inventory — names, kinds, projects, enabled state, ACL labels, per-source authorization readiness (method, `authorized`, `setup_required`), and validation status (freshness, document/byte counts, generic error category) — without exposing credentials, token paths, environment variable names, or raw diagnostics; filtered by the principal's ACL |
+| Check               | What it verifies                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cortana doctor`    | Configuration, storage, and the configured embedding provider                                                                                                                                                                                                                                                                                                            |
+| `cortana readiness` | Read-only production gate: database integrity, embedding availability, embedding/index generation compatibility, backup freshness, query mode, recurring-sync state; when synthesis is enabled it performs a minimal grounded completion and fails closed on endpoint or citation-contract failures                                                                      |
+| `GET /healthz`      | Public liveness (`{"status":"ok"}`), no token required                                                                                                                                                                                                                                                                                                                   |
+| `GET /readyz`       | Loopback readiness without a token; remote listeners require a bearer principal. It performs a bounded control-plane database probe on a dedicated read connection and an embedding provider probe, returning `503` when either dependency is unavailable                                                                                                                |
+| `GET /v1/status`    | Bounded index and ingestion status counters, filtered to the principal's ACL when scoped; requires the `status` scope                                                                                                                                                                                                                                                    |
+| `GET /metrics`      | Low-cardinality Prometheus metrics using the same bounded database-stats probe; requires the `admin` scope                                                                                                                                                                                                                                                               |
+| MCP `brain_status`  | Configured source inventory: names, kinds, projects, enabled state, ACL labels, per-source authorization readiness (method, `authorized`, `setup_required`), and validation status (freshness, document/byte counts, generic error category), without exposing credentials, token paths, environment variable names, or raw diagnostics; filtered by the principal's ACL |
 
 Inspect `brain_status` when source names, configured-but-not-yet-indexed sources, or index
 freshness are uncertain. `cortana doctor` and `cortana readiness` run offline against the local
@@ -354,6 +354,6 @@ index and never start or schedule ingestion; recurring sync remains opt-in and v
   prior keys. Bounds are configurable via `[query].cache_max_entries` and
   `[query].cache_ttl_seconds` (set either to `0` to skip reads or writes). Temporary planner or
   provider failures are never hidden by a stale cache entry.
-- Reusing a bundle within the task is an agent-side practice — the answer cache described above
+- Reusing a bundle within the task is an agent-side practice, the answer cache described above
   covers synthesized `/v1/answer` results only, not `context` bundles. Tune the answer cache
   settings only after the model-backed [evaluation and readiness gates](evaluation.md) pass.

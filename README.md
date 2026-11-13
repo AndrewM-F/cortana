@@ -2,14 +2,9 @@
 
 Cortana is a local-first, agent-native second brain for people and the AI agents that work with them. It turns explicitly approved notes, messages, documents, calendars, code, and other sources into one canonical evidence store; maintains a separate native memory lifecycle for bounded conclusions; and compiles cited, token-bounded context for supported agents.
 
-Cortana is independently usable through:
+You can use it on its own through the desktop app (Electrobun), an MCP stdio server, a local HTTP API, or the CLI.
 
-- an Electrobun Desktop application;
-- an MCP stdio server;
-- a loopback or explicitly secured HTTP API;
-- a local-owner CLI.
-
-It is not an unrestricted crawler, implicit backup service, agent harness, or hosted personal-data warehouse. A new installation starts query-only. Source authorization, validation, ingestion, reconciliation, recurring synchronization, model use, shared-agent access, and memory writes are separate explicit decisions.
+Cortana is not a crawler, a backup service, an agent harness, or a hosted data store. A new install can only answer queries. Connecting a source, syncing it, scheduling sync, using a model, sharing with agents, and writing memory are each a separate choice you make.
 
 ## Product model
 
@@ -26,7 +21,7 @@ The governing rule is:
 
 ## Safe first run
 
-1. Download the matching package from the [latest release](https://github.com/adea-ai/cortana/releases/latest).
+1. Download the matching package from the [latest release](https://gitlab.com/adea-ai/ade/cortana/-/releases/permalink/latest).
 2. Launch Cortana Desktop and approve only the optional tooling you need.
 3. Create a workspace.
 4. Configure and authorize one source.
@@ -88,74 +83,28 @@ never a source, backup, reconciliation, or memory authority.
 
 ## Planning and evidence ownership
 
-[GitHub milestones](https://github.com/adea-ai/cortana/milestones) and [GitHub issues](https://github.com/adea-ai/cortana/issues) are the only authority for current scope, sequencing, ownership, dates, dependencies, blockers, status, and task-level acceptance evidence.
+[GitLab milestones](https://gitlab.com/adea-ai/ade/cortana/-/milestones) and [GitLab issues](https://gitlab.com/adea-ai/ade/cortana/-/issues) are the only authority for current scope, sequencing, ownership, dates, dependencies, blockers, status, and task-level acceptance evidence.
 
 Durable documentation has separate ownership:
 
 - [Project goal](docs/project-goal.md) defines the stable user promise.
 - [Documentation map](docs/README.md) explains document ownership.
-- [Release history](docs/releases.md) preserves tagged release evidence.
+- [Releases](docs/releases.md) describes the current release.
 - [Evaluation](docs/evaluation.md) defines evaluation methods and evidence rules.
 - [Operations](docs/operations.md) defines supported operational procedures.
 - [Source rollout](docs/source-rollout.md) defines the source-activation procedure.
 - [Desktop UX audit](docs/desktop-ux-audit.md) defines packaged-product acceptance.
 - [Web UI standards](docs/web-ui-standards.md) defines the current consumer contract for the shared UI and theme packages.
-- [Desktop shadcn migration record](docs/desktop-shadcn-migration.md) preserves historical M7 baseline and migration evidence.
 - ADRs record durable architecture decisions.
 
 See [Planning and tracking](docs/planning.md).
 
 ## Development
 
-Read [AGENTS.md](AGENTS.md) and [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) before changing the repository.
+Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. Each change gets one
+branch from `main` and one draft merge request on
+[GitLab](https://gitlab.com/adea-ai/ade/cortana). Tests run on the merge train before anything
+lands on `main`.
 
-The normal change path is:
-
-1. create one focused branch from `main`;
-2. implement and test one issue-sized change;
-3. open a pull request to `main`;
-4. let required checks validate the exact tree;
-5. merge only after review and CI.
-
-Do not authorize live sources, run broad ingestion, install recurring synchronization, change embedding generations, restore backups, expose remote access, or delete migration data merely because a development task mentions those capabilities.
-
-The Code Foundry test categories are available locally as well as in CI:
-
-```sh
-bun run test:unit        # JavaScript + non-integration Python + docs
-bun run test:integration # installer and packaging/release boundaries
-bun run test:smoke       # bounded source/runtime probes
-```
-
-JavaScript suites run in stable, isolated groups with a default cap of two
-parallel groups. Set `CORTANA_TEST_MAX_PARALLEL=1` when debugging a flaky suite
-or raise it only on a runner with enough CPU and memory headroom.
-
-## License
-
-Cortana is licensed under [Apache License 2.0](LICENSE).
-
-## Web task toolchain and caches
-
-The root `package.json` declares the pinned Bun, Node, Vite+ and Code Foundry
-versions. `.mise.toml` follows its Bun and Node pins and the Rust channel in
-`rust-toolchain.toml`. The existing Solid/Vite build,
-UI contract checks and bundle budgets stay in the web package script. Root
-`type-check` still runs Python mypy and Rust all-target checking before the
-web checks.
-
-The root task graph fingerprints the actual Node/Bun executables, platform,
-configuration, lockfile, scripts, web sources and public build environment.
-Its uncached runtime gate runs before any cached task. Only `apps/web/dist`
-is restored as web build output; tests and development remain uncached.
-Cached tasks use a portable Node launcher to preserve arguments and set their
-environment without a POSIX shell. Windows resolves native Node/Bun `.exe`
-files for executable identity; the qualification workflow builds and verifies
-cache replay on native Linux and Windows runners.
-
-Bun dependency downloads use its shared install cache across worktrees. The
-desktop workflow restores only downloads and still performs a frozen install
-in each job. Its manual default-branch audit can save trusted entries; PRs
-only read. Native Cargo and sccache ownership/keys are preserved. The separate
-task-cache qualification workflow distinguishes immediate replay from a
-fresh hosted runner restoring a cache produced at the same commit.
+A development task never authorizes live sources, broad ingestion, recurring sync, embedding
+changes, backup restores, remote access, or deleting migration data. Ask first.

@@ -60,4 +60,4 @@ mode ships; they block implementation, not documentation.
 
 Changes to any boundary in this document or ADR 0003 require a new or amended ADR before
 implementation. Security, privacy, operational, migration, and commercial review happens on those
-ADRs, with GitHub issues tracking evidence; this document never mirrors milestone status.
+ADRs, with GitLab issues tracking evidence; this document never mirrors milestone status.

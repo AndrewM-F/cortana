@@ -153,7 +153,7 @@ export default function KnowledgeGraphView(props: {
   })
   // The graph revalidates (SWR) while a node may be focused or selected, and
   // every fetch returns fresh node objects. Reconcile by id so an unchanged
-  // revalidation keeps row identity — a rebuilt button would drop focus and
+  // revalidation keeps row identity; a rebuilt button would drop focus and
   // lose the pending keyboard activation.
   const [stableNodes, setStableNodes] = createStore<GraphNodeLike[]>([])
   createEffect(() => {

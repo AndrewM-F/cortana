@@ -90,7 +90,7 @@ fn memory() -> MemorySearchResult {
 
 /// Build a producer-valid bundle for a semantic case: `evidence_count`
 /// evidence items, `memory_count` memories, an optional degradation code, and
-/// the case's corpus revision — sealed by `with_metadata` so the digest
+/// the case's corpus revision, sealed by `with_metadata` so the digest
 /// matches the delivered content.
 fn build_case_bundle(case: &Value) -> ContextBundle {
     let evidence_count = case["evidence_count"]
@@ -318,7 +318,7 @@ fn provider_conformance_invariants_hold_in_process() {
 
 #[test]
 fn provider_conformance_authorization_failure_cases_stay_fail_closed() {
-    // failure_cases: missing/invalid/expired/revoked principal — the
+    // failure_cases: missing/invalid/expired/revoked principal; the
     // in-process authorization boundary. The remaining transport-level cases
     // are exercised by the HTTP integration suites and packaged acceptance.
     let fixture = load_fixture();

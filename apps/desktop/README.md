@@ -21,7 +21,7 @@ database or select a backend URL.
 ## Download and first launch
 
 Normal users should download the matching package from the
-[latest Cortana release](https://github.com/adea-ai/cortana/releases/latest). Install it, launch
+[latest Cortana release](https://gitlab.com/adea-ai/ade/cortana/-/releases/permalink/latest). Install it, launch
 the app, and follow the guided **Readiness** panel. The panel is read-only until you approve a
 tool installation or a source action: Cortana does not authorize accounts, index content, or start
 recurring ingestion on its own. Create a workspace, configure one source, run **Validate**, and
@@ -119,7 +119,7 @@ are created for the logged-in user and do not require administrator access.
 Desktop-at-login controls only the tray application and never installs or starts ingestion.
 
 Aggregate service actions control only embedding and server; recurring sync and backup are always
-excluded. **Updates** uses the fixed signed GitHub feed, reports download progress, and requires
+excluded. **Updates** uses the signed adea.dev release feed, reports download progress, and requires
 confirmation before native signature verification, installation, and restart. **Access** manages
 named scopes and ACL labels with write-only bearer values. **Audit** displays bounded metadata-only
 runtime and Desktop events without queries, content, command logs, or credentials.
@@ -149,22 +149,9 @@ desktop session: native file dialogs (settings import/export, path picking), win
 events, autostart enable/disable, OAuth browser flows, OS service installation, and signed update
 download/install. The tests never perform network requests or modify host configuration.
 
-## CI inputs and compiler cache reuse
+## CI
 
-The Desktop workflow runs the bridge's dependency audit, tests and clippy and the Electrobun build,
-launch smoke and release payload on macOS, Windows and Linux for production renderer, Rust,
-connector resources, manifests, lockfiles and build configuration changes. Renderer
-`apps/web/src/*.test.ts` and `*.test.tsx` modules are test-only inputs: they retain Code Foundry
-validation without selecting native compilation. Mixed changes still select all desktop checks.
-Manual desktop audits always select the full suite. The `Electrobun / Desktop` aggregate rejects
-failures, cancellations and unexpected skips when desktop validation is selected.
-
-Rust target caches use a workload/platform/target/toolchain/profile/manifest/lock
-identity and a source fingerprint. A source edit restores the compatible identity
-prefix, runs Cargo normally, and saves a fresh immutable entry. The prefix does
-not cross Rust lockfile or toolchain changes. No generated sidecar binary is
-accepted instead of running Cargo. The separate sccache store is content-addressed
-and can restore across jobs; its source suffix lets immutable entries grow with
-new compiler results. These v4 target/v2 sccache namespaces start cold. GitHub's
-PR merge-ref cache isolation still applies, so PRs restore what pushes to the default
-branch save.
+GitLab merge request pipelines run the static, build, and security checks; the bridge tests,
+clippy, and Electrobun build run on the merge train. CircleCI builds, signs, and uploads the
+release packages after a release commit lands on `main`. See `.gitlab-ci.yml` and
+`.circleci/config.yml`.

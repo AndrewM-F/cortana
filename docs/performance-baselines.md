@@ -58,7 +58,7 @@ whenever that list changes.
 Two optional local tools:
 
 - `sccache` as `rustc-wrapper` (`brew install sccache`, then add
-  `rustc-wrapper = "sccache"` under `[build]` in `~/.cargo/config.toml`) —
+  `rustc-wrapper = "sccache"` under `[build]` in `~/.cargo/config.toml`),
   note it only caches non-incremental compiles, so it helps release and
   desktop builds, not the dev-profile incremental loop.
 - `cargo nextest run` (`brew install cargo-nextest`) executes Rust tests as

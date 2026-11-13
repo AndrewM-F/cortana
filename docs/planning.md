@@ -1,18 +1,18 @@
 # Planning and tracking
 
-GitHub is Cortana's authoritative planning and delivery system.
+GitLab is where Cortana's plans and delivery are tracked.
 
 ## Canonical planning sources
 
-- [Milestones](https://github.com/adea-ai/cortana/milestones) define outcome-oriented delivery groups.
-- [Issues](https://github.com/adea-ai/cortana/issues) define issue-sized work, ownership, dependencies, blockers, acceptance criteria, and evidence.
-- [Pull requests](https://github.com/adea-ai/cortana/pulls) contain reviewed implementation changes and CI results.
-- [Releases](https://github.com/adea-ai/cortana/releases) identify published version boundaries.
-- [Release history](releases.md) preserves immutable version-specific verification and incident evidence.
+- [Milestones](https://gitlab.com/adea-ai/ade/cortana/-/milestones) define outcome-oriented delivery groups.
+- [Issues](https://gitlab.com/adea-ai/ade/cortana/-/issues) define issue-sized work, ownership, dependencies, blockers, acceptance criteria, and evidence.
+- [Merge requests](https://gitlab.com/adea-ai/ade/cortana/-/merge_requests) contain reviewed implementation changes and CI results.
+- [Releases](https://gitlab.com/adea-ai/ade/cortana/-/releases) identify published version boundaries.
+- [Releases](releases.md) describes the current release.
 
 No PRD, TDD, guide, audit, or operations document should duplicate the live milestone sequence or maintain a second backlog.
 
-## What belongs in GitHub
+## What belongs in GitLab
 
 Use a milestone or issue for anything that can change as work progresses:
 
@@ -49,11 +49,11 @@ A durable decision that changes ownership, persistence, trust, compatibility, or
 
 New implementation issues should normally contain:
 
-1. **Outcome** — the user or system result.
-2. **Scope** — the bounded work.
-3. **Acceptance criteria** — observable completion conditions.
-4. **Dependencies** — prerequisite contracts or issues where relevant.
-5. **Safety constraints** — operations that are forbidden or approval-gated.
+1. **Outcome**: the user or system result.
+2. **Scope**: the bounded work.
+3. **Acceptance criteria**: observable completion conditions.
+4. **Dependencies**: prerequisite contracts or issues where relevant.
+5. **Safety constraints**: operations that are forbidden or approval-gated.
 
 Avoid broad umbrella issues that mix several independently verifiable outcomes. When an old epic is superseded, comment with the replacement map before closing it.
 
@@ -74,6 +74,6 @@ When planning changes:
 
 - remove obsolete milestone prose from documents;
 - preserve durable requirements and safety constraints;
-- move unresolved work into GitHub;
+- move unresolved work into GitLab;
 - link immutable evidence rather than copying it;
 - update ADRs and specifications when the accepted architecture changes.

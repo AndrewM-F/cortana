@@ -59,7 +59,7 @@ test('titlebar controls perform real navigation actions', async () => {
   await renderApp()
   await selectHeaderAction('Filter documents')
   // Kobalte defers both focus restoration and its aria-hidden cleanup past the
-  // select event; assert the behavior directly — focus must land on the
+  // select event; assert the behavior directly: focus must land on the
   // filter once the menu has fully dismissed.
   await waitFor(
     () => {

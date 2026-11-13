@@ -41,7 +41,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           target.focus()
         }
       }}
-      // cmdk's Dialog reads this prop and writes aria-label on its content —
+      // cmdk's Dialog reads this prop and writes aria-label on its content,
       // the accessible name the old local title/description props provided.
       label="Cortana command palette"
     >

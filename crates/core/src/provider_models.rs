@@ -11,7 +11,7 @@
 //!   timeout on the discovery call;
 //! - bounds the response body, the model count, and every echoed field;
 //! - returns sanitized model ids plus capability metadata only when the
-//!   provider explicitly advertises it — capabilities are never inferred from
+//!   provider explicitly advertises it; capabilities are never inferred from
 //!   model ids or names with fuzzy matching;
 //! - never prints or stores the provider API key; errors name only the
 //!   configured environment-variable name.

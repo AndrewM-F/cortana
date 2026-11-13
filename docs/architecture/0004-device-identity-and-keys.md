@@ -36,9 +36,9 @@ than hidden. Optional owner-configured escrow is deferred to its own ADR. Provid
 connector credentials stay in their existing storage and are never derived from, wrapped by, or
 synchronized with identity keys.
 
-Lifecycle and semantics. Enrollment is an explicit owner action that records a trust view — device
+Lifecycle and semantics. Enrollment is an explicit owner action that records a trust view, device
 identifier, name, public key fingerprint, status, key version, creation, rotation, last-seen, and
-revocation timestamps — while public views never contain secrets. Rotation replaces both device
+revocation timestamps, while public views never contain secrets. Rotation replaces both device
 keypairs, increments the key version, and retires the old public keys into bounded history.
 Revocation ends future access: a revoked device's key version stops advancing, so it cannot unwrap
 any post-revocation purpose key; data already delivered remains on that device until its owner
@@ -61,7 +61,7 @@ property is decided there; this ADR fixes only that the identity layer will not 
 
 Migration and review. The registry records `contract_version` and `key_hierarchy_version`.
 Changing cryptographic choices means a new hierarchy version, fresh keys, and explicit re-wrapping
-or re-enrollment — never reinterpreting existing key bytes under a new meaning. Before any
+or re-enrollment, never reinterpreting existing key bytes under a new meaning. Before any
 synchronized mode activates, the choices in this ADR receive independent security review, and that
 review gates activation rather than the merge of this document.
 
@@ -69,8 +69,8 @@ review gates activation rather than the merge of this document.
 
 - Local-only users gain a dormant, opt-in identity command group with no account, no network, and
   no changed default behavior; owners who never run it keep exactly today's product.
-- Pure-Rust dependencies arrive in the binary — Ed25519, X25519, ChaCha20Poly1305, HKDF, and
-  secure randomness — with the usual binary-size and audit cost but no new runtime services.
+- Pure-Rust dependencies arrive in the binary: Ed25519, X25519, ChaCha20Poly1305, HKDF, and
+  secure randomness, with the usual binary-size and audit cost but no new runtime services.
 - Owners hold exactly one recovery secret whose loss is unrecoverable by design; support and
   documentation must make that visible at generation time.
 - Revoked devices keep already-delivered data, so the sync protocol inherits an explicit obligation

@@ -5,7 +5,7 @@ user's VPS running the same composition). The repository implements sync-bundle,
 logic. ADR 0008 defines the opt-in, owner-operated relay path for cross-device sync; the fleet-grant
 code does not establish a supported remote-executor deployment. ADRs 0003–0005 define the wider
 profile boundaries. This document defines targets, budgets, and the chaos catalog; [Operations](operations.md)
-owns procedures, and GitHub owns current milestone status. These targets do not establish a
+owns procedures, and GitLab owns current milestone status. These targets do not establish a
 production availability claim without the evidence listed below.
 
 ## Service objectives and error budgets

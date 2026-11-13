@@ -466,7 +466,7 @@ fn desktop_bridge_checks_are_gated() {
 
 /// After the per-job target cache step, a compiling desktop job must run the
 /// shared sccache wrap (setup, not a work check) and then exactly its own
-/// desktop-specific check — no duplicated or unrelated work.
+/// desktop-specific check, no duplicated or unrelated work.
 fn assert_tail_has_sccache_wrap_then_one_check(
     tail: &str,
     check_name: &str,

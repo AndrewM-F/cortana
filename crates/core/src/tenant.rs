@@ -4,7 +4,7 @@
 //! (provision → active ⇄ suspended → purging → purged with retained purge
 //! evidence), placement, quotas, and residency. The control plane never holds
 //! canonical content or credentials, and data planes open only through it
-//! while `active` — suspended or unknown tenants cannot be opened, and no
+//! while `active`; suspended or unknown tenants cannot be opened, and no
 //! path falls back to a local user store.
 
 use anyhow::{Context, Result, bail};

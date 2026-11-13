@@ -4,38 +4,29 @@ Cortana is a local-first, agent-native second brain. It turns approved notes, me
 documents, calendars, and code into one searchable evidence store, then exposes the same cited
 context through the Desktop app, MCP, HTTP, and CLI.
 
-The normal first-run experience is deliberately safe: Cortana starts in query-only mode. It does
-not sign in to an account, download model weights, read a source, index content, or install a
-recurring sync until you approve that action. A failed readiness or validation check is a stop
-condition, not something to bypass.
+Cortana starts in query-only mode. It won't sign in to an account, download model
+weights, read a source, index anything or schedule a sync until you approve that step. If a
+readiness or validation check fails, stop and fix what it reports rather than working around it.
 
-## Choose your installation path
+## Choose how to install
 
-- **Desktop release (recommended):** download the matching installer from the [daily release
-  feed](https://adea.dev/releases/cortana/channels/daily.json). This is the simplest path for
-  workspace, source, service, and update settings.
-- **Core archive:** where a qualified platform archive is available, use it for the CLI, MCP, or
-  HTTP service without the Desktop shell. This daily build does not establish archive availability.
-- **Checkout:** use the [contributor setup](../.github/CONTRIBUTING.md) for unreleased source-tree
-  work. A checkout may contain hardening that is not present in the latest published package.
+- **Desktop app (recommended).** Get the macOS arm64 installer listed in the
+  [daily release feed](https://adea.dev/releases/cortana/channels/daily.json). This is the
+  easiest way to manage workspaces, sources, services and updates. The build is ad-hoc signed,
+  not notarized, so Gatekeeper may block the first launch; the
+  [Desktop UX audit](desktop-ux-audit.md) explains how to allow it. Windows and Linux builds are
+  not qualified yet.
+- **Core archive.** Where a platform archive is published, it gives you the CLI, MCP and HTTP
+  service without the desktop app.
+- **From source.** Follow the [contributor setup](../CONTRIBUTING.md).
 
-The installer preserves an existing configuration, index, backups, and secrets. It does not
-authorize an account, download a connector corpus, start a sync, or enable a scheduler by itself.
-
-Before you begin, use a qualified release package for your operating system and CPU and keep
-at least one backup location available. The v0.74.3 source release prepares a macOS arm64 daily <!-- x-release-please-version -->
-Desktop build; it does not establish Windows or Linux qualification, core archive availability,
-or stable promotion. Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json)
-for the version actually published. The macOS build uses ad-hoc signing when no Developer ID is
-configured; this is not notarization or trusted Gatekeeper distribution. No account credentials
-are required for first launch. A non-notarized build may be rejected by Gatekeeper; follow the
-host-acceptance notes in the [Desktop audit](desktop-ux-audit.md).
+The source version is v0.74.3. <!-- x-release-please-version --> Installing over an existing
+copy keeps your configuration, index, backups and secrets, and never starts a sync on its own.
+Keep at least one backup location available before you begin.
 
 ## The shortest path to a first result
 
-1. **Download Cortana Desktop.** Check the [daily release feed](https://adea.dev/releases/cortana/channels/daily.json)
-   for an available macOS arm64 package. The source version is
-   **v0.74.3**; <!-- x-release-please-version --> [Release history](releases.md) records its verifier state and remaining trust gate.
+1. **Download Cortana Desktop** from the daily release feed above.
 2. **Install and launch.** Approve the optional tooling that Cortana offers to install. Choose a
    local Qwen-compatible embedding runtime if you want local embeddings; choose a cloud provider
    if you do not want local model tooling.
@@ -55,9 +46,9 @@ host-acceptance notes in the [Desktop audit](desktop-ux-audit.md).
    smallest budget. Review the progress and source status, then ask a known question and confirm
    that the answer includes citations.
 
-Apple Notes can be split cleanly across workspaces with exact folder filters. For example, create
-one `work` source that includes `Nifty League`, one `special` source that includes `The Pink Binder`,
-and a personal source that excludes both folders. If an embedding run is interrupted, Cortana
+Apple Notes can be split across workspaces with exact folder filters. For example, create one
+`work` source that includes a `Work` folder, one `side-project` source that includes a
+`Side project` folder, and a personal source that excludes both. If an embedding run is interrupted, Cortana
 persists completed documents and resumes only the unfinished tail on the next bounded run.
 
 If you are using the CLI instead of Desktop, confirm the installed version before changing any
@@ -72,12 +63,10 @@ cortana readiness --max-backup-age-hours 48
 Readiness is read-only. A failure means stop and correct the reported issue; do not increase source
 limits, enable a scheduler, or delete the index to force a green result.
 
-Stop after step 6 if you only need a local searchable brain. Recurring sync, shared-agent access,
-cloud model use and recurring sync are separate decisions with their own safety and evidence gates.
-
-For a first trial, keep the default source budget and stop after one known cited question. Do not
-use a full-corpus budget to make a validation pass, and do not treat a sampled filesystem/code
-validation as permission for reconciliation or recurring sync.
+Stop after step 6 if you only need a local searchable brain. Recurring sync, shared agent access
+and cloud models are separate decisions, each with its own checks. For a first trial, keep the
+default source budget. A sampled validation is not permission for reconciliation or recurring
+sync.
 
 ## What you get
 
@@ -98,9 +87,6 @@ validation as permission for reconciliation or recurring sync.
   missing.
 - It does not write memories implicitly from source ingestion. Native memory is explicit and
   provenance-bearing so agents can decide what is durable.
-- It does not claim that a static package check proves GUI, browser OAuth, tray, native dialog,
-  updater-install, or operating-system signing behavior. See the [Desktop UX audit](desktop-ux-audit.md)
-  for current evidence and open manual gates.
 
 ## After the first query
 
@@ -113,16 +99,11 @@ validation as permission for reconciliation or recurring sync.
 - [Operations guide](operations.md): readiness, backups, recovery, authentication, and service
   management.
 
-The shortest safe success criterion is: the app launches, one source passes **Test connection**,
-one bounded non-reconciling **Initial sync** completes, and a cited query returns the expected
-document. Trial sync is an optional guarded recovery check, not a required setup step. GUI OAuth,
-native dialogs, tray/autostart, updater installation, and macOS Developer ID/notarization remain
-separate host-acceptance checks even when headless tests and static package verification pass.
+You're set up when the app launches, one source passes **Test connection**, one bounded
+**Initial sync** completes, and a query returns the expected document with a citation.
 
 ## If something is not ready
 
 Keep the installation query-only and open the relevant status panel. Readiness and source
-validation are designed to fail closed. Do not increase limits just to make a check pass, delete
-the index, or enable a scheduler before the source has a complete validation at the requested
-budget. For contributor and unreleased-build setup, use the [development instructions](../.github/CONTRIBUTING.md)
-instead of the end-user path above.
+validation fail closed on purpose. Don't raise limits to make a check pass, delete the index, or
+turn on a scheduler before the source has a complete validation at the budget you want.

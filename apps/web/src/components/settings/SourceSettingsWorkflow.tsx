@@ -225,8 +225,8 @@ export function SourcesSection(
   /**
    * Whether a source can reach its data, in one line: authorization first
    * (a dead grant explains any later failure) and then validation coverage.
-   * Authorization is per account — every Google service of one account shares a
-   * single token file — so the token is named when the config has one.
+   * Authorization is per account (every Google service of one account shares a
+   * single token file), so the token is named when the config has one.
    */
   const accessState = (source: SourceSettings) => {
     const summary = summaryFor(source)

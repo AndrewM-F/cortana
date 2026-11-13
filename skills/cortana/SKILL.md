@@ -6,8 +6,8 @@ description: Retrieve durable personal, project, communication, calendar, email,
 # Cortana retrieval
 
 Use the configured Cortana MCP server first. If the client has no MCP integration, prefer the CLI
-fallback `cortana context "<concrete question>"` — optionally `--project`, `--source`, `--limit`
-(1–50), and `--max-tokens` (256–64,000, defaulting to the configured context budget) — which
+fallback `cortana context "<concrete question>"`, optionally `--project`, `--source`, `--limit`
+(1–50), and `--max-tokens` (256–64,000, defaulting to the configured context budget), which
 returns the same citation-ready bundle as the MCP/HTTP endpoints without a running server. The
 local HTTP API at `http://127.0.0.1:7331/v1/context` is equivalent. Use `cortana search` only as a
 raw-evidence fallback.

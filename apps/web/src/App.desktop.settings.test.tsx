@@ -434,7 +434,7 @@ test('audit trail export downloads exactly the loaded redacted events as JSON', 
       })
     )
 
-    // One JSON blob is offered with the exact events already on screen — no
+    // One JSON blob is offered with the exact events already on screen, no
     // additional fields, no secret material beyond the redacted snapshots.
     expect(downloads).toHaveLength(1)
     const { blob, url } = downloads[0]

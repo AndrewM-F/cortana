@@ -29,8 +29,8 @@ ACTIVE_DOCUMENTATION_FILES = [
     *sorted(path for path in (ROOT / "docs").glob("*.md") if path != RELEASE_HISTORY),
     ROOT / "apps" / "desktop" / "README.md",
 ]
-MILESTONE_LINK = "https://github.com/adea-ai/cortana/milestones"
-ISSUE_LINK = "https://github.com/adea-ai/cortana/issues"
+MILESTONE_LINK = "https://gitlab.com/adea-ai/ade/cortana/-/milestones"
+ISSUE_LINK = "https://gitlab.com/adea-ai/ade/cortana/-/issues"
 
 CURRENT_RELEASE_PATTERN = re.compile(
     r"(?m)^## Current release: v(?P<version>\d+\.\d+\.\d+)"
@@ -179,9 +179,9 @@ def check_planning_authority(path: Path, text: str) -> list[str]:
     rel = display_path(path)
 
     if MILESTONE_LINK not in text:
-        errors.append(f"{rel}: missing canonical GitHub milestones link")
+        errors.append(f"{rel}: missing canonical GitLab milestones link")
     if ISSUE_LINK not in text:
-        errors.append(f"{rel}: missing canonical GitHub issues link")
+        errors.append(f"{rel}: missing canonical GitLab issues link")
 
     for pattern in FORBIDDEN_PLANNING_HEADINGS:
         match = pattern.search(text)

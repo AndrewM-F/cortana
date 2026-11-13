@@ -100,7 +100,7 @@ export function VirtualDocumentList(props: {
     if (!props.documents.length) return
     const next = Math.max(0, Math.min(props.documents.length - 1, index))
     setActiveIndex(next)
-    // Keyboard focus is a strong open intent — warm the detail cache so the
+    // Keyboard focus is a strong open intent; warm the detail cache so the
     // Enter press paints immediately.
     props.onPrefetch?.(props.documents[next].id)
     scrollIndexIntoView(next)

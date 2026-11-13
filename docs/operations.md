@@ -7,7 +7,7 @@ A user's VPS runs the same Local composition as a desktop: Cortana is installed 
 
 This guide defines the supported operational model for a local Cortana installation. It does not track current milestone status or open work.
 
-Current operational tasks and blockers belong in [GitHub milestones](https://github.com/adea-ai/cortana/milestones) and [GitHub issues](https://github.com/adea-ai/cortana/issues). Tagged operational evidence belongs in [Release history](releases.md).
+Current operational tasks and blockers belong in [GitLab milestones](https://gitlab.com/adea-ai/ade/cortana/-/milestones) and [GitLab issues](https://gitlab.com/adea-ai/ade/cortana/-/issues). Tagged operational evidence belongs in [Release history](releases.md).
 
 ## Operating model
 
@@ -169,7 +169,7 @@ When Adea installs Cortana from the App Library, the host owns the lifecycle
   `--allow-remote` bind;
 - the host supervises the process as an optional component and stops it before `uninstall`;
 - the lane registry (`state/lane.json`) records owner-approved workspace mappings, agent principals,
-  and the Agent HQ approver principal; edits take effect on the next request;
+  and the Adea approver principal; edits take effect on the next request;
 - before uninstall the host offers `memory export` and a backup, because removal deletes the
   add-on directory and everything in it;
 - a proposal in `reconciliation_required` is resolved with the reconcile route, never by applying
@@ -402,4 +402,4 @@ Operational evidence should include:
 
 ## Planning boundary
 
-This guide defines operations. [GitHub milestones](https://github.com/adea-ai/cortana/milestones) and [GitHub issues](https://github.com/adea-ai/cortana/issues) own current operational work, rollout decisions, owners, blockers, and acceptance status.
+This guide defines operations. [GitLab milestones](https://gitlab.com/adea-ai/ade/cortana/-/milestones) and [GitLab issues](https://gitlab.com/adea-ai/ade/cortana/-/issues) own current operational work, rollout decisions, owners, blockers, and acceptance status.

@@ -13,7 +13,7 @@ import { installTooltipFocusGate } from '@adea-ai/ui/lib/tooltip-focus-gate'
 document.documentElement.classList.add('dark')
 installInertBackground(document.getElementById('root')!)
 // Dialog/sheet autofocus lands on tooltip-carrying controls; the shared gate
-// keeps tooltips from opening (and pinning) on programmatic focus — the same
+// keeps tooltips from opening (and pinning) on programmatic focus; the same
 // fix adea shipped via adea#1084, published in @adea-ai/ui 0.120.0.
 installTooltipFocusGate(document)
 

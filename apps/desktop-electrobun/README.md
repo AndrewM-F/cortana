@@ -1,7 +1,7 @@
 # Cortana Desktop (Electrobun shell)
 
 This is the Cortana Desktop shell. It is built on
-[`@adea-ai/app-framework`](https://github.com/adea-ai/app-framework) and uses the system webview
+[`@adea-ai/app-framework`](https://gitlab.com/adea-ai/ade/app-framework) and uses the system webview
 (renderer `native`, no CEF).
 
 ```
@@ -56,10 +56,11 @@ first run to System readiness.
 updater (`@adea-ai/app-framework/desktop-updater`), with the command names, arguments and
 snapshot shape the renderer expects:
 
-- the channel (`stable`, `pre-release` or `dev`) persists in `update-channel.json` in the app
-  data directory and is read again for every check; `pre-release` follows the daily feed;
+- the channel (`stable` or `pre-release`, which follows the daily feed) persists in
+  `update-channel.json` in the app data directory and is read again for every check. The
+  framework still accepts `dev`, but nothing publishes to it;
 - a check discovers the channel's signed descriptor for this platform
-  (`<stable|daily|dev>-<platform>.json` in release-config.json) on GitHub releases and accepts it
+  (`<stable|daily>-<platform>.json`) on the adea.dev release feed from release-config.json and accepts it
   only when it is signed by a key in `releaseSigningKeys` and newer than the running version;
 - install downloads and verifies the archive, extracts it beside the install (the framework
   staged swap, which requires both sidecars), and with `restart` arms the framework update
@@ -117,8 +118,7 @@ The smoke script starts the built launcher with `CORTANA_DESKTOP_SMOKE=1` and is
 directories. The host then asks the bridge for `desktop_info`, prints a
 `CORTANA_DESKTOP_SMOKE_RESULT=pass {...}` line and exits. The script kills the process tree
 when the app exits or after its timeout. On Linux, run it under
-`xvfb-run -a dbus-run-session --`. CI runs the build and this smoke test on macOS, Windows and
-Linux (the `Electrobun / Desktop` check in `.github/workflows/desktop.yml`).
+`xvfb-run -a dbus-run-session --`.
 
 `stage` expects `apps/web/dist`. The build and dev scripts build it first. The bridge
 ships at `Resources/app/sidecars/cortana-desktop-bridge` and the runtime at

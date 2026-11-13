@@ -17,7 +17,7 @@ networks, with the owner as the only operator and the only party who could ever 
 The relay ships as `cortana relay serve` inside this repository: a stateless, loopback-by-default
 HTTP service with dedicated per-deployment storage holding exclusively opaque ciphertext bundles
 and minimal routing metadata (recipient id, size, arrival time). It reuses the M11 bundle
-crypto unchanged — the relay cannot read, decrypt, or verify anything it carries, by design.
+crypto unchanged, the relay cannot read, decrypt, or verify anything it carries, by design.
 
 Boundaries, fixed:
 
@@ -35,7 +35,7 @@ Boundaries, fixed:
   exactly the M11 sync engine; the relay adds transport and nothing else. The sync bundle remains
   the resumable unit (a relay mailbox holds a bounded queue of bundles).
 - **Deferred explicitly.** The Apple Developer signing/notarization lane closes with this decision:
-  a local-only product distributes through source builds and GitHub releases to its own operator,
+  a local-only product distributes through source builds and GitLab releases to its own operator,
   for which the documented ad-hoc packaging path is the intended state. The approved-corpus lane
   remains waived under the M10 precedent. Push notifications, traffic padding, and multi-tenant
   relay federation are rejected for this scope.

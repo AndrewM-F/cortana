@@ -104,7 +104,7 @@ The CLI fallback is owner-local: it runs as the local machine user with no beare
 it cannot enforce `[[auth.tokens]]` principals or document ACL labels. Shared or narrowly scoped
 agents must use the MCP server with `--token-env` or the bearer-authenticated HTTP API instead.
 Every successful or failed `cortana context` call records a metadata-only audit event under the
-`local-cli` principal with action `local-cli/context` — project/source scope, outcome, result
+`local-cli` principal with action `local-cli/context`, project/source scope, outcome, result
 count, and latency only. Query text and evidence content are never written to audit events, and an
 unavailable audit store never fails the command.
 
@@ -130,7 +130,7 @@ provider's real catalog instead of a fixed preset list. The call is read-only an
 bounded: the shared provider URL contract (HTTPS, or HTTP only on loopback) is enforced before any
 request, redirects are never followed, the request has a fixed 10-second timeout, and the
 response body, model count, and every echoed id are capped. Only sanitized model ids are
-returned, plus explicit capability metadata when the provider advertises it — capabilities are
+returned, plus explicit capability metadata when the provider advertises it, capabilities are
 never inferred from model ids or names. The provider API key is used only for the request
 `Authorization` header and is never printed, stored, or included in errors.
 

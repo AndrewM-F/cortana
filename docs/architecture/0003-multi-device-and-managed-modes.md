@@ -14,7 +14,7 @@ model if added casually.
 
 Carried-forward constraints: consent stays local-first, explicit, and revocable; Cortana remains
 an independently usable AGPL product whose managed options never become a requirement; managed
-infrastructure must not absorb Agent HQ or Control Plane responsibilities; a shared-filesystem or
+infrastructure must not absorb Adea or Control Plane responsibilities; a shared-filesystem or
 multi-writer SQLite deployment is not a distributed database; and the public MCP/HTTP,
 ContextBundle, and memory contracts keep their semantics wherever an equivalent exists.
 
@@ -76,7 +76,7 @@ as versioned JSON Lines through the existing connector boundary. The credential 
 node, which issues per-task, scoped, short-lived credentials; fleet nodes never hold source
 credentials, canonical data, or keys at rest. The key boundary is the owner node's validator: fleet
 output re-enters through the same bounded spool and validation path as local connectors. The
-conflict model is none — executors produce observations, not writes. Deletion of a fleet node is
+conflict model is none, executors produce observations, not writes. Deletion of a fleet node is
 revocation of its registration and in-flight tokens; no purge of canonical state is required
 because none exists there. Backups cover registrations and tokens only. The failure mode is a
 compromised executor: blast radius is the revoked task scope, and the model requires that a fleet
@@ -98,8 +98,8 @@ feature.
 Migration into each mode runs through documented export/import and verified-backup paths, never
 raw database copying between trust boundaries. Local gains multi-device by pairing a second device
 against a verified backup seed. Local installs reach the managed cloud by restoring an
-owner export onto a provisioned tenant. Provider and build/buy choices — self-operated relay,
-managed Postgres, hosted tenancy platform, sync-engine vendor — are evaluated per mode against
+owner export onto a provisioned tenant. Provider and build/buy choices, self-operated relay,
+managed Postgres, hosted tenancy platform, sync-engine vendor, are evaluated per mode against
 ciphertext-only storage, residency control, AGPL compatibility, exit portability, measured cost,
 and deletion evidence; no provider selection is made by this ADR.
 
@@ -121,5 +121,5 @@ existing one.
 - Key management, revisioned synchronization, tenancy, and fleet execution each become sized,
   separately reviewable efforts; none can land implicitly.
 - The cost of this decision is ceremony: modes cannot ship as config flags on the current binary.
-- Deferred decisions — provider selection, exact sync protocol, key-recovery UX — remain open and
+- Deferred decisions: provider selection, exact sync protocol, key-recovery UX, remain open and
   are recorded in the managed threat model as unresolved risks until their ADRs land.

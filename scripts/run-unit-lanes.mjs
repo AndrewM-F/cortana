@@ -15,7 +15,7 @@ const hasNextest = spawnSync('cargo', ['nextest', '--version'], { stdio: 'ignore
 
 const lanes = [
   ['js', ['bun', 'scripts/run-js-tests.mjs']],
-  // Fails fast when Cargo.lock member versions drift from the manifests —
+  // Fails fast when Cargo.lock member versions drift from the manifests,
   // release branches would otherwise hit this only in a later --locked build.
   // `cargo fetch --locked` first fills a cold registry (CI containers start with an
   // empty one), so the --offline check tests the lockfile, not the cache.
@@ -59,7 +59,7 @@ const laneTimeoutMs = Number(process.env.UNIT_LANE_TIMEOUT_MS ?? 600_000)
 
 const children = []
 // Lanes spawn their own children (bun workers, sh -c compounds, vite), and a
-// signal to the direct child does not reach them — the orphan then keeps the
+// signal to the direct child does not reach them; the orphan then keeps the
 // output pipe open and `close` never fires, which is exactly how a timeout
 // fails to fail. Spawn each lane as its own process-group leader so signals
 // can be delivered to the whole tree.

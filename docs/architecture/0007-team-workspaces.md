@@ -15,7 +15,7 @@ provides opaque member identities (account ids), which are all the control plane
 
 The contract `cortana.team.v1` adds a membership control plane whose isolation unit is the
 workspace: one dedicated store per workspace, marker-stamped and openable only through the
-control plane — the same deployment-boundary model as tenants, because one-bug-bypassable
+control plane, the same deployment-boundary model as tenants, because one-bug-bypassable
 row-level filtering is exactly what ADR 0003 rejected.
 
 Membership and roles. Members are opaque account identities. Roles are `owner`, `admin`,
@@ -23,7 +23,7 @@ Membership and roles. Members are opaque account identities. Roles are `owner`, 
 durable capability: `read` for readers and above, `write` for contributors and above, `invite`
 and member removal for admins and above, role management and workspace deletion for owners only.
 Authorization denials are stable and do not reveal whether a workspace or member exists.
-Invitations are explicit objects — invited by an admin, addressed to one member id, single-role,
+Invitations are explicit objects, invited by an admin, addressed to one member id, single-role,
 expiring, accepted only by the invitee, idempotently rejected when duplicated. Removal
 (owner/admin) and voluntary leave take effect immediately at the next authorization check because
 no cached grant exists; prior-local copies remain under ADR 0003's historical-access semantics.
@@ -37,7 +37,7 @@ as attribution.
 Residency, export, and deletion. Residency is pinned at workspace creation and immutable; a
 workspace that must move regions migrates through export/import into a new workspace, which is
 auditable and consent-gated, never an in-place relocation. Every member has an access
-explanation — the effective role and allowed operations, available on demand — and an export
+explanation, the effective role and allowed operations, available on demand, and an export
 manifest of their accessible workspace state through the existing verified export paths. Deletion
 is two-phase like tenants: recorded intent, then confirmed destruction repeating the workspace
 id, retaining a purge receipt. Owner-only, and it never touches member personal stores.
@@ -56,5 +56,5 @@ semantics remain the memory contract's, unchanged by sharing. The control plane 
   agents and devices hold no shareable capability beyond their own identity.
 - The write coordinator, invitation delivery, and organization-level operations remain runtime
   concerns; this ADR fixes only what membership cryptographically and structurally means.
-- Cross-workspace leakage reduces to marker verification plus registry scoping — the same small
+- Cross-workspace leakage reduces to marker verification plus registry scoping, the same small
   adversarial surface as tenants, which is where the release-blocking leak tests concentrate.

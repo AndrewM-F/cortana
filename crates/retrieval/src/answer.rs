@@ -854,7 +854,7 @@ fn fuse(result_sets: Vec<Vec<Evidence>>, limit: usize) -> Vec<Evidence> {
 /// synthesis.
 ///
 /// Fusion can surface rows that only match a tangential planner query (or an
-/// old revision), so the synthesizer would otherwise see — and cite — stale or
+/// old revision), so the synthesizer would otherwise see, and cite, stale or
 /// low-relevance distractors. Re-score every fused row against the user's
 /// original query with the same meaningful-term coverage the extractive
 /// fallback uses, and keep only the strongest lexical matches when a signal
