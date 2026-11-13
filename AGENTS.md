@@ -37,7 +37,7 @@ material in the docs repository in its own merge request, following the
 - `apps/web/`: Solid app and consumer integration; `apps/desktop-electrobun/` is the Desktop shell and `apps/desktop/core/` its Rust bridge.
 - `tests/`, `eval/`: cross-language contracts and evaluation evidence; Rust integration tests sit in `tests/`, Python tests in `tests/python/`.
 - `scripts/`: isolated JS lanes, browser journeys and release checks.
-- [apps/desktop/README.md](apps/desktop/README.md): desktop conventions.
+- Desktop build, run and test: [Cortana development](https://adea.dev/docs/reference/cortana/development/).
 
 ## Tools and commands
 
