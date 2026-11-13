@@ -27,12 +27,16 @@ import { Progress } from '@adea-ai/ui/components/ui/progress'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
 import { CodeBlock } from '@adea-ai/ui/components/ui/code-block'
 import { Separator } from '@adea-ai/ui/components/ui/separator'
+import { formatByteSize } from '@adea-ai/ui/lib/bytes'
 import {
   PageHeader,
   PageHeaderContent,
   PageHeaderDescription,
   PageHeaderTitle,
 } from '@adea-ai/ui/components/layout/page'
+
+const formatTransferSize = (bytes: number) =>
+  formatByteSize(bytes, ['KB', 'MB', 'GB', 'TB'], (value) => value.toFixed(value >= 10 ? 0 : 1))
 
 export type ActivityInboxProps = {
   status: BrainStatus | null
@@ -161,7 +165,7 @@ function SyncActivityCard(props: { run: SourceSyncSummary }) {
             </Show>
             <p class="m-0 text-right text-xs text-muted-foreground max-[520px]:text-left">
               {documents().toLocaleString()} documents ·{' '}
-              {(props.run.progress_bytes ?? props.run.bytes ?? 0).toLocaleString()} bytes
+              {formatTransferSize(props.run.progress_bytes ?? props.run.bytes ?? 0)}
             </p>
           </div>
         </div>
