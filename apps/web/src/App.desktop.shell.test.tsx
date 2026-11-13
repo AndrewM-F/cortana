@@ -701,3 +701,60 @@ test('a completed recovered source job does not leave the boot state loading', a
     state.status = originalStatus
   }
 })
+test('switching workspace with a source selected reads documents once, for the new scope', async () => {
+  window.localStorage.setItem('cortana.workspace-selection.v1', 'work')
+  window.localStorage.setItem('cortana.source-selection.v1', 'work-code')
+  try {
+    render(() => <App />)
+    await flushDesktopBootstrap()
+    await waitFor(() => expect(state.getDocumentsCalls.at(-1)?.source).toBe('work-code'))
+    await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+    state.getDocumentsCalls = []
+    fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
+    const personal = await screen.findByRole('menuitemradio', { name: 'Personal' })
+    await act(async () => {
+      fireEvent.pointerUp(personal)
+      fireEvent.click(personal)
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(state.getDocumentsCalls.length).toBeGreaterThan(0))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // One batched switch: no read for the new workspace with the old source.
+    expect(state.getDocumentsCalls).toEqual([
+      { workspace: 'personal', source: undefined, query: undefined, cursor: undefined },
+    ])
+  } finally {
+    window.localStorage.removeItem('cortana.workspace-selection.v1')
+    window.localStorage.removeItem('cortana.source-selection.v1')
+  }
+})
+test('an Escape a nested popover already handled leaves the sources drawer open', async () => {
+  const width = window.innerWidth
+  window.innerWidth = 320
+  try {
+    render(() => <App />)
+    await flushDesktopBootstrap()
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Actions' }))
+    fireEvent.pointerUp(await screen.findByRole('menuitem', { name: 'Open sources' }))
+    await screen.findByRole('dialog', { name: 'Sources and documents' })
+    // The nested layer (a menu or popover inside the drawer) closed itself and
+    // marked the key handled before it reached the window.
+    const handled = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })
+    handled.preventDefault()
+    await act(async () => {
+      window.dispatchEvent(handled)
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('dialog', { name: 'Sources and documents' })).toBeTruthy()
+    // An unhandled Escape still closes the drawer.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Sources and documents' })).toBeNull()
+    )
+  } finally {
+    window.innerWidth = width
+  }
+})

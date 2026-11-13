@@ -319,3 +319,39 @@ test('End and Home keep the active option mounted in a large virtualized list', 
     expect(document.getElementById(activeId!)?.getAttribute('role')).toBe('option')
   }
 })
+
+test('infinite scroll re-arms when a load settles without a loading transition', async () => {
+  const documents = firstDocumentsPage.documents.slice(0, 2)
+  let calls = 0
+  let finish: (() => void) | undefined
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument=""
+      loading={false}
+      hasMore
+      onSelect={() => {}}
+      onLoadMore={() => {
+        calls += 1
+        // The first request is declined at once (another read was in flight),
+        // so the loading flag never changes; the second stays pending.
+        return calls === 1 ? Promise.resolve() : new Promise<void>((resolve) => (finish = resolve))
+      }}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  fireEvent.scroll(list)
+  expect(calls).toBe(1)
+  await Promise.resolve()
+  await Promise.resolve()
+  fireEvent.scroll(list)
+  expect(calls).toBe(2)
+  // While a request is pending, further scrolling does not stack requests.
+  fireEvent.scroll(list)
+  expect(calls).toBe(2)
+  finish!()
+  await Promise.resolve()
+  await Promise.resolve()
+  fireEvent.scroll(list)
+  expect(calls).toBe(3)
+})

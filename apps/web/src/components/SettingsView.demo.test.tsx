@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen } from 'solid-testing-library'
 import { createSignal } from 'solid-js'
-import type { DesktopSettings } from '../types'
+import type { DesktopServiceReport, DesktopSettings } from '../types'
 import { desktopSettings } from '../test/fixtures'
 afterEach(cleanup)
 const realApi = await import('../api/api')
@@ -56,4 +56,49 @@ test('browser settings adopt a demo fixture that arrives after the view mounts',
       })
       .getAttribute('aria-selected')
   ).toBe('false')
+})
+function serviceReportWithPid(pid: number): DesktopServiceReport {
+  return {
+    platform: 'macos',
+    supported: true,
+    services: [
+      {
+        name: 'server',
+        label: 'Cortana server',
+        installed: true,
+        loaded: true,
+        state: 'running',
+        pid,
+        last_exit_status: null,
+      },
+      {
+        name: 'embedding',
+        label: 'Embedding service',
+        installed: true,
+        loaded: false,
+        state: null,
+        pid: null,
+        last_exit_status: null,
+      },
+    ],
+  }
+}
+test('a services poll keeps each service card and its focused control', async () => {
+  const [services, setServices] = createSignal(serviceReportWithPid(101))
+  render(() => (
+    <SettingsView
+      onSaved={() => undefined}
+      desktopSettings={desktopSettings}
+      initialSection="services"
+      services={services()}
+    />
+  ))
+  const restart = (await screen.findAllByRole('button', { name: 'Restart' }))[0]!
+  restart.focus()
+  expect(screen.getByText(/PID 101/)).toBeTruthy()
+  // Every 15-second poll replaces the report object.
+  setServices(serviceReportWithPid(202))
+  expect(screen.getByText(/PID 202/)).toBeTruthy()
+  expect(screen.getAllByRole('button', { name: 'Restart' })[0]).toBe(restart)
+  expect(document.activeElement).toBe(restart)
 })

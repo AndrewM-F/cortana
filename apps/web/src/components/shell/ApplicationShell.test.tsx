@@ -30,7 +30,7 @@ function renderShell() {
           onOpenCommands: () => {},
           hasSidebar: true,
           location: 'Knowledge',
-          systemActions: <span>System</span>,
+          systemActions: () => <span>System</span>,
         }}
         navigation={{ view: 'knowledge', onNavigate: () => {}, onOpenGraph: () => {} }}
         workspaces={[]}

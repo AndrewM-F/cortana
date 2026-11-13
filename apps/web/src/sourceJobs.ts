@@ -16,6 +16,19 @@ export function isActiveJob(job: DesktopSourceJob): boolean {
   return job.status === 'running' || job.status === 'cancelling'
 }
 
+const SOURCE_JOB_OPERATION_LABELS: Record<DesktopSourceJob['operation'], string> = {
+  'connection-check': 'Connection check',
+  validation: 'Budget validation',
+  authorization: 'Authorization',
+  'trial-sync': 'Trial sync',
+  'initial-sync': 'Initial sync',
+}
+
+/** The readable name of a source job's operation. */
+export function sourceJobOperationLabel(operation: DesktopSourceJob['operation']): string {
+  return SOURCE_JOB_OPERATION_LABELS[operation]
+}
+
 export function describeSourceJob(job: DesktopSourceJob): string {
   return `${job.source} · ${job.operation} · ${job.status}`
 }

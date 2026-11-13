@@ -2,7 +2,7 @@ import { Suspense } from 'solid-js'
 import { render } from 'solid-js/web'
 
 import { App } from './App'
-import { RendererErrorBoundary } from './components/RendererErrorBoundary'
+import { AppErrorBoundary } from './components/AppErrorBoundary'
 import { installInertBackground } from './lib/inertBackground'
 import { installTooltipFocusGate } from '@adea-ai/ui/lib/tooltip-focus-gate'
 
@@ -19,11 +19,11 @@ installTooltipFocusGate(document)
 
 render(
   () => (
-    <RendererErrorBoundary>
+    <AppErrorBoundary detail="Couldn’t load. Your index and settings are safe.">
       <Suspense>
         <App />
       </Suspense>
-    </RendererErrorBoundary>
+    </AppErrorBoundary>
   ),
   document.getElementById('root')!
 )

@@ -127,15 +127,9 @@ test('the shared search shortcut remains global while app shortcuts ignore text 
 })
 test('navigation and source-header actions use the shared icon-button primitive', async () => {
   await renderApp()
-  for (const label of ['Add source', 'Source settings']) {
-    expect(
-      screen
-        .getByRole('button', {
-          name: label,
-        })
-        .getAttribute('aria-label')
-    ).toBeTruthy()
-  }
+  expect(
+    screen.getByRole('button', { name: 'Source settings' }).getAttribute('aria-label')
+  ).toBeTruthy()
   expect(
     screen
       .getByRole('button', {

@@ -1,6 +1,15 @@
 import { Kbd } from '@adea-ai/ui/components/ui/kbd'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import { createContext, createSignal, For, onCleanup, Show, useContext, type JSX } from 'solid-js'
+import {
+  createContext,
+  createSignal,
+  For,
+  mapArray,
+  onCleanup,
+  Show,
+  useContext,
+  type JSX,
+} from 'solid-js'
 
 import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
 import {
@@ -150,7 +159,11 @@ export type HeaderProps = {
   /** The Sources sidebar's width in pixels, so the top bar's divider lands on its edge. */
   sidebarWidth?: number
   location: string
-  systemActions?: JSX.Element
+  /**
+   * Renders the system status controls. A render function, not an element, so
+   * the presence check does not build a second, never-inserted copy.
+   */
+  systemActions?: () => JSX.Element
 }
 
 const navigationItems = [
@@ -168,6 +181,17 @@ function headerSlots(props: HeaderProps) {
   const [systemOpen, setSystemOpen] = createSignal(false)
   const [statusTrigger, setStatusTrigger] = createSignal<HTMLElement>()
   const navigation = useCortanaNavigation()
+  // Mapped once per workspace object, so the switcher's rows keep their
+  // identity. The mark is a render function: the switcher draws it only where
+  // it is shown (the trigger and the open menu's row), and each draw is live.
+  const workspaceOptions = mapArray(
+    () => props.workspaces ?? [],
+    (item) => ({
+      id: item.id,
+      name: item.name,
+      mark: () => <WorkspaceLogo workspace={item} size="small" />,
+    })
+  )
   return {
     navigation: (
       <Show when={!navigation.isMobile()}>
@@ -205,11 +229,7 @@ function headerSlots(props: HeaderProps) {
       <Show when={props.workspaces && props.onWorkspaceChange && !navigation.isMobile()}>
         <WorkspaceSwitcher
           value={props.workspace}
-          workspaces={(props.workspaces ?? []).map((item) => ({
-            id: item.id,
-            name: item.name,
-            mark: <WorkspaceLogo workspace={item} size="small" />,
-          }))}
+          workspaces={workspaceOptions()}
           onValueChange={(id) => props.onWorkspaceChange?.(id)}
           onManage={props.onManageWorkspaces}
           manageLabel="Manage workspaces…"
@@ -322,7 +342,7 @@ function headerSlots(props: HeaderProps) {
               }}
             >
               <PopoverTitle>System status</PopoverTitle>
-              <div class="flex flex-col items-start gap-2">{props.systemActions}</div>
+              <div class="flex flex-col items-start gap-2">{props.systemActions?.()}</div>
             </PopoverContent>
           </Popover>
         </Show>

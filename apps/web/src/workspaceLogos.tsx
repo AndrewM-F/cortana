@@ -21,9 +21,9 @@ export function WorkspaceLogo(props: {
 
   onMount(() => {
     // Captures the component's setVersion; hoisting past onMount would lose it.
+    // The memo already read the stored logo, so only later changes re-read it.
     // oxlint-disable-next-line unicorn/consistent-function-scoping
     const refresh = () => setVersion((current) => current + 1)
-    refresh()
     window.addEventListener(LOGO_EVENT, refresh)
     onCleanup(() => window.removeEventListener(LOGO_EVENT, refresh))
   })

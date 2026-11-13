@@ -1438,3 +1438,21 @@ test('retry repeats a failed reflection rather than starting a search', async ()
   ])
   expect(answerCalls).toBe(0)
 })
+test('returning to Knowledge keeps every loaded page and revalidates each one', async () => {
+  render(() => <App />)
+  await flushAppBootstrap()
+  await waitFor(() => expect(screen.getByText('2 loaded')).toBeTruthy())
+  fireEvent.click(screen.getByRole('button', { name: 'Load next page' }))
+  await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
+  state.documentsCalls = []
+  fireEvent.click(screen.getByRole('button', { name: 'Conversations', exact: true }))
+  fireEvent.click(screen.getByRole('button', { name: 'Knowledge', exact: true }))
+  // The remembered pages paint at once, without a loading state.
+  expect(screen.getByText('3 loaded')).toBeTruthy()
+  // Both pages are re-read along the fresh cursor chain, and none is dropped.
+  await waitFor(() => expect(state.documentsCalls).toHaveLength(2))
+  expect(state.documentsCalls.map((call) => call.cursor)).toEqual([undefined, 'cursor-2'])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(screen.getByText('3 loaded')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Load next page' })).toBeNull()
+})

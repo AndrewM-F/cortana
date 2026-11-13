@@ -25,17 +25,22 @@ import {
   X,
 } from 'lucide-solid'
 import {
+  batch,
   lazy,
   Suspense,
   Switch as SolidSwitch,
   Match,
   Show,
+  createComputed,
   createEffect,
+  createMemo,
   createSignal,
   mergeProps,
+  on,
   onCleanup,
   For,
 } from 'solid-js'
+import { createStore, reconcile } from 'solid-js/store'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { normalizeProviderUrl, type ProviderModelsState } from './settings/providerUtils'
 import { SettingsConfirmProvider, useSettingsConfirm } from './settings/SettingsConfirm'
@@ -48,8 +53,8 @@ import {
   failedReadinessCheckLabels,
   jobGlyphState,
   readinessCheckLabel,
-  useDesktopForeground,
 } from './settings/SettingsWorkflowUtils'
+import { useDesktopForeground } from '../lib/foreground'
 import {
   cancelDesktopInstaller,
   getDesktopInstaller,
@@ -351,13 +356,15 @@ function SettingsViewContent(incoming: {
   // The shell can retarget the visible section (for example a status-bar
   // indicator opening Services) while Settings stays mounted. A component
   // body check would only run once, so track the handoff in an effect.
-  let previousInitialSection = props.initialSection
-  createEffect(() => {
-    const next = props.initialSection
-    if (next === previousInitialSection) return
-    previousInitialSection = next
-    setSection(next)
-  })
+  createEffect(
+    on(
+      () => props.initialSection,
+      (next) => {
+        if (next) setSection(next)
+      },
+      { defer: true }
+    )
+  )
   createEffect(() => {
     props.onDirtyChange?.(dirty())
   })
@@ -387,7 +394,9 @@ function SettingsViewContent(incoming: {
           restart_required: false,
         }
         setSettings(cleared)
-        props.onSaved(cleared)
+        // The save already reported onSaved (and its refreshes); the restart
+        // only clears the pending flag in the shell's snapshot.
+        props.onLoaded?.(cleared)
         setSaved(false)
         return null
       })
@@ -410,26 +419,39 @@ function SettingsViewContent(incoming: {
     setSaved(false)
     setDirty(true)
   }
-  const referencedSecretIdentityKey = () =>
-    settings()!
+  // Memoized so only a change to the referenced names reaches the effect.
+  const referencedSecretIdentityKey = createMemo(() =>
+    settings()
       ? // oxlint-disable-next-line unicorn/no-array-sort -- stable ES2020-compatible copy
         Array.from(referencedSecretNames(settings()!)).sort().join('\n')
       : ''
-  const [previousSecretIdentityKey, setPreviousSecretIdentityKey] = createSignal(
-    referencedSecretIdentityKey()
   )
-  createEffect(() => {
-    const nextKey = referencedSecretIdentityKey()
-    if (nextKey === previousSecretIdentityKey()) return
-    setPreviousSecretIdentityKey(nextKey)
-    const referenced = new Set(nextKey.split('\n').filter(Boolean))
-    setSecretValues((current) =>
-      Object.fromEntries(Object.entries(current).filter(([name]) => referenced.has(name)))
+  createEffect(
+    on(
+      referencedSecretIdentityKey,
+      (nextKey) => {
+        const referenced = new Set(nextKey.split('\n').filter(Boolean))
+        batch(() => {
+          setSecretValues((current) =>
+            Object.fromEntries(Object.entries(current).filter(([name]) => referenced.has(name)))
+          )
+          setClearedSecrets(
+            (current) => new Set(Array.from(current).filter((name) => referenced.has(name)))
+          )
+        })
+      },
+      { defer: true }
     )
-    setClearedSecrets(
-      (current) => new Set(Array.from(current).filter((name) => referenced.has(name)))
-    )
-  })
+  )
+  const clearSecret = (name: string) => {
+    setClearedSecrets((current) => new Set(current).add(name))
+    setSecretValues((current) => ({
+      ...current,
+      [name]: '',
+    }))
+    setDirty(true)
+    setSaved(false)
+  }
   const stageSecrets = (values: Record<string, string>) => {
     setSecretValues(values)
     setClearedSecrets((current) => {
@@ -634,15 +656,7 @@ function SettingsViewContent(incoming: {
               secretValues={secretValues()}
               onSecret={stageSecrets}
               clearedSecrets={clearedSecrets()}
-              onClearSecret={(name) => {
-                setClearedSecrets((current) => new Set(current).add(name))
-                setSecretValues((current) => ({
-                  ...current,
-                  [name]: '',
-                }))
-                setDirty(true)
-                setSaved(false)
-              }}
+              onClearSecret={clearSecret}
               onJob={props.onJob}
               sourceJobs={props.sourceJobs}
               onPersistSources={persistConnectedSources}
@@ -684,15 +698,7 @@ function SettingsViewContent(incoming: {
               secretValues={secretValues()}
               onSecret={stageSecrets}
               clearedSecrets={clearedSecrets()}
-              onClearSecret={(name) => {
-                setClearedSecrets((current) => new Set(current).add(name))
-                setSecretValues((current) => ({
-                  ...current,
-                  [name]: '',
-                }))
-                setDirty(true)
-                setSaved(false)
-              }}
+              onClearSecret={clearSecret}
             />
           </Suspense>
         </>
@@ -722,15 +728,7 @@ function SettingsViewContent(incoming: {
               secretValues={secretValues()}
               onSecret={stageSecrets}
               clearedSecrets={clearedSecrets()}
-              onClearSecret={(name) => {
-                setClearedSecrets((current) => new Set(current).add(name))
-                setSecretValues((current) => ({
-                  ...current,
-                  [name]: '',
-                }))
-                setDirty(true)
-                setSaved(false)
-              }}
+              onClearSecret={clearSecret}
               update={update}
               advertisedModels={
                 advertisedModelsFor('embedding')?.models.map((model) => ({
@@ -760,15 +758,7 @@ function SettingsViewContent(incoming: {
               secretValues={secretValues()}
               onSecret={stageSecrets}
               clearedSecrets={clearedSecrets()}
-              onClearSecret={(name) => {
-                setClearedSecrets((current) => new Set(current).add(name))
-                setSecretValues((current) => ({
-                  ...current,
-                  [name]: '',
-                }))
-                setDirty(true)
-                setSaved(false)
-              }}
+              onClearSecret={clearSecret}
               update={update}
               advertisedModels={
                 advertisedModelsFor('query')?.models.map((model) => ({
@@ -1008,8 +998,8 @@ function SetupGuide(incoming: {
   onOpen: (section: Section) => void
 }) {
   const props = incoming
-  const steps = buildSetupSteps(props.settings, props.readiness)
-  const complete = steps.filter((step) => step.complete).length
+  const steps = createMemo(() => buildSetupSteps(props.settings, props.readiness))
+  const complete = () => steps().filter((step) => step.complete).length
   return (
     <Card size="sm" role="region" aria-label="Guided setup progress">
       <CardHeader>
@@ -1021,13 +1011,13 @@ function SetupGuide(incoming: {
         </CardDescription>
         <CardAction>
           <Text variant="micro">
-            {complete} of {steps.length} ready
+            {complete()} of {steps().length} ready
           </Text>
         </CardAction>
       </CardHeader>
       <CardContent>
         <div class="setup-steps">
-          <For each={steps}>
+          <For each={steps()}>
             {(step, index) => (
               <ListRow
                 as="button"
@@ -1073,6 +1063,19 @@ function ServicesSection(incoming: {
   const [localReport, setLocalReport] = createSignal<DesktopServiceReport | null>(null)
   const report = () => (props.services === undefined ? localReport() : props.services)
   const setReport = props.onServices ?? setLocalReport
+  // The report is replaced on every 15-second poll. Reconciling its services by
+  // name keeps each card, and the focused Start/Stop/Restart button, in place.
+  const [serviceRows, setServiceRows] = createStore<DesktopServiceReport['services']>([])
+  // Copies, because reconcile updates the rows it holds in place and the
+  // report's own objects belong to the shell.
+  createComputed(() =>
+    setServiceRows(
+      reconcile(
+        (report()?.services ?? []).map((service) => Object.assign({}, service)),
+        { key: 'name' }
+      )
+    )
+  )
   const [localInfo, setLocalInfo] = createSignal<DesktopInfo | null>(null)
   const info = () => (props.desktopInfo === undefined ? localInfo() : props.desktopInfo)
   const setInfo = props.onDesktopInfo ?? setLocalInfo
@@ -1106,15 +1109,15 @@ function ServicesSection(incoming: {
   // Desktop shells own service status errors. When a parent shell refresh
   // succeeds after a previous section-local failure, clear stale local messages
   // so the user-visible banner is driven by the latest snapshot.
-  let previousServicesError = props.servicesError
-  createEffect(() => {
-    const next = props.servicesError
-    if (next === previousServicesError) return
-    previousServicesError = next
-    if (next !== undefined && next.length === 0) {
-      setLocalError('')
-    }
-  })
+  createEffect(
+    on(
+      () => props.servicesError,
+      (next) => {
+        if (next !== undefined && next.length === 0) setLocalError('')
+      },
+      { defer: true }
+    )
+  )
   const refresh = async () => {
     if (refreshInFlight || serviceActionInFlight) return
     refreshInFlight = true
@@ -1753,74 +1756,76 @@ function ServicesSection(incoming: {
         </Alert>
       )}
       <div class="service-grid">
-        {report()?.services.map((service) => {
-          const running = service.loaded && service.state === 'running'
-          const failed = service.last_exit_status !== null && service.last_exit_status !== 0
-          return (
-            <Card size="sm" class="min-w-0">
-              <CardHeader>
-                <CardTitle>{service.name[0].toUpperCase() + service.name.slice(1)}</CardTitle>
-                <CardDescription>{service.label}</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <StatusChip
-                  tone={running ? 'success' : failed ? 'danger' : 'neutral'}
-                  label={`${
-                    !service.installed
-                      ? 'Not installed'
-                      : service.loaded
-                        ? service.state || 'Loaded'
-                        : 'Installed, not loaded'
-                  }${service.pid ? ` · PID ${service.pid}` : ''}${
-                    failed ? ` · last exit ${service.last_exit_status}` : ''
-                  }`}
-                />
-              </CardContent>
-              <Show
-                when={service.installed}
-                fallback={
-                  // A bare "Not installed" is a dead end: name the control that
-                  // installs this service and why it is not installed yet.
-                  <CardContent>
-                    <p class="service-install-hint">{installHint(service)}</p>
-                  </CardContent>
-                }
-              >
-                <CardFooter>
-                  <div class="flex flex-wrap items-center gap-2">
-                    <ActionButton
-                      tooltip="Start"
-                      variant="secondary"
-                      size="xs"
-                      disabled={!report()!.supported || running || actionInFlight()}
-                      onClick={() => void serviceAction(service, 'start')}
-                    >
-                      <Play size={14} aria-hidden="true" /> Start
-                    </ActionButton>
-                    <ActionButton
-                      tooltip="Stop"
-                      variant="secondary"
-                      size="xs"
-                      disabled={!report()!.supported || !service.loaded || actionInFlight()}
-                      onClick={() => void serviceAction(service, 'stop')}
-                    >
-                      <CircleStop size={14} aria-hidden="true" /> Stop
-                    </ActionButton>
-                    <ActionButton
-                      tooltip="Restart"
-                      variant="secondary"
-                      size="xs"
-                      disabled={!report()!.supported || actionInFlight()}
-                      onClick={() => void serviceAction(service, 'restart')}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" /> Restart
-                    </ActionButton>
-                  </div>
-                </CardFooter>
-              </Show>
-            </Card>
-          )
-        })}
+        <For each={serviceRows}>
+          {(service) => {
+            const running = () => service.loaded && service.state === 'running'
+            const failed = () => service.last_exit_status !== null && service.last_exit_status !== 0
+            return (
+              <Card size="sm" class="min-w-0">
+                <CardHeader>
+                  <CardTitle>{service.name[0].toUpperCase() + service.name.slice(1)}</CardTitle>
+                  <CardDescription>{service.label}</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <StatusChip
+                    tone={running() ? 'success' : failed() ? 'danger' : 'neutral'}
+                    label={`${
+                      !service.installed
+                        ? 'Not installed'
+                        : service.loaded
+                          ? service.state || 'Loaded'
+                          : 'Installed, not loaded'
+                    }${service.pid ? ` · PID ${service.pid}` : ''}${
+                      failed() ? ` · last exit ${service.last_exit_status}` : ''
+                    }`}
+                  />
+                </CardContent>
+                <Show
+                  when={service.installed}
+                  fallback={
+                    // A bare "Not installed" is a dead end: name the control that
+                    // installs this service and why it is not installed yet.
+                    <CardContent>
+                      <p class="service-install-hint">{installHint(service)}</p>
+                    </CardContent>
+                  }
+                >
+                  <CardFooter>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <ActionButton
+                        tooltip="Start"
+                        variant="secondary"
+                        size="xs"
+                        disabled={!report()!.supported || running() || actionInFlight()}
+                        onClick={() => void serviceAction(service, 'start')}
+                      >
+                        <Play size={14} aria-hidden="true" /> Start
+                      </ActionButton>
+                      <ActionButton
+                        tooltip="Stop"
+                        variant="secondary"
+                        size="xs"
+                        disabled={!report()!.supported || !service.loaded || actionInFlight()}
+                        onClick={() => void serviceAction(service, 'stop')}
+                      >
+                        <CircleStop size={14} aria-hidden="true" /> Stop
+                      </ActionButton>
+                      <ActionButton
+                        tooltip="Restart"
+                        variant="secondary"
+                        size="xs"
+                        disabled={!report()!.supported || actionInFlight()}
+                        onClick={() => void serviceAction(service, 'restart')}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" /> Restart
+                      </ActionButton>
+                    </div>
+                  </CardFooter>
+                </Show>
+              </Card>
+            )
+          }}
+        </For>
       </div>
       <Text as="p" variant="micro" tone="muted">
         Recurring sync is opt-in and requires current source validation before installation.

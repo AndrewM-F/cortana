@@ -6,10 +6,16 @@ import {
   AccordionContent,
 } from '@adea-ai/ui/components/ui/accordion'
 import { AlertTriangle, CheckCircle2, CircleStop, CircleX, Inbox, Settings } from 'lucide-solid'
-import { For, Show } from 'solid-js'
+import { createComputed, createMemo, For, Show } from 'solid-js'
+import { createStore, reconcile } from 'solid-js/store'
 
 import { describeSyncRunProgress } from '@/operations'
-import { describeSourceJobProgress, recentCompletedJobs } from '@/sourceJobs'
+import {
+  activeJobs,
+  describeSourceJobProgress,
+  recentCompletedJobs,
+  sourceJobOperationLabel,
+} from '@/sourceJobs'
 import type { BrainStatus, DesktopSourceJob, SourceSyncSummary } from '@/types'
 import { Alert, AlertAction, AlertDescription, AlertTitle } from '@adea-ai/ui/components/ui/alert'
 import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
@@ -34,6 +40,15 @@ import {
   PageHeaderDescription,
   PageHeaderTitle,
 } from '@adea-ai/ui/components/layout/page'
+
+const ATTENTION_STATUSES = new Set<SourceSyncSummary['status']>([
+  'running',
+  'failed',
+  'cancelled',
+  'budget_exceeded',
+])
+
+type SyncRunRow = SourceSyncSummary & { key: string }
 
 const formatTransferSize = (bytes: number) =>
   formatByteSize(bytes, ['KB', 'MB', 'GB', 'TB'], (value) => value.toFixed(value >= 10 ? 0 : 1))
@@ -74,16 +89,6 @@ function statusIcon(status: SourceSyncSummary['status'] | DesktopSourceJob['stat
   if (status === 'succeeded') return <CheckCircle2 class="size-4" aria-hidden="true" />
   if (status === 'cancelled') return <CircleX class="size-4" aria-hidden="true" />
   return <AlertTriangle class="size-4" aria-hidden="true" />
-}
-
-function sourceOperationLabel(operation: DesktopSourceJob['operation']): string {
-  return {
-    'connection-check': 'Connection check',
-    validation: 'Budget validation',
-    authorization: 'Authorization',
-    'trial-sync': 'Trial sync',
-    'initial-sync': 'Initial sync',
-  }[operation]
 }
 
 function ActivityEmpty(props: {
@@ -188,7 +193,7 @@ function SourceJobCard(props: { job: DesktopSourceJob; onCancel?: (id: string) =
           <span class="flex min-w-0 items-center gap-2">
             {statusIcon(props.job.status)}
             <span class="min-w-0 break-words">
-              {props.job.source} · {sourceOperationLabel(props.job.operation)}
+              {props.job.source} · {sourceJobOperationLabel(props.job.operation)}
             </span>
           </span>
         </CardTitle>
@@ -209,7 +214,7 @@ function SourceJobCard(props: { job: DesktopSourceJob; onCancel?: (id: string) =
                   value={undefined}
                   indeterminate
                   hideValue
-                  aria-label={`${props.job.source} ${sourceOperationLabel(props.job.operation)} in progress`}
+                  aria-label={`${props.job.source} ${sourceJobOperationLabel(props.job.operation)} in progress`}
                 />
               </div>
             </Show>
@@ -252,15 +257,28 @@ function SourceJobCard(props: { job: DesktopSourceJob; onCancel?: (id: string) =
 export function ActivityInbox(props: ActivityInboxProps) {
   const statusError = () => props.statusError ?? ''
   const sourceJobError = () => props.sourceJobError ?? ''
-  const attention = () =>
-    (props.status?.sync_runs ?? []).filter((run) =>
-      ['running', 'failed', 'cancelled', 'budget_exceeded'].includes(run.status)
+  // Status is replaced on every poll. Reconciling its runs by workspace, source
+  // and start time keeps each card in place and updates its counters instead
+  // of rebuilding the list every 15 seconds.
+  const [attention, setAttention] = createStore<SyncRunRow[]>([])
+  createComputed(() =>
+    setAttention(
+      reconcile(
+        (props.status?.sync_runs ?? [])
+          .filter((run) => ATTENTION_STATUSES.has(run.status))
+          .map((run) =>
+            Object.assign({}, run, {
+              key: `${run.project}\u0000${run.source}\u0000${run.started_at}`,
+            })
+          ),
+        { key: 'key' }
+      )
     )
-  const activeJobs = () =>
-    props.sourceJobs.filter((job) => job.status === 'running' || job.status === 'cancelling')
-  const completedJobs = () => recentCompletedJobs(props.sourceJobs)
-  const empty = () =>
-    attention().length === 0 && activeJobs().length === 0 && completedJobs().length === 0
+  )
+  // Source jobs are a reconciled store, so the filtered rows keep their identity.
+  const active = createMemo(() => activeJobs(props.sourceJobs))
+  const completed = createMemo(() => recentCompletedJobs(props.sourceJobs))
+  const empty = () => attention.length === 0 && active().length === 0 && completed().length === 0
 
   return (
     <div class="utility-view" data-m7-activity-inbox>
@@ -327,35 +345,35 @@ export function ActivityInbox(props: ActivityInboxProps) {
           }
         >
           <div class="flex flex-col gap-6">
-            <Show when={attention().length}>
+            <Show when={attention.length}>
               <section class="flex flex-col gap-3" aria-labelledby="m7-sync-attention">
                 <Heading id="m7-sync-attention" size="section">
                   Sync attention
                 </Heading>
                 <div class="grid grid-cols-1 gap-3">
-                  <For each={attention()}>{(run) => <SyncActivityCard run={run} />}</For>
+                  <For each={attention}>{(run) => <SyncActivityCard run={run} />}</For>
                 </div>
               </section>
             </Show>
-            <Show when={activeJobs().length}>
+            <Show when={active().length}>
               <section class="flex flex-col gap-3" aria-labelledby="m7-active-source-jobs">
                 <Heading id="m7-active-source-jobs" size="section">
                   Active source jobs
                 </Heading>
                 <div class="grid grid-cols-1 gap-3">
-                  <For each={activeJobs()}>
+                  <For each={active()}>
                     {(job) => <SourceJobCard job={job} onCancel={props.onCancelSourceJob} />}
                   </For>
                 </div>
               </section>
             </Show>
-            <Show when={completedJobs().length}>
+            <Show when={completed().length}>
               <section class="flex flex-col gap-3" aria-labelledby="m7-recent-source-jobs">
                 <Heading id="m7-recent-source-jobs" size="section">
                   Recent source jobs
                 </Heading>
                 <div class="grid grid-cols-1 gap-3">
-                  <For each={completedJobs()}>{(job) => <SourceJobCard job={job} />}</For>
+                  <For each={completed()}>{(job) => <SourceJobCard job={job} />}</For>
                 </div>
               </section>
             </Show>

@@ -23,7 +23,7 @@ import {
   AccordionTrigger,
 } from '@adea-ai/ui/components/ui/accordion'
 import { Dynamic } from 'solid-js/web'
-import { cn } from '@/lib/utils'
+import { cn } from '@adea-ai/ui/lib/utils'
 import { AppIcon } from './AppIcon'
 
 import { createLatestAction } from '@adea-ai/ui/lib/async-action'
@@ -33,11 +33,7 @@ import { isDesktopApp, openDesktopUrl } from '../api/api'
 import { isFavoriteDocument, toggleFavoriteDocument } from '../preferences/favoriteDocuments'
 import { safeSourceLink } from '../sourceLinks'
 import { Badge } from '@adea-ai/ui/components/ui/badge'
-import {
-  ActionButton,
-  ActionButton as Button,
-} from '@adea-ai/ui/components/composites/action-button'
-import { ActionButton as WorkspaceButton } from '@adea-ai/ui/components/composites/action-button'
+import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { EmptyState } from '@adea-ai/ui/components/ui/empty'
 import { Tabs, TabsList, TabsTrigger } from '@adea-ai/ui/components/ui/tabs'
 import type {
@@ -252,7 +248,7 @@ export function Workspace(props: {
         <Alert variant="destructive" role="alert" class="m-3 w-auto">
           <AlertDescription>
             {props.error}
-            <WorkspaceButton
+            <ActionButton
               tooltip="Retry the failed request"
               variant="outline"
               size="sm"
@@ -260,7 +256,7 @@ export function Workspace(props: {
               onClick={props.onRetry}
             >
               Try again
-            </WorkspaceButton>
+            </ActionButton>
           </AlertDescription>
         </Alert>
       </Show>
@@ -402,28 +398,68 @@ function SourceLinkError() {
   )
 }
 
+/** The favorite toggle and the original-source link both document views carry. */
+function DocumentActions(props: {
+  id: string
+  uri?: string | null
+  opener: ReturnType<typeof createSourceLinkOpener>
+}) {
+  const [favorite, setFavorite] = createSignal(false)
+  createComputed(() => setFavorite(isFavoriteDocument(props.id)))
+  const sourceHref = () =>
+    props.uri ? safeSourceLink(props.uri, { allowLocalFile: isDesktopApp }) : null
+  return (
+    <>
+      <ActionButton
+        variant="ghost"
+        size="icon-sm"
+        type="button"
+        aria-label={favorite() ? 'Remove favorite' : 'Add favorite'}
+        aria-pressed={favorite()}
+        tooltip={favorite() ? 'Remove favorite' : 'Add favorite'}
+        onClick={() => setFavorite(toggleFavoriteDocument(props.id))}
+      >
+        <Star fill={favorite() ? 'currentColor' : 'none'} aria-hidden="true" />
+      </ActionButton>
+      <Show when={sourceHref()}>
+        {(href) => (
+          <ActionButton
+            as="a"
+            variant="ghost"
+            size="icon-sm"
+            tooltip="Open original source"
+            href={href()}
+            target={isDesktopApp ? undefined : '_blank'}
+            rel={isDesktopApp ? undefined : 'noreferrer'}
+            aria-label="Open original source"
+            onClick={(event: MouseEvent) => props.opener.onClick(href())(event)}
+          >
+            <Link2 aria-hidden="true" />
+          </ActionButton>
+        )}
+      </Show>
+    </>
+  )
+}
+
 function BrainDocumentView(props: {
   document: BrainDocument
   /** The next document is loading; this one is about to be replaced. */
   busy?: boolean
   onSelectDocument: (id: string) => void
 }) {
-  const [favorite, setFavorite] = createSignal(isFavoriteDocument(props.document.id))
   const sourceOpener = createSourceLinkOpener()
   const [copyStatus, setCopyStatus] = createSignal('')
   const latestCopy = createLatestAction()
 
   createComputed(() => {
-    const id = props.document.id
+    void props.document.id
     latestCopy.invalidate()
-    setFavorite(isFavoriteDocument(id))
     sourceOpener.reset()
     setCopyStatus('')
   })
 
   const metadata = () => Object.entries(props.document.metadata).slice(0, 24)
-  const sourceHref = () =>
-    props.document.uri ? safeSourceLink(props.document.uri, { allowLocalFile: isDesktopApp }) : null
   const copyDocumentValue = async (value: string, success: string) => {
     setCopyStatus('')
     const outcome = await latestCopy.run(() => writeClipboardText(value))
@@ -441,32 +477,7 @@ function BrainDocumentView(props: {
         segments={['Brain', props.document.project, props.document.source]}
         title={props.document.title}
       >
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          type="button"
-          aria-label={favorite() ? 'Remove favorite' : 'Add favorite'}
-          aria-pressed={favorite()}
-          tooltip={favorite() ? 'Remove favorite' : 'Add favorite'}
-          onClick={() => setFavorite(toggleFavoriteDocument(props.document.id))}
-        >
-          <Star fill={favorite() ? 'currentColor' : 'none'} aria-hidden="true" />
-        </Button>
-        <Show when={sourceHref()}>
-          <ActionButton
-            as="a"
-            variant="ghost"
-            size="icon-sm"
-            tooltip="Open original source"
-            href={sourceHref()!}
-            target={isDesktopApp ? undefined : '_blank'}
-            rel={isDesktopApp ? undefined : 'noreferrer'}
-            aria-label="Open original source"
-            onClick={(event: MouseEvent) => sourceOpener.onClick(sourceHref()!)(event)}
-          >
-            <Link2 aria-hidden="true" />
-          </ActionButton>
-        </Show>
+        <DocumentActions id={props.document.id} uri={props.document.uri} opener={sourceOpener} />
       </DocumentPathBar>
       <Show when={sourceOpener.error()}>
         <SourceLinkError />
@@ -489,7 +500,7 @@ function BrainDocumentView(props: {
             </For>
           </div>
           <div class="document-copy-actions" role="group" aria-label="Document copy actions">
-            <WorkspaceButton
+            <ActionButton
               tooltip="Copy content"
               variant="ghost"
               size="sm"
@@ -498,8 +509,8 @@ function BrainDocumentView(props: {
               }
             >
               Copy content
-            </WorkspaceButton>
-            <WorkspaceButton
+            </ActionButton>
+            <ActionButton
               tooltip="Copy citation"
               variant="ghost"
               size="sm"
@@ -511,7 +522,7 @@ function BrainDocumentView(props: {
               }
             >
               Copy citation
-            </WorkspaceButton>
+            </ActionButton>
             <span role="status" aria-live="polite" class="document-copy-status">
               {copyStatus()}
             </span>
@@ -662,47 +673,17 @@ function DocumentView(props: {
   evidence: Evidence[]
   onSelect: (index: number) => void
 }) {
-  const [favorite, setFavorite] = createSignal(isFavoriteDocument(props.active.chunk_id))
   const sourceOpener = createSourceLinkOpener()
 
   createComputed(() => {
-    const id = props.active.chunk_id
-    setFavorite(isFavoriteDocument(id))
+    void props.active.chunk_id
     sourceOpener.reset()
   })
-
-  const sourceHref = () =>
-    props.active.uri ? safeSourceLink(props.active.uri, { allowLocalFile: isDesktopApp }) : null
 
   return (
     <article class="document">
       <DocumentPathBar segments={['Brain', props.active.source]} title={props.active.title}>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          type="button"
-          aria-label={favorite() ? 'Remove favorite' : 'Add favorite'}
-          aria-pressed={favorite()}
-          tooltip={favorite() ? 'Remove favorite' : 'Add favorite'}
-          onClick={() => setFavorite(toggleFavoriteDocument(props.active.chunk_id))}
-        >
-          <Star fill={favorite() ? 'currentColor' : 'none'} aria-hidden="true" />
-        </Button>
-        <Show when={sourceHref()}>
-          <ActionButton
-            as="a"
-            variant="ghost"
-            size="icon-sm"
-            tooltip="Open original source"
-            href={sourceHref()!}
-            target={isDesktopApp ? undefined : '_blank'}
-            rel={isDesktopApp ? undefined : 'noreferrer'}
-            aria-label="Open original source"
-            onClick={(event: MouseEvent) => sourceOpener.onClick(sourceHref()!)(event)}
-          >
-            <Link2 aria-hidden="true" />
-          </ActionButton>
-        </Show>
+        <DocumentActions id={props.active.chunk_id} uri={props.active.uri} opener={sourceOpener} />
       </DocumentPathBar>
       <div class="document-grid">
         <div>
@@ -746,7 +727,7 @@ function DocumentView(props: {
             In this evidence
           </Text>
           <div class="flex flex-col items-start gap-1">
-            <Button
+            <ActionButton
               as="a"
               variant="link"
               size="xs"
@@ -755,8 +736,8 @@ function DocumentView(props: {
               class="justify-start"
             >
               Retrieved passage
-            </Button>
-            <Button
+            </ActionButton>
+            <ActionButton
               as="a"
               variant="link"
               size="xs"
@@ -765,7 +746,7 @@ function DocumentView(props: {
               class="justify-start"
             >
               Related evidence
-            </Button>
+            </ActionButton>
           </div>
           <Network size={56} class="document-outline-icon" aria-hidden="true" />
           <Text variant="caption" tone="muted" as="p" class="document-outline-note">

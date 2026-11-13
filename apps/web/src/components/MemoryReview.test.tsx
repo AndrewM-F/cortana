@@ -1,6 +1,6 @@
 import { isActionDisabled } from '../test/actionState'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
 import { createSignal } from 'solid-js'
 import { MemoryReview, type MemoryReviewClient } from './MemoryReview'
 import { SettingsConfirmProvider } from './settings/SettingsConfirm'
@@ -209,12 +209,13 @@ test('virtualizes the memory queue using measured row and viewport sizes', async
     fireEvent.input(screen.getByRole('searchbox', { name: 'Search memory candidates' }), {
       target: { value: 'few' },
     })
-    expect(list.scrollTop).toBe(0)
     await waitFor(() =>
       expect(
         list.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')?.style.height
       ).toBe('432px')
     )
+    // The new view starts at the top once its results replace the queue.
+    expect(list.scrollTop).toBe(0)
     expect(rowObserver.targets.size).toBe(4)
     expect([...rowObserver.targets].every((target) => target.isConnected)).toBe(true)
     rowHeight = 120
@@ -270,7 +271,7 @@ test('renders a bounded searchable queue with inspectable policy and provenance'
   // FeedbackState splits the message across title and description elements.
   expect(await screen.findByText('No candidates match this view')).toBeTruthy()
 })
-test('a filter change invalidates the visible queue and an older in-flight refresh', async () => {
+test('a filter change keeps the queue inert until its results replace it', async () => {
   const api = client()
   const pending: ((value: (typeof candidate)[]) => void)[] = []
   let calls = 0
@@ -285,14 +286,91 @@ test('a filter change invalidates the visible queue and an older in-flight refre
   await waitFor(() => expect(pending).toHaveLength(1))
   expect(isActionDisabled(screen.getByRole('button', { name: 'Reject' }))).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: 'Rejected' }))
-  expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+  // The previous queue stays on screen, but nothing in it can be acted on.
+  expect(isActionDisabled(screen.getByRole('button', { name: 'Reject' }))).toBe(true)
+  // The older in-flight refresh cannot land over the newer view.
   pending[0]!([candidate])
   await Promise.resolve()
   await Promise.resolve()
-  expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+  expect(isActionDisabled(screen.getByRole('button', { name: 'Reject' }))).toBe(true)
   await waitFor(() => expect(pending).toHaveLength(2))
   pending[1]!([])
   expect(await screen.findByText('No candidates match this view')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+})
+test('typing a search keeps the queue on screen until the results arrive', async () => {
+  const api = client()
+  let resolveSearch!: (value: (typeof candidate)[]) => void
+  api.listCandidates = (_project, query) =>
+    query ? new Promise((resolve) => (resolveSearch = resolve)) : Promise.resolve([candidate])
+  render(() => <MemoryReview client={api} />)
+  const row = await screen.findByRole('checkbox', { name: /Select Release preference/ })
+  fireEvent.input(screen.getByRole('searchbox', { name: /Search/ }), {
+    target: { value: 'release' },
+  })
+  // Before the debounce and while the request is in flight, the same row stays.
+  expect(screen.getByRole('checkbox', { name: /Select Release preference/ })).toBe(row)
+  await waitFor(() => expect(resolveSearch).toBeDefined())
+  expect(screen.getByRole('checkbox', { name: /Select Release preference/ })).toBe(row)
+  resolveSearch([])
+  expect(await screen.findByText('No candidates match this view')).toBeTruthy()
+})
+test('a refresh of the selected candidate does not classify it again', async () => {
+  const api = client()
+  let classifications = 0
+  const classify = api.classifyCandidate
+  api.classifyCandidate = (id) => {
+    classifications += 1
+    return classify(id)
+  }
+  render(() => <MemoryReview client={api} />)
+  fireEvent.click(await screen.findByRole('button', { name: /Release preference/ }))
+  await waitFor(() => expect(classifications).toBe(1))
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  await waitFor(() =>
+    expect(isActionDisabled(screen.getByRole('button', { name: 'Refresh' }))).toBe(false)
+  )
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(classifications).toBe(1)
+})
+test('reject and redact ask before acting, one candidate or in bulk', async () => {
+  const api = client()
+  const originalConfirm = window.confirm
+  const questions: string[] = []
+  let answer = false
+  window.confirm = mock((question?: string) => {
+    questions.push(question ?? '')
+    return answer
+  })
+  try {
+    render(() => <MemoryReview client={api} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
+    await waitFor(() => expect(questions).toHaveLength(1))
+    expect(questions[0]).toContain('reject for 1 candidate')
+    expect(api.actions).toEqual([])
+    fireEvent.click(screen.getByRole('checkbox', { name: /Select Release preference/ }))
+    const bar = await screen.findByRole('group', { name: 'Bulk-safe candidate actions' })
+    fireEvent.click(within(bar).getByRole('button', { name: /Redact/ }))
+    await waitFor(() => expect(questions).toHaveLength(2))
+    expect(questions[1]).toContain('redact for 1 candidate')
+    expect(api.actions).toEqual([])
+    answer = true
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+    await waitFor(() => expect(api.actions).toEqual(['reject']))
+  } finally {
+    window.confirm = originalConfirm
+  }
+})
+test('pausing consolidation reports that it paused, and resuming that it resumed', async () => {
+  const api = client()
+  render(() => <MemoryReview client={api} />)
+  const pause = screen.getByRole('button', { name: 'Pause consolidation' })
+  await waitFor(() => expect(isActionDisabled(pause)).toBe(false))
+  fireEvent.click(pause)
+  expect(await screen.findByText('Consolidation paused.')).toBeTruthy()
+  fireEvent.click(await screen.findByRole('button', { name: 'Resume consolidation' }))
+  expect(await screen.findByText('Consolidation resumed.')).toBeTruthy()
+  expect(api.actions).toEqual(['pause', 'resume'])
 })
 test('changing project immediately clears the previous memory layers', async () => {
   const api = client()
@@ -332,9 +410,12 @@ test('an action completing after unmount does not refresh memory', async () => {
   const list = spyOn(api, 'listCandidates')
   let finish!: (value: { status: 'complete'; memory_id: string }) => void
   api.act = () => new Promise((resolve) => (finish = resolve))
+  const originalConfirm = window.confirm
+  window.confirm = mock(() => true)
   const app = render(() => <MemoryReview client={api} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
   await waitFor(() => expect(finish).toBeDefined())
+  window.confirm = originalConfirm
   expect(isActionDisabled(screen.getByRole('button', { name: 'Refresh' }))).toBe(true)
   const calls = list.mock.calls.length
   app.unmount()

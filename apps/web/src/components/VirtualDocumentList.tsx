@@ -26,7 +26,8 @@ export function VirtualDocumentList(props: {
   hasMore: boolean
   onSelect: (id: string) => void
   onPrefetch?: (id: string) => void
-  onLoadMore: () => void
+  /** May return the load's promise; the scroll trigger re-arms once it settles. */
+  onLoadMore: () => void | Promise<void>
 }) {
   let viewportRef: HTMLDivElement | undefined
   const [rowHeight, setRowHeight] = createSignal(DEFAULT_ROW_HEIGHT)
@@ -91,10 +92,6 @@ export function VirtualDocumentList(props: {
       props.onPrefetch?.(id)
     }, 90)
   }
-
-  createEffect(() => {
-    if (!props.loading) loadRequested = false
-  })
 
   function focusIndex(index: number) {
     if (!props.documents.length) return
@@ -183,8 +180,14 @@ export function VirtualDocumentList(props: {
           !loadRequested &&
           viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - rowHeight() * 4
         ) {
+          // Re-arm when the request settles, including a request the owner
+          // declined because another read was in flight: waiting for a
+          // loading transition that never comes would stall the list.
           loadRequested = true
-          props.onLoadMore()
+          const release = () => {
+            loadRequested = false
+          }
+          void Promise.resolve(props.onLoadMore()).then(release, release)
         }
       }}
     >
