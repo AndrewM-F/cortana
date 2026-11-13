@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.74.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.3...v0.74.4) (2026-11-13)
+
+
+### Performance
+
+* **desktop,relay:** faster service status poll, small audit reads, shared relay client ([71bc5f3](https://gitlab.com/adea-ai/ade/cortana/commit/71bc5f3c495386311e7e4b6aad37215bc7c1069a))
+* **web,desktop:** one-render document opens, kept-alive graph, ui helpers, bridge cancel ([119e17f](https://gitlab.com/adea-ai/ade/cortana/commit/119e17f5e49374e68727bb0eeba56c52aa3599b8))
+
+
+### Documentation
+
+* point docs at GitLab, trim the release notes and rewrite the agent guide ([9d4ecb5](https://gitlab.com/adea-ai/ade/cortana/commit/9d4ecb59a7306d41373ae2507a6f7be07e7959f8))
+
+
+### CI
+
+* **release:** app-framework 0.39.1 and GitLab release links from CircleCI ([e8d3548](https://gitlab.com/adea-ai/ade/cortana/commit/e8d35489f6fad64a852a0bdd77b3dd28b82756d9))
+
 ## [0.74.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.2...v0.74.3) (2026-11-13)
 
 
