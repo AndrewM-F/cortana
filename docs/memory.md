@@ -17,10 +17,10 @@ separate from source knowledge. External memory providers are not product depend
 
 Each memory has independent content and retention axes:
 
-- `semantic` — a durable fact or relationship;
-- `episodic` — an event, decision, or interaction;
-- `procedural` — a repeatable workflow or preference for how work is done;
-- `preference` — a stable user preference;
+- `semantic`: a durable fact or relationship;
+- `episodic`: an event, decision, or interaction;
+- `procedural`: a repeatable workflow or preference for how work is done;
+- `preference`: a stable user preference;
 - `content_type` is `semantic`, `episodic`, `procedural`, or `preference`;
 - `retention_tier` is `durable` or `working`;
 - `scope` is `session`, `principal`, `workspace`, or `owner-global`.
@@ -65,19 +65,19 @@ operational context.
 
 The native MCP tools are:
 
-- `remember` — write one bounded memory;
-- `recall` — ACL-filtered prefix-aware recall with a precise all-term pass and a bounded natural-language fallback. Candidates are ranked locally by query coverage, lexical relevance, confidence, importance, freshness, and exact-vs-fallback match using Cortana's own store;
-- `forget` — redact one memory;
-- `context` — retrieve cited source evidence plus relevant native memory in a
+- `remember`: write one bounded memory;
+- `recall`: ACL-filtered prefix-aware recall with a precise all-term pass and a bounded natural-language fallback. Candidates are ranked locally by query coverage, lexical relevance, confidence, importance, freshness, and exact-vs-fallback match using Cortana's own store;
+- `forget`: redact one memory;
+- `context`: retrieve cited source evidence plus relevant native memory in a
   token-bounded bundle.
-- `export` — export bounded native records, including redacted tombstones, for
+- `export`: export bounded native records, including redacted tombstones, for
   an operator-controlled backup or migration.
-- `propose_memory_candidate` — submit one bounded, provenance-bearing observation to the isolated
+- `propose_memory_candidate`: submit one bounded, provenance-bearing observation to the isolated
   review queue. It is not canonical memory and is not recallable until explicitly promoted.
-- `list_memory_candidates` — list candidates visible to the current principal.
-- `export_memory_candidates` — export a bounded, scoped candidate audit/backup view.
-- `cancel_memory_candidate` / `redact_memory_candidate` — close or redact pending proposals.
-- `classify_memory_candidate` — compare one visible pending candidate with same-scope canonical
+- `list_memory_candidates`: list candidates visible to the current principal.
+- `export_memory_candidates`: export a bounded, scoped candidate audit/backup view.
+- `cancel_memory_candidate` / `redact_memory_candidate`: close or redact pending proposals.
+- `classify_memory_candidate`: compare one visible pending candidate with same-scope canonical
   memory using deterministic local rules; this is review-only and never mutates memory.
 
 Consolidation is a separate opt-in policy boundary. The default policy is disabled, and promotion

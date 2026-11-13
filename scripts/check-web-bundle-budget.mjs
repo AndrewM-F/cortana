@@ -71,7 +71,7 @@ export function verifyWebBundleBudget() {
     // Loading the Workspace answer, reflection and timeline views on demand (they only
     // render once a search returns) measured 520,189 → 511,876 (2026-11-10).
     ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 525_000],
-    // Measured 752,955 before the shared theme adoption, 836,260 after it — the
+    // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
     // Shared-ui growth through 0.113.0 (the update-channel composite) measured
     // 880,740; deferring the update composite out of the boot graph and the

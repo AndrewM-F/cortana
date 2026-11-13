@@ -107,8 +107,8 @@ export function SourcePanel(props: {
     if (item) props.onSelect(item.source, item.project)
   }
   const selectedWorkspaceId = () => props.workspace || props.workspaces[0]?.id || ''
-  // Status polls replace the snapshot wholesale. Reconcile by source name —
-  // unique within the workspace-filtered list — so an unchanged poll keeps
+  // Status polls replace the snapshot wholesale. Reconcile by source name,
+  // unique within the workspace-filtered list, so an unchanged poll keeps
   // every row's identity instead of rebuilding the tree every interval.
   const [sources, setSources] = createStore<OperationalSource[]>([])
   createEffect(() => {

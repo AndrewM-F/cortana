@@ -38,7 +38,7 @@ type WorkspaceLogoMap = Record<string, string>
 // The stored map holds base64 data URLs (up to 200 KB each), so parsing it
 // per reader is measurable work. Every WorkspaceLogo mount and every
 // LOGO_EVENT broadcast calls readLogoMap; localStorage lookups are cheap, so
-// cache the parsed map keyed by the raw string — clear(), external writes,
+// cache the parsed map keyed by the raw string, clear(), external writes,
 // and same-document mutations all change the string and reparse naturally.
 let lastLogoMapRaw: string | null = null
 let lastLogoMap: WorkspaceLogoMap | null = null

@@ -31,9 +31,9 @@ The hosted side holds only accounts, configuration, and relay brokering.
    cloud round trip. A Cortana server bound to a non-loopback listener refuses the lane.
 4. **Context lane.** The co-located Control Plane's existing Cortana adapter reads
    `POST /v1/provider/local/context` and validates the bundle with its own rules; Cortana emits the
-   adapter's `contractVersion: "1.0.0"` shape. One Agent HQ workspace maps to one approved Cortana
+   adapter's `contractVersion: "1.0.0"` shape. One Adea workspace maps to one approved Cortana
    project through an `ExternalWorkspaceMapping` and an agent principal.
-5. **Memory writes.** Agents propose; Agent HQ (Octy) approves. A bounded `MemoryWriteProposal`
+5. **Memory writes.** Agents propose; Adea (Octy) approves. A bounded `MemoryWriteProposal`
    becomes provider memory only after an approval that binds the exact proposal digest, from an
    `integration_admin` principal that is not the proposer, and only through an idempotent write
    keyed by the proposal's idempotency key. An unknown write outcome parks the proposal in

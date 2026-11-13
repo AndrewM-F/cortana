@@ -259,7 +259,7 @@ fn reject_symlink(path: &Path) -> Result<()> {
 /// traversal guard for every filesystem call in this module: operator-supplied
 /// configuration is resolved to its real location (symlinks and `..`
 /// included) and each derived path is verified to stay inside it before use.
-/// Paths that have not passed both steps never reach a filesystem call — not
+/// Paths that have not passed both steps never reach a filesystem call, not
 /// even a directory probe, which would leak the shape of untrusted paths and
 /// races any later check.
 fn resolve_data_dir(data_dir: &Path, create: bool) -> Result<PathBuf> {

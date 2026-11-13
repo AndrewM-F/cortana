@@ -31,7 +31,7 @@ pattern as sync bundles: static-static X25519 agreement between the executor and
 keys, ChaCha20Poly1305 with the envelope header as associated data, and an Ed25519 signature over
 header and ciphertext. The header repeats the token id so the owner node can enforce idempotent
 delivery by token id: duplicate executions surface as duplicates, never as double-applied state.
-Envelopes carry observations only — candidate documents and progress. Deletion and reconciliation
+Envelopes carry observations only, candidate documents and progress. Deletion and reconciliation
 authority never leaves the owner node: fleet state cannot authorize deletion, so incomplete,
 expired, failed, or reassigned jobs structurally cannot delete anything. Owner-side application
 re-enters through the existing connector spool validation with validation-before-sync and
@@ -46,7 +46,7 @@ token is the only capability a worker ever holds, and it expires.
 
 ## Consequences
 
-- The fleet can be built and tested entirely from the device identity registry — pairing a worker
+- The fleet can be built and tested entirely from the device identity registry, pairing a worker
   is `identity export`/`adopt`, issuing work is one signed grant, and no queue service is required
   to prove the security properties.
 - Workers keep only a bounded, non-canonical record of seen token ids for replay rejection; losing

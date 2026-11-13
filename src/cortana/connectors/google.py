@@ -115,7 +115,7 @@ GMAIL_DETAIL_RETRY_BACKOFF_SECONDS = (0.25, 0.75, 1.5, 3.0)
 # A throttled detail fetch has to outlast a quota window rather than a blip:
 # these requests run four at a time, the session's two cheap retries happen
 # inside that burst, and a 403 that is really a throttle must never be
-# mistaken for a permanently unavailable message — that misread skip fails the
+# mistaken for a permanently unavailable message; that misread skip fails the
 # whole source closed as a partial snapshot.
 GMAIL_THROTTLE_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0)
 # A whole-burst denial is the account-level quota window, not one message. Wait

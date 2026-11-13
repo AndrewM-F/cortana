@@ -510,7 +510,7 @@ deletes the private spool. It never opens the index, embeds content, or reconcil
 latest metadata-only outcome is written atomically to the owner-only
 `data_dir/source-validations.json` file so operators can distinguish a proven connector from one
 that is merely configured. This record contains counts, limits, timestamps, and a bounded error
-summary—never credentials, source content, or connector output.
+summary, never credentials, source content, or connector output.
 Filesystem validation performs the same bounded preflight walk used by sync, so start with a
 narrow root and conservative limits, or pass `--sample` to validate an oversized root as a
 bounded sample as described above. Desktop runs filesystem validations in sample mode at one of
@@ -553,8 +553,8 @@ configuration fingerprint. Trial sync may embed and index committed batches, but
 records absent from the bounded snapshot. Cancellation preserves already committed batches.
 
 Desktop adds a guided initial sync on top of the same boundary for first-time ingestion. It offers
-exactly three fixed budget tiers — 100 documents/25 MiB/15 minutes, 500/64 MiB/30 minutes, or
-2,000/128 MiB/60 minutes — and the renderer can select only the tier enum, never raw flags or
+exactly three fixed budget tiers, 100 documents/25 MiB/15 minutes, 500/64 MiB/30 minutes, or
+2,000/128 MiB/60 minutes, and the renderer can select only the tier enum, never raw flags or
 numbers. The flow is plan-then-confirm: a read-only plan request resolves the saved source and
 returns the exact limits that execution will enforce, and execution requires that plan plus an
 explicit confirmation and a successful validation recorded at equal or larger limits (run

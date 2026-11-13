@@ -429,7 +429,7 @@ async fn run_fixture(fixture: KnowledgeEvaluationFixture) -> Result<KnowledgeEva
     };
     let controls = ControlMetrics {
         // Deliberate: the fixture measures step *reduction* from OPTIONAL
-        // graph navigation, not a hard requirement — search and exact-document
+        // graph navigation, not a hard requirement; search and exact-document
         // flows must both succeed without the graph.
         graph_required_for_search: false,
         graph_required_for_exact_document: false,

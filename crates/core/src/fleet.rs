@@ -4,7 +4,7 @@
 //! layer: the owner node signs bounded, expiring task grants for one worker
 //! device each; workers return observations in result envelopes sealed back
 //! to the owner device. Grants carry credential references, never secrets;
-//! envelopes carry observations only — deletion and reconciliation authority
+//! envelopes carry observations only; deletion and reconciliation authority
 //! never leaves the owner node.
 
 use anyhow::{Context, Result, bail};

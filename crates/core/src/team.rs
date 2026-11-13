@@ -697,7 +697,7 @@ mod tests {
                 )
                 .is_err()
         );
-        // Reader via B? No — invitations require admin; contributor cannot invite.
+        // Reader via B? No, invitations require admin; contributor cannot invite.
         assert!(
             fixture
                 .control

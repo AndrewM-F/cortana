@@ -1,7 +1,7 @@
 # Security and trust model
 
 This is the canonical `cortana.security.v1` contract for the local Cortana brain. It records durable
-controls and residual risks; current rollout status and evidence remain in GitHub issues and release
+controls and residual risks; current rollout status and evidence remain in GitLab issues and release
 records.
 
 ## Assets and principals

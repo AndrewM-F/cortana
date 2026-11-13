@@ -1,7 +1,7 @@
 // Browser E2E journeys for the deterministic demo renderer (issue: E2E gap
 // audit 2026-09-21). These complement the accessibility gates: they assert
-// *behavioral* user journeys — search → answer → citation, memory review
-// approval, and workspace persistence across a reload — that unit tests with
+// *behavioral* user journeys (search → answer → citation, memory review
+// approval, and workspace persistence across a reload) that unit tests with
 // a mocked api bridge cannot see.
 //
 // Deterministic by construction: everything runs against `?demo=1`, whose
