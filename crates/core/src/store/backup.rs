@@ -2,7 +2,7 @@ use super::*;
 
 impl Store {
     pub fn integrity_check(&self) -> Result<()> {
-        let connection = self.writer();
+        let connection = self.reader();
         let result: String =
             connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         anyhow::ensure!(result == "ok", "database integrity check failed: {result}");
@@ -29,7 +29,11 @@ impl Store {
         }
         let temporary = destination.with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
-            let connection = self.writer();
+            // Queued audit rows belong in the snapshot.
+            self.flush_audit()?;
+            // VACUUM INTO only reads the source, so it runs on a pooled
+            // reader and ingest keeps the writer while the copy is made.
+            let connection = self.reader();
             connection.execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])?;
             drop(connection);
             secure_file(&temporary)?;

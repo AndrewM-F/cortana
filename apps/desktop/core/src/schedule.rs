@@ -1,9 +1,8 @@
 //! The recurring sync and backup intervals the desktop service scheduler uses.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -74,30 +73,13 @@ pub fn save(config_path: &Path, settings: ScheduleSettings) -> Result<ScheduleSe
     reject_symlink(&path)?;
     let rendered = toml::to_string_pretty(&settings)
         .map_err(|error| format!("serialize service schedule: {error}"))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("read service schedule clock: {error}"))?
-        .as_nanos();
-    let temporary = parent.join(format!(".cortana-service-{nonce}.tmp"));
-    reject_symlink(&temporary)?;
     if path.exists() {
         let backup = path.with_extension("toml.backup");
         reject_symlink(&backup)?;
         fs::copy(&path, &backup).map_err(|error| format!("back up service schedule: {error}"))?;
         set_owner_only_path(&backup)?;
     }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| format!("create service schedule: {error}"))?;
-    set_owner_only(&file)?;
-    std::io::Write::write_all(&mut file, rendered.as_bytes())
-        .map_err(|error| format!("write service schedule: {error}"))?;
-    file.sync_all()
-        .map_err(|error| format!("flush service schedule: {error}"))?;
-    drop(file);
-    fs::rename(&temporary, &path).map_err(|error| format!("replace service schedule: {error}"))?;
+    settings::replace_file_atomically(&path, rendered.as_bytes(), "service-schedule")?;
     let event = serde_json::json!({
         "at_unix_seconds": crate::unix_now(),
         "event": "service.schedule.updated",
@@ -147,16 +129,6 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
             path.display()
         )),
     }
-}
-
-fn set_owner_only(file: &std::fs::File) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("secure service schedule: {error}"))?;
-    }
-    Ok(())
 }
 
 fn set_owner_only_path(path: &Path) -> Result<(), String> {

@@ -12,14 +12,26 @@
  *                      installer builds the connector environment from it
  *   build/update-helper.js <- the framework's post-exit update helper, which
  *                      the updater runs to swap in a staged update
+ *   build/CHANGELOG.md <- the newest release notes from CHANGELOG.md, which the
+ *                      updater shows; read at startup, not bundled into the host
  *
  * Usage: bun scripts/stage.ts [--release]
  */
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
-import { sidecarFileName } from '@adea-ai/app-framework/app-bundle'
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { stageUpdateHelper } from '@adea-ai/app-framework/desktop-build'
 import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
+import { recentChangelog } from '../src/bun/changelog'
+import { builtExecutable } from './cargo-executable'
 
 const extra = process.argv.slice(2).filter((argument) => argument !== '--release')
 if (extra.length) throw new Error(`Unknown arguments: ${extra.join(' ')}`)
@@ -27,7 +39,6 @@ const release = process.argv.includes('--release')
 const packageRoot = resolve(import.meta.dir, '..')
 const repositoryRoot = resolve(packageRoot, '../..')
 const webDist = join(repositoryRoot, 'apps/web/dist')
-const profile = release ? 'release' : 'debug'
 
 if (!existsSync(join(webDist, 'index.html')))
   throw new Error('apps/web/dist is missing; run `bun run --cwd ../web build` first')
@@ -39,11 +50,12 @@ async function run(cmd: string[], failure: string) {
 
 /** cargo-build one binary and return where it landed. */
 async function build(manifest: string, crate: string, name: string): Promise<string> {
-  await run(
-    [
+  const child = Bun.spawn({
+    cmd: [
       'cargo',
       'build',
       '--locked',
+      '--message-format=json-render-diagnostics',
       '--manifest-path',
       manifest,
       '-p',
@@ -52,13 +64,16 @@ async function build(manifest: string, crate: string, name: string): Promise<str
       name,
       ...(release ? ['--release'] : []),
     ],
-    `${name} build failed`
-  )
-  return join(dirname(manifest), 'target', profile, sidecarFileName(name, process.platform))
+    stdout: 'pipe',
+    stderr: 'inherit',
+  })
+  const [messages, status] = await Promise.all([new Response(child.stdout).text(), child.exited])
+  if (status !== 0) throw new Error(`${name} build failed`)
+  return builtExecutable(messages, name)
 }
 
-// The two workspaces keep separate target directories, so their builds (and
-// the connector workspace preparation) run concurrently.
+// The two workspaces keep separate target directories by default, so their
+// builds (and the connector workspace preparation) run concurrently.
 const [binaries] = await Promise.all([
   Promise.all([
     build(
@@ -80,6 +95,10 @@ rmSync(clientDirectory, { recursive: true, force: true })
 rmSync(sidecarDirectory, { recursive: true, force: true })
 cpSync(webDist, clientDirectory, { recursive: true })
 const updateHelper = stageUpdateHelper(join(packageRoot, 'build'))
+writeFileSync(
+  join(packageRoot, 'build/CHANGELOG.md'),
+  recentChangelog(readFileSync(join(repositoryRoot, 'CHANGELOG.md'), 'utf8'))
+)
 mkdirSync(sidecarDirectory, { recursive: true })
 for (const built of binaries) {
   const staged = join(sidecarDirectory, basename(built))

@@ -49,9 +49,7 @@
   "packages": {
     ".": {
       "release-type": "rust",
-      "package-name": "cortana",
-      "draft": true,
-      "force-tag-creation": true
+      "package-name": "cortana"
     }
   },
   "extra-files": [

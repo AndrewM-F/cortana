@@ -19,7 +19,6 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use x25519_dalek::{PublicKey as AgreementPublic, StaticSecret as AgreementSecret};
 use zeroize::Zeroize;
 
@@ -156,6 +155,18 @@ pub(crate) fn random_bytes(length: usize) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
+/// A ChaCha20-Poly1305 nonce from untrusted bytes; wrong lengths are errors.
+pub(crate) fn nonce_from_slice(bytes: &[u8]) -> Result<Nonce> {
+    Nonce::try_from(bytes)
+        .map_err(|_| anyhow::anyhow!("nonce must be 12 bytes, got {}", bytes.len()))
+}
+
+/// A 32-byte X25519 public key from untrusted bytes; wrong lengths are errors.
+pub(crate) fn agreement_key_from_slice(bytes: &[u8], what: &str) -> Result<[u8; 32]> {
+    <[u8; 32]>::try_from(bytes)
+        .map_err(|_| anyhow::anyhow!("{what} must be 32 bytes, got {}", bytes.len()))
+}
+
 fn encode_blob(nonce: &[u8], ciphertext: &[u8]) -> SealedBlob {
     SealedBlob {
         nonce: BASE64.encode(nonce),
@@ -166,7 +177,7 @@ fn encode_blob(nonce: &[u8], ciphertext: &[u8]) -> SealedBlob {
 fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<SealedBlob> {
     let cipher = ChaCha20Poly1305::new_from_slice(key)?;
     let nonce_bytes = random_bytes(12)?;
-    let nonce = &Nonce::try_from(&nonce_bytes[..]).expect("nonce is 12 bytes");
+    let nonce = &nonce_from_slice(&nonce_bytes)?;
     let ciphertext = cipher
         .encrypt(nonce, plaintext)
         .map_err(|_| anyhow::anyhow!("identity sealing failed"))?;
@@ -181,7 +192,7 @@ fn unseal(key: &[u8; 32], blob: &SealedBlob) -> Result<Vec<u8>> {
     let ciphertext = BASE64
         .decode(&blob.ciphertext)
         .context("sealed identity ciphertext is not valid base64")?;
-    let nonce = &Nonce::try_from(&nonce_bytes[..]).expect("nonce is 12 bytes");
+    let nonce = &nonce_from_slice(&nonce_bytes)?;
     cipher
         .decrypt(nonce, ciphertext.as_ref())
         .map_err(|_| anyhow::anyhow!("sealed identity material failed to open"))
@@ -230,11 +241,7 @@ pub fn purpose_key(root_secret: &[u8; 32], generation: u32, purpose: &str) -> Re
 
 pub(crate) fn fingerprint(signing_public: &[u8]) -> String {
     let digest = Sha256::digest(signing_public);
-    let mut short = String::with_capacity(16);
-    for byte in &digest[..8] {
-        write!(short, "{byte:02x}").expect("formatting cannot fail");
-    }
-    format!("sha256:{short}")
+    format!("sha256:{}", crate::util::hex_lower(&digest[..8]))
 }
 
 fn generate_device_secrets() -> Result<DeviceSecrets> {
@@ -786,8 +793,7 @@ pub fn seal_sync_bundle(
     let target_agreement = BASE64
         .decode(&target.summary.agreement_public)
         .context("target agreement key is not valid base64")?;
-    let mut target_key = [0u8; 32];
-    target_key.copy_from_slice(&target_agreement);
+    let target_key = agreement_key_from_slice(&target_agreement, "target agreement key")?;
 
     let seal_key = storage_seal_key(recovery_key, &BASE64.decode(&registry.salt)?)?;
     let secrets = unseal_self_secrets(&seal_key, registry, &self_device)?;
@@ -799,7 +805,7 @@ pub fn seal_sync_bundle(
     let hkdf = Hkdf::<Sha256>::new(Some(&nonce_bytes), shared.as_bytes());
     let bundle_key = expand_key(&hkdf, b"cortana.sync.bundle.v1/key")?;
     let cipher = ChaCha20Poly1305::new_from_slice(&bundle_key)?;
-    let nonce = &Nonce::try_from(&nonce_bytes[..]).expect("nonce is 12 bytes");
+    let nonce = &nonce_from_slice(&nonce_bytes)?;
 
     let header = json!({
         "format": "cortana.sync.bundle.v1",
@@ -934,8 +940,7 @@ pub fn open_sync_bundle(
     let sender_agreement = BASE64
         .decode(&sender.summary.agreement_public)
         .context("sender agreement key is not valid base64")?;
-    let mut sender_key = [0u8; 32];
-    sender_key.copy_from_slice(&sender_agreement);
+    let sender_key = agreement_key_from_slice(&sender_agreement, "sender agreement key")?;
 
     let seal_key = storage_seal_key(recovery_key, &BASE64.decode(&registry.salt)?)?;
     let secrets = unseal_self_secrets(&seal_key, registry, &self_device)?;
@@ -945,7 +950,7 @@ pub fn open_sync_bundle(
     let hkdf = Hkdf::<Sha256>::new(Some(&nonce_bytes), shared.as_bytes());
     let bundle_key = expand_key(&hkdf, b"cortana.sync.bundle.v1/key")?;
     let cipher = ChaCha20Poly1305::new_from_slice(&bundle_key)?;
-    let nonce = &Nonce::try_from(&nonce_bytes[..]).expect("nonce is 12 bytes");
+    let nonce = &nonce_from_slice(&nonce_bytes)?;
     let payload = cipher
         .decrypt(
             nonce,
@@ -1237,5 +1242,25 @@ mod tests {
         );
         let serialized = serde_json::to_string(&events).expect("serialize events");
         assert!(!serialized.contains(&recovery), "audit leaked recovery key");
+    }
+
+    #[test]
+    fn malformed_stored_nonces_and_agreement_keys_are_errors_not_panics() {
+        let key = [7u8; 32];
+        let sealed = seal(&key, b"secret").expect("seal");
+        assert_eq!(unseal(&key, &sealed).expect("unseal"), b"secret");
+        for nonce in [Vec::new(), vec![0u8; 11], vec![0u8; 13]] {
+            let blob = SealedBlob {
+                nonce: BASE64.encode(&nonce),
+                ciphertext: sealed.ciphertext.clone(),
+            };
+            assert!(unseal(&key, &blob).is_err());
+        }
+        assert!(agreement_key_from_slice(&[0u8; 31], "agreement key").is_err());
+        assert!(agreement_key_from_slice(&[0u8; 33], "agreement key").is_err());
+        assert_eq!(
+            agreement_key_from_slice(&[1u8; 32], "agreement key").expect("32 bytes"),
+            [1u8; 32]
+        );
     }
 }

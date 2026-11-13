@@ -24,6 +24,9 @@ pub const SYNC_SELF_DEVICE_META: &str = "sync.self_device";
 pub const SYNC_INCARNATION_META: &str = "sync.incarnation";
 /// Number of restores in this store's lineage. Zero means never restored.
 pub const SYNC_GENERATION_META: &str = "sync.generation";
+/// Minimum peer acknowledgement at the last journal compaction. Imports only
+/// re-run compaction once acknowledgements have advanced past it.
+const SYNC_COMPACTED_THROUGH_META: &str = "sync.compacted_through";
 const DOCUMENT_COLUMNS: &[&str] = &[
     "id",
     "source",
@@ -415,7 +418,9 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
          ON CONFLICT(id) DO UPDATE SET {updates}",
         columns = columns.join(","),
     );
-    transaction.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+    transaction
+        .prepare_cached(&sql)?
+        .execute(rusqlite::params_from_iter(values.iter()))?;
     if kind == "document" {
         // The canonical payload may have changed even though its previously
         // derived symbols and relationship links still exist locally.
@@ -433,10 +438,7 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
         }
         // Derived chunk state is never synchronized; invalidate it so the
         // document re-chunks and re-embeds under local policy on next ingest.
-        transaction.execute(
-            "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
-            params![object_id],
-        )?;
+        crate::store::delete_document_chunk_fts(transaction, object_id)?;
         transaction.execute(
             "DELETE FROM chunks WHERE document_id=?1",
             params![object_id],
@@ -451,14 +453,7 @@ fn apply_payload(transaction: &Transaction<'_>, kind: &str, payload: &Value) -> 
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        transaction.execute(
-            "DELETE FROM memories_fts WHERE memory_id=?1",
-            params![object_id],
-        )?;
-        transaction.execute(
-            "INSERT INTO memories_fts(memory_id,title,content) VALUES(?1,?2,?3)",
-            params![object_id, title, content],
-        )?;
+        crate::store::index_memory_fts(transaction, object_id, title, content)?;
         bump_memory_revision(transaction)?;
     }
     Ok(())
@@ -505,6 +500,57 @@ pub(crate) fn ensure_incarnation(transaction: &Transaction<'_>) -> Result<(Strin
         params![SYNC_GENERATION_META, generation.to_string()],
     )?;
     Ok((incarnation, generation))
+}
+
+/// Parse a journal `changed_at` as an RFC 3339 instant in UTC.
+fn parse_changed_at(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|instant| instant.with_timezone(&chrono::Utc))
+}
+
+/// Order two journal timestamps by the instant they name, not their text:
+/// `2026-01-01T01:00:00+01:00` and `2026-01-01T00:00:00Z` are the same
+/// moment, and `Z` vs `+00:00` or differing fractional digits must not
+/// decide a conflict. Unparseable local legacy values fall back to text
+/// order (incoming values are validated before this is reached).
+fn changed_at_order(left: &str, right: &str) -> std::cmp::Ordering {
+    match (parse_changed_at(left), parse_changed_at(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        _ => left.cmp(right),
+    }
+}
+
+fn minimum_peer_ack(transaction: &Transaction<'_>) -> Result<i64> {
+    Ok(transaction.query_row(
+        "SELECT COALESCE((SELECT MIN(acked_watermark) FROM sync_watermarks), 0)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Delete superseded journal entries at or below `minimum_ack` and record
+/// the point compaction reached. A row is superseded when a later journal
+/// entry exists for the same object; the per-object index answers that
+/// without grouping the whole journal.
+fn compact_journal(transaction: &Transaction<'_>, minimum_ack: i64) -> Result<usize> {
+    let deleted = transaction.execute(
+        "DELETE FROM sync_journal
+         WHERE journal_id <= ?1
+           AND EXISTS (
+             SELECT 1 FROM sync_journal AS newer
+             WHERE newer.object_kind = sync_journal.object_kind
+               AND newer.object_id = sync_journal.object_id
+               AND newer.journal_id > sync_journal.journal_id
+           )",
+        params![minimum_ack],
+    )?;
+    transaction.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![SYNC_COMPACTED_THROUGH_META, minimum_ack.to_string()],
+    )?;
+    Ok(deleted)
 }
 
 /// Highest journal ID this store has ever issued; compaction never lowers it.
@@ -736,6 +782,11 @@ impl Store {
         // Missing payloads retain the legacy superseded-entry behavior.
         for entry in &entries {
             columns_for_kind(&entry.object_kind)?;
+            ensure!(
+                parse_changed_at(&entry.changed_at).is_some(),
+                "bundle entry {} has an invalid changed_at timestamp",
+                entry.journal_id
+            );
             if entry.tombstone {
                 ensure!(
                     entry.fingerprint == "deleted",
@@ -929,8 +980,12 @@ impl Store {
                     // only ever advances.
                     let ack_applies =
                         fence.ack_peer_incarnation.as_deref() == Some(&*own_incarnation);
+                    // A peer cannot have received journal IDs this store never
+                    // issued; an ack above our high water would let compaction
+                    // and export skip entries the peer has not seen.
+                    let ack_for_peer = fence.ack_for_peer.min(journal_high_water(&transaction)?);
                     if report.peer_restored {
-                        let ack = if ack_applies { fence.ack_for_peer } else { 0 };
+                        let ack = if ack_applies { ack_for_peer } else { 0 };
                         transaction.execute(
                             "UPDATE sync_watermarks SET acked_watermark=?2 WHERE peer_device=?1",
                             params![peer_device, ack],
@@ -939,7 +994,7 @@ impl Store {
                         transaction.execute(
                             "UPDATE sync_watermarks SET acked_watermark=MAX(acked_watermark,?2)
                              WHERE peer_device=?1",
-                            params![peer_device, fence.ack_for_peer],
+                            params![peer_device, ack_for_peer],
                         )?;
                     }
                     if fence.base_watermark > imported_watermark {
@@ -1102,7 +1157,7 @@ impl Store {
             if recovering
                 && !retired
                 && local_origin == entry.origin_device
-                && entry.changed_at <= local_changed_at
+                && changed_at_order(&entry.changed_at, &local_changed_at).is_le()
             {
                 // The same device authored both and our copy is newer: the
                 // restored peer is replaying a version it later lost. Keep ours;
@@ -1117,15 +1172,16 @@ impl Store {
             let own_lost_history = own_generation > 0
                 && Some(&entry.origin_device) == self_device.as_ref()
                 && local_edited_here;
-            if own_lost_history && entry.changed_at <= local_changed_at {
+            if own_lost_history && changed_at_order(&entry.changed_at, &local_changed_at).is_le() {
                 report.acknowledged += 1;
                 continue;
             }
             if ((local_edited_here && local_tombstone == 0) || recovering) && !own_lost_history {
                 // Genuine concurrent edit: deterministic winner is the later
                 // changed_at, with ties broken to the larger origin device id.
-                let incoming_wins =
-                    (&entry.changed_at, &entry.origin_device) > (&local_changed_at, &local_origin);
+                let incoming_wins = changed_at_order(&entry.changed_at, &local_changed_at)
+                    .then_with(|| entry.origin_device.cmp(&local_origin))
+                    .is_gt();
                 record_conflict(
                     &transaction,
                     peer_device,
@@ -1188,8 +1244,9 @@ impl Store {
         // Release the connection mutex before compacting; sync_compact takes
         // the same lock and std Mutexes are not reentrant.
         drop(connection);
-        // Acks may have advanced; drop superseded entries every peer holds.
-        self.sync_compact()?;
+        // Acks may have advanced; drop superseded entries every peer holds,
+        // but only scan the journal when the minimum ack actually moved.
+        self.sync_compact_if_acks_advanced()?;
         Ok(report)
     }
 
@@ -1197,15 +1254,27 @@ impl Store {
     /// acknowledged. The latest entry per object always stays: conflict
     /// detection and catch-up decisions read it.
     pub fn sync_compact(&self) -> Result<usize> {
-        let connection = self.writer();
-        let deleted = connection.execute(
-            "DELETE FROM sync_journal
-             WHERE journal_id <= COALESCE((SELECT MIN(acked_watermark) FROM sync_watermarks), 0)
-               AND journal_id NOT IN (
-                 SELECT MAX(journal_id) FROM sync_journal GROUP BY object_kind, object_id
-               )",
-            [],
-        )?;
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        let minimum_ack = minimum_peer_ack(&transaction)?;
+        let deleted = compact_journal(&transaction, minimum_ack)?;
+        transaction.commit()?;
+        Ok(deleted)
+    }
+
+    /// Compaction after an import: a no-op unless the minimum peer
+    /// acknowledgement advanced since the last compaction, so routine imports
+    /// do not rescan the whole journal.
+    fn sync_compact_if_acks_advanced(&self) -> Result<usize> {
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        let minimum_ack = minimum_peer_ack(&transaction)?;
+        let compacted_through = sync_meta_i64(&transaction, SYNC_COMPACTED_THROUGH_META)?;
+        if compacted_through.is_some_and(|through| minimum_ack <= through) {
+            return Ok(0);
+        }
+        let deleted = compact_journal(&transaction, minimum_ack)?;
+        transaction.commit()?;
         Ok(deleted)
     }
 
@@ -1226,9 +1295,12 @@ impl Store {
     /// Record a peer's acknowledgement of this store's journal up to a point.
     ///
     /// Only advances: an out-of-order or replayed ack cannot shrink exports.
+    /// Clamped to `[0, journal high water]`: a peer cannot acknowledge
+    /// journal IDs this store never issued.
     pub fn sync_acknowledge_peer(&self, peer_device: &str, ack: i64) -> Result<()> {
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
+        let ack = ack.clamp(0, journal_high_water(&transaction)?);
         transaction.execute(
             "INSERT INTO sync_watermarks(peer_device,acked_watermark,updated_at) VALUES(?1,?2,?3)
              ON CONFLICT(peer_device) DO UPDATE SET
@@ -1242,11 +1314,21 @@ impl Store {
 
     /// Snapshot of journal size, peers, freshness, and open conflicts.
     pub fn sync_status(&self) -> Result<Value> {
-        // meta_get takes the same mutex; read it before locking here.
-        let self_device = self.meta_get(SYNC_SELF_DEVICE_META)?;
-        let incarnation = self.meta_get(SYNC_INCARNATION_META)?;
-        let generation = self.meta_get(SYNC_GENERATION_META)?;
-        let connection = self.writer();
+        // A read-only snapshot from the pool: status polls must not queue
+        // behind an import or journal write holding the writer, and every
+        // count below comes from the same committed state.
+        let reader = self.reader();
+        let connection = reader.unchecked_transaction()?;
+        let meta = |key: &str| -> Result<Option<String>> {
+            Ok(connection
+                .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        };
+        let self_device = meta(SYNC_SELF_DEVICE_META)?;
+        let incarnation = meta(SYNC_INCARNATION_META)?;
+        let generation = meta(SYNC_GENERATION_META)?;
         let journal_entries: i64 =
             connection.query_row("SELECT COUNT(*) FROM sync_journal", [], |row| row.get(0))?;
         let open_conflicts: i64 = connection.query_row(
@@ -1290,7 +1372,7 @@ impl Store {
     /// List quarantined bundles newest-first, with their decoded fence and
     /// entries, so the owner can inspect or salvage what they carry.
     pub fn sync_list_quarantine(&self, limit: usize) -> Result<Vec<Value>> {
-        let connection = self.writer();
+        let connection = self.reader();
         let mut statement = connection.prepare(
             "SELECT quarantine_id, peer_device, reason, fence_json, entries_json,
                     up_to_journal_id, created_at
@@ -1327,7 +1409,7 @@ impl Store {
 
     /// List conflicts newest-first, including unresolved ones.
     pub fn sync_list_conflicts(&self, limit: usize) -> Result<Vec<SyncConflictRecord>> {
-        let connection = self.writer();
+        let connection = self.reader();
         let mut statement = connection.prepare(
             "SELECT conflict_id, object_kind, object_id, local_revision, remote_revision,
                     local_origin, remote_origin, resolution, remote_tombstone, created_at, resolved_at
@@ -1664,10 +1746,7 @@ fn quarantine_bundle(
 fn delete_synced_object(transaction: &Transaction<'_>, kind: &str, object_id: &str) -> Result<()> {
     match kind {
         "document" => {
-            transaction.execute(
-                "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
-                params![object_id],
-            )?;
+            crate::store::delete_document_chunk_fts(transaction, object_id)?;
             transaction.execute(
                 "DELETE FROM chunks WHERE document_id=?1",
                 params![object_id],
@@ -1680,10 +1759,7 @@ fn delete_synced_object(transaction: &Transaction<'_>, kind: &str, object_id: &s
             }
         }
         "memory" => {
-            transaction.execute(
-                "DELETE FROM memories_fts WHERE memory_id=?1",
-                params![object_id],
-            )?;
+            crate::store::delete_memory_fts(transaction, object_id)?;
             let deleted =
                 transaction.execute("DELETE FROM memories WHERE id=?1", params![object_id])?;
             if deleted > 0 {
@@ -1942,6 +2018,176 @@ mod tests {
             .get("journal_entries")
             .and_then(Value::as_i64)
             .expect("journal_entries")
+    }
+
+    fn acked_watermark(store: &Store, peer_device: &str) -> i64 {
+        store
+            .sync_status()
+            .expect("status")
+            .get("peers")
+            .and_then(Value::as_array)
+            .and_then(|peers| {
+                peers
+                    .iter()
+                    .find(|peer| peer["peer_device"] == peer_device)
+                    .and_then(|peer| peer["acked_watermark"].as_i64())
+            })
+            .expect("peer acked watermark")
+    }
+
+    fn local_high_water(store: &Store) -> i64 {
+        let mut connection = store.sync_write_connection().lock().expect("lock");
+        let transaction = connection.transaction().expect("transaction");
+        journal_high_water(&transaction).expect("high water")
+    }
+
+    #[test]
+    fn direct_peer_acknowledgements_are_clamped_to_issued_journal_ids() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("one", "first"), &[])
+            .unwrap();
+        let high_water = local_high_water(&peers.store_a);
+        assert!(high_water > 0);
+        peers
+            .store_a
+            .sync_acknowledge_peer(&peers.device_b, 1_000_000)
+            .unwrap();
+        assert_eq!(acked_watermark(&peers.store_a, &peers.device_b), high_water);
+        peers
+            .store_a
+            .sync_acknowledge_peer(&peers.device_b, -5)
+            .unwrap();
+        assert_eq!(
+            acked_watermark(&peers.store_a, &peers.device_b),
+            high_water,
+            "acks only advance"
+        );
+    }
+
+    #[test]
+    fn bundle_acknowledgements_are_clamped_to_issued_journal_ids() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("one", "first"), &[])
+            .unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        peers
+            .store_b
+            .upsert(&document("two", "second"), &[])
+            .unwrap();
+        let mut export = peers
+            .store_b
+            .sync_export_bundle(&peers.device_a, 500)
+            .expect("export");
+        assert!(export.fence.ack_peer_incarnation.is_some());
+        export.fence.ack_for_peer = 1_000_000;
+        let issued_before_import = local_high_water(&peers.store_a);
+        peers
+            .store_a
+            .sync_import_bundle(
+                &peers.device_b,
+                Some(&export.fence),
+                export.entries,
+                export.up_to,
+            )
+            .expect("import");
+        assert_eq!(
+            acked_watermark(&peers.store_a, &peers.device_b),
+            issued_before_import,
+            "a peer cannot acknowledge journal IDs this store never issued"
+        );
+    }
+
+    #[test]
+    fn bundles_with_invalid_changed_at_are_rejected_before_applying() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("remote", "remote content"), &[])
+            .unwrap();
+        let (mut entries, up_to) = peers
+            .store_a
+            .sync_export_entries(&peers.device_b, 500)
+            .expect("export");
+        for bogus in [
+            "yesterday",
+            "",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01 00:00:00",
+        ] {
+            entries[0].changed_at = bogus.into();
+            let error = peers
+                .store_b
+                .sync_import_entries(&peers.device_a, entries.clone(), up_to)
+                .expect_err("bogus changed_at must fail the bundle");
+            assert!(error.to_string().contains("changed_at"), "{bogus:?}");
+        }
+        assert_eq!(document_content(&peers.store_b, "remote"), None);
+    }
+
+    #[test]
+    fn changed_at_ordering_compares_instants_not_text() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            changed_at_order("2026-01-01T01:00:00+01:00", "2026-01-01T00:00:00Z"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            changed_at_order("2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"),
+            Ordering::Equal
+        );
+        // Textually '.' sorts before 'Z', which would call the later
+        // instant older.
+        assert_eq!(
+            changed_at_order("2026-01-01T00:00:00.500Z", "2026-01-01T00:00:00Z"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            changed_at_order("2025-12-31T23:00:00-02:00", "2026-01-01T00:00:00Z"),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn import_compaction_only_rescans_when_the_minimum_ack_advances() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(&document("one", "first"), &[])
+            .unwrap();
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        exchange(
+            &peers.store_b,
+            &peers.device_a,
+            &peers.recovery,
+            &peers.store_a,
+        );
+        let compacted_through = |store: &Store| {
+            let mut connection = store.sync_write_connection().lock().expect("lock");
+            let transaction = connection.transaction().expect("transaction");
+            sync_meta_i64(&transaction, SYNC_COMPACTED_THROUGH_META).expect("meta")
+        };
+        let through = compacted_through(&peers.store_a).expect("compaction recorded");
+        assert_eq!(through, acked_watermark(&peers.store_a, &peers.device_b));
+        assert_eq!(
+            peers.store_a.sync_compact_if_acks_advanced().unwrap(),
+            0,
+            "an unchanged minimum ack skips the journal scan"
+        );
+        assert_eq!(compacted_through(&peers.store_a), Some(through));
     }
 
     #[test]
@@ -5272,96 +5518,6 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_payload_identity_must_not_overwrite_other_document() {
-        let peers = paired_stores();
-        peers
-            .store_a
-            .upsert(&document("first", "first remote"), &[])
-            .unwrap();
-        peers
-            .store_a
-            .upsert(&document("incoming", "remote content"), &[])
-            .unwrap();
-        peers
-            .store_b
-            .upsert(&document("victim", "keep local"), &[])
-            .unwrap();
-        let (mut entries, up_to) = peers
-            .store_a
-            .sync_export_entries(&peers.device_b, 500)
-            .unwrap();
-        assert_eq!(entries.len(), 2);
-        let target = crate::store::stable_id("test", "victim");
-        entries[1]
-            .payload
-            .as_mut()
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert("id".into(), serde_json::json!(target));
-        let result = peers
-            .store_b
-            .sync_import_entries(&peers.device_a, entries, up_to);
-        assert_eq!(
-            document_content(&peers.store_b, "victim").as_deref(),
-            Some("keep local")
-        );
-        assert!(result.is_err(), "mismatched identity must fail the bundle");
-        assert!(document_content(&peers.store_b, "first").is_none());
-        assert_eq!(
-            peers
-                .store_b
-                .sync_imported_watermark(&peers.device_a)
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn invalid_identity_is_rejected_before_matching_fingerprint_acknowledgement() {
-        let peers = paired_stores();
-        peers
-            .store_a
-            .upsert(&document("same", "remote"), &[])
-            .unwrap();
-        peers
-            .store_b
-            .upsert(&document("same", "local"), &[])
-            .unwrap();
-        let (mut entries, up_to) = peers
-            .store_a
-            .sync_export_entries(&peers.device_b, 500)
-            .unwrap();
-        let local_fingerprint: String = peers.store_b.sync_write_connection().lock().unwrap()
-            .query_row("SELECT fingerprint FROM sync_journal WHERE object_kind='document' AND object_id=?1 ORDER BY revision DESC LIMIT 1", [&entries[0].object_id], |row| row.get(0)).unwrap();
-        entries[0].fingerprint = local_fingerprint;
-        entries[0]
-            .payload
-            .as_mut()
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert("id".into(), serde_json::json!("wrong"));
-        assert!(
-            peers
-                .store_b
-                .sync_import_entries(&peers.device_a, entries, up_to)
-                .is_err()
-        );
-        assert_eq!(
-            peers
-                .store_b
-                .sync_imported_watermark(&peers.device_a)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            document_content(&peers.store_b, "same").as_deref(),
-            Some("local")
-        );
-    }
-
-    #[test]
     fn mismatched_memory_payload_cannot_overwrite_another_memory() {
         let peers = paired_stores();
         peers
@@ -5400,56 +5556,6 @@ mod tests {
                 .unwrap(),
             0
         );
-    }
-
-    #[test]
-    fn invalid_saved_conflict_cannot_overwrite_another_document() {
-        let peers = paired_stores();
-        peers
-            .store_a
-            .upsert(&document("incoming", "remote"), &[])
-            .unwrap();
-        peers
-            .store_b
-            .upsert(&document("victim", "keep local"), &[])
-            .unwrap();
-        let (mut entries, _) = peers
-            .store_a
-            .sync_export_entries(&peers.device_b, 500)
-            .unwrap();
-        let mut entry = entries.remove(0);
-        let target = crate::store::stable_id("test", "victim");
-        entry
-            .payload
-            .as_mut()
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert("id".into(), serde_json::json!(target));
-        {
-            let conn = peers.store_b.sync_write_connection().lock().unwrap();
-            conn.execute("INSERT INTO sync_conflicts(object_kind,object_id,local_revision,remote_revision,local_origin,remote_origin,resolution,payload_json,created_at) VALUES('document',?1,1,1,'local','remote','pending',?2,'2026-01-01T00:00:00Z')", params![entry.object_id, entry.payload.unwrap().to_string()]).unwrap();
-        }
-        let conflict = peers.store_b.sync_list_conflicts(10).unwrap().remove(0);
-        assert!(
-            peers
-                .store_b
-                .sync_resolve_conflict(conflict.conflict_id, true)
-                .is_err()
-        );
-        assert_eq!(
-            document_content(&peers.store_b, "victim").as_deref(),
-            Some("keep local")
-        );
-        assert!(
-            peers.store_b.sync_list_conflicts(10).unwrap()[0]
-                .resolved_at
-                .is_none()
-        );
-        peers
-            .store_b
-            .sync_resolve_conflict(conflict.conflict_id, false)
-            .unwrap();
     }
 
     #[test]

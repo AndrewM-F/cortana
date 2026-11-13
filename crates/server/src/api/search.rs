@@ -204,29 +204,37 @@ pub(super) async fn context(
             .metrics
             .record(&principal, PrincipalMetric::RetrievalFallback);
     }
-    let memories = if principal.has_scope(MEMORY_SCOPE) {
-        let recalled = if principal.is_owner() {
-            state.store.recall_memories_as_owner(
-                &request.query,
-                request.project.as_deref(),
-                None,
-                request.limit.min(crate::memory::MAX_MEMORY_RECALL_LIMIT),
-            )
-        } else {
-            state.store.recall_memories(
-                &request.query,
-                request.project.as_deref(),
-                None,
-                request.limit.min(crate::memory::MAX_MEMORY_RECALL_LIMIT),
-                &acl,
-            )
-        };
-        recalled.unwrap_or_else(|error| {
-            tracing::warn!(%error, "native memory recall unavailable while building context");
-            Vec::new()
+    // Memory recall and the revision reads are synchronous SQLite work; run
+    // them together on the blocking pool rather than on the request worker.
+    let include_memory = principal.has_scope(MEMORY_SCOPE);
+    let (memories, memory_revision, corpus_revision) = {
+        let store = state.store.clone();
+        let query = request.query.clone();
+        let project = request.project.clone();
+        let limit = request.limit.min(crate::memory::MAX_MEMORY_RECALL_LIMIT);
+        let owner = principal.is_owner();
+        let acl = acl.clone();
+        run_store(move || {
+            let memories = if !include_memory {
+                Vec::new()
+            } else {
+                let recalled = if owner {
+                    store.recall_memories_as_owner(&query, project.as_deref(), None, limit)
+                } else {
+                    store.recall_memories(&query, project.as_deref(), None, limit, &acl)
+                };
+                recalled.unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error,
+                        "native memory recall unavailable while building context"
+                    );
+                    Vec::new()
+                })
+            };
+            let memory_revision = include_memory.then(|| store.memory_revision()).transpose();
+            (memories, memory_revision, store.corpus_revision())
         })
-    } else {
-        Vec::new()
+        .await
     };
     record_audit(
         &state,
@@ -242,11 +250,8 @@ pub(super) async fn context(
         Some(retrieval.evidence.len().saturating_add(memories.len())),
         started,
     );
-    let memory_revision = principal
-        .has_scope(MEMORY_SCOPE)
-        .then(|| state.store.memory_revision())
-        .transpose()
-        .map_err(internal_error)?;
+    let memory_revision = memory_revision.map_err(internal_error)?;
+    let corpus_revision = corpus_revision.map_err(internal_error)?;
     let bundle = context_bundle::build_with_retrieval_and_memory(
         &request.query,
         &retrieval.evidence,
@@ -258,7 +263,7 @@ pub(super) async fn context(
     .with_metadata(context_bundle::metadata(
         context_bundle::ContextMetadataInput {
             token_budget: request.max_tokens,
-            corpus_revision: state.store.corpus_revision().map_err(internal_error)?,
+            corpus_revision,
             memory_revision,
             embedding_fingerprint: Some(state.embedder.fingerprint()),
             project: request.project.as_deref(),

@@ -164,7 +164,7 @@ impl Store {
         };
         let old_bytes: u64 = transaction
             .query_row(
-                "SELECT COALESCE(length(content), 0) FROM documents WHERE id = ?1",
+                "SELECT COALESCE(octet_length(content), 0) FROM documents WHERE id = ?1",
                 params![document_id],
                 |row| row.get::<_, i64>(0),
             )
@@ -202,7 +202,7 @@ impl Store {
         }
         let freed: u64 = transaction
             .query_row(
-                "SELECT COALESCE(length(content), 0) FROM documents WHERE id = ?1",
+                "SELECT COALESCE(octet_length(content), 0) FROM documents WHERE id = ?1",
                 params![document_id],
                 |row| row.get::<_, i64>(0),
             )

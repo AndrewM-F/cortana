@@ -1,6 +1,5 @@
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::contracts::{
     CONTEXT_CONTRACT_VERSION, ContextMetadata, DegradationState, RETRIEVAL_CONTRACT_VERSION,
@@ -117,8 +116,7 @@ impl ContextBundle {
             privacy_scope_digest: &self.privacy_scope_digest,
         };
         let bytes = serde_json::to_vec(&canonical).expect("context bundle must serialize");
-        let digest = Sha256::digest(bytes);
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        crate::util::sha256_hex(bytes)
     }
 }
 
@@ -214,6 +212,10 @@ pub fn build_with_retrieval_and_memory(
             let content = truncate(&memory.memory.content, available);
             if content.is_empty() {
                 break;
+            }
+            if !included_memories.is_empty() {
+                // Same separator evidence uses; the +4 reserve covers it.
+                context.push_str("\n\n");
             }
             context.push_str(&prefix);
             context.push_str(&content);
@@ -458,6 +460,23 @@ mod tests {
             lexical_score: -1.0,
             relevance_score: 0.9,
         };
+        let mut second = memory.clone();
+        second.memory.id = "memory-2".into();
+        second.memory.title = "Deploy day".into();
+        let two = build_with_retrieval_and_memory(
+            "release notes",
+            &[],
+            &[memory.clone(), second],
+            2_000,
+            "hybrid",
+            None,
+        );
+        assert!(
+            two.context
+                .contains("Prefer concise release notes.\n\n### [memory 2] Deploy day"),
+            "memories must be separated like evidence: {}",
+            two.context
+        );
         let bundle = build_with_retrieval_and_memory(
             "release notes",
             &[evidence("Deploy after validation.")],

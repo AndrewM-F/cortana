@@ -15,10 +15,10 @@ use std::{
 };
 
 use serde::Serialize;
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{io::AsyncReadExt, process::Command, sync::Notify};
 
 use crate::{
-    cli::sanitize_log,
+    cli::{drain, sanitize_log},
     settings,
     tools::{self, find_executable},
     unix_now,
@@ -45,7 +45,46 @@ pub struct InstallJobSnapshot {
 #[derive(Clone)]
 struct InstallJob {
     snapshot: InstallJobSnapshot,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<Cancellation>,
+}
+
+/// A job's cancellation request: a flag for the step boundaries plus a wakeup
+/// for the command currently running, so cancelling acts at once instead of
+/// on the next poll.
+#[derive(Default)]
+struct Cancellation {
+    requested: AtomicBool,
+    notify: Notify,
+}
+
+impl Cancellation {
+    fn cancel(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Resolve once cancellation is requested.
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        // Register before checking the flag so a cancel between the check and
+        // the await is not missed.
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// A job that is still running or still stopping holds the single
+/// installation slot and must not be evicted from the job list.
+fn is_active(status: &str) -> bool {
+    matches!(status, "running" | "cancelling")
 }
 
 /// The shell's installation jobs.
@@ -84,13 +123,13 @@ impl Installer {
             .jobs
             .lock()
             .map_err(|_| "installer state is unavailable".to_string())?;
-        if jobs.values().any(|job| job.snapshot.status == "running") {
+        if jobs.values().any(|job| is_active(job.snapshot.status)) {
             return Err("another installation is already running".into());
         }
         while jobs.len() >= MAX_JOBS {
             let completed = jobs
                 .iter()
-                .find(|(_, job)| job.snapshot.status != "running")
+                .find(|(_, job)| !is_active(job.snapshot.status))
                 .map(|(id, _)| id.clone());
             if let Some(id) = completed {
                 jobs.remove(&id);
@@ -103,7 +142,7 @@ impl Installer {
             "install-{started_at}-{}",
             NEXT_JOB.fetch_add(1, Ordering::Relaxed)
         );
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(Cancellation::default());
         let snapshot = InstallJobSnapshot {
             id: id.clone(),
             tool: tool.into(),
@@ -129,7 +168,7 @@ impl Installer {
         let config = config_path.to_path_buf();
         tokio::spawn(async move {
             let result = match (run_plan(plan, cancelled.clone()).await, connector_command) {
-                (Ok((Some(0), log)), Some(command)) if !cancelled.load(Ordering::SeqCst) => {
+                (Ok((Some(0), log)), Some(command)) if !cancelled.is_cancelled() => {
                     match settings::configure_connector_command_at(&config, &command) {
                         Ok(()) => Ok((Some(0), log)),
                         Err(error) => Err(format!("{error}; connector installation output: {log}")),
@@ -137,7 +176,7 @@ impl Installer {
                 }
                 (result, _) => result,
             };
-            state.complete(&config, &id, result, cancelled.load(Ordering::SeqCst));
+            state.complete(&config, &id, result, cancelled.is_cancelled());
         });
         audit(config_path, &snapshot, "started");
         Ok(snapshot)
@@ -165,7 +204,7 @@ impl Installer {
         if job.snapshot.status != "running" {
             return Ok(job.snapshot.clone());
         }
-        job.cancelled.store(true, Ordering::SeqCst);
+        job.cancelled.cancel();
         job.snapshot.status = "cancelling";
         Ok(job.snapshot.clone())
     }
@@ -208,12 +247,12 @@ impl Installer {
 
 async fn run_plan(
     plan: CommandPlan,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<Cancellation>,
 ) -> Result<(Option<i32>, String), String> {
     let mut last_exit_code = None;
     let mut log = String::new();
     for command in plan.commands {
-        if cancelled.load(Ordering::SeqCst) {
+        if cancelled.is_cancelled() {
             return Ok((last_exit_code, sanitize_log(&log, MAX_LOG_BYTES as usize)));
         }
         let (exit_code, command_log) = run_command(&command, &cancelled).await?;
@@ -225,7 +264,7 @@ async fn run_plan(
             log.push_str(&command_log);
             log = sanitize_log(&log, MAX_LOG_BYTES as usize);
         }
-        if cancelled.load(Ordering::SeqCst) || exit_code != Some(0) {
+        if cancelled.is_cancelled() || exit_code != Some(0) {
             break;
         }
     }
@@ -234,7 +273,7 @@ async fn run_plan(
 
 async fn run_command(
     command: &CommandSpec,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &Cancellation,
 ) -> Result<(Option<i32>, String), String> {
     let mut process = Command::new(&command.program);
     process
@@ -245,9 +284,16 @@ async fn run_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     process.process_group(0);
+    #[cfg(windows)]
+    {
+        // Never flash a console window from a GUI app.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        process.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = process
         .spawn()
         .map_err(|error| format!("start {}: {error}", command.program.display()))?;
+    let process_group = child.id();
     let stdout = child
         .stdout
         .take()
@@ -258,25 +304,17 @@ async fn run_command(
         .ok_or_else(|| "installer stderr is unavailable".to_string())?;
     let stdout_task = tokio::spawn(read_bounded(stdout));
     let stderr_task = tokio::spawn(read_bounded(stderr));
-    let mut cancellation_sent = false;
     let status = match tokio::time::timeout(INSTALL_COMMAND_TIMEOUT, async {
-        loop {
-            if cancelled.load(Ordering::SeqCst) && !cancellation_sent {
-                cancellation_sent = true;
-                terminate_installer_process(&mut child).await;
-            }
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| format!("wait for installer: {error}"))?
-            {
-                break Ok::<_, String>(status);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            status = child.wait() => return status,
+            () = cancelled.cancelled() => {}
         }
+        terminate_installer_process(&mut child).await;
+        child.wait().await
     })
     .await
     {
-        Ok(result) => result?,
+        Ok(result) => result.map_err(|error| format!("wait for installer: {error}"))?,
         Err(_) => {
             terminate_installer_process(&mut child).await;
             stdout_task.abort();
@@ -287,12 +325,14 @@ async fn run_command(
             ));
         }
     };
-    let stdout = stdout_task
-        .await
-        .map_err(|error| format!("collect installer output: {error}"))??;
-    let stderr = stderr_task
-        .await
-        .map_err(|error| format!("collect installer errors: {error}"))??;
+    // A helper the command backgrounded and that outlived it must not keep
+    // modifying the user's environment or hold the output pipes open.
+    kill_process_group(process_group);
+    // Output may trail the exit briefly; a helper that escaped the group and
+    // still holds a pipe must not hold the job open.
+    let (stdout, stderr) = drain(stdout_task, stderr_task).await;
+    let stdout = stdout.transpose()?.unwrap_or_default();
+    let stderr = stderr.transpose()?.unwrap_or_default();
     let log = sanitize_log(
         &format!(
             "{}{}{}",
@@ -307,6 +347,20 @@ async fn run_command(
         MAX_LOG_BYTES as usize,
     );
     Ok((status.code(), log))
+}
+
+/// Kill whatever is left in the command's process group. The group id is the
+/// command's pid; while any member survives, that id cannot be reused.
+fn kill_process_group(process_group: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = process_group.filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
+        // SAFETY: kill(2) with a negative pid signals that process group.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = process_group;
 }
 
 async fn terminate_installer_process(child: &mut tokio::process::Child) {
@@ -506,6 +560,72 @@ mod tests {
         assert!(!config.exists(), "nothing was recorded");
     }
 
+    #[tokio::test]
+    async fn a_cancelling_job_still_holds_the_installation_slot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        let installer = Installer::default();
+        let job = |id: &str, status: &'static str| InstallJob {
+            snapshot: InstallJobSnapshot {
+                id: id.into(),
+                tool: "python".into(),
+                status,
+                summary: String::new(),
+                log: String::new(),
+                started_at_unix_seconds: 0,
+                completed_at_unix_seconds: None,
+                exit_code: None,
+                retryable: false,
+            },
+            cancelled: Arc::new(Cancellation::default()),
+        };
+        {
+            let mut jobs = installer.jobs.lock().expect("jobs");
+            // The oldest entry is the one still stopping; eviction must skip it.
+            jobs.insert("install-0-0".into(), job("install-0-0", "cancelling"));
+            for index in 1..MAX_JOBS {
+                let id = format!("install-0-{index}");
+                jobs.insert(id.clone(), job(&id, "succeeded"));
+            }
+        }
+        assert_eq!(
+            installer
+                .start(&config, None, "python", true)
+                .await
+                .expect_err("busy while cancelling"),
+            "another installation is already running"
+        );
+        assert_eq!(
+            installer.status("install-0-0").expect("kept").status,
+            "cancelling"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_backgrounded_helper_does_not_hold_a_finished_command() {
+        let started = std::time::Instant::now();
+        let (exit_code, log) = run_plan(
+            CommandPlan {
+                commands: vec![CommandSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "sleep 30 & printf ready".into()],
+                }],
+                summary: "test".into(),
+                connector_command: None,
+            },
+            Arc::new(Cancellation::default()),
+        )
+        .await
+        .expect("completed job");
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(log, "ready");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the helper holding the output pipe must be reaped with its group"
+        );
+    }
+
     #[test]
     fn job_ids_are_narrowly_validated() {
         assert!(validate_job_id("install-123-1").is_ok());
@@ -590,14 +710,14 @@ mod tests {
                 summary: "test".into(),
                 connector_command: None,
             },
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(Cancellation::default()),
         )
         .await
         .expect("completed job");
         assert_eq!(completed.0, Some(0));
         assert_eq!(completed.1, "ready");
 
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(Cancellation::default());
         let cancellation = cancelled.clone();
         let task = tokio::spawn(async move {
             run_plan(
@@ -614,7 +734,7 @@ mod tests {
             .await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        cancelled.store(true, Ordering::SeqCst);
+        cancelled.cancel();
         let result = task.await.expect("cancel task").expect("cancelled job");
         assert_ne!(result.0, Some(0));
     }

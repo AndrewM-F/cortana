@@ -1,6 +1,7 @@
 use super::*;
 
 impl Store {
+    #[cfg(test)]
     pub fn semantic_ids(
         &self,
         query_embedding: &[f32],
@@ -29,11 +30,13 @@ impl Store {
         // when it enters the top-`limit` heap.
         let query_norm = embedding_norm(query_embedding);
         let connection = self.reader();
-        let mut statement = connection.prepare_cached(
+        let sql = format!(
             "SELECT c.id,c.embedding_blob,c.embedding_json,d.acl_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
-             WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
-        )?;
+             WHERE {}",
+            document_scope_filter(project, source)
+        );
+        let mut statement = connection.prepare_cached(&sql)?;
         let mut rows = statement.query(params![project, source])?;
         let mut acl_decisions = HashMap::<String, bool>::new();
         let mut best = BinaryHeap::<Reverse<SemanticCandidate>>::with_capacity(limit);
@@ -85,9 +88,11 @@ impl Store {
                     score,
                 }));
             } else if best.peek().is_some_and(|current| {
+                // Better than the worst kept candidate: a higher score, or an
+                // equal score with a smaller id (the final ranking order).
                 score
                     .total_cmp(&current.0.score)
-                    .then_with(|| id.cmp(current.0.id.as_str()))
+                    .then_with(|| current.0.id.as_str().cmp(id))
                     .is_gt()
             }) {
                 best.pop();
@@ -110,6 +115,7 @@ impl Store {
         Ok(ranked)
     }
 
+    #[cfg(test)]
     pub fn chunks_by_ids(&self, ids: &[String]) -> Result<Vec<StoredChunk>> {
         self.chunks_by_ids_scoped(ids, &["*".into()])
     }
@@ -125,16 +131,18 @@ impl Store {
         let placeholders = std::iter::repeat_n("?", ids.len())
             .collect::<Vec<_>>()
             .join(",");
+        // Ranking candidates are already scored; their vectors are never read,
+        // so do not fetch or decode them (`embedding` stays empty).
         let sql = format!(
             "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
-                    c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,
+                    NULL,NULL,d.updated_at,c.strategy,
                     c.parent_key,c.previous_key,c.next_key,d.metadata_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
              WHERE c.id IN ({placeholders})"
         );
         let connection = self.reader();
         let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(ids), row_to_chunk)?;
+        let rows = statement.query_map(params_from_iter(ids), row_to_chunk_without_embedding)?;
         rows.filter_map(|row| match row {
             Ok(chunk) if acl_allows(&chunk.acl, principal_acl) => Some(Ok(chunk)),
             Ok(_) => None,
@@ -201,6 +209,7 @@ impl Store {
         Ok(expanded)
     }
 
+    #[cfg(test)]
     pub fn lexical_ids(
         &self,
         query: &str,
@@ -235,7 +244,7 @@ impl Store {
             }
         }
         searches.push(disjunction);
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT f.chunk_id,d.acl_json FROM chunks_fts f
              JOIN chunks c ON c.id=f.chunk_id
              JOIN documents d ON d.id=c.document_id
@@ -286,10 +295,12 @@ impl PartialOrd for SemanticCandidate {
     }
 }
 
+/// Ordered from worst to best in the final ranking (score descending, then
+/// id ascending), so the min-heap's top is the candidate to evict.
 impl Ord for SemanticCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
         self.score
             .total_cmp(&other.score)
-            .then_with(|| self.id.cmp(&other.id))
+            .then_with(|| other.id.cmp(&self.id))
     }
 }

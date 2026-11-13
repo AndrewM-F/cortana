@@ -39,7 +39,7 @@ Native dialogs stay on the host. `src/bun/desktop-pickers.ts` serves the command
 with a dialog (`desktop_path_pick`, `desktop_settings_import`, `desktop_settings_export`,
 `desktop_database_backup`, `desktop_database_restore` and `desktop_vault_export_start`) with the
 framework's folder and open-file dialogs, then passes the picked path to the bridge commands in
-`PICKER_BRIDGE_COMMANDS`, which the renderer cannot call. Electrobun 2.0.5 has no save dialog,
+`PICKER_BRIDGE_COMMANDS`, which the renderer cannot call. Electrobun 2.0.6 has no save dialog,
 and neither shell uses one: for a kind that chooses where to write a file the user picks a
 folder and core (`apps/desktop/core/src/save_targets.rs`) names a new file in it, such as
 `cortana-settings-2026-10-29.json` (UTC date) or `cortana-github-token.json`, adding `-2`,

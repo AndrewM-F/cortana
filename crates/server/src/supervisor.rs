@@ -6,6 +6,7 @@ use reqwest::{Client, StatusCode, Url};
 use tokio::process::{Child, Command};
 
 use crate::config::Config;
+use crate::shutdown::ShutdownSignal;
 
 const EMBEDDING_PROBE_TIMEOUT_SECONDS: u64 = 5;
 const MAX_CONSECUTIVE_PROBE_FAILURES: u32 = 3;
@@ -23,10 +24,30 @@ pub async fn run_embedding(config: &Config) -> Result<()> {
         %probe_url,
         "starting local embedding service"
     );
+    // Install the signal listeners before the child exists and keep them for
+    // the whole loop, so a SIGTERM arriving mid-tick still stops the child
+    // instead of orphaning it.
+    let mut shutdown = ShutdownSignal::install().context("install shutdown signal handlers")?;
+    let limit = config.embedding.service.memory_limit_mb;
+    if limit > 0 && !RESIDENT_MEMORY_SUPPORTED {
+        tracing::warn!(
+            limit,
+            "embedding.service.memory_limit_mb is not enforced on this platform"
+        );
+    }
     let mut child = spawn_embedding_service(&program, &arguments, config)?;
 
     let startup = Duration::from_secs(config.embedding.service.startup_timeout_seconds);
-    if !wait_until_healthy(&mut child, &client, &probe_url, config, startup).await? {
+    if !wait_until_healthy(
+        &mut child,
+        &client,
+        &probe_url,
+        config,
+        startup,
+        &mut shutdown,
+    )
+    .await?
+    {
         stop(&mut child).await;
         return Ok(());
     }
@@ -35,7 +56,7 @@ pub async fn run_embedding(config: &Config) -> Result<()> {
     let mut consecutive_probe_failures = 0;
     loop {
         tokio::select! {
-            () = shutdown_signal() => {
+            () = shutdown.recv() => {
                 stop(&mut child).await;
                 return Ok(());
             }
@@ -43,8 +64,8 @@ pub async fn run_embedding(config: &Config) -> Result<()> {
                 if let Some(status) = child.try_wait()? {
                     anyhow::bail!("embedding service exited: {status}");
                 }
-                let limit = config.embedding.service.memory_limit_mb;
                 if limit > 0
+                    && RESIDENT_MEMORY_SUPPORTED
                     && resident_memory_mb(child.id()).await.is_some_and(|memory| memory > limit)
                 {
                     stop(&mut child).await;
@@ -74,6 +95,7 @@ pub async fn run_embedding(config: &Config) -> Result<()> {
                             &probe_url,
                             config,
                             startup,
+                            &mut shutdown,
                         )
                         .await?
                         {
@@ -108,6 +130,7 @@ async fn wait_until_healthy(
     probe_url: &Url,
     config: &Config,
     startup: Duration,
+    shutdown: &mut ShutdownSignal,
 ) -> Result<bool> {
     let started = tokio::time::Instant::now();
     loop {
@@ -125,7 +148,7 @@ async fn wait_until_healthy(
         );
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
-            () = shutdown_signal() => return Ok(false),
+            () = shutdown.recv() => return Ok(false),
         }
     }
 }
@@ -138,8 +161,27 @@ pub fn uses_local_service(config: &Config) -> bool {
     !config.embedding.service.command.is_empty()
         || Url::parse(&config.embedding.base_url)
             .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"))
+            .is_some_and(|url| is_loopback_host(&url))
+}
+
+/// `host_str()` renders IPv6 hosts bracketed (`[::1]`), so loopback is
+/// decided on the parsed host instead.
+fn is_loopback_host(url: &Url) -> bool {
+    loopback_host(url).is_some()
+}
+
+/// The URL's host without IPv6 brackets, when it is a loopback host.
+fn loopback_host(url: &Url) -> Option<&str> {
+    let host = url.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    (bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()))
+    .then_some(bare)
 }
 
 fn embedding_command(config: &Config) -> Result<(String, Vec<String>)> {
@@ -147,13 +189,12 @@ fn embedding_command(config: &Config) -> Result<(String, Vec<String>)> {
         return Ok((program.clone(), arguments.to_vec()));
     }
     let url = Url::parse(&config.embedding.base_url)?;
-    let host = url
-        .host_str()
-        .context("embedding base URL does not contain a host")?;
     anyhow::ensure!(
-        matches!(host, "127.0.0.1" | "localhost" | "::1"),
-        "automatic embedding service can only bind a loopback base URL"
+        url.host_str().is_some(),
+        "embedding base URL does not contain a host"
     );
+    let host = loopback_host(&url)
+        .context("automatic embedding service can only bind a loopback base URL")?;
     let port = url.port_or_known_default().unwrap_or(80);
     Ok((
         "text-embeddings-router".into(),
@@ -230,6 +271,9 @@ async fn liveness_healthy(
     }
 }
 
+/// `resident_memory_mb` shells out to `ps`, which Windows does not have.
+const RESIDENT_MEMORY_SUPPORTED: bool = cfg!(unix);
+
 async fn resident_memory_mb(pid: Option<u32>) -> Option<u64> {
     let output = Command::new("ps")
         .args(["-p", &pid?.to_string(), "-o", "rss="])
@@ -246,27 +290,6 @@ async fn resident_memory_mb(pid: Option<u32>) -> Option<u64> {
 async fn stop(child: &mut Child) {
     tracing::info!(pid = child.id(), "stopping embedding service");
     let _ = child.kill().await;
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl-C handler");
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install terminate handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
 }
 
 #[cfg(test)]
@@ -307,6 +330,23 @@ mod tests {
             embedding_health_url(&config).expect("health").as_str(),
             "http://127.0.0.1:6999/health"
         );
+    }
+
+    #[test]
+    fn ipv6_loopback_base_url_is_a_local_service() {
+        let mut config = Config::default();
+        config.embedding.base_url = "http://[::1]:8081/v1".into();
+        assert!(uses_local_service(&config));
+        let (_, arguments) = embedding_command(&config).expect("command");
+        let hostname = arguments
+            .iter()
+            .position(|argument| argument == "--hostname")
+            .map(|index| arguments[index + 1].as_str());
+        assert_eq!(hostname, Some("::1"));
+
+        config.embedding.base_url = "http://192.0.2.1:8081/v1".into();
+        assert!(!uses_local_service(&config));
+        assert!(embedding_command(&config).is_err());
     }
 
     #[test]

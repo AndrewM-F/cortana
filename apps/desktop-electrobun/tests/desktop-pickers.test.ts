@@ -203,7 +203,11 @@ describe('desktop_database_backup', () => {
     ).toEqual({ ok: true, value: { action: 'backup', path } })
     expect(calls).toEqual([
       ['desktop_save_path_in', { kind: 'backup-export', folder }],
-      ['desktop_database_backup_file', { path, approved: true }, { timeoutMs: 3 * 60_000 }],
+      [
+        'desktop_database_backup_file',
+        { path, approved: true },
+        { timeoutMs: (18 * 60 + 5 + 60) * 1000 },
+      ],
     ])
   })
 })
@@ -228,7 +232,7 @@ describe('desktop_database_restore', () => {
       [
         'desktop_database_restore_file',
         { path: snapshot, approved: true },
-        { timeoutMs: 8 * 60_000 },
+        { timeoutMs: (5 * 60 + 18 * 60 + 5 + 60) * 1000 },
       ],
     ])
     expect(await services.dispatch('desktop_database_restore', {}, 'app-window')).toEqual({

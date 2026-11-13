@@ -21,7 +21,11 @@ use crate::{
     settings, unix_now,
 };
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Time allowed for a backup or restore of an empty database. Larger
+/// databases get [`COMMAND_SECONDS_PER_GIB`] more per GiB, since the runtime
+/// copies and then integrity-checks the whole file.
+const BASE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const COMMAND_SECONDS_PER_GIB: u64 = 120;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_DETAIL_BYTES: usize = 4 * 1024;
 /// The Desktop control plane refuses snapshots larger than this bound before
@@ -60,9 +64,16 @@ pub async fn backup(
         error
     };
     validate_export_path(&path).map_err(|error| fail(None, error))?;
-    let detail = run(cli, config_path, "backup", &path, &[])
-        .await
-        .map_err(|error| fail(None, error))?;
+    let timeout = command_timeout(database_bytes(config_path));
+    let detail = match run(cli, config_path, "backup", &path, &[], timeout).await {
+        Ok(detail) => detail,
+        Err(error) => {
+            // A killed or failed backup can leave the runtime's staging file
+            // (`<name>.<uuid>.partial`) next to the chosen destination.
+            remove_partial_snapshots(&path);
+            return Err(fail(None, error));
+        }
+    };
     let bytes = validate_snapshot_file(&path, false).map_err(|error| fail(None, error))?;
     if !detail.contains("backup verified") {
         return Err(fail(
@@ -106,9 +117,16 @@ pub async fn restore(
         .await
         .map_err(|error| fail(Some(bytes), error))?;
     ensure_services_stopped(&report).map_err(|error| fail(Some(bytes), error))?;
-    let detail = run(cli, config_path, "restore", &path, &["--force"])
-        .await
-        .map_err(|error| fail(Some(bytes), error))?;
+    let detail = run(
+        cli,
+        config_path,
+        "restore",
+        &path,
+        &["--force"],
+        command_timeout(bytes),
+    )
+    .await
+    .map_err(|error| fail(Some(bytes), error))?;
     if !detail.contains("database restored") {
         return Err(fail(
             Some(bytes),
@@ -132,6 +150,7 @@ async fn run(
     command: &str,
     path: &Path,
     extra: &[&str],
+    timeout: Duration,
 ) -> Result<String, String> {
     let mut args = vec![
         "--config".as_ref(),
@@ -140,12 +159,65 @@ async fn run(
         path.as_os_str(),
     ];
     args.extend(extra.iter().map(OsStr::new));
-    let output = cli.run(args, MAX_OUTPUT_BYTES, COMMAND_TIMEOUT).await?;
+    let output = cli.run(args, MAX_OUTPUT_BYTES, timeout).await?;
     if output.success {
         Ok(bounded_text(&output.stdout, MAX_DETAIL_BYTES))
     } else {
         Err(bounded_error(&output.stderr))
     }
+}
+
+/// The command time limit for a database of `bytes` (rounded up to whole GiB).
+fn command_timeout(bytes: u64) -> Duration {
+    let bytes = bytes.min(MAX_BACKUP_BYTES);
+    let gibibytes = bytes.div_ceil(1024 * 1024 * 1024);
+    BASE_COMMAND_TIMEOUT + Duration::from_secs(gibibytes * COMMAND_SECONDS_PER_GIB)
+}
+
+/// The size of the configured database, or the Desktop maximum when it
+/// cannot be read, so an unknown size never shortens the time limit.
+fn database_bytes(config_path: &Path) -> u64 {
+    settings::load_without_secret_states_at(config_path)
+        .ok()
+        .and_then(|snapshot| {
+            fs::metadata(Path::new(&snapshot.runtime.data_dir).join("cortana.sqlite3")).ok()
+        })
+        .map_or(MAX_BACKUP_BYTES, |metadata| metadata.len())
+}
+
+/// Remove the runtime's backup staging files for `destination`: regular
+/// files named `<stem>.<uuid>.partial` in its directory.
+fn remove_partial_snapshots(destination: &Path) {
+    let (Some(parent), Some(stem)) = (
+        destination.parent(),
+        destination.file_stem().and_then(OsStr::to_str),
+    ) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let is_staging = name
+            .strip_prefix(stem)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.strip_suffix(".partial"))
+            .is_some_and(is_uuid);
+        if is_staging && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, character)| match index {
+            8 | 13 | 18 | 23 => character == '-',
+            _ => character.is_ascii_hexdigit(),
+        })
 }
 
 fn validate_export_path(path: &Path) -> Result<(), String> {
@@ -322,6 +394,55 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn command_timeout_scales_with_database_size() {
+        assert_eq!(command_timeout(0), BASE_COMMAND_TIMEOUT);
+        assert_eq!(
+            command_timeout(1),
+            BASE_COMMAND_TIMEOUT + Duration::from_secs(COMMAND_SECONDS_PER_GIB)
+        );
+        assert_eq!(
+            command_timeout(u64::MAX),
+            BASE_COMMAND_TIMEOUT + Duration::from_secs(8 * COMMAND_SECONDS_PER_GIB)
+        );
+        let temp = tempfile::tempdir().expect("temp directory");
+        let data = temp.path().join("data");
+        let config = temp.path().join("config.toml");
+        fs::write(
+            &config,
+            format!("data_dir = {:?}\n", data.display().to_string()),
+        )
+        .expect("config");
+        assert_eq!(
+            database_bytes(&config),
+            MAX_BACKUP_BYTES,
+            "an unreadable database size never shortens the limit"
+        );
+        fs::create_dir_all(&data).expect("data directory");
+        fs::write(data.join("cortana.sqlite3"), [0_u8; 512]).expect("database");
+        assert_eq!(database_bytes(&config), 512);
+    }
+
+    #[test]
+    fn failed_backup_removes_only_its_staging_files() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let destination = temp.path().join("snapshot.sqlite3");
+        let staging = temp
+            .path()
+            .join("snapshot.0f8fad5b-d9cb-469f-a165-70867728950e.partial");
+        let other = temp
+            .path()
+            .join("other.0f8fad5b-d9cb-469f-a165-70867728950e.partial");
+        let unrelated = temp.path().join("snapshot.notes.partial");
+        for path in [&staging, &other, &unrelated] {
+            fs::write(path, b"partial").expect("fixture");
+        }
+        remove_partial_snapshots(&destination);
+        assert!(!staging.exists());
+        assert!(other.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

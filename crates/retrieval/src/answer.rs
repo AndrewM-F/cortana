@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -661,6 +661,8 @@ impl AnswerEngine {
         memory_acl_values.dedup();
         let material = serde_json::to_vec(&serde_json::json!({
             "contract": contract,
+            // Prompt edits change answers without a contract bump; key on them.
+            "prompts": prompt_digest(),
             "revision": revision,
             "memory_revision": memory_revision,
             "model": self.model.as_ref().map(|_| self.config.model.as_str()),
@@ -823,31 +825,31 @@ fn first_json_object(value: &str) -> Option<&str> {
     None
 }
 
+/// Digest of the planner and synthesis prompts, computed once per process.
+fn prompt_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(PLANNER_SYSTEM);
+        hasher.update([0]);
+        hasher.update(SYNTHESIS_SYSTEM);
+        hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    })
+}
+
 fn fuse(result_sets: Vec<Vec<Evidence>>, limit: usize) -> Vec<Evidence> {
-    let mut combined = HashMap::<String, (Evidence, f32)>::new();
+    let mut fused = retrieval::FusedEvidence::new();
     for rows in result_sets {
-        for (rank, row) in rows.into_iter().enumerate() {
-            let contribution = 1.0 / (60.0 + rank as f32 + 1.0);
-            combined
-                .entry(row.chunk_id.clone())
-                .and_modify(|(_, score)| *score += contribution)
-                .or_insert((row, contribution));
-        }
+        retrieval::add_ranked(&mut fused, rows);
     }
-    let mut rows = combined.into_values().collect::<Vec<_>>();
-    rows.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.0.chunk_id.cmp(&right.0.chunk_id))
-    });
-    rows.into_iter()
-        .take(limit)
-        .map(|(mut row, score)| {
-            row.score = score;
-            row
-        })
-        .collect()
+    let mut rows = retrieval::ranked_by_fused_score(fused);
+    rows.truncate(limit);
+    rows
 }
 
 /// Deterministic evidence focus applied after cross-query fusion and before
@@ -1256,6 +1258,32 @@ mod tests {
                 .map(|item| item.chunk_id.as_str())
                 .collect::<Vec<_>>(),
             ["chunk-a", "chunk-b"]
+        );
+    }
+
+    #[test]
+    fn fusion_counts_a_document_once_across_planner_queries() {
+        let chunk = |chunk_id: &str, source_id: &str| Evidence {
+            source_id: source_id.into(),
+            ..row(chunk_id, source_id, "shared context", 0.0)
+        };
+
+        // Two planner queries reach the same document through different
+        // chunks; a second document appears once, ranked first.
+        let fused = fuse(
+            vec![
+                vec![chunk("other#0", "other"), chunk("doc#0", "doc")],
+                vec![chunk("doc#3", "doc")],
+            ],
+            10,
+        );
+
+        assert_eq!(
+            fused
+                .iter()
+                .map(|item| item.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            ["doc#0", "other#0"]
         );
     }
 

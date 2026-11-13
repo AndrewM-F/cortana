@@ -33,4 +33,5 @@ pub mod store;
 pub mod sync_engine;
 pub mod team;
 pub mod tenant;
+pub mod util;
 pub mod vault_export;

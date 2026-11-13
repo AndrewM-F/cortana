@@ -164,92 +164,34 @@ pub(crate) async fn manage_sync(
                 cortana::relay::list_remote_bundles(relay_url, &self_device, token.as_deref())
                     .await?;
             let bundles_len = bundles.len();
+            let mut failed = Vec::new();
             for bundle in bundles {
-                let ciphertext = cortana::relay::fetch_remote_bundle(
-                    relay_url,
-                    &self_device,
-                    bundle.id,
-                    token.as_deref(),
-                )
-                .await?;
-                let (header, payload_bytes) = cortana::device_identity::open_sync_bundle(
+                // One unreadable or unimportable bundle must not block every
+                // later one. It is left on the relay (only applied bundles are
+                // deleted) so it can be inspected or retried.
+                if let Err(error) = pull_one_bundle(
                     store,
                     &registry,
                     &recovery,
-                    &ciphertext,
-                )?;
-                let sender_device = header
-                    .get("sender_device")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("bundle header is missing the sender"))?
-                    .to_string();
-                let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
-                let (entries, up_to, fence) = cortana::sync_engine::parse_sync_payload(&payload)?;
-                let report =
-                    store.sync_import_bundle(&sender_device, fence.as_ref(), entries, up_to)?;
-                if fence.is_none()
-                    && let Some(ack) = header
-                        .get("ack_for_peer")
-                        .and_then(serde_json::Value::as_i64)
-                {
-                    store.sync_acknowledge_peer(&sender_device, ack)?;
-                }
-                cortana::relay::delete_remote_bundle(
                     relay_url,
                     &self_device,
-                    bundle.id,
                     token.as_deref(),
+                    bundle.id,
                 )
-                .await?;
-                println!(
-                    "applied bundle {}: applied {} acknowledged {} conflicts recorded {}",
-                    bundle.id, report.applied, report.acknowledged, report.conflicts_recorded_local
-                );
-                if report.peer_restored {
-                    println!(
-                        "peer {sender_device} was restored from a backup: its state was \
-                         reconciled as a recovery; review conflicts with `sync-bundle conflicts`"
-                    );
-                }
-                if report.stale_replay {
-                    println!(
-                        "bundle {} from {sender_device} was an older copy of changes already \
-                         applied: nothing changed",
+                .await
+                {
+                    eprintln!(
+                        "bundle {} could not be applied and was left on the relay: {error:#}",
                         bundle.id
                     );
-                }
-                if report.stale_incarnation {
-                    println!(
-                        "bundle {} from {sender_device} was queued before that peer was \
-                         restored: its entries were reconciled as recovery candidates; review \
-                         conflicts with `sync-bundle conflicts`",
-                        bundle.id
-                    );
-                }
-                if report.quarantined {
-                    println!(
-                        "bundle {} from {sender_device} contradicts what that peer already sent \
-                         (it was likely rolled back outside a fenced restore): nothing was \
-                         applied and the bundle is kept; inspect it with `sync-bundle quarantine`",
-                        bundle.id
-                    );
-                }
-                if report.quarantined_entries > 0 {
-                    println!(
-                        "bundle {} from {sender_device}: {} older entries this device cannot \
-                         prove it received were kept, not applied; inspect them with \
-                         `sync-bundle quarantine`",
-                        bundle.id, report.quarantined_entries
-                    );
-                }
-                if report.needs_resync {
-                    println!(
-                        "peer {sender_device} assumed this device holds changes it does not \
-                         (this device was restored or lost a bundle): nothing was applied; push \
-                         a bundle to {sender_device} so it resends from this device's watermark"
-                    );
+                    failed.push(bundle.id);
                 }
             }
+            anyhow::ensure!(
+                failed.is_empty(),
+                "pull finished with {} of {bundles_len} bundles left on the relay: {failed:?}",
+                failed.len()
+            );
             println!("pull complete: {bundles_len} bundles processed");
         }
         SyncBundleAction::Resolve {
@@ -259,6 +201,87 @@ pub(crate) async fn manage_sync(
             store.sync_resolve_conflict(*conflict_id, !*keep_local)?;
             println!("conflict {conflict_id} resolved");
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_one_bundle(
+    store: &Store,
+    registry: &cortana::device_identity::Registry,
+    recovery: &str,
+    relay_url: &str,
+    self_device: &str,
+    token: Option<&str>,
+    bundle_id: i64,
+) -> Result<()> {
+    let ciphertext =
+        cortana::relay::fetch_remote_bundle(relay_url, self_device, bundle_id, token).await?;
+    let (header, payload_bytes) =
+        cortana::device_identity::open_sync_bundle(store, registry, recovery, &ciphertext)?;
+    let sender_device = header
+        .get("sender_device")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("bundle header is missing the sender"))?
+        .to_string();
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
+    let (entries, up_to, fence) = cortana::sync_engine::parse_sync_payload(&payload)?;
+    let report = store.sync_import_bundle(&sender_device, fence.as_ref(), entries, up_to)?;
+    if fence.is_none()
+        && let Some(ack) = header
+            .get("ack_for_peer")
+            .and_then(serde_json::Value::as_i64)
+    {
+        store.sync_acknowledge_peer(&sender_device, ack)?;
+    }
+    cortana::relay::delete_remote_bundle(relay_url, self_device, bundle_id, token).await?;
+    println!(
+        "applied bundle {}: applied {} acknowledged {} conflicts recorded {}",
+        bundle_id, report.applied, report.acknowledged, report.conflicts_recorded_local
+    );
+    if report.peer_restored {
+        println!(
+            "peer {sender_device} was restored from a backup: its state was \
+                 reconciled as a recovery; review conflicts with `sync-bundle conflicts`"
+        );
+    }
+    if report.stale_replay {
+        println!(
+            "bundle {} from {sender_device} was an older copy of changes already \
+                 applied: nothing changed",
+            bundle_id
+        );
+    }
+    if report.stale_incarnation {
+        println!(
+            "bundle {} from {sender_device} was queued before that peer was \
+                 restored: its entries were reconciled as recovery candidates; review \
+                 conflicts with `sync-bundle conflicts`",
+            bundle_id
+        );
+    }
+    if report.quarantined {
+        println!(
+            "bundle {} from {sender_device} contradicts what that peer already sent \
+                 (it was likely rolled back outside a fenced restore): nothing was \
+                 applied and the bundle is kept; inspect it with `sync-bundle quarantine`",
+            bundle_id
+        );
+    }
+    if report.quarantined_entries > 0 {
+        println!(
+            "bundle {} from {sender_device}: {} older entries this device cannot \
+                 prove it received were kept, not applied; inspect them with \
+                 `sync-bundle quarantine`",
+            bundle_id, report.quarantined_entries
+        );
+    }
+    if report.needs_resync {
+        println!(
+            "peer {sender_device} assumed this device holds changes it does not \
+                 (this device was restored or lost a bundle): nothing was applied; push \
+                 a bundle to {sender_device} so it resends from this device's watermark"
+        );
     }
     Ok(())
 }

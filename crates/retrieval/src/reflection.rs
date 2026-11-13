@@ -574,7 +574,7 @@ pub fn reflect_with_provider(
                             validate_provider_output(request, &output, &selected, &evidence)
                         {
                             provider_outcome.status = "failed".into();
-                            let _ = error;
+                            tracing::warn!(%error, "reflection provider output rejected");
                             provider_outcome.detail = Some("provider output rejected".into());
                             if request.provider_policy == ProviderPolicy::RequireProvider {
                                 return Ok(empty_response(
@@ -610,7 +610,7 @@ pub fn reflect_with_provider(
                     }
                     Ok(Err(error)) => {
                         provider_outcome.status = "failed".into();
-                        let _ = error;
+                        tracing::warn!(%error, "reflection provider failed");
                         provider_outcome.detail = Some("reflection provider failed".into());
                         if request.provider_policy == ProviderPolicy::RequireProvider {
                             return Ok(empty_response(

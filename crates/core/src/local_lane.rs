@@ -8,7 +8,7 @@
 //! validates Cortana's output without importing Cortana code.
 //!
 //! Authorization is the intersection of: an active add-on, an active
-//! `ExternalWorkspaceMapping` mapping one Agent HQ workspace to one approved
+//! `ExternalWorkspaceMapping` mapping one Adea workspace to one approved
 //! Cortana project, an active agent principal bound to that mapping, and the
 //! consumer scope digest recorded when the owner approved the mapping.
 
@@ -18,7 +18,6 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::{
     addon::AddonAvailability,
@@ -113,7 +112,7 @@ pub struct LaneBinding {
 pub struct LocalLaneRegistry {
     pub contract_version: String,
     pub bindings: Vec<LaneBinding>,
-    /// Agent principals and the Agent HQ approver principal.
+    /// Agent principals and the Adea approver principal.
     pub principals: Vec<IntegrationPrincipal>,
 }
 
@@ -397,9 +396,7 @@ fn is_prefixed_digest(value: &str) -> bool {
 }
 
 pub fn prefixed_sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("sha256:{hex}")
+    format!("sha256:{}", crate::util::sha256_hex(bytes))
 }
 
 /// Canonical JSON matching the Control Plane `canonicalJsonStringify`: object

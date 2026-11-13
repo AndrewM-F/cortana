@@ -1,17 +1,37 @@
 use super::*;
 
+/// Marks a response whose outcome the code handler already audited, so the
+/// `authorize` middleware passes it through unchanged instead of auditing it a
+/// second time and replacing its error body.
+#[derive(Clone, Copy)]
+pub(super) struct CodeRequestAudited;
+
+fn audited(result: Result<Response, ApiError>) -> Response {
+    let mut response = result.unwrap_or_else(IntoResponse::into_response);
+    response.extensions_mut().insert(CodeRequestAudited);
+    response
+}
+
 pub(super) async fn code_symbols(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     body: Bytes,
+) -> Response {
+    audited(run_store(move || code_symbols_blocking(&state, &principal, &body)).await)
+}
+
+fn code_symbols_blocking(
+    state: &AppState,
+    principal: &Principal,
+    body: &[u8],
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let request: CodeSymbolRequest = match serde_json::from_slice(&body) {
+    let request: CodeSymbolRequest = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(_) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.symbols",
                 None,
                 None,
@@ -29,8 +49,8 @@ pub(super) async fn code_symbols(
         validate_retrieval_scope(request.project.as_deref(), request.source.as_deref())
     {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "code.symbols",
             request.project.as_deref(),
             request.source.as_deref(),
@@ -42,8 +62,8 @@ pub(super) async fn code_symbols(
     }
     if let Err(error) = validate_query(&request.query) {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "code.symbols",
             request.project.as_deref(),
             request.source.as_deref(),
@@ -61,8 +81,8 @@ pub(super) async fn code_symbols(
     ] {
         if let Err(error) = validate_code_filter(name, value, max) {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.symbols",
                 request.project.as_deref(),
                 request.source.as_deref(),
@@ -76,8 +96,8 @@ pub(super) async fn code_symbols(
     let language = request.language.as_deref().and_then(Language::from_filter);
     if request.language.is_some() && language.is_none() {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "code.symbols",
             request.project.as_deref(),
             request.source.as_deref(),
@@ -111,8 +131,8 @@ pub(super) async fn code_symbols(
                 Ok(revision) => revision,
                 Err(error) => {
                     record_audit(
-                        &state,
-                        &principal,
+                        state,
+                        principal,
                         "code.symbols",
                         request.project.as_deref(),
                         request.source.as_deref(),
@@ -130,22 +150,29 @@ pub(super) async fn code_symbols(
                 correlation_id: Uuid::new_v4().to_string(),
                 results,
             };
-            if let Err(error) = ensure_code_response_size(&response) {
-                record_audit(
-                    &state,
-                    &principal,
-                    "code.symbols",
-                    request.project.as_deref(),
-                    request.source.as_deref(),
-                    "failed",
-                    None,
-                    started,
-                );
-                return Err(error);
-            }
+            let encoded = match encode_code_response(&response) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    record_audit(
+                        state,
+                        principal,
+                        "code.symbols",
+                        request.project.as_deref(),
+                        request.source.as_deref(),
+                        if error.status == StatusCode::UNPROCESSABLE_ENTITY {
+                            "too_large"
+                        } else {
+                            "failed"
+                        },
+                        None,
+                        started,
+                    );
+                    return Err(error);
+                }
+            };
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.symbols",
                 request.project.as_deref(),
                 request.source.as_deref(),
@@ -153,19 +180,12 @@ pub(super) async fn code_symbols(
                 Some(response.results.len()),
                 started,
             );
-            let correlation_id = response.correlation_id.clone();
-            let mut response = Json(response).into_response();
-            if let Ok(value) = HeaderValue::try_from(correlation_id) {
-                response
-                    .headers_mut()
-                    .insert("x-cortana-correlation-id", value);
-            }
-            Ok(response)
+            Ok(code_json_response(encoded, &response.correlation_id))
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.symbols",
                 request.project.as_deref(),
                 request.source.as_deref(),
@@ -182,14 +202,22 @@ pub(super) async fn code_relations(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     uri: Uri,
+) -> Response {
+    audited(run_store(move || code_relations_blocking(&state, &principal, &uri)).await)
+}
+
+fn code_relations_blocking(
+    state: &AppState,
+    principal: &Principal,
+    uri: &Uri,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let request = match AxumQuery::<CodeRelationQuery>::try_from_uri(&uri) {
+    let request = match AxumQuery::<CodeRelationQuery>::try_from_uri(uri) {
         Ok(AxumQuery(request)) => request,
         Err(_) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.relations",
                 None,
                 None,
@@ -205,8 +233,8 @@ pub(super) async fn code_relations(
     };
     if let Err(error) = validate_retrieval_scope(request.project.as_deref(), None) {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "code.relations",
             request.project.as_deref(),
             None,
@@ -218,8 +246,8 @@ pub(super) async fn code_relations(
     }
     if request.symbol_id.trim().is_empty() || request.symbol_id.len() > 256 {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "code.relations",
             request.project.as_deref(),
             None,
@@ -236,8 +264,8 @@ pub(super) async fn code_relations(
         Ok(revision) => revision,
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.relations",
                 request.project.as_deref(),
                 None,
@@ -262,8 +290,8 @@ pub(super) async fn code_relations(
             Ok(cursor) => cursor,
             Err(error) => {
                 record_audit(
-                    &state,
-                    &principal,
+                    state,
+                    principal,
                     "code.relations",
                     request.project.as_deref(),
                     None,
@@ -299,8 +327,8 @@ pub(super) async fn code_relations(
                     Ok(cursor) => Some(cursor),
                     Err(error) => {
                         record_audit(
-                            &state,
-                            &principal,
+                            state,
+                            principal,
                             "code.relations",
                             request.project.as_deref(),
                             None,
@@ -320,22 +348,29 @@ pub(super) async fn code_relations(
                 correlation_id: Uuid::new_v4().to_string(),
                 page,
             };
-            if let Err(error) = ensure_code_response_size(&response) {
-                record_audit(
-                    &state,
-                    &principal,
-                    "code.relations",
-                    request.project.as_deref(),
-                    None,
-                    "failed",
-                    None,
-                    started,
-                );
-                return Err(error);
-            }
+            let encoded = match encode_code_response(&response) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    record_audit(
+                        state,
+                        principal,
+                        "code.relations",
+                        request.project.as_deref(),
+                        None,
+                        if error.status == StatusCode::UNPROCESSABLE_ENTITY {
+                            "too_large"
+                        } else {
+                            "failed"
+                        },
+                        None,
+                        started,
+                    );
+                    return Err(error);
+                }
+            };
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.relations",
                 request.project.as_deref(),
                 None,
@@ -343,19 +378,12 @@ pub(super) async fn code_relations(
                 Some(result_count),
                 started,
             );
-            let correlation_id = response.correlation_id.clone();
-            let mut response = Json(response).into_response();
-            if let Ok(value) = HeaderValue::try_from(correlation_id) {
-                response
-                    .headers_mut()
-                    .insert("x-cortana-correlation-id", value);
-            }
-            Ok(response)
+            Ok(code_json_response(encoded, &response.correlation_id))
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "code.relations",
                 request.project.as_deref(),
                 None,
@@ -380,16 +408,37 @@ fn validate_code_filter(name: &str, value: Option<&str>, max: usize) -> Result<(
     Ok(())
 }
 
-const MAX_CODE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_CODE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-fn ensure_code_response_size(value: &impl Serialize) -> Result<(), ApiError> {
+/// Serializes a code response once, enforcing the response budget. An
+/// oversized result is the query's fault (too broad), not a transient
+/// failure, so it is a non-retryable 422 rather than a 500.
+pub(super) fn encode_code_response(value: &impl Serialize) -> Result<Vec<u8>, ApiError> {
     let encoded =
         serde_json::to_vec(value).map_err(|error| ApiError::from(internal_error(error.into())))?;
     if encoded.len() > MAX_CODE_RESPONSE_BYTES {
         return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Cortana could not complete the request".into(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code query result exceeds the response budget; narrow the query or lower the limit"
+                .into(),
         ));
     }
-    Ok(())
+    Ok(encoded)
+}
+
+fn code_json_response(encoded: Vec<u8>, correlation_id: &str) -> Response {
+    let mut response = (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        encoded,
+    )
+        .into_response();
+    if let Ok(value) = HeaderValue::try_from(correlation_id) {
+        response
+            .headers_mut()
+            .insert("x-cortana-correlation-id", value);
+    }
+    response
 }

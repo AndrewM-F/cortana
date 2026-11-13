@@ -163,7 +163,7 @@ import type {
 } from './types'
 import { useDesktopForeground } from './lib/foreground'
 import { createBoundedCache } from './lib/boundedCache'
-import { PROJECT_URL } from './lib/project'
+import { NEW_ISSUE_URL, PROJECT_URL } from './lib/project'
 import './shadcn.css'
 const loadSettingsView = () => import('./components/SettingsView')
 const ActivityInbox = lazy(() =>
@@ -260,11 +260,22 @@ function openExternal(url: string): Promise<void> {
   return Promise.resolve()
 }
 function cortanaFeedbackUrl(version: string | undefined, platform: 'desktop' | 'web') {
+  // GitLab ignores issuable_template when a description is given, so the
+  // description carries the Feedback template with the context filled in.
   const params = new URLSearchParams({
-    template: 'feedback.yml',
-    context: `App: Cortana\nVersion: ${version || 'unavailable'}\nPlatform: ${platform}`,
+    'issue[description]': [
+      '## Context',
+      '',
+      'App: Cortana',
+      `Version: ${version || 'unavailable'}`,
+      `Platform: ${platform}`,
+      '',
+      '## Feedback',
+      '',
+      '',
+    ].join('\n'),
   })
-  return `${PROJECT_URL}/issues/new?${params.toString()}`
+  return `${NEW_ISSUE_URL}?${params.toString()}`
 }
 const paneWidthsStorageKey = 'cortana.pane-widths'
 const sidebarOpenStorageKey = 'cortana.sidebar'

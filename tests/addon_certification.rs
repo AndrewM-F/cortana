@@ -16,7 +16,7 @@
 //! - failure matrix: disabled, unavailable, corrupt, degraded, stale,
 //!   incompatible, over-budget, timed-out
 //! - provenance and non-mutation: evidence vs memory, retrieval never writes
-//! - memory-write: propose, Agent HQ approval, idempotent apply,
+//! - memory-write: propose, Adea approval, idempotent apply,
 //!   reconciliation
 
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
@@ -52,7 +52,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const AGENT_TOKEN: &str = "agent-token-for-tests";
-const HQ_TOKEN: &str = "agent-hq-token-for-tests";
+const ADEA_TOKEN: &str = "adea-host-token-for-tests";
 const OTHER_TOKEN: &str = "other-agent-token-for-tests";
 
 fn release_key() -> SigningKey {
@@ -166,7 +166,7 @@ async fn machine() -> Machine {
         if project == "proj-a" {
             registry.principals.push(
                 IntegrationPrincipal::new(
-                    "octy-hq",
+                    "octy-host",
                     PrincipalRole::IntegrationAdmin,
                     &mapping.mapping_id,
                     vec![project.into()],
@@ -198,7 +198,7 @@ fn token_policy() -> AuthPolicy {
     let mut tokens = Vec::new();
     for (principal, env, token) in [
         ("agent-a", "AGENT_TOKEN", AGENT_TOKEN),
-        ("octy-hq", "HQ_TOKEN", HQ_TOKEN),
+        ("octy-host", "ADEA_TOKEN", ADEA_TOKEN),
         ("agent-b", "OTHER_TOKEN", OTHER_TOKEN),
     ] {
         config.environment.insert(env.into(), token.into());
@@ -929,7 +929,7 @@ async fn provenance_and_retrieval_never_mutate_state() {
     let app = lane_app(&machine, false);
     // Seed one approved memory through the proposal flow.
     let proposal = submit(&app, "fact-1").await;
-    decide(&app, &proposal, "approved", HQ_TOKEN).await;
+    decide(&app, &proposal, "approved", ADEA_TOKEN).await;
     let (status, _) = call(
         &app,
         Method::POST,
@@ -1046,7 +1046,7 @@ async fn decide(app: &Router, record: &Value, decision: &str, token: &str) -> (S
             "proposal_id": proposal["proposal_id"],
             "proposal_digest": proposal["proposal_digest"],
             "decision": decision,
-            "approver_ref": "octy-hq",
+            "approver_ref": "octy-host",
             "approval_ref": "agent-hq-approval-1",
         })),
         token,
@@ -1079,7 +1079,7 @@ async fn memory_write_only_agent_hq_approved_idempotent_writes_land() {
     let (status, _) = decide(&app, &proposal, "approved", AGENT_TOKEN).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let (status, decided) = decide(&app, &proposal, "approved", HQ_TOKEN).await;
+    let (status, decided) = decide(&app, &proposal, "approved", ADEA_TOKEN).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(decided["record"]["state"]["state"], "approved");
 
@@ -1087,7 +1087,7 @@ async fn memory_write_only_agent_hq_approved_idempotent_writes_land() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(applied["record"]["state"]["state"], "applied");
     assert_eq!(applied["effect"]["status"], "applied");
-    assert_eq!(applied["effect"]["approving_principal_ref"], "octy-hq");
+    assert_eq!(applied["effect"]["approving_principal_ref"], "octy-host");
     let revision_after = machine.store.memory_revision().unwrap();
     assert_eq!(revision_after, revision_start + 1);
 
@@ -1108,7 +1108,7 @@ async fn memory_write_only_agent_hq_approved_idempotent_writes_land() {
 
     // Rejection is terminal and writes nothing.
     let rejected = submit(&app, "fact-reject").await;
-    let (status, _) = decide(&app, &rejected, "rejected", HQ_TOKEN).await;
+    let (status, _) = decide(&app, &rejected, "rejected", ADEA_TOKEN).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(
         &app,
@@ -1133,7 +1133,7 @@ async fn memory_write_review_queue_is_the_approvers_own_mapping_only() {
         Method::GET,
         "/v1/provider/local/memory-proposals",
         None,
-        HQ_TOKEN,
+        ADEA_TOKEN,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{queue}");
@@ -1157,11 +1157,74 @@ async fn memory_write_review_queue_is_the_approvers_own_mapping_only() {
 }
 
 #[tokio::test]
+async fn memory_write_proposals_are_reachable_only_by_submitter_and_mapping_approver() {
+    let machine = machine().await;
+    let app = lane_app(&machine, false);
+    let proposal = submit(&app, "fact-scoped").await;
+    let path = proposal_path(&proposal);
+    let ledger_path = machine.host.state_dir().join("memory-proposals.json");
+
+    // Another workspace's agent can neither see nor act on the proposal, and
+    // the answer does not reveal that it exists.
+    for (method, route) in [
+        (Method::GET, path.clone()),
+        (Method::POST, format!("{path}/apply")),
+        (Method::POST, format!("{path}/reconcile")),
+    ] {
+        let (status, body) = call(&app, method, &route, None, OTHER_TOKEN).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found")),
+            "{route}"
+        );
+    }
+
+    // The submitter and its mapping's approver can read it, and a status read
+    // never rewrites the ledger.
+    let ledger_before = fs::read(&ledger_path).unwrap();
+    for token in [AGENT_TOKEN, ADEA_TOKEN] {
+        let (status, view) = call(&app, Method::GET, &path, None, token).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["record"], proposal["record"]);
+    }
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger_before);
+
+    decide(&app, &proposal, "approved", ADEA_TOKEN).await;
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("{path}/apply"),
+        None,
+        OTHER_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, applied) = call(
+        &app,
+        Method::POST,
+        &format!("{path}/apply"),
+        None,
+        ADEA_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    let audit = machine.store.audit_events(50).unwrap();
+    let applies = audit
+        .iter()
+        .filter(|event| event.action == "memory_proposal_apply")
+        .map(|event| (event.principal.as_str(), event.outcome.as_str()))
+        .collect::<Vec<_>>();
+    assert!(applies.contains(&("agent-b", "error:404")), "{applies:?}");
+    assert!(applies.contains(&("octy-host", "ok")), "{applies:?}");
+}
+
+#[tokio::test]
 async fn memory_write_reconciliation_resolves_from_the_authoritative_store() {
     let machine = machine().await;
     let app = lane_app(&machine, false);
     let proposal = submit(&app, "fact-reconcile").await;
-    decide(&app, &proposal, "approved", HQ_TOKEN).await;
+    decide(&app, &proposal, "approved", ADEA_TOKEN).await;
 
     // Simulate a crash after the store committed but before the ledger
     // recorded it: park the proposal in reconciliation_required.
@@ -1180,7 +1243,7 @@ async fn memory_write_reconciliation_resolves_from_the_authoritative_store() {
     ));
     let record = ledger.records.get_mut(&id).unwrap();
     record.state = cortana::memory_proposal::ProposalState::ReconciliationRequired {
-        approver_ref: "octy-hq".into(),
+        approver_ref: "octy-host".into(),
         approval_ref: "agent-hq-approval-1".into(),
     };
     ledger.save(&ledger_path).unwrap();

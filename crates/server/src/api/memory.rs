@@ -1,9 +1,37 @@
 use super::*;
 
+/// Maps a memory store failure that is not an authorization denial.
+///
+/// Core reports validation failures as plain `anyhow` messages and does not
+/// expose a typed validation error yet, so storage and transport failures are
+/// recognised by their source type instead: those are a generic, retryable
+/// `internal_error` (a locked database is not the caller's fault), and only
+/// the remaining validation messages are a 422 with their text.
+pub(super) fn memory_store_error(error: anyhow::Error) -> ApiError {
+    let operational = error.chain().any(|cause| {
+        cause.is::<rusqlite::Error>()
+            || cause.is::<std::io::Error>()
+            || cause.is::<reqwest::Error>()
+    });
+    if operational {
+        internal_error(error).into()
+    } else {
+        ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+    }
+}
+
 pub(super) async fn remember_memory(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Json(request): Json<MemoryRememberRequest>,
+) -> Result<Json<crate::memory::MemoryRecord>, ApiError> {
+    run_store(move || remember_memory_blocking(&state, &principal, request)).await
+}
+
+fn remember_memory_blocking(
+    state: &AppState,
+    principal: &Principal,
+    request: MemoryRememberRequest,
 ) -> Result<Json<crate::memory::MemoryRecord>, ApiError> {
     let started = Instant::now();
     if request.project.trim().is_empty() {
@@ -25,8 +53,8 @@ pub(super) async fn remember_memory(
         requested_acl
     } else {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "memory.remember",
             Some(&request.project),
             None,
@@ -76,8 +104,8 @@ pub(super) async fn remember_memory(
     {
         Ok(memory) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.remember",
                 Some(&memory.project),
                 Some(&memory.source),
@@ -89,8 +117,8 @@ pub(super) async fn remember_memory(
         }
         Err(error) if crate::memory::is_authorization_error(&error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.remember",
                 Some(&input.project),
                 Some(&input.source),
@@ -105,8 +133,8 @@ pub(super) async fn remember_memory(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.remember",
                 Some(&input.project),
                 Some(&input.source),
@@ -114,10 +142,7 @@ pub(super) async fn remember_memory(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -127,22 +152,14 @@ pub(super) async fn recall_memories(
     Extension(principal): Extension<Principal>,
     Json(request): Json<MemoryRecallRequest>,
 ) -> Result<Json<Vec<crate::memory::MemorySearchResult>>, ApiError> {
-    if !principal.has_scope(MEMORY_SCOPE) {
-        record_audit(
-            &state,
-            &principal,
-            "memory.recall",
-            request.project.as_deref(),
-            None,
-            "forbidden",
-            None,
-            Instant::now(),
-        );
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "memory scope required".into(),
-        ));
-    }
+    run_store(move || recall_memories_blocking(&state, &principal, request)).await
+}
+
+fn recall_memories_blocking(
+    state: &AppState,
+    principal: &Principal,
+    request: MemoryRecallRequest,
+) -> Result<Json<Vec<crate::memory::MemorySearchResult>>, ApiError> {
     validate_query(&request.query)?;
     validate_retrieval_scope(request.project.as_deref(), None)?;
     let started = Instant::now();
@@ -175,8 +192,8 @@ pub(super) async fn recall_memories(
     match recalled {
         Ok(memories) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.recall",
                 request.project.as_deref(),
                 None,
@@ -188,8 +205,8 @@ pub(super) async fn recall_memories(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.recall",
                 request.project.as_deref(),
                 None,
@@ -207,6 +224,14 @@ pub(super) async fn propose_memory_candidate(
     Extension(principal): Extension<Principal>,
     Json(request): Json<MemoryCandidateRequest>,
 ) -> Result<Json<crate::observation::ObservationCandidate>, ApiError> {
+    run_store(move || propose_memory_candidate_blocking(&state, &principal, request)).await
+}
+
+fn propose_memory_candidate_blocking(
+    state: &AppState,
+    principal: &Principal,
+    request: MemoryCandidateRequest,
+) -> Result<Json<crate::observation::ObservationCandidate>, ApiError> {
     let started = Instant::now();
     let requested_acl = request.acl.unwrap_or_default();
     let visible_acl = principal.visible_acl();
@@ -221,8 +246,8 @@ pub(super) async fn propose_memory_candidate(
         requested_acl
     } else {
         record_audit(
-            &state,
-            &principal,
+            state,
+            principal,
             "memory.candidate.create",
             Some(&request.project),
             Some(&request.source),
@@ -262,8 +287,8 @@ pub(super) async fn propose_memory_candidate(
     match result {
         Ok(candidate) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.create",
                 Some(&candidate.project),
                 Some(&candidate.source),
@@ -275,8 +300,8 @@ pub(super) async fn propose_memory_candidate(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.create",
                 Some(&input.project),
                 Some(&input.source),
@@ -284,10 +309,7 @@ pub(super) async fn propose_memory_candidate(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -296,6 +318,17 @@ pub(super) async fn list_memory_candidates(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<MemoryCandidateListParams>,
+) -> Result<
+    Json<crate::store::BoundedMemoryCandidates<crate::store::MemoryCandidateReview>>,
+    ApiError,
+> {
+    run_store(move || list_memory_candidates_blocking(&state, &principal, params)).await
+}
+
+fn list_memory_candidates_blocking(
+    state: &AppState,
+    principal: &Principal,
+    params: MemoryCandidateListParams,
 ) -> Result<
     Json<crate::store::BoundedMemoryCandidates<crate::store::MemoryCandidateReview>>,
     ApiError,
@@ -314,8 +347,8 @@ pub(super) async fn list_memory_candidates(
     ) {
         Ok(page) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.list",
                 params.project.as_deref(),
                 None,
@@ -327,8 +360,8 @@ pub(super) async fn list_memory_candidates(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.list",
                 params.project.as_deref(),
                 None,
@@ -336,10 +369,7 @@ pub(super) async fn list_memory_candidates(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -348,6 +378,17 @@ pub(super) async fn export_memory_candidates(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<MemoryCandidateListParams>,
+) -> Result<
+    Json<crate::store::BoundedMemoryCandidates<crate::observation::ObservationCandidate>>,
+    ApiError,
+> {
+    run_store(move || export_memory_candidates_blocking(&state, &principal, params)).await
+}
+
+fn export_memory_candidates_blocking(
+    state: &AppState,
+    principal: &Principal,
+    params: MemoryCandidateListParams,
 ) -> Result<
     Json<crate::store::BoundedMemoryCandidates<crate::observation::ObservationCandidate>>,
     ApiError,
@@ -364,8 +405,8 @@ pub(super) async fn export_memory_candidates(
     ) {
         Ok(page) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.export",
                 params.project.as_deref(),
                 None,
@@ -375,10 +416,7 @@ pub(super) async fn export_memory_candidates(
             );
             Ok(Json(page))
         }
-        Err(error) => Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error.to_string(),
-        )),
+        Err(error) => Err(memory_store_error(error)),
     }
 }
 
@@ -388,22 +426,6 @@ pub(super) async fn reflect_memory(
     Json(request): Json<crate::reflection::ReflectRequest>,
 ) -> Result<Json<crate::reflection::ReflectResponse>, ApiError> {
     let started = Instant::now();
-    if !principal.has_scope(MEMORY_SCOPE) {
-        record_audit(
-            &state,
-            &principal,
-            "memory.reflect",
-            request.project.as_deref(),
-            request.source.as_deref(),
-            "forbidden",
-            None,
-            started,
-        );
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "memory scope required".into(),
-        ));
-    }
     match crate::reflection::reflect_authorized(
         &state.store,
         &state.embedder,
@@ -453,10 +475,7 @@ pub(super) async fn reflect_memory(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -466,7 +485,7 @@ pub(super) async fn cancel_memory_candidate(
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    update_memory_candidate(&state, &principal, &id, false).await
+    run_store(move || update_memory_candidate(&state, &principal, &id, false)).await
 }
 
 pub(super) async fn redact_memory_candidate(
@@ -474,7 +493,7 @@ pub(super) async fn redact_memory_candidate(
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    update_memory_candidate(&state, &principal, &id, true).await
+    run_store(move || update_memory_candidate(&state, &principal, &id, true)).await
 }
 
 pub(super) async fn edit_memory_candidate(
@@ -482,6 +501,15 @@ pub(super) async fn edit_memory_candidate(
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
     Json(request): Json<MemoryCandidateEditRequest>,
+) -> Result<Json<crate::observation::ObservationCandidate>, ApiError> {
+    run_store(move || edit_memory_candidate_blocking(&state, &principal, id, request)).await
+}
+
+fn edit_memory_candidate_blocking(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+    request: MemoryCandidateEditRequest,
 ) -> Result<Json<crate::observation::ObservationCandidate>, ApiError> {
     let started = Instant::now();
     match state.store.edit_memory_candidate_scoped(
@@ -494,8 +522,8 @@ pub(super) async fn edit_memory_candidate(
     ) {
         Ok(Some(candidate)) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.edit",
                 Some(&candidate.project),
                 Some(&candidate.source),
@@ -507,8 +535,8 @@ pub(super) async fn edit_memory_candidate(
         }
         Ok(None) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.edit",
                 None,
                 None,
@@ -521,13 +549,10 @@ pub(super) async fn edit_memory_candidate(
                 "pending candidate not found".into(),
             ))
         }
-        Err(error)
-            if crate::memory::is_authorization_error(&error)
-                || error.to_string() == "candidate ACL denied" =>
-        {
+        Err(error) if crate::memory::is_authorization_error(&error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.edit",
                 None,
                 None,
@@ -542,8 +567,8 @@ pub(super) async fn edit_memory_candidate(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.edit",
                 None,
                 None,
@@ -551,10 +576,7 @@ pub(super) async fn edit_memory_candidate(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -563,6 +585,14 @@ pub(super) async fn mark_memory_candidate_working(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
+) -> Result<Json<crate::observation::ObservationCandidate>, ApiError> {
+    run_store(move || mark_memory_candidate_working_blocking(&state, &principal, id)).await
+}
+
+fn mark_memory_candidate_working_blocking(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
 ) -> Result<Json<crate::observation::ObservationCandidate>, ApiError> {
     let started = Instant::now();
     match state.store.set_memory_candidate_working_scoped(
@@ -573,8 +603,8 @@ pub(super) async fn mark_memory_candidate_working(
     ) {
         Ok(Some(candidate)) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.working",
                 Some(&candidate.project),
                 Some(&candidate.source),
@@ -588,19 +618,11 @@ pub(super) async fn mark_memory_candidate_working(
             StatusCode::NOT_FOUND,
             "pending candidate not found".into(),
         )),
-        Err(error)
-            if crate::memory::is_authorization_error(&error)
-                || error.to_string() == "candidate ACL denied" =>
-        {
-            Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "candidate ACL denied".into(),
-            ))
-        }
-        Err(error) => Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error.to_string(),
+        Err(error) if crate::memory::is_authorization_error(&error) => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "candidate ACL denied".into(),
         )),
+        Err(error) => Err(memory_store_error(error)),
     }
 }
 
@@ -608,6 +630,14 @@ pub(super) async fn retry_memory_candidate(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    run_store(move || retry_memory_candidate_blocking(&state, &principal, id)).await
+}
+
+fn retry_memory_candidate_blocking(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let started = Instant::now();
     match state.store.retry_memory_candidate_scoped(
@@ -618,8 +648,8 @@ pub(super) async fn retry_memory_candidate(
     ) {
         Ok(true) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.retry",
                 None,
                 None,
@@ -635,19 +665,11 @@ pub(super) async fn retry_memory_candidate(
             StatusCode::CONFLICT,
             "candidate has no dead-letter job to retry".into(),
         )),
-        Err(error)
-            if crate::memory::is_authorization_error(&error)
-                || error.to_string() == "candidate ACL denied" =>
-        {
-            Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "candidate ACL denied".into(),
-            ))
-        }
-        Err(error) => Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error.to_string(),
+        Err(error) if crate::memory::is_authorization_error(&error) => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "candidate ACL denied".into(),
         )),
+        Err(error) => Err(memory_store_error(error)),
     }
 }
 
@@ -655,12 +677,19 @@ pub(super) async fn pause_memory_consolidation(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    update_memory_consolidation_control(&state, &principal, true)
+    run_store(move || update_memory_consolidation_control(&state, &principal, true)).await
 }
 
 pub(super) async fn memory_consolidation_status(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    run_store(move || memory_consolidation_status_blocking(&state, &principal)).await
+}
+
+fn memory_consolidation_status_blocking(
+    state: &AppState,
+    principal: &Principal,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let paused = state
         .store
@@ -676,7 +705,7 @@ pub(super) async fn resume_memory_consolidation(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    update_memory_consolidation_control(&state, &principal, false)
+    run_store(move || update_memory_consolidation_control(&state, &principal, false)).await
 }
 
 fn update_memory_consolidation_control(
@@ -736,23 +765,15 @@ pub(super) async fn classify_memory_candidate(
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<crate::classification::CandidateClassification>, ApiError> {
+    run_store(move || classify_memory_candidate_blocking(&state, &principal, id)).await
+}
+
+fn classify_memory_candidate_blocking(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+) -> Result<Json<crate::classification::CandidateClassification>, ApiError> {
     let started = Instant::now();
-    if !principal.has_scope(MEMORY_SCOPE) {
-        record_audit(
-            &state,
-            &principal,
-            "memory.candidate.classify",
-            None,
-            None,
-            "forbidden",
-            None,
-            started,
-        );
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "memory scope required".into(),
-        ));
-    }
     match state.store.classify_memory_candidate(
         &id,
         &principal.name,
@@ -761,8 +782,8 @@ pub(super) async fn classify_memory_candidate(
     ) {
         Ok(result) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.classify",
                 None,
                 None,
@@ -772,13 +793,10 @@ pub(super) async fn classify_memory_candidate(
             );
             Ok(Json(result))
         }
-        Err(error)
-            if crate::memory::is_authorization_error(&error)
-                || error.to_string() == "candidate ACL denied" =>
-        {
+        Err(error) if crate::memory::is_authorization_error(&error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.classify",
                 None,
                 None,
@@ -793,8 +811,8 @@ pub(super) async fn classify_memory_candidate(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.classify",
                 None,
                 None,
@@ -802,10 +820,7 @@ pub(super) async fn classify_memory_candidate(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -816,13 +831,16 @@ pub(super) async fn consolidate_memory_candidate(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<MemoryConsolidationRequest>,
 ) -> Result<Json<crate::consolidation::ConsolidationOutcome>, ApiError> {
+    run_store(move || consolidate_memory_candidate_blocking(&state, &principal, id, request)).await
+}
+
+fn consolidate_memory_candidate_blocking(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+    request: MemoryConsolidationRequest,
+) -> Result<Json<crate::consolidation::ConsolidationOutcome>, ApiError> {
     let started = Instant::now();
-    if !principal.has_scope(MEMORY_SCOPE) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "memory scope required".into(),
-        ));
-    }
     let result = if request.action.as_deref() == Some("supersede") {
         if !request.explicit_approval {
             return Err(ApiError::new(
@@ -855,8 +873,8 @@ pub(super) async fn consolidate_memory_candidate(
     match result {
         Ok(outcome) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.consolidate",
                 None,
                 None,
@@ -869,6 +887,7 @@ pub(super) async fn consolidate_memory_candidate(
                 let policy = request.policy.clone();
                 let principal_name = principal.name.clone();
                 let principal_acl = principal.visible_acl();
+                let audit_max_events = state.audit_max_events;
                 tokio::task::spawn_blocking(move || {
                     if let Err(error) = store.process_pending_memory_consolidation(
                         &policy,
@@ -886,7 +905,7 @@ pub(super) async fn consolidate_memory_candidate(
                             "failed",
                             None,
                             0,
-                            10_000,
+                            audit_max_events,
                         );
                     }
                 });
@@ -895,8 +914,8 @@ pub(super) async fn consolidate_memory_candidate(
         }
         Err(error) if crate::memory::is_authorization_error(&error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.consolidate",
                 None,
                 None,
@@ -911,8 +930,8 @@ pub(super) async fn consolidate_memory_candidate(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.candidate.consolidate",
                 None,
                 None,
@@ -920,14 +939,11 @@ pub(super) async fn consolidate_memory_candidate(
                 None,
                 started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
-async fn update_memory_candidate(
+fn update_memory_candidate(
     state: &AppState,
     principal: &Principal,
     id: &str,
@@ -986,10 +1002,7 @@ async fn update_memory_candidate(
                 "pending candidate not found".into(),
             ))
         }
-        Err(error)
-            if crate::memory::is_authorization_error(&error)
-                || error.to_string() == "candidate ACL denied" =>
-        {
+        Err(error) if crate::memory::is_authorization_error(&error) => {
             record_audit(
                 state,
                 principal,
@@ -1009,10 +1022,7 @@ async fn update_memory_candidate(
             record_audit(
                 state, principal, action, None, None, "failed", None, started,
             );
-            Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-            ))
+            Err(memory_store_error(error))
         }
     }
 }
@@ -1022,73 +1032,69 @@ pub(super) async fn forget_memory(
     Extension(principal): Extension<Principal>,
     Json(request): Json<MemoryForgetRequest>,
 ) -> Result<Json<MemoryForgetResponse>, ApiError> {
+    run_store(move || forget_memory_blocking(&state, &principal, request)).await
+}
+
+fn forget_memory_blocking(
+    state: &AppState,
+    principal: &Principal,
+    request: MemoryForgetRequest,
+) -> Result<Json<MemoryForgetResponse>, ApiError> {
     let started = Instant::now();
-    let memory = state
-        .store
-        .memory(&request.id)
-        .map_err(internal_error)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "memory not found".into()))?;
-    if !principal.is_owner() && !acl_allows(&memory.acl, &principal.visible_acl()) {
-        record_audit(
-            &state,
-            &principal,
-            "memory.forget",
-            Some(&memory.project),
-            Some(&memory.source),
-            "forbidden",
-            None,
-            started,
-        );
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "memory ACL denied".into(),
-        ));
-    }
-    let forgotten = match state.store.forget_memory_scoped(
+    // No pre-read: an ID outside the caller's ACL answers exactly like an
+    // unknown one (404), so the response never confirms that it exists.
+    let outcome = state.store.forget_memory_scoped(
         &request.id,
         &principal.visible_acl(),
         principal.is_owner(),
-    ) {
-        Ok(forgotten) => forgotten,
-        Err(error) if crate::memory::is_authorization_error(&error) => {
-            record_audit(
-                &state,
-                &principal,
-                "memory.forget",
-                Some(&memory.project),
-                Some(&memory.source),
-                "forbidden",
-                None,
-                started,
-            );
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "memory ACL denied".into(),
-            ));
-        }
-        Err(error) => return Err(internal_error(error).into()),
+    );
+    let (audit_outcome, result) = match outcome {
+        Ok(true) => ("succeeded", Ok(())),
+        Ok(false) => ("not_found", Err(memory_not_found())),
+        Err(error) if is_forget_denied(&error) => ("forbidden", Err(memory_not_found())),
+        Err(error) => ("failed", Err(internal_error(error).into())),
     };
     record_audit(
-        &state,
-        &principal,
+        state,
+        principal,
         "memory.forget",
-        Some(&memory.project),
-        Some(&memory.source),
-        "succeeded",
-        Some(usize::from(forgotten)),
+        None,
+        None,
+        audit_outcome,
+        result.is_ok().then_some(1),
         started,
     );
+    result?;
     Ok(Json(MemoryForgetResponse {
         id: request.id,
-        forgotten,
+        forgotten: true,
     }))
+}
+
+fn memory_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "memory not found".into())
+}
+
+/// Core's forget refuses with an ACL denial or, for an owner-global memory,
+/// "... requires owner authorization"; both mean "not yours".
+fn is_forget_denied(error: &anyhow::Error) -> bool {
+    crate::memory::is_authorization_error(error)
+        || error.to_string().ends_with("requires owner authorization")
 }
 
 pub(super) async fn export_memories(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<MemoryExportParams>,
-) -> Result<Json<Vec<crate::memory::MemoryRecord>>, ApiError> {
+) -> Result<Response, ApiError> {
+    run_store(move || export_memories_blocking(&state, &principal, params)).await
+}
+
+fn export_memories_blocking(
+    state: &AppState,
+    principal: &Principal,
+    params: MemoryExportParams,
+) -> Result<Response, ApiError> {
     validate_retrieval_scope(params.project.as_deref(), None)?;
     let started = Instant::now();
     let exported = if principal.is_owner() {
@@ -1113,22 +1119,28 @@ pub(super) async fn export_memories(
     };
     match exported {
         Ok(memories) => {
+            let page = bounded_json_array(&memories, MAX_MEMORY_EXPORT_BYTES)
+                .map_err(|error| ApiError::from(internal_error(error.into())))?;
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.export",
                 params.project.as_deref(),
                 None,
-                "succeeded",
-                Some(memories.len()),
+                if page.truncated {
+                    "truncated"
+                } else {
+                    "succeeded"
+                },
+                Some(page.count),
                 started,
             );
-            Ok(Json(memories))
+            Ok(page.into_response())
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.export",
                 params.project.as_deref(),
                 None,
@@ -1138,6 +1150,67 @@ pub(super) async fn export_memories(
             );
             Err(internal_error(error).into())
         }
+    }
+}
+
+/// Response-body budget for `/v1/memory/export`, matching the document
+/// content cap. The body stays a bare JSON array for existing clients; when
+/// the budget cuts it short the response carries `x-cortana-truncated: true`
+/// and `x-cortana-result-count`, and the caller narrows the export (project,
+/// kind, or a smaller `limit`).
+const MAX_MEMORY_EXPORT_BYTES: usize = MAX_DOCUMENT_CONTENT_BYTES;
+
+pub(super) struct BoundedJsonArray {
+    pub(super) body: Vec<u8>,
+    pub(super) count: usize,
+    pub(super) truncated: bool,
+}
+
+/// Serializes each item once and keeps the longest prefix whose JSON array
+/// fits `max_bytes` (always at least one item, so a page can make progress).
+pub(super) fn bounded_json_array<T: Serialize>(
+    items: &[T],
+    max_bytes: usize,
+) -> serde_json::Result<BoundedJsonArray> {
+    let mut body = Vec::with_capacity(max_bytes.min(64 * 1024));
+    body.push(b'[');
+    let mut count = 0;
+    for item in items {
+        let encoded = serde_json::to_vec(item)?;
+        let separator = usize::from(count > 0);
+        if count > 0 && body.len() + separator + encoded.len() + 1 > max_bytes {
+            break;
+        }
+        if count > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(&encoded);
+        count += 1;
+    }
+    body.push(b']');
+    Ok(BoundedJsonArray {
+        body,
+        count,
+        truncated: count < items.len(),
+    })
+}
+
+impl IntoResponse for BoundedJsonArray {
+    fn into_response(self) -> Response {
+        let mut response = (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            self.body,
+        )
+            .into_response();
+        let headers = response.headers_mut();
+        headers.insert("x-cortana-result-count", HeaderValue::from(self.count));
+        if self.truncated {
+            headers.insert("x-cortana-truncated", HeaderValue::from_static("true"));
+        }
+        response
     }
 }
 
@@ -1162,12 +1235,20 @@ pub(super) async fn derived_memories(
     AxumQuery(params): AxumQuery<DerivedMemoryParams>,
 ) -> Result<Json<DerivedMemoryResponse>, ApiError> {
     validate_retrieval_scope(params.project.as_deref(), None)?;
+    run_store(move || derived_memories_blocking(&state, &principal, &params)).await
+}
+
+fn derived_memories_blocking(
+    state: &AppState,
+    principal: &Principal,
+    params: &DerivedMemoryParams,
+) -> Result<Json<DerivedMemoryResponse>, ApiError> {
     let started = Instant::now();
-    match derive_authorized_memories(&state, &principal, params.project.as_deref(), params.limit) {
+    match derive_authorized_memories(state, principal, params.project.as_deref(), params.limit) {
         Ok(response) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.derived.read",
                 params.project.as_deref(),
                 None,
@@ -1179,8 +1260,8 @@ pub(super) async fn derived_memories(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "memory.derived.read",
                 params.project.as_deref(),
                 None,

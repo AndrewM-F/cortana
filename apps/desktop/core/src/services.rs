@@ -69,7 +69,75 @@ impl ServiceStatus {
 
 /// The installed services and the latest recorded activity.
 pub async fn status(cli: &CortanaCli, config_path: &Path) -> Result<ServiceReport, String> {
-    Ok(with_latest_activity(report(cli).await?, config_path))
+    Ok(with_latest_activity(shared_report(cli).await?, config_path))
+}
+
+type ReportResult = Result<ServiceReport, String>;
+type ReportWatch = tokio::sync::watch::Receiver<Option<ReportResult>>;
+
+/// Status probes in flight, per runtime executable. Each window and the
+/// background poller ask for status on their own timers; callers that overlap
+/// share one `service status` run instead of each spawning the runtime.
+static STATUS_IN_FLIGHT: std::sync::Mutex<
+    Option<std::collections::HashMap<std::path::PathBuf, ReportWatch>>,
+> = std::sync::Mutex::new(None);
+
+fn in_flight() -> std::sync::MutexGuard<
+    'static,
+    Option<std::collections::HashMap<std::path::PathBuf, ReportWatch>>,
+> {
+    STATUS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Clears the in-flight entry when the probe finishes or its caller is
+/// cancelled, so a later call starts a fresh probe.
+struct InFlightSlot(std::path::PathBuf);
+
+impl Drop for InFlightSlot {
+    fn drop(&mut self) {
+        if let Some(map) = in_flight().as_mut() {
+            map.remove(&self.0);
+        }
+    }
+}
+
+async fn shared_report(cli: &CortanaCli) -> ReportResult {
+    let key = cli.executable().to_path_buf();
+    let joined = {
+        let mut slot = in_flight();
+        let map = slot.get_or_insert_with(Default::default);
+        match map.get(&key) {
+            Some(receiver) => Err(receiver.clone()),
+            None => {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                map.insert(key.clone(), receiver);
+                Ok(sender)
+            }
+        }
+    };
+    match joined {
+        Ok(sender) => {
+            let slot = InFlightSlot(key);
+            let result = report(cli).await;
+            drop(slot);
+            let _ = sender.send(Some(result.clone()));
+            result
+        }
+        Err(mut receiver) => {
+            let shared = receiver
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|result| result.clone());
+            match shared {
+                Some(result) => result,
+                // The probe's caller was cancelled before it finished.
+                None => report(cli).await,
+            }
+        }
+    }
 }
 
 /// Install the services with the Desktop-owned schedule: the query-only core
@@ -268,27 +336,17 @@ fn bounded_output(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// Drop control characters, collapse whitespace, redact `token=`-style
-/// values and keep at most `max_bytes`.
+/// Drop control characters, collapse whitespace, redact credential values
+/// and keep at most `max_bytes`. A value is redacted after a credential-named
+/// key in `key=value`, `key: value`, JSON (`"key": "value"`, also compact)
+/// and `--key value` forms, including quoted values that contain spaces, and
+/// after `Bearer`/`Basic`.
 fn sanitize_activity_text(value: &str, max_bytes: usize) -> String {
-    let value = value
+    let cleaned = value
         .chars()
         .filter(|character| *character == '\n' || *character == '\t' || !character.is_control())
-        .collect::<String>()
-        .split_whitespace()
-        .map(|part| {
-            let lower = part.to_ascii_lowercase();
-            if ["token=", "password=", "secret=", "api_key="]
-                .iter()
-                .any(|prefix| lower.starts_with(prefix))
-            {
-                part.split('=').next().unwrap_or("value").to_string() + "=<redacted>"
-            } else {
-                part.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect::<String>();
+    let value = redact_credentials(cleaned.split_whitespace());
     let mut bounded = String::new();
     for character in value.chars() {
         if bounded.len() + character.len_utf8() > max_bytes {
@@ -301,6 +359,113 @@ fn sanitize_activity_text(value: &str, max_bytes: usize) -> String {
     } else {
         bounded
     }
+}
+
+const CREDENTIAL_KEY_SUFFIXES: [&str; 9] = [
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+    "private_key",
+];
+const REDACTED: &str = "<redacted>";
+
+fn is_credential_key(key: &str) -> bool {
+    let key = key
+        .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    !key.is_empty()
+        && CREDENTIAL_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+}
+
+/// The quote character `value` opens without closing, if any.
+fn unclosed_quote(value: &str) -> Option<char> {
+    let first = value
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '"' | '\''))?;
+    let closed = value.len() > 1
+        && value
+            .trim_end_matches([',', '}', ']', ';'])
+            .ends_with(first)
+        && value.trim_end_matches([',', '}', ']', ';']).len() > 1;
+    (!closed).then_some(first)
+}
+
+/// Redact credential values in whitespace-separated `parts`, joined by spaces.
+fn redact_credentials<'a>(parts: impl Iterator<Item = &'a str>) -> String {
+    let mut output = Vec::new();
+    let mut redact_next = false;
+    let mut skip_until: Option<char> = None;
+    for part in parts {
+        if let Some(quote) = skip_until {
+            // Inside a redacted quoted value: drop words through the close.
+            if part.trim_end_matches([',', '}', ']', ';']).ends_with(quote) {
+                skip_until = None;
+            }
+            continue;
+        }
+        if redact_next && matches!(part.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+            // `Authorization: Bearer <value>`: the scheme is not the secret.
+            output.push(part.to_string());
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            skip_until = unclosed_quote(part);
+            output.push(REDACTED.to_string());
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        if matches!(lower.as_str(), "bearer" | "basic") {
+            output.push(part.to_string());
+            redact_next = true;
+            continue;
+        }
+        if part.starts_with("--") && !part.contains('=') && is_credential_key(part) {
+            output.push(part.to_string());
+            redact_next = true;
+            continue;
+        }
+        // `key:` or `"key":` with the value in the next word.
+        if let Some(key) = part.strip_suffix(':')
+            && is_credential_key(key)
+        {
+            output.push(part.to_string());
+            redact_next = true;
+            continue;
+        }
+        // `key=value`, `key:value` and compact JSON pairs within one word.
+        let mut redacted = String::new();
+        for (index, piece) in part.split(',').enumerate() {
+            if index > 0 {
+                redacted.push(',');
+            }
+            let separator = piece.find(['=', ':']);
+            match separator {
+                Some(at) if is_credential_key(&piece[..at]) && at + 1 < piece.len() => {
+                    let value = &piece[at + 1..];
+                    redacted.push_str(&piece[..=at]);
+                    redacted.push_str(REDACTED);
+                    // Keep JSON closers so the shape stays readable.
+                    redacted.push_str(&value[value.trim_end_matches(['}', ']']).len()..]);
+                    if let Some(quote) = unclosed_quote(value) {
+                        skip_until = Some(quote);
+                    }
+                }
+                _ => redacted.push_str(piece),
+            }
+        }
+        output.push(redacted);
+    }
+    output.join(" ")
 }
 
 /// One recorded service action.
@@ -497,6 +662,33 @@ mod tests {
     }
 
     #[test]
+    fn activity_text_redacts_quoted_json_and_bearer_credentials() {
+        let secret = ["s3cr", "et-value"].concat();
+        let cases = [
+            format!("failed with token={secret}"),
+            format!("failed with API_TOKEN=\"{secret} and more\" done"),
+            format!("response {{\"access_token\": \"{secret}\", \"ok\": false}}"),
+            format!("response {{\"password\":\"{secret}\",\"ok\":false}}"),
+            format!("Authorization: Bearer {secret}"),
+            format!("ran with --api-key {secret}"),
+            format!("client_secret: '{secret} with spaces' tail"),
+        ];
+        for case in cases {
+            let sanitized = sanitize_activity_text(&case, MAX_DETAIL_BYTES);
+            assert!(!sanitized.contains("s3cr"), "{case} -> {sanitized}");
+            assert!(!sanitized.contains("spaces"), "{case} -> {sanitized}");
+            assert!(sanitized.contains(REDACTED), "{case} -> {sanitized}");
+        }
+        assert_eq!(
+            sanitize_activity_text("max_tokens=8000 done", MAX_DETAIL_BYTES),
+            "max_tokens=8000 done"
+        );
+        assert!(
+            sanitize_activity_text("API_TOKEN=\"a b\" done", MAX_DETAIL_BYTES).ends_with(" done")
+        );
+    }
+
+    #[test]
     fn activity_round_trips_through_the_audit_log_redacted_and_bounded() {
         let directory = tempfile::tempdir().expect("tempdir");
         let config = directory.path().join("config.toml");
@@ -570,6 +762,44 @@ mod tests {
             "unsupported whole-app service action"
         );
         assert!(!config.exists(), "nothing was recorded");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_status_calls_share_one_runtime_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let count = directory.path().join("count");
+        let services = SERVICE_NAMES
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"name":"{name}","label":"{name}","installed":false,"loaded":false,"state":null,"pid":null,"last_exit_status":null}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = directory.path().join("cortana");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\nsleep 0.5\nprintf '%s' '{{\"platform\":\"test\",\"supported\":true,\"services\":[{services}]}}'\n",
+                count.display()
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let cli = CortanaCli::new(&script);
+        let config = directory.path().join("config.toml");
+        let (first, second) = tokio::join!(status(&cli, &config), status(&cli, &config));
+        assert_eq!(first.expect("first").platform, "test");
+        assert_eq!(second.expect("second").platform, "test");
+        let runs = std::fs::read_to_string(&count).expect("count");
+        assert_eq!(runs.lines().count(), 1, "overlapping calls share one probe");
+        status(&cli, &config).await.expect("later call");
+        let runs = std::fs::read_to_string(&count).expect("count");
+        assert_eq!(runs.lines().count(), 2, "a later call probes again");
     }
 
     #[tokio::test]

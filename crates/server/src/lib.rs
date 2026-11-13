@@ -7,4 +7,5 @@ pub mod knowledge_evaluation;
 pub mod readiness;
 pub mod relay;
 pub mod service;
+pub mod shutdown;
 pub mod supervisor;

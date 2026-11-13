@@ -209,17 +209,28 @@ pub fn classify(
         );
     }
 
+    // The candidate side is normalized and tokenized once, not per memory.
+    let candidate_text = normalized_text(&candidate.title, &candidate.content);
+    let candidate_tokens = token_set(&candidate_text);
+    let candidate_negative = has_negation(&candidate_text);
+    let candidate_change = has_change_marker(&candidate_text);
     let mut matches: Vec<Match<'_>> = eligible_memories
         .into_iter()
         .filter_map(|memory| {
-            let candidate_text = normalized_text(&candidate.title, &candidate.content);
             let memory_text = normalized_text(&memory.title, &memory.content);
             let exact = candidate_text == memory_text;
-            let similarity = token_similarity(&candidate_text, &memory_text);
-            let contradiction = polarity_conflict(&candidate_text, &memory_text)
-                || preference_value_conflict(candidate, memory, similarity);
-            let supersession = contradiction
-                && (has_change_marker(&candidate_text) || has_change_marker(&memory_text));
+            let similarity = dice_similarity(&candidate_tokens, &token_set(&memory_text));
+            let change_marker = candidate_change || has_change_marker(&memory_text);
+            let polarity_conflict =
+                candidate_negative != has_negation(&memory_text) && similarity >= 0.35;
+            // A preference whose value changed: similar, marked as a change,
+            // and not identical.
+            let preference_value_conflict = candidate.content_type == "preference"
+                && similarity >= 0.35
+                && change_marker
+                && !exact;
+            let contradiction = polarity_conflict || preference_value_conflict;
+            let supersession = contradiction && change_marker;
             (exact || similarity >= REINFORCEMENT_THRESHOLD || contradiction).then_some(Match {
                 memory,
                 similarity,
@@ -388,20 +399,28 @@ fn bounded_text(value: &str, max_bytes: usize) -> String {
     value[..end].to_owned()
 }
 
+/// Lowercased words with surrounding punctuation trimmed. Unicode-aware so
+/// CJK and accented words survive normalization instead of collapsing to
+/// empty strings (which made unrelated memories look identical).
 fn normalized_text(title: &str, content: &str) -> String {
     format!("{title} {content}")
-        .to_ascii_lowercase()
+        .to_lowercase()
         .split_whitespace()
-        .map(|word| word.trim_matches(|character: char| !character.is_ascii_alphanumeric()))
+        .map(|word| word.trim_matches(|character: char| !character.is_alphanumeric()))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn token_similarity(left: &str, right: &str) -> f64 {
-    let left: std::collections::HashSet<&str> = left.split_whitespace().collect();
-    let right: std::collections::HashSet<&str> = right.split_whitespace().collect();
-    let shared = left.intersection(&right).count();
+fn token_set(value: &str) -> std::collections::HashSet<&str> {
+    value.split_whitespace().collect()
+}
+
+fn dice_similarity(
+    left: &std::collections::HashSet<&str>,
+    right: &std::collections::HashSet<&str>,
+) -> f64 {
+    let shared = left.intersection(right).count();
     let total = left.len() + right.len();
     if total == 0 {
         0.0
@@ -410,12 +429,6 @@ fn token_similarity(left: &str, right: &str) -> f64 {
         // than Jaccard while remaining deterministic and provider-free.
         (2 * shared) as f64 / total as f64
     }
-}
-
-fn polarity_conflict(left: &str, right: &str) -> bool {
-    let left_negative = has_negation(left);
-    let right_negative = has_negation(right);
-    left_negative != right_negative && token_similarity(left, right) >= 0.35
 }
 
 fn has_negation(value: &str) -> bool {
@@ -442,19 +455,6 @@ fn has_change_marker(value: &str) -> bool {
                 | "updated"
         )
     })
-}
-
-fn preference_value_conflict(
-    candidate: &ObservationCandidate,
-    memory: &MemoryRecord,
-    similarity: f64,
-) -> bool {
-    let candidate_text = normalized_text(&candidate.title, &candidate.content);
-    let memory_text = normalized_text(&memory.title, &memory.content);
-    candidate.content_type == "preference"
-        && similarity >= 0.35
-        && (has_change_marker(&candidate_text) || has_change_marker(&memory_text))
-        && candidate_text != memory_text
 }
 
 #[cfg(test)]
@@ -541,6 +541,25 @@ mod tests {
             )
             .classification,
             "contradiction"
+        );
+    }
+
+    #[test]
+    fn non_ascii_memories_are_not_collapsed_into_duplicates() {
+        let result = classify(
+            &candidate("東京 会議 金曜日", "semantic", "durable"),
+            &[memory("大阪 出張 月曜日", "semantic", "durable")],
+        );
+        assert_eq!(result.classification, "new");
+        let result = classify(
+            &candidate("Réunion lundi Zürich", "semantic", "durable"),
+            &[memory("Café mardi Genève", "semantic", "durable")],
+        );
+        assert_eq!(result.classification, "new");
+        assert_eq!(
+            normalized_text("Écrire", "«Ça» VA"),
+            "écrire ça va",
+            "case folding and punctuation trimming are Unicode-aware"
         );
     }
 

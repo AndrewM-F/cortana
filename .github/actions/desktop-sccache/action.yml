@@ -20,7 +20,10 @@ runs:
         path: ~/.cache/sccache
         # The primary key stays per-job so concurrent jobs never fight over
         # one entry; restore-keys share objects across all desktop jobs.
-        key: ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock', 'src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/core/**') }}
+        # This step runs after the job restored apps/desktop/core/target, so
+        # the build output is excluded: hashing it made the key depend on
+        # whatever that earlier restore produced (and hashed gigabytes).
+        key: ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock', '!**/node_modules/**', 'src/**/*.rs', 'crates/**/*.rs', 'apps/desktop/core/**', '!apps/desktop/core/target/**') }}
         restore-keys: |
           ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-${{ github.job }}-
           ${{ runner.os }}-${{ runner.arch }}-desktop-sccache-v2-

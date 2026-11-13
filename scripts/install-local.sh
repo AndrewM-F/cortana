@@ -17,21 +17,31 @@ for program in cargo bun uv; do
 done
 
 cd "$repo_dir"
-cargo build --release --locked
+# Take the binary's path from cargo itself, so CARGO_TARGET_DIR, build.target-dir
+# and build.target are honored and a stale target/release binary is never installed.
+binary_source="$(
+  cargo build --release --locked --bin cortana --message-format=json-render-diagnostics |
+    bun -e '
+      let executable = ""
+      for (const line of (await Bun.stdin.text()).split("\n")) {
+        if (!line.startsWith("{")) continue
+        const message = JSON.parse(line)
+        if (message.reason === "compiler-artifact" && message.target?.name === "cortana" &&
+            message.target.kind?.includes("bin") && message.executable)
+          executable = message.executable
+      }
+      if (!executable) { console.error("cargo reported no cortana executable"); process.exit(1) }
+      console.log(executable)'
+)"
 bun install --frozen-lockfile
 bun run build
 
 install -d -m 0755 "$bin_dir" "$share_dir" "$config_root" "$data_root"
-binary_source="$repo_dir/target/release/cortana"
-binary_name="cortana"
-if [[ ! -f "$binary_source" && -f "$repo_dir/target/release/cortana.exe" ]]; then
-  binary_source="$repo_dir/target/release/cortana.exe"
-  binary_name="cortana.exe"
-fi
 [[ -f "$binary_source" ]] || {
-  echo "release binary is missing: $repo_dir/target/release/cortana[.exe]" >&2
+  echo "release binary is missing: $binary_source" >&2
   exit 1
 }
+binary_name="$(basename "$binary_source")"
 binary_path="$bin_dir/$binary_name"
 install -m 0755 "$binary_source" "$binary_path.new"
 mv -f "$binary_path.new" "$binary_path"

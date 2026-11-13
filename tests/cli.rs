@@ -548,6 +548,57 @@ fn service_install_sync_option_fails_before_service_manager_execution_without_va
 }
 
 #[test]
+fn service_status_does_not_need_a_loadable_configuration() {
+    let directory = tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    fs::write(&config, "this is = = not valid toml").expect("write broken config");
+
+    let output = Command::cargo_bin("cortana")
+        .expect("binary exists")
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["service", "status", "--json"])
+        .output()
+        .expect("run service status");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("service report JSON");
+    assert_eq!(report["services"].as_array().map(Vec::len), Some(5));
+
+    // Install still validates the configuration first.
+    Command::cargo_bin("cortana")
+        .expect("binary exists")
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .args(["service", "install", "--no-web"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn tenant_and_team_commands_do_not_open_the_local_store() {
+    let directory = tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(&config, format!("data_dir = {data:?}\n")).expect("write config");
+    for (command, registry) in [("tenant", "tenants"), ("team", "teams")] {
+        Command::cargo_bin("cortana")
+            .expect("binary exists")
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args([command, "status", "--registry"])
+            .arg(directory.path().join(registry))
+            .assert()
+            .success();
+    }
+    assert!(!data.join("cortana.sqlite3").exists());
+}
+
+#[test]
 fn offline_ingest_and_search_round_trip() {
     let directory = tempdir().expect("temporary directory");
     let config = directory.path().join("config.toml");
@@ -2339,12 +2390,16 @@ fn sync_terminates_connector_on_shutdown_signal() {
     let directory = tempdir().expect("temporary directory");
     let config = directory.path().join("config.toml");
     let data = directory.path().join("data");
+    // The connector announces that it is running, so the signal is sent once
+    // sync is actually waiting on it rather than after a guessed delay.
+    let marker = directory.path().join("connector-running");
+    let script = format!("touch '{}' && exec /bin/sleep 30", marker.display());
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [[sources]]\nname = \"slow\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/sleep\", \"30\"]\n"
+             command = [\"/bin/sh\", \"-c\", {script:?}]\n"
         ),
     )
     .expect("write config");
@@ -2354,9 +2409,20 @@ fn sync_terminates_connector_on_shutdown_signal() {
         .args(["--offline", "--config"])
         .arg(&config)
         .args(["sync", "--source", "slow"]);
-    let started = std::time::Instant::now();
     let mut child = command.spawn().expect("start sync");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            child.try_wait().expect("poll sync").is_none(),
+            "sync exited before its connector started"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "connector did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let started = std::time::Instant::now();
     let signal = std::process::Command::new("/bin/kill")
         .args(["-TERM", &child.id().to_string()])
         .status()

@@ -153,7 +153,7 @@ pub fn validate_input(input: &ObservationCandidateInput) -> Result<ValidatedCand
     let sensitivity = CandidateSensitivity::parse(&input.sensitivity)?;
     validate_text("project", &input.project, 256)?;
     validate_text("title", &input.title, MAX_CANDIDATE_TITLE_BYTES)?;
-    validate_text("content", &input.content, MAX_CANDIDATE_CONTENT_BYTES)?;
+    validate_multiline_text("content", &input.content, MAX_CANDIDATE_CONTENT_BYTES)?;
     validate_text("source", &input.source, MAX_CANDIDATE_SOURCE_BYTES)?;
     validate_text("source_id", &input.source_id, MAX_CANDIDATE_SOURCE_ID_BYTES)?;
     if let Some(key) = &input.dedupe_key {
@@ -198,11 +198,29 @@ pub fn validate_input(input: &ObservationCandidateInput) -> Result<ValidatedCand
     })
 }
 
+/// Single-line fields (titles, ids, labels) reject every control character.
 fn validate_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
+    validate_text_allowing(name, value, max_bytes, &[])
+}
+
+/// Free-form content keeps line breaks and tabs but no other control
+/// characters.
+fn validate_multiline_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
+    validate_text_allowing(name, value, max_bytes, &['\n', '\r', '\t'])
+}
+
+fn validate_text_allowing(
+    name: &str,
+    value: &str,
+    max_bytes: usize,
+    allowed: &[char],
+) -> Result<()> {
     anyhow::ensure!(!value.trim().is_empty(), "{name} must not be empty");
     anyhow::ensure!(value.len() <= max_bytes, "{name} exceeds {max_bytes} bytes");
     anyhow::ensure!(
-        !value.chars().any(char::is_control),
+        !value
+            .chars()
+            .any(|character| character.is_control() && !allowed.contains(&character)),
         "{name} must not contain control characters"
     );
     Ok(())
@@ -253,5 +271,18 @@ mod tests {
         let result = validate_input(&candidate).expect("candidate");
         assert_eq!(result.observation_kind, ObservationKind::EvidenceBacked);
         assert_eq!(result.acl, vec!["work"]);
+    }
+
+    #[test]
+    fn content_keeps_line_breaks_but_single_line_fields_do_not() {
+        let mut candidate = input();
+        candidate.content = "first line\r\n\tsecond line".into();
+        assert!(validate_input(&candidate).is_ok());
+        let mut candidate = input();
+        candidate.content = "bell\u{7}".into();
+        assert!(validate_input(&candidate).is_err());
+        let mut candidate = input();
+        candidate.title = "two\nlines".into();
+        assert!(validate_input(&candidate).is_err());
     }
 }

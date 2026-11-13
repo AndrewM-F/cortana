@@ -591,7 +591,7 @@ impl Config {
                 path.display(),
                 line_number + 1
             );
-            let value = value.trim().trim_matches(['"', '\'']).to_string();
+            let value = unquote_environment_value(value.trim()).to_string();
             anyhow::ensure!(
                 !value.contains('\0'),
                 "environment variable value contains NUL at {}:{}",
@@ -839,6 +839,23 @@ fn validate_source_definitions(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Strip exactly one matching pair of surrounding quotes (`"…"` or `'…'`).
+/// Unpaired or mismatched quotes are part of the value: trimming every
+/// leading and trailing quote independently turned `"abc'` into `abc` and
+/// ate quotes that belong to the secret.
+fn unquote_environment_value(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if value.len() >= 2
+            && let Some(inner) = value
+                .strip_prefix(quote)
+                .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    value
+}
+
 fn valid_github_repository(value: &str) -> bool {
     let mut parts = value.trim().split('/');
     let owner = parts.next().unwrap_or_default();
@@ -846,6 +863,8 @@ fn valid_github_repository(value: &str) -> bool {
     parts.next().is_none()
         && !owner.is_empty()
         && !repository.is_empty()
+        && !matches!(owner, "." | "..")
+        && !matches!(repository, "." | "..")
         && owner.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
         })
@@ -871,7 +890,16 @@ pub fn validate_provider_base_url(name: &str, value: &str) -> Result<()> {
             && url.fragment().is_none(),
         "{name} provider URL must not include credentials, query parameters, or a fragment"
     );
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    // `host_str` brackets IPv6 literals (`[::1]`), so compare the parsed
+    // address instead of the raw string.
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
     anyhow::ensure!(
         url.scheme() != "http" || loopback,
         "{name} remote provider URL must use HTTPS"
@@ -1520,8 +1548,34 @@ mod tests {
     }
 
     #[test]
+    fn github_repositories_reject_dot_segments() {
+        assert!(valid_github_repository("owner/repo.name"));
+        for invalid in [
+            "./repo", "../repo", "owner/.", "owner/..", "owner/", "/repo", "a/b/c",
+        ] {
+            assert!(!valid_github_repository(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn environment_values_strip_only_one_matching_quote_pair() {
+        assert_eq!(unquote_environment_value("\"abc\""), "abc");
+        assert_eq!(unquote_environment_value("'abc'"), "abc");
+        assert_eq!(unquote_environment_value("\"abc'"), "\"abc'");
+        assert_eq!(unquote_environment_value("'abc"), "'abc");
+        assert_eq!(unquote_environment_value("\"\"abc\"\""), "\"abc\"");
+        assert_eq!(unquote_environment_value("abc'"), "abc'");
+        assert_eq!(unquote_environment_value("\""), "\"");
+        assert_eq!(unquote_environment_value("''"), "");
+    }
+
+    #[test]
     fn provider_urls_allow_loopback_http_and_require_secure_remote_transport() {
         assert!(validate_provider_base_url("embedding", "http://127.0.0.1:6999/v1").is_ok());
+        assert!(validate_provider_base_url("embedding", "http://[::1]:6999/v1").is_ok());
+        assert!(validate_provider_base_url("embedding", "http://localhost:6999/v1").is_ok());
+        assert!(validate_provider_base_url("embedding", "http://[::2]:6999/v1").is_err());
+        assert!(validate_provider_base_url("embedding", "http://10.0.0.1:6999/v1").is_err());
         assert!(validate_provider_base_url("query", "https://api.example.test/v1").is_ok());
         for value in [
             "http://api.example.test/v1",

@@ -355,7 +355,9 @@ pub(crate) async fn doctor(store: &Store, embedder: &dyn Embedder) -> Result<()>
         !vector.is_empty(),
         "embedding provider returned an empty vector"
     );
-    let _ = store.all_chunks(None, None)?;
+    // A metadata probe proves the store is readable; loading every chunk
+    // (and its vector) made doctor scale with the corpus.
+    store.probe()?;
     println!(
         "cortana: healthy (embedding={}, dimension={})",
         embedder.fingerprint(),

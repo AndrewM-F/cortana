@@ -3,9 +3,11 @@
 //! the readiness view offers.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
 use serde::Serialize;
@@ -20,7 +22,10 @@ use crate::{
     unix_now,
 };
 
-const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+// A cold Python start (first launch after boot, antivirus scanning a new
+// virtualenv) can take several seconds; a short limit turns that into an
+// unknown version.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 // The bundled CLI's comprehensive readiness gate allows 240 seconds for the
 // observed large local corpus. Keep process/IPC margin for the CLI's maximum
 // 300-second embedding probe so Desktop does not report a false timeout while
@@ -148,8 +153,16 @@ fn should_reconcile_connector(connector: &ToolStatus, bundled_version: Option<&s
     // the explicit Readiness action instead of downloading or writing a
     // per-user environment during first launch. Existing environments may be
     // repaired automatically after an app update when their version drifts.
+    //
+    // An unreadable version (a probe that timed out on a cold start, say) is
+    // not evidence of drift, so it never triggers a reinstall on its own.
     connector.install_supported
         && connector.available
+        && connector
+            .version
+            .as_deref()
+            .and_then(release_version)
+            .is_some()
         && !enforce_connector_version_match(connector.clone(), bundled_version).available
 }
 
@@ -179,14 +192,73 @@ fn bundled_runtime_status(result: Result<&CliOutput, &String>) -> ToolStatus {
 }
 
 async fn runtime_version(cli: &CortanaCli) -> Result<CliOutput, String> {
-    cli.run(["--version"], MAX_READINESS_DETAIL_BYTES, VERSION_TIMEOUT)
+    let stamp = executable_stamp(cli.executable());
+    if let Some(stamp) = stamp
+        && let Some(cached) = cached_version(&RUNTIME_VERSIONS, cli.executable(), stamp)
+    {
+        return Ok(cached);
+    }
+    let output = cli
+        .run(["--version"], MAX_READINESS_DETAIL_BYTES, VERSION_TIMEOUT)
         .await
         .and_then(|output| {
             output
                 .success
                 .then_some(output)
                 .ok_or_else(|| "the bundled Cortana runtime did not report its version".into())
-        })
+        })?;
+    if let Some(stamp) = stamp {
+        remember_version(&RUNTIME_VERSIONS, cli.executable(), stamp, output.clone());
+    }
+    Ok(output)
+}
+
+/// A binary's identity for the version caches: its size and mtime. A
+/// replaced or upgraded executable gets a new stamp and is probed again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ExecutableStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+type VersionCache<T> = OnceLock<Mutex<HashMap<PathBuf, (ExecutableStamp, T)>>>;
+
+/// Successful `--version` probes, per executable path. Readiness scans and the
+/// startup reconcile run these on every launch and every refresh; the answer
+/// only changes when the binary does. Failures are not cached, so a probe that
+/// timed out on a cold start is retried.
+static RUNTIME_VERSIONS: VersionCache<CliOutput> = OnceLock::new();
+static COMMAND_VERSIONS: VersionCache<String> = OnceLock::new();
+
+fn executable_stamp(path: &Path) -> Option<ExecutableStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(ExecutableStamp {
+        modified: metadata.modified().ok()?,
+        len: metadata.len(),
+    })
+}
+
+fn cached_version<T: Clone>(
+    cache: &VersionCache<T>,
+    path: &Path,
+    stamp: ExecutableStamp,
+) -> Option<T> {
+    let cache = cache.get_or_init(Mutex::default);
+    let cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+        .get(path)
+        .filter(|(cached, _)| *cached == stamp)
+        .map(|(_, value)| value.clone())
+}
+
+fn remember_version<T>(cache: &VersionCache<T>, path: &Path, stamp: ExecutableStamp, value: T) {
+    cache
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf(), (stamp, value));
 }
 
 async fn runtime_readiness(cli: &CortanaCli, config_path: &Path) -> Result<Value, String> {
@@ -344,8 +416,7 @@ fn enforce_connector_version_match(
     };
     let Some(connector_version) = connector.version.as_deref().and_then(release_version) else {
         connector.available = false;
-        connector.detail =
-            "Connector version could not be read; it will be reconciled automatically.".into();
+        connector.detail = "Connector version could not be read; refresh System readiness, or reinstall the connector environment if this persists.".into();
         return connector;
     };
     if connector_version != bundled_version {
@@ -452,11 +523,20 @@ fn parse_readiness_output(stdout: &[u8], stderr: &[u8]) -> Result<Value, String>
 
 async fn python_status(install_supported: bool) -> ToolStatus {
     let candidates = ["python3.13", "python3.12", "python3.11", "python3"];
-    for candidate in candidates {
-        let Some(path) = find_executable(candidate) else {
-            continue;
-        };
-        let version = command_version(&path).await;
+    // Probe every installed candidate at once (a cold interpreter can take
+    // seconds), then pick the first supported one in preference order.
+    let mut probes = tokio::task::JoinSet::new();
+    for (rank, candidate) in candidates.into_iter().enumerate() {
+        if let Some(path) = find_executable(candidate) {
+            probes.spawn(async move {
+                let version = command_version(&path).await;
+                (rank, path, version)
+            });
+        }
+    }
+    let mut found = probes.join_all().await;
+    found.sort_by_key(|(rank, _, _)| *rank);
+    for (_, path, version) in found {
         if version.as_deref().is_some_and(python_version_supported) {
             return ToolStatus {
                 id: "python",
@@ -501,8 +581,7 @@ async fn uv_managed_python() -> Option<PathBuf> {
     let uv = find_executable("uv")?;
     let output = timeout(
         VERSION_TIMEOUT,
-        Command::new(uv)
-            .args(["python", "find", "3.11"])
+        no_window(Command::new(uv).args(["python", "find", "3.11"]))
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -546,10 +625,15 @@ fn python_version_supported(value: &str) -> bool {
 }
 
 async fn command_version(path: &Path) -> Option<String> {
+    let stamp = executable_stamp(path);
+    if let Some(stamp) = stamp
+        && let Some(cached) = cached_version(&COMMAND_VERSIONS, path, stamp)
+    {
+        return Some(cached);
+    }
     let output = timeout(
         VERSION_TIMEOUT,
-        Command::new(path)
-            .arg("--version")
+        no_window(Command::new(path).arg("--version"))
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -562,7 +646,23 @@ async fn command_version(path: &Path) -> Option<String> {
     } else {
         bounded_output(&output.stdout)
     };
-    (!value.is_empty()).then_some(value)
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(stamp) = stamp {
+        remember_version(&COMMAND_VERSIONS, path, stamp, value.clone());
+    }
+    Some(value)
+}
+
+/// Never flash a console window from a GUI app.
+fn no_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 fn bounded_output(bytes: &[u8]) -> String {
@@ -671,6 +771,60 @@ mod tests {
             &installed_connector,
             Some("0.56.3")
         ));
+    }
+
+    #[test]
+    fn an_unreadable_connector_version_is_flagged_but_never_reinstalled() {
+        let connector = ToolStatus {
+            id: "connectors",
+            label: "Connector environment",
+            required: true,
+            available: true,
+            path: Some("/tmp/cortana-connectors".into()),
+            version: None,
+            install_supported: true,
+            detail: "Found connector".into(),
+        };
+        assert!(!should_reconcile_connector(
+            &connector,
+            Some("cortana 0.56.3")
+        ));
+        let status = enforce_connector_version_match(connector, Some("cortana 0.56.3"));
+        assert!(!status.available);
+        assert!(status.detail.contains("could not be read"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_versions_are_cached_until_the_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("temp directory");
+        let counter = temp.path().join("count");
+        let tool = temp.path().join("tool");
+        let write_tool = |version: &str| {
+            std::fs::write(
+                &tool,
+                format!(
+                    "#!/bin/sh\necho x >> \"{}\"\necho tool {version}\n",
+                    counter.display()
+                ),
+            )
+            .expect("tool");
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        };
+        write_tool("1.0.0");
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .map(|body| body.lines().count())
+                .unwrap_or(0)
+        };
+        assert_eq!(command_version(&tool).await.as_deref(), Some("tool 1.0.0"));
+        assert_eq!(command_version(&tool).await.as_deref(), Some("tool 1.0.0"));
+        assert_eq!(runs(), 1, "an unchanged binary is probed once");
+        write_tool("10.0.0");
+        assert_eq!(command_version(&tool).await.as_deref(), Some("tool 10.0.0"));
+        assert_eq!(runs(), 2, "a replaced binary is probed again");
     }
 
     #[test]

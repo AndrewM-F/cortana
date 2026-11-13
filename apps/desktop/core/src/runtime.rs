@@ -10,7 +10,7 @@ use std::{
 
 use reqwest::{Client, Method, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 use crate::{info::BACKEND_ORIGIN, settings};
 
@@ -50,7 +50,7 @@ impl BackendClient {
         method: Method,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Box<RawValue>, String> {
         let url = Url::parse(&format!("{BACKEND_ORIGIN}{path}"))
             .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
         self.request_url(method, url, body).await
@@ -61,7 +61,7 @@ impl BackendClient {
         method: Method,
         url: Url,
         body: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Box<RawValue>, String> {
         let scope = required_scope_for_path(url.path());
         // The lookup reads the config, the secret file and possibly the OS
         // credential store, so it runs on the blocking pool.
@@ -119,14 +119,17 @@ impl BackendClient {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body)
+        // Validate the JSON but keep it as text: the bridge passes it to the
+        // host verbatim instead of parsing up to 8 MB into a tree and
+        // re-encoding it.
+        serde_json::from_slice::<Box<RawValue>>(&body)
             .map_err(|error| format!("Cortana runtime returned an invalid response: {error}"))
     }
-    pub async fn status(&self) -> Result<Value, String> {
+    pub async fn status(&self) -> Result<Box<RawValue>, String> {
         self.request(Method::GET, "/v1/status", None).await
     }
 
-    pub async fn answer(&self, request: RetrievalRequest) -> Result<Value, String> {
+    pub async fn answer(&self, request: RetrievalRequest) -> Result<Box<RawValue>, String> {
         validate_retrieval_request(&request)?;
         self.request(
             Method::POST,
@@ -136,7 +139,7 @@ impl BackendClient {
         .await
     }
 
-    pub async fn context(&self, request: RetrievalRequest) -> Result<Value, String> {
+    pub async fn context(&self, request: RetrievalRequest) -> Result<Box<RawValue>, String> {
         validate_retrieval_request(&request)?;
         let mut value = serde_json::to_value(request).map_err(|error| error.to_string())?;
         let object = value
@@ -147,12 +150,16 @@ impl BackendClient {
         self.request(Method::POST, "/v1/context", Some(value)).await
     }
 
-    pub async fn reflect(&self, request: Value) -> Result<Value, String> {
+    pub async fn reflect(&self, request: Value) -> Result<Box<RawValue>, String> {
         self.request(Method::POST, "/v1/memory/reflect", Some(request))
             .await
     }
 
-    async fn memory_list(&self, path: &str, request: MemoryListRequest) -> Result<Value, String> {
+    async fn memory_list(
+        &self,
+        path: &str,
+        request: MemoryListRequest,
+    ) -> Result<Box<RawValue>, String> {
         validate_memory_list_request(&request)?;
         let mut url = Url::parse(BACKEND_ORIGIN)
             .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
@@ -173,15 +180,21 @@ impl BackendClient {
         self.request_url(Method::GET, url, None).await
     }
 
-    pub async fn memory_candidates(&self, request: MemoryListRequest) -> Result<Value, String> {
+    pub async fn memory_candidates(
+        &self,
+        request: MemoryListRequest,
+    ) -> Result<Box<RawValue>, String> {
         self.memory_list("/v1/memory/candidates", request).await
     }
 
-    pub async fn memory_derived(&self, request: MemoryListRequest) -> Result<Value, String> {
+    pub async fn memory_derived(
+        &self,
+        request: MemoryListRequest,
+    ) -> Result<Box<RawValue>, String> {
         self.memory_list("/v1/memory/derived", request).await
     }
 
-    pub async fn memory_export(&self, request: MemoryListRequest) -> Result<Value, String> {
+    pub async fn memory_export(&self, request: MemoryListRequest) -> Result<Box<RawValue>, String> {
         self.memory_list("/v1/memory/export", request).await
     }
 
@@ -190,7 +203,7 @@ impl BackendClient {
         id: String,
         action: String,
         request: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Box<RawValue>, String> {
         validate_memory_candidate_id(&id)?;
         let base = format!("/v1/memory/candidates/{id}");
         match action.as_str() {
@@ -248,7 +261,10 @@ impl BackendClient {
         }
     }
 
-    pub async fn memory_consolidation_control(&self, action: String) -> Result<Value, String> {
+    pub async fn memory_consolidation_control(
+        &self,
+        action: String,
+    ) -> Result<Box<RawValue>, String> {
         let path = match action.as_str() {
             "pause" => "/v1/memory/consolidation/pause",
             "resume" => "/v1/memory/consolidation/resume",
@@ -267,7 +283,7 @@ impl BackendClient {
         .await
     }
 
-    pub async fn documents(&self, request: DocumentListRequest) -> Result<Value, String> {
+    pub async fn documents(&self, request: DocumentListRequest) -> Result<Box<RawValue>, String> {
         validate_document_list_request(&request)?;
         let mut url = Url::parse(BACKEND_ORIGIN)
             .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
@@ -291,7 +307,7 @@ impl BackendClient {
         self.request_url(Method::GET, url, None).await
     }
 
-    pub async fn graph(&self, request: GraphRequest) -> Result<Value, String> {
+    pub async fn graph(&self, request: GraphRequest) -> Result<Box<RawValue>, String> {
         validate_graph_request(&request)?;
         let mut url = Url::parse(BACKEND_ORIGIN)
             .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
@@ -327,13 +343,13 @@ impl BackendClient {
         self.request_url(Method::GET, url, None).await
     }
 
-    pub async fn document(&self, id: String) -> Result<Value, String> {
+    pub async fn document(&self, id: String) -> Result<Box<RawValue>, String> {
         validate_document_id(&id)?;
         self.request(Method::GET, &format!("/v1/documents/{id}"), None)
             .await
     }
 
-    pub async fn audit(&self, limit: usize) -> Result<Value, String> {
+    pub async fn audit(&self, limit: usize) -> Result<Box<RawValue>, String> {
         if !(1..=500).contains(&limit) {
             return Err("runtime audit limit must be between 1 and 500".into());
         }

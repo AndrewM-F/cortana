@@ -27,11 +27,14 @@ pub(super) async fn reload_auth(
             "auth reload requires a file-backed configuration".into(),
         ));
     };
-    let result = (|| -> Result<AuthPolicy> {
-        let mut config = Config::load(Some(path))?;
+    let path = path.clone();
+    // Loading the configuration and token files is file I/O.
+    let result = run_store(move || -> Result<AuthPolicy> {
+        let mut config = Config::load(Some(&path))?;
         config.load_environment()?;
         AuthPolicy::from_config_file_preferred(&config)
-    })();
+    })
+    .await;
     let policy = match result {
         Ok(policy) => policy,
         Err(_error) => {

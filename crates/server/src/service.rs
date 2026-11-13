@@ -275,12 +275,19 @@ fn install_windows(config: &Config, options: InstallOptions<'_>) -> Result<()> {
         options.config.display().to_string(),
     ];
     let jobs = configured_jobs(&common, options.web_dir, &JobOptions::from(&options));
+    // Build (and so validate) every task definition before deleting any
+    // installed task: a schedule Task Scheduler cannot represent must fail the
+    // install while the previous tasks are still in place.
+    let planned = jobs
+        .iter()
+        .map(|job| windows_create_args(job).map(|args| (job, args)))
+        .collect::<Result<Vec<_>>>()?;
 
     for label in LABELS {
         windows_delete_task(label)?;
     }
-    for job in jobs {
-        windows_create_task(&job)?;
+    for (job, args) in planned {
+        windows_create_task(job, &args)?;
         if matches!(job.schedule, Schedule::KeepAlive) {
             windows_run_task(job.label)?;
         }
@@ -290,7 +297,7 @@ fn install_windows(config: &Config, options: InstallOptions<'_>) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_create_task(job: &Job) -> Result<()> {
+fn windows_create_args(job: &Job) -> Result<Vec<String>> {
     let task = windows_task_name(job.label)?;
     let command = windows_command_line(&job.arguments);
     anyhow::ensure!(
@@ -307,25 +314,60 @@ fn windows_create_task(job: &Job) -> Result<()> {
         "/RL".to_string(),
         "LIMITED".to_string(),
     ];
-    match job.schedule {
+    args.extend(windows_schedule_args(job.schedule)?);
+    Ok(args)
+}
+
+/// The `schtasks /Create` schedule arguments for a job.
+///
+/// Task Scheduler accepts `/SC MINUTE /MO 1..1439` and `/SC DAILY /MO
+/// 1..365`; `/SC HOURLY` only covers 1..23 hours, which MINUTE already
+/// represents. Intervals of a day or more must therefore be whole days, and
+/// anything else is rejected rather than silently rounded.
+///
+/// Keep-alive jobs run at logon. `schtasks /Create` has no flag for the
+/// task's restart-on-failure setting (that needs an XML definition), so a
+/// crashed server task is not restarted until the next logon or an explicit
+/// `cortana service start server`.
+#[cfg(any(target_os = "windows", test))]
+fn windows_schedule_args(schedule: Schedule) -> Result<Vec<String>> {
+    const MINUTES_PER_DAY: u64 = 1_440;
+    let args: [String; 4] = match schedule {
         Schedule::KeepAlive => {
-            args.extend([
-                "/SC".to_string(),
-                "ONLOGON".to_string(),
-                "/DELAY".to_string(),
-                "0000:30".to_string(),
+            return Ok(vec![
+                "/SC".into(),
+                "ONLOGON".into(),
+                "/DELAY".into(),
+                "0000:30".into(),
             ]);
         }
         Schedule::Interval(seconds) => {
-            args.extend([
-                "/SC".to_string(),
-                "MINUTE".to_string(),
-                "/MO".to_string(),
-                seconds.div_ceil(60).max(1).to_string(),
-            ]);
+            let minutes = seconds.div_ceil(60).max(1);
+            if minutes < MINUTES_PER_DAY {
+                [
+                    "/SC".into(),
+                    "MINUTE".into(),
+                    "/MO".into(),
+                    minutes.to_string(),
+                ]
+            } else {
+                let days = minutes / MINUTES_PER_DAY;
+                anyhow::ensure!(
+                    minutes % MINUTES_PER_DAY == 0 && days <= 365,
+                    "Windows Task Scheduler cannot run a job every {seconds} seconds; use an \
+                     interval under 1440 minutes or a whole number of days up to 365"
+                );
+                ["/SC".into(), "DAILY".into(), "/MO".into(), days.to_string()]
+            }
         }
-    }
-    let output = windows_schtasks(&args)
+    };
+    Ok(args.into())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_create_task(job: &Job, args: &[String]) -> Result<()> {
+    let task = windows_task_name(job.label)?;
+    let output = windows_schtasks(args)
         .with_context(|| format!("install Windows Task Scheduler task {task}"))?;
     anyhow::ensure!(
         output.status.success(),
@@ -367,7 +409,9 @@ fn windows_delete_task(label: &str) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn status_windows() -> Result<ServiceReport> {
-    ensure_windows_task_scheduler()?;
+    // No unfiltered `schtasks /Query` here: listing every task on the machine
+    // made each status poll slow. A missing or unreachable Task Scheduler
+    // shows as "not installed" through the per-task queries below.
     let services = managed_services()
         .map(|(name, label)| windows_service_status(name, label))
         .collect();
@@ -848,7 +892,7 @@ fn launch_domain() -> Result<String> {
     }
     #[cfg(not(unix))]
     {
-        anyhow::bail!("launchd services are only available on macOS")
+        anyhow::bail!("launchd domains exist only on macOS")
     }
 }
 
@@ -1031,9 +1075,15 @@ fn status_systemd() -> Result<ServiceReport> {
         });
     }
     let unit_directory = systemd_unit_directory()?;
-    let services = in_parallel(managed_services(), |(name, label)| {
-        systemd_service_status(name, label, &unit_directory)
-    });
+    let units = SYSTEMD_SERVICE_UNITS
+        .iter()
+        .chain(SYSTEMD_TIMER_UNITS.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    let shows = systemd_show_units(&units);
+    let services = managed_services()
+        .map(|(name, label)| systemd_service_status(name, label, &unit_directory, &shows))
+        .collect::<Vec<_>>();
     Ok(ServiceReport {
         platform: std::env::consts::OS,
         supported: true,
@@ -1045,6 +1095,7 @@ fn systemd_service_status(
     name: &'static str,
     label: &'static str,
     unit_directory: &Path,
+    shows: &std::collections::HashMap<String, String>,
 ) -> ServiceStatus {
     let service_unit = systemd_service_unit(name);
     let control_unit = if matches!(name, "sync" | "backup" | "vault") {
@@ -1055,33 +1106,17 @@ fn systemd_service_status(
     let installed = unit_directory.join(service_unit).is_file()
         && (!matches!(name, "sync" | "backup" | "vault")
             || unit_directory.join(systemd_timer_unit(name)).is_file());
-    let (control, service) = if control_unit == service_unit {
-        let shown = systemd_show(service_unit);
-        (shown.clone(), shown)
-    } else {
-        std::thread::scope(|scope| {
-            let control = scope.spawn(|| systemd_show(control_unit));
-            let service = systemd_show(service_unit);
-            (
-                control
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                service,
-            )
-        })
-    };
+    let control = shows.get(control_unit);
+    let service = shows.get(service_unit);
     let (state, pid, _) = control
-        .as_ref()
-        .map(|(_, body)| parse_systemd_status(body))
+        .map(|body| parse_systemd_status(body))
         .unwrap_or((None, None, None));
-    let last_exit_status = service
-        .as_ref()
-        .and_then(|(_, body)| parse_systemd_status(body).2);
+    let last_exit_status = service.and_then(|body| parse_systemd_status(body).2);
     ServiceStatus {
         name,
         label,
         installed,
-        loaded: control.as_ref().is_some_and(|(success, _)| *success),
+        loaded: control.is_some_and(|body| systemd_unit_loaded(body)),
         state: state.or_else(|| installed.then(|| "not loaded".into())),
         pid,
         last_exit_status,
@@ -1140,21 +1175,43 @@ fn systemd_run(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn systemd_show(unit: &str) -> Option<(bool, String)> {
-    let output = Command::new("systemctl")
+/// Reads the status properties of every unit with one `systemctl show`
+/// call, keyed by unit name. Units systemd cannot report are absent.
+fn systemd_show_units(units: &[&str]) -> std::collections::HashMap<String, String> {
+    let Ok(output) = Command::new("systemctl")
         .args([
             "--user",
             "show",
             "--no-page",
-            "--property=ActiveState,SubState,MainPID,ExecMainStatus",
-            unit,
+            "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStatus",
         ])
+        .args(units)
         .output()
-        .ok()?;
-    Some((
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-    ))
+    else {
+        return std::collections::HashMap::new();
+    };
+    parse_systemd_show_units(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Splits `systemctl show` output for several units (blank-line separated
+/// blocks) into a map from each block's `Id` to its body.
+fn parse_systemd_show_units(body: &str) -> std::collections::HashMap<String, String> {
+    body.split("\n\n")
+        .filter_map(|block| {
+            let id = block
+                .lines()
+                .find_map(|line| line.strip_prefix("Id="))?
+                .trim()
+                .to_string();
+            (!id.is_empty()).then(|| (id, block.to_string()))
+        })
+        .collect()
+}
+
+fn systemd_unit_loaded(body: &str) -> bool {
+    body.lines()
+        .find_map(|line| line.strip_prefix("LoadState="))
+        .is_some_and(|state| state.trim() == "loaded")
 }
 
 fn parse_systemd_status(body: &str) -> (Option<String>, Option<u32>, Option<i32>) {
@@ -1368,6 +1425,40 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_systemctl_show_call_is_split_per_unit() {
+        let body = "Id=cortana.service\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=42\nExecMainStatus=0\n\nId=cortana-sync.timer\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nExecMainStatus=0\n";
+        let shows = parse_systemd_show_units(body);
+        assert_eq!(shows.len(), 2);
+        let server = &shows["cortana.service"];
+        assert!(systemd_unit_loaded(server));
+        assert_eq!(
+            parse_systemd_status(server),
+            (Some("running".into()), Some(42), Some(0))
+        );
+        assert!(!systemd_unit_loaded(&shows["cortana-sync.timer"]));
+    }
+
+    #[test]
+    fn windows_schedules_use_representable_task_scheduler_units() {
+        let args = |seconds| windows_schedule_args(Schedule::Interval(seconds));
+        assert_eq!(args(1).unwrap(), ["/SC", "MINUTE", "/MO", "1"]);
+        assert_eq!(args(300).unwrap(), ["/SC", "MINUTE", "/MO", "5"]);
+        assert_eq!(args(61).unwrap(), ["/SC", "MINUTE", "/MO", "2"]);
+        assert_eq!(args(1_439 * 60).unwrap(), ["/SC", "MINUTE", "/MO", "1439"]);
+        // The default backup and vault interval (one day) used to become the
+        // out-of-range `/SC MINUTE /MO 1440`.
+        assert_eq!(args(86_400).unwrap(), ["/SC", "DAILY", "/MO", "1"]);
+        assert_eq!(args(7 * 86_400).unwrap(), ["/SC", "DAILY", "/MO", "7"]);
+        assert_eq!(args(365 * 86_400).unwrap(), ["/SC", "DAILY", "/MO", "365"]);
+        assert!(args(86_400 + 60).is_err());
+        assert!(args(366 * 86_400).is_err());
+        assert_eq!(
+            windows_schedule_args(Schedule::KeepAlive).unwrap(),
+            ["/SC", "ONLOGON", "/DELAY", "0000:30"]
+        );
+    }
 
     #[test]
     fn generated_plist_escapes_paths_and_has_bounded_interval() {

@@ -298,6 +298,12 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
         .await
         .expect("invalid symbol response");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // The handler's specific message survives the middleware.
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("invalid symbol body");
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("invalid symbol JSON");
+    assert_eq!(error["message"], "language is unsupported");
 
     let response = app
         .clone()
@@ -409,7 +415,7 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
         50
     );
 
-    let audit = store.audit_events(10).expect("code read audit");
+    let audit = store.audit_events(50).expect("code read audit");
     assert!(audit.iter().any(|event| event.action == "code.symbols"));
     assert!(
         audit
@@ -421,11 +427,16 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
             .iter()
             .any(|event| event.action == "code.symbols" && event.outcome == "unauthorized")
     );
-    assert!(
-        audit.iter().any(|event| {
-            event.action == "code.symbols" && event.outcome == "transport_invalid"
-        })
-    );
+    // Each failed request is audited once: the handler's two rejections as
+    // "invalid", only the body-limit rejection by the middleware.
+    let outcomes = |outcome: &str| {
+        audit
+            .iter()
+            .filter(|event| event.action == "code.symbols" && event.outcome == outcome)
+            .count()
+    };
+    assert_eq!(outcomes("invalid"), 2);
+    assert_eq!(outcomes("transport_invalid"), 1);
     assert!(audit.iter().any(|event| event.action == "code.relations"));
 }
 
@@ -3699,4 +3710,352 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
         .await
         .expect("admin personal read response");
     assert_eq!(admin_personal_read.status(), StatusCode::OK);
+}
+
+fn memory_input(project: &str, source_id: &str, content: &str) -> MemoryInput {
+    MemoryInput {
+        kind: "semantic".into(),
+        project: project.into(),
+        title: format!("{project} memory"),
+        content: content.into(),
+        source: "agent".into(),
+        source_id: source_id.into(),
+        dedupe_key: None,
+        confidence: 0.9,
+        importance: 0.8,
+        acl: vec![project.into()],
+        provenance: serde_json::json!({"test": true}),
+        supersedes_id: None,
+        valid_until: None,
+    }
+}
+
+fn memory_agent_app(state: AppState) -> Router {
+    let mut config = Config::default();
+    config
+        .environment
+        .insert("MEMORY_TOKEN".into(), "memory-".to_string() + "secret");
+    config.auth.tokens = vec![AuthTokenConfig {
+        principal: "memory-agent".into(),
+        token_env: "MEMORY_TOKEN".into(),
+        scopes: vec![MEMORY_SCOPE.into()],
+        acl: vec!["work".into()],
+    }];
+    router(state.with_auth_policy(AuthPolicy::from_config(&config).expect("auth policy")))
+}
+
+async fn memory_agent_call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, "Bearer memory-secret");
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("body");
+    (status, headers, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn forget_answers_unknown_and_foreign_memories_identically() {
+    let (_directory, state) = test_state();
+    let personal = state
+        .store
+        .remember(&memory_input(
+            "personal",
+            "personal-forget",
+            "Private phrase",
+        ))
+        .expect("personal memory");
+    let work = state
+        .store
+        .remember(&memory_input("work", "work-forget", "Work phrase"))
+        .expect("work memory");
+    let app = memory_agent_app(state.clone());
+
+    let (foreign_status, _, foreign_body) = memory_agent_call(
+        &app,
+        "POST",
+        "/v1/memory/forget",
+        Some(serde_json::json!({"id": personal.id})),
+    )
+    .await;
+    let (unknown_status, _, unknown_body) = memory_agent_call(
+        &app,
+        "POST",
+        "/v1/memory/forget",
+        Some(serde_json::json!({"id": "no-such-memory"})),
+    )
+    .await;
+    assert_eq!(foreign_status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_status, StatusCode::NOT_FOUND);
+    let message = |body: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(body).expect("JSON")["message"].clone()
+    };
+    assert_eq!(message(&foreign_body), message(&unknown_body));
+    assert!(
+        state
+            .store
+            .memory(&personal.id)
+            .expect("read")
+            .is_some_and(|memory| !memory.content.is_empty()),
+        "a foreign memory must not be forgotten"
+    );
+
+    let (status, _, body) = memory_agent_call(
+        &app,
+        "POST",
+        "/v1/memory/forget",
+        Some(serde_json::json!({"id": work.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(value["forgotten"], true);
+}
+
+#[test]
+fn memory_store_errors_split_storage_failures_from_validation() {
+    let locked = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some("database is locked".into()),
+    ))
+    .context("remember memory");
+    let error = memory_store_error(locked);
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(error.retryable());
+    assert!(!error.message.contains("locked"));
+
+    let invalid = memory_store_error(anyhow!("memory title must not be empty"));
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.message, "memory title must not be empty");
+}
+
+#[test]
+fn bounded_json_array_keeps_the_longest_prefix_that_fits() {
+    let items = vec!["a".repeat(10), "b".repeat(10), "c".repeat(10)];
+    let whole = bounded_json_array(&items, 1024).expect("encode");
+    assert_eq!((whole.count, whole.truncated), (3, false));
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&whole.body).expect("JSON"),
+        items
+    );
+
+    // Each encoded item is 12 bytes; two plus brackets and a comma is 27.
+    let page = bounded_json_array(&items, 27).expect("encode");
+    assert_eq!((page.count, page.truncated), (2, true));
+    assert!(page.body.len() <= 27);
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&page.body).expect("JSON"),
+        items[..2]
+    );
+
+    // A single oversized item is still returned so paging makes progress.
+    let first = bounded_json_array(&items, 4).expect("encode");
+    assert_eq!((first.count, first.truncated), (1, true));
+}
+
+#[tokio::test]
+async fn memory_export_reports_its_count_in_headers_and_stays_an_array() {
+    let (_directory, state) = test_state();
+    state
+        .store
+        .remember(&memory_input("work", "work-export", "Exported phrase"))
+        .expect("work memory");
+    let app = memory_agent_app(state);
+    let (status, headers, body) =
+        memory_agent_call(&app, "GET", "/v1/memory/export?project=work", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-cortana-result-count"], "1");
+    assert!(headers.get("x-cortana-truncated").is_none());
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(value.as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn oversized_code_responses_are_a_non_retryable_validation_failure() {
+    let small = encode_code_response(&serde_json::json!({"ok": true})).expect("fits");
+    assert_eq!(small, br#"{"ok":true}"#);
+    let error = encode_code_response(&"x".repeat(MAX_CODE_RESPONSE_BYTES)).expect_err("too large");
+    assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!error.retryable());
+}
+
+fn graph_fixture(nodes: usize, edges: usize) -> GraphResponse {
+    let node = |index: usize| GraphNode {
+        contract_version: GraphContract::VERSION,
+        id: GraphNodeId::new(NodeKind::Document, format!("doc-{index}")).expect("node id"),
+        kind: NodeKind::Document,
+        label: format!("Document {index} {}", "x".repeat(index % 7 * 10)),
+        project: "demo".into(),
+        source: Some("notes".into()),
+        canonical_record_id: Some(format!("record-{index}")),
+        document_id: Some(format!("record-{index}")),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        acl: vec!["demo".into()],
+        content_revision: "1".into(),
+        lifecycle_status: "active",
+        derived: None,
+    };
+    let nodes = (0..nodes).map(node).collect::<Vec<_>>();
+    let edges = (0..edges)
+        .map(|index| {
+            GraphEdge::new(
+                nodes[index % nodes.len()].id.clone(),
+                nodes[(index + 1) % nodes.len()].id.clone(),
+                EdgeKind::Contains,
+                EdgeOrigin::Explicit,
+                "2026-01-01T00:00:00Z",
+                "demo",
+                vec!["demo".into()],
+                RelationshipSupport {
+                    record_ids: vec![format!("record-{index}")],
+                    invalidation_keys: vec![format!("key-{index}")],
+                },
+            )
+            .expect("edge")
+        })
+        .collect();
+    GraphResponse {
+        contract_version: GraphContract::VERSION,
+        corpus_revision: 7,
+        response_bytes: 0,
+        nodes,
+        edges,
+        next_cursor: None,
+        truncated: false,
+        limits: GraphResponseLimits {
+            page_size: 10,
+            max_nodes: GraphContract::MAX_NODES_PER_EXPANSION,
+            max_edges: GraphContract::MAX_EDGES_PER_EXPANSION,
+            max_response_bytes: MAX_GRAPH_RESPONSE_BYTES,
+        },
+        derivation: GraphDerivationStatus {
+            version: GraphContract::DEFAULT_DERIVATION_VERSION,
+            mode: "request-derived",
+            semantic_neighbors_enabled: false,
+            enabled_edge_kinds: Vec::new(),
+            disabled_edge_kinds: Vec::new(),
+            rebuild_required: false,
+            failures: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn graph_trimming_fits_the_budget_in_one_pass_and_keeps_what_fits() {
+    let untouched = {
+        let mut response = graph_fixture(20, 40);
+        fit_graph_response(&mut response, usize::MAX).expect("fit");
+        assert!(!response.truncated);
+        (response.nodes.len(), response.edges.len())
+    };
+    assert_eq!(untouched, (20, 40));
+
+    let full = serde_json::to_vec(&graph_fixture(20, 40))
+        .expect("encode")
+        .len();
+    for budget in [full - 1, full * 3 / 4, full / 2, full / 4] {
+        let mut response = graph_fixture(20, 40);
+        fit_graph_response(&mut response, budget).expect("fit");
+        assert!(response.truncated);
+        let exact = graph_response_bytes(&mut response).expect("size");
+        assert!(exact <= budget, "{exact} > {budget}");
+        // Edges go before nodes, and adding the next item back would not fit
+        // by more than the conservative estimate's slack.
+        if response.nodes.len() < 20 {
+            assert!(response.edges.is_empty());
+        }
+        let mut grown = graph_fixture(20, 40);
+        grown.nodes.truncate(response.nodes.len());
+        grown.edges.truncate(response.edges.len() + 1);
+        if response.edges.len() < 40 && response.nodes.len() == 20 {
+            assert!(serde_json::to_vec(&grown).expect("encode").len() + 64 > budget);
+        }
+    }
+}
+
+#[tokio::test]
+async fn framework_rejections_render_the_contract_envelope() {
+    let (_directory, state) = test_state();
+    let app = router(state);
+    for (method, uri, body) in [
+        ("POST", "/v1/search", "{not json"),
+        ("GET", "/v1/documents?limit=many", ""),
+        ("POST", "/v1/search", "\"x\""),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert!(response.status().is_client_error(), "{uri}");
+        assert!(response.headers().contains_key("x-cortana-correlation-id"));
+        let bytes = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let error: serde_json::Value = serde_json::from_slice(&bytes).expect("envelope JSON");
+        assert_eq!(error["contract_version"], API_CONTRACT_VERSION, "{uri}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert_eq!(error["retryable"], false);
+    }
+
+    let mut config = Config::default();
+    config
+        .environment
+        .insert("WORK_TOKEN".into(), "work-".to_string() + "secret");
+    config.auth.tokens = vec![AuthTokenConfig {
+        principal: "work-agent".into(),
+        token_env: "WORK_TOKEN".into(),
+        scopes: vec![QUERY_SCOPE.into()],
+        acl: vec!["work".into()],
+    }];
+    let (_directory, state) = test_state();
+    let app = router(state.with_auth_policy(AuthPolicy::from_config(&config).expect("policy")));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/documents")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+    let bytes = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let error: serde_json::Value = serde_json::from_slice(&bytes).expect("envelope JSON");
+    assert_eq!(error["code"], "unauthorized");
 }

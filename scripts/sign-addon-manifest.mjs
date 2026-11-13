@@ -17,12 +17,18 @@
 // which is where Adea's installer looks them up; the plan's entries for those
 // documents are updated to the new bytes. The private key reaches only the
 // signing process, through CORTANA_ADDON_SIGNING_KEY.
+//
+// Before signing, the runtime in build/sidecars must be byte-identical to the
+// one packaged in the release's staged app archive (<tag>/*.tar.zst in the
+// plan): a stale build/sidecars must never be signed and published as the
+// add-on for a different app payload.
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { zstdDecompressSync } from 'node:zlib'
 
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
 export const SIGNING_KEY_CONFIG = 'packaging/app-library/signing-key.json'
@@ -86,6 +92,63 @@ function listAssets(path, tag, assets) {
   return Buffer.from(`${JSON.stringify(release, null, 2)}\n`)
 }
 
+/** Each `[name, bytes]` regular-file entry of a tar archive (ustar, GNU long names, pax paths). */
+export function* tarEntries(archive) {
+  let offset = 0
+  let longName
+  while (offset + 512 <= archive.length) {
+    const header = archive.subarray(offset, offset + 512)
+    if (header.every((byte) => byte === 0)) return
+    const field = (start, length) => {
+      const raw = header.subarray(start, start + length)
+      const end = raw.indexOf(0)
+      return raw.subarray(0, end === -1 ? length : end).toString('utf8')
+    }
+    const size = Number.parseInt(field(124, 12).trim() || '0', 8)
+    const type = field(156, 1) || '0'
+    const prefix = field(257, 6).startsWith('ustar') ? field(345, 155) : ''
+    const body = archive.subarray(offset + 512, offset + 512 + size)
+    offset += 512 + Math.ceil(size / 512) * 512
+    if (type === 'L') {
+      longName = body.toString('utf8').replace(/\0+$/, '')
+      continue
+    }
+    if (type === 'x') {
+      const path = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(body.toString('utf8'))
+      if (path) longName = path[1]
+      continue
+    }
+    const name = longName ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100))
+    longName = undefined
+    if (type === '0' || type === '7') yield [name, body]
+  }
+}
+
+/**
+ * Refuse unless `runtime` is the runtime packaged in the staged app archive for `tag`: some
+ * `<app>/<tag>/*.tar.zst` in the plan must hold a `sidecars/cortana[.exe]` with the same sha256.
+ * Archives of other platforms may hold other runtimes; none matching is a mismatch.
+ */
+export function assertPackagedRuntime({ out, plan, app, tag, runtime }) {
+  const expected = createHash('sha256').update(runtime).digest('hex')
+  const archives = plan.objects.filter(
+    (item) => item.key.startsWith(`${app}/${tag}/`) && item.key.endsWith('.tar.zst')
+  )
+  const packaged = []
+  for (const archive of archives) {
+    const tar = zstdDecompressSync(readFileSync(join(out, archive.key)))
+    for (const [name, bytes] of tarEntries(tar))
+      if (/(?:^|\/)sidecars\/cortana(?:\.exe)?$/.test(name))
+        packaged.push(createHash('sha256').update(bytes).digest('hex'))
+  }
+  if (!packaged.length)
+    throw new Error(`no staged ${app}/${tag} app archive packages a cortana runtime to compare`)
+  if (!packaged.includes(expected))
+    throw new Error(
+      `build/sidecars cortana (sha256 ${expected}) is not the runtime packaged in the staged app payload`
+    )
+}
+
 function describe(out, key, contentType) {
   const bytes = readFileSync(join(out, key))
   return {
@@ -116,6 +179,7 @@ export function stageAddon({ root = repositoryRoot, tag, platform, out, sign = s
   const manifestKey = `${app}/${tag}/${names.manifest}`
   const planPath = join(out, 'upload-plan.json')
   const plan = JSON.parse(readFileSync(planPath, 'utf8'))
+  assertPackagedRuntime({ out, plan, app, tag, runtime: readFileSync(built) })
   mkdirSync(dirname(join(out, artifactKey)), { recursive: true, mode: 0o700 })
   copyFileSync(built, join(out, artifactKey), constants.COPYFILE_EXCL)
   sign(root, join(out, artifactKey), tag.slice(1), join(out, manifestKey))

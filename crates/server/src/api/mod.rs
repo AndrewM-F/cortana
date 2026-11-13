@@ -900,6 +900,7 @@ pub fn router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(60),
         ))
+        .layer(middleware::from_fn(render_error_envelope))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
@@ -948,12 +949,13 @@ async fn authorize(
             );
             return code_http_error(StatusCode::UNAUTHORIZED);
         }
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer realm=\"cortana\"")],
-            "authorization required",
-        )
+        let mut response = ApiError::new(StatusCode::UNAUTHORIZED, "authorization required".into())
             .into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"cortana\""),
+        );
+        return response;
     };
     let required_scope = match path {
         "/metrics" | "/v1/audit" | "/v1/auth/reload" => ADMIN_SCOPE,
@@ -1005,7 +1007,14 @@ async fn authorize(
     let code_action = code_audit_action(path);
     request.extensions_mut().insert(principal);
     let response = next.run(request).await;
+    // A code handler audits its own outcome and renders its own error body;
+    // only failures it never saw (extractor rejections, the body limit, the
+    // request timeout) are audited and rendered here.
     if let Some(action) = code_action
+        && response
+            .extensions()
+            .get::<code::CodeRequestAudited>()
+            .is_none()
         && (response.status().is_client_error() || response.status().is_server_error())
     {
         record_audit(
@@ -1025,6 +1034,46 @@ async fn authorize(
         return code_http_error(response.status());
     }
     response
+}
+
+/// Renders framework-generated failures on API routes (JSON, query and path
+/// extractor rejections, the 413 body limit, the 408 request timeout, 405)
+/// in the same contract envelope as handler errors. Those come out of axum
+/// and tower-http as plain text; responses that are already JSON pass
+/// through untouched.
+async fn render_error_envelope(request: Request<axum::body::Body>, next: Next) -> Response {
+    const MAX_REJECTION_TEXT_BYTES: usize = 4 * 1024;
+    let api_route = request.uri().path().starts_with("/v1/");
+    let response = next.run(request).await;
+    let status = response.status();
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !api_route || is_json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let text = axum::body::to_bytes(body, MAX_REJECTION_TEXT_BYTES)
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .unwrap_or_default();
+    let message = if text.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_ascii_lowercase()
+    } else {
+        text
+    };
+    let mut rendered = ApiError::new(status, message).into_response();
+    for (name, value) in &parts.headers {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            rendered.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+    rendered
 }
 
 fn code_audit_action(path: &str) -> Option<&'static str> {
@@ -1093,6 +1142,7 @@ impl ApiError {
 
     fn retryable(&self) -> bool {
         self.status.is_server_error()
+            || self.status == StatusCode::REQUEST_TIMEOUT
             || self.status == StatusCode::TOO_MANY_REQUESTS
             || self.status == StatusCode::CONFLICT
     }
@@ -1143,11 +1193,26 @@ async fn audit_events(
     Extension(_principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<AuditParams>,
 ) -> Result<Json<Vec<AuditEvent>>, ApiError> {
-    state
-        .store
-        .audit_events(params.limit.clamp(1, 500))
+    let store = state.store.clone();
+    let limit = params.limit.clamp(1, 500);
+    run_store(move || store.audit_events(limit))
+        .await
         .map(Json)
         .map_err(|e| ApiError::from(internal_error(e)))
+}
+
+/// Run synchronous store work on Tokio's blocking pool, resuming a panic on
+/// the caller so failures look the same as running inline.
+async fn run_store<T, F>(work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("store task was cancelled: {error}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1240,6 +1305,8 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+const AUDIT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
 pub async fn serve(
     state: AppState,
     address: &str,
@@ -1257,6 +1324,25 @@ pub async fn serve(
         tracing::warn!(%socket, "serving a bearer-authenticated remote endpoint; terminate TLS upstream");
     }
     let listener = tokio::net::TcpListener::bind(address).await?;
+    // Audit rows are buffered in memory; background tasks can keep a store
+    // handle alive past shutdown, so flush explicitly once serving stops.
+    let store = state.store.clone();
+    // Recording only flushes when a later row arrives, so an idle server
+    // would otherwise hold its last rows in memory until shutdown.
+    let flusher = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(AUDIT_FLUSH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let store = store.clone();
+                if let Err(error) = run_store(move || store.flush_audit()).await {
+                    tracing::warn!(%error, "could not flush buffered audit events");
+                }
+            }
+        })
+    };
     let mut app = router(state);
     if let Some(directory) = web_dir {
         let index = directory.join("index.html");
@@ -1268,33 +1354,19 @@ pub async fn serve(
             app.fallback_service(ServeDir::new(directory).not_found_service(ServeFile::new(index)));
     }
     tracing::info!(%socket, web = web_dir.is_some(), "Cortana API listening");
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    flusher.abort();
+    if let Err(error) = run_store(move || store.flush_audit()).await {
+        tracing::warn!(%error, "could not flush buffered audit events at shutdown");
+    }
+    served?;
     Ok(())
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl-C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install terminate handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
+    crate::shutdown::shutdown_signal().await;
     tracing::info!("shutdown signal received");
 }
 

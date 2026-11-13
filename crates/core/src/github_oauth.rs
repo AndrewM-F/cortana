@@ -6,9 +6,7 @@
 //! Cortana stores only the resulting access token in an owner-only file.
 
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -17,13 +15,13 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::{Config, SourceConfig};
+use crate::oauth_common::{self, MAX_CREDENTIAL_BYTES};
 
 const DEVICE_CODE_ENDPOINT: &str = "https://github.com/login/device/code";
 const ACCESS_TOKEN_ENDPOINT: &str = "https://github.com/login/oauth/access_token";
 const API_ENDPOINT: &str = "https://api.github.com";
 const DEVICE_FLOW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CLIENT_FILE_BYTES: u64 = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_REPOSITORIES: usize = 1_000;
 const PAGE_SIZE: usize = 100;
@@ -94,12 +92,16 @@ struct GithubRepository {
 
 /// Run the GitHub OAuth device flow for one configured source.
 pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationOutcome> {
-    validate_source_name(selected)?;
     let source = configured_github_source(config, selected)?;
     let token_path = required_token_destination(source)?;
-    let client_path = required_secure_path(source.oauth_client.as_ref(), "GitHub OAuth client")?;
-    ensure_outside_filesystem_roots(config, &token_path, "token")?;
-    ensure_outside_filesystem_roots(config, client_path, "OAuth client")?;
+    let client_path = oauth_common::required_secure_path(
+        "GitHub",
+        source,
+        source.oauth_client.as_ref(),
+        "OAuth client",
+    )?;
+    oauth_common::ensure_outside_filesystem_roots("GitHub", config, &token_path, "token")?;
+    oauth_common::ensure_outside_filesystem_roots("GitHub", config, client_path, "OAuth client")?;
     anyhow::ensure!(
         token_path != client_path,
         "GitHub token and OAuth client paths must be different"
@@ -139,7 +141,11 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
         token_type.eq_ignore_ascii_case("bearer"),
         "GitHub returned an unsupported token type"
     );
-    validate_credential(&access_token, 16 * 1024, "GitHub access token")?;
+    oauth_common::validate_bearer_token(
+        "GitHub access token",
+        &access_token,
+        MAX_CREDENTIAL_BYTES,
+    )?;
     write_token(
         &token_path,
         &StoredToken {
@@ -161,7 +167,6 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
 /// repository content. The result is bounded to 1,000 entries for Desktop
 /// selection and is safe to serialize into the renderer.
 pub async fn list_repositories(config: &Config, selected: &str) -> Result<RepositoryList> {
-    validate_source_name(selected)?;
     let source = configured_github_source(config, selected)?;
     let token = access_token(config, source)?;
     let client = github_client()?;
@@ -291,17 +296,7 @@ fn github_client() -> Result<Client> {
 }
 
 fn configured_github_source<'a>(config: &'a Config, selected: &str) -> Result<&'a SourceConfig> {
-    let source = config
-        .sources
-        .iter()
-        .find(|source| source.name == selected)
-        .with_context(|| format!("configured source {selected} was not found"))?;
-    anyhow::ensure!(
-        source.kind == "github",
-        "source {} is not a GitHub connector",
-        source.name
-    );
-    Ok(source)
+    oauth_common::configured_source(config, selected, "GitHub", |kind| kind == "github")
 }
 
 fn access_token(config: &Config, source: &SourceConfig) -> Result<String> {
@@ -315,97 +310,53 @@ fn access_token(config: &Config, source: &SourceConfig) -> Result<String> {
     let token = config
         .environment_value(name)
         .with_context(|| format!("GitHub token environment variable {name} is not configured"))?;
-    validate_credential(&token, 16 * 1024, "GitHub access token")?;
+    oauth_common::validate_bearer_token("GitHub access token", &token, MAX_CREDENTIAL_BYTES)?;
     Ok(token)
 }
 
 fn read_token_file(path: &Path) -> Result<String> {
-    validate_secure_file(path, "GitHub token")?;
-    let body = fs::read(path).with_context(|| format!("read GitHub token {}", path.display()))?;
+    anyhow::ensure!(path.is_absolute(), "GitHub token path must be absolute");
+    let body =
+        oauth_common::read_private_file(path, "GitHub token", oauth_common::MAX_TOKEN_FILE_BYTES)?;
     let token: StoredToken =
         serde_json::from_slice(&body).context("GitHub token file is invalid")?;
     anyhow::ensure!(
         token.token_type.eq_ignore_ascii_case("bearer"),
         "GitHub token file has an unsupported token type"
     );
-    validate_credential(&token.access_token, 16 * 1024, "GitHub access token")?;
+    oauth_common::validate_bearer_token(
+        "GitHub access token",
+        &token.access_token,
+        MAX_CREDENTIAL_BYTES,
+    )?;
     Ok(token.access_token)
 }
 
 fn read_client_id(path: &Path) -> Result<String> {
-    validate_secure_file(path, "GitHub OAuth client")?;
-    let body =
-        fs::read(path).with_context(|| format!("read GitHub OAuth client {}", path.display()))?;
+    anyhow::ensure!(
+        path.is_absolute(),
+        "GitHub OAuth client path must be absolute"
+    );
+    let body = oauth_common::read_private_file(
+        path,
+        "GitHub OAuth client",
+        oauth_common::MAX_CLIENT_FILE_BYTES,
+    )?;
     let client: ClientFile =
         serde_json::from_slice(&body).context("GitHub OAuth client must contain client_id")?;
-    validate_credential(&client.client_id, 1024, "GitHub OAuth client id")?;
+    oauth_common::validate_bearer_token("GitHub OAuth client id", &client.client_id, 1024)?;
     Ok(client.client_id)
 }
 
-fn required_token_destination(source: &SourceConfig) -> Result<PathBuf> {
-    let path = source
-        .token
-        .clone()
-        .context("GitHub OAuth requires a token file destination")?;
-    anyhow::ensure!(
-        path.is_absolute(),
-        "GitHub token destination must be absolute"
-    );
-    reject_symlink_components(&path)?;
+fn required_token_destination(source: &SourceConfig) -> Result<std::path::PathBuf> {
+    let path = oauth_common::explicit_token_path("GitHub", source)?;
+    oauth_common::reject_symlink_components(&path)?;
     Ok(path)
-}
-
-fn required_secure_path<'a>(value: Option<&'a PathBuf>, label: &str) -> Result<&'a Path> {
-    let path = value.context(format!("GitHub source requires a {label} path"))?;
-    validate_secure_file(path, label)?;
-    Ok(path)
-}
-
-fn validate_secure_file(path: &Path, label: &str) -> Result<()> {
-    anyhow::ensure!(path.is_absolute(), "{label} path must be absolute");
-    reject_symlink_components(path)?;
-    let metadata = fs::symlink_metadata(path).with_context(|| format!("inspect {label}"))?;
-    anyhow::ensure!(metadata.is_file(), "{label} must be a regular file");
-    crate::oauth_common::ensure_owner_only(&metadata, label)?;
-    anyhow::ensure!(
-        metadata.len() <= MAX_CLIENT_FILE_BYTES,
-        "{label} exceeds 64 KiB"
-    );
-    Ok(())
 }
 
 fn write_token(path: &Path, token: &StoredToken) -> Result<()> {
-    reject_symlink_components(path)?;
-    let parent = path
-        .parent()
-        .context("GitHub token destination has no parent")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create GitHub token directory {}", parent.display()))?;
     let body = serde_json::to_vec_pretty(token)?;
-    anyhow::ensure!(
-        body.len() <= MAX_CLIENT_FILE_BYTES as usize,
-        "GitHub token payload is too large"
-    );
-    let temporary = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .context("create GitHub token file")?;
-    if let Err(error) = file.write_all(&body).and_then(|_| file.write_all(b"\n")) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).context("write GitHub token file");
-    }
-    file.sync_all().context("flush GitHub token file")?;
-    drop(file);
-    fs::rename(&temporary, path)
-        .with_context(|| format!("replace GitHub token {}", path.display()))?;
-    Ok(())
+    oauth_common::write_owner_only_file(path, &body, "GitHub token", "cortana-github-token")
 }
 
 fn validate_browser_url(value: &str) -> Result<String> {
@@ -425,80 +376,10 @@ fn validate_browser_url(value: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn validate_credential(value: &str, maximum: usize, label: &str) -> Result<()> {
-    anyhow::ensure!(!value.trim().is_empty(), "{label} is empty");
-    anyhow::ensure!(value.len() <= maximum, "{label} exceeds safety limit");
-    anyhow::ensure!(
-        !value
-            .chars()
-            .any(|character| character.is_control() || character.is_whitespace()),
-        "{label} contains whitespace or control characters"
-    );
-    Ok(())
-}
-
-fn reject_symlink_components(path: &Path) -> Result<()> {
-    let mut current = path.to_path_buf();
-    loop {
-        if let Ok(metadata) = fs::symlink_metadata(&current) {
-            anyhow::ensure!(
-                !metadata.file_type().is_symlink() || is_allowed_system_alias(&current),
-                "path component must not be a symlink"
-            );
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    Ok(())
-}
-
-fn is_allowed_system_alias(path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        path == Path::new("/tmp") || path == Path::new("/var") || path == Path::new("/etc")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-fn ensure_outside_filesystem_roots(config: &Config, candidate: &Path, label: &str) -> Result<()> {
-    let roots = config
-        .sources
-        .iter()
-        .filter(|source| source.kind == "filesystem")
-        .filter_map(|source| source.root.as_deref());
-    anyhow::ensure!(
-        !roots.clone().any(|root| candidate.starts_with(root)),
-        "GitHub {label} path must be outside every filesystem source root"
-    );
-    Ok(())
-}
-
-fn validate_source_name(value: &str) -> Result<()> {
-    anyhow::ensure!(
-        !value.is_empty() && value.len() <= 64,
-        "source name is invalid"
-    );
-    anyhow::ensure!(
-        value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-        "source name is invalid"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::PathBuf};
     use tempfile::TempDir;
 
     #[test]
@@ -528,6 +409,53 @@ mod tests {
         }
         assert_eq!(read_client_id(&client).expect("client id"), "Iv1.abc");
         assert_eq!(read_token_file(&token).expect("access token"), "gho_test");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_tokens_are_owner_only_in_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TempDir::new().expect("temp directory");
+        let token = directory.path().join("nested/token.json");
+        let access_token = ["gho", "written"].join("_");
+        write_token(
+            &token,
+            &StoredToken {
+                access_token: access_token.clone(),
+                token_type: "bearer".into(),
+                scope: Some("repo".into()),
+            },
+        )
+        .expect("write token");
+        assert_eq!(
+            fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(token.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "a newly created token directory must be private"
+        );
+        assert_eq!(read_token_file(&token).unwrap(), access_token);
+    }
+
+    #[test]
+    fn token_files_reject_tokens_with_internal_whitespace() {
+        let directory = TempDir::new().expect("temp directory");
+        let token = directory.path().join("token.json");
+        fs::write(
+            &token,
+            r#"{"access_token":"gho test","token_type":"bearer"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        oauth_common::set_owner_only(&token).unwrap();
+        assert!(read_token_file(&token).is_err());
     }
 
     #[test]

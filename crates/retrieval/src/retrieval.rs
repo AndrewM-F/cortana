@@ -129,6 +129,7 @@ pub async fn retrieve_scoped_with_status(
     .await
 }
 
+#[cfg(test)]
 pub async fn retrieve_sources_scoped(
     store: &Store,
     embedder: &Arc<dyn Embedder>,
@@ -146,11 +147,13 @@ pub async fn retrieve_sources_scoped(
         sources,
         limit,
         principal_acl,
+        RetrievalTuning::default(),
     )
     .await?
     .evidence)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn retrieve_sources_scoped_with_status(
     store: &Store,
     embedder: &Arc<dyn Embedder>,
@@ -159,6 +162,7 @@ pub async fn retrieve_sources_scoped_with_status(
     sources: &[String],
     limit: usize,
     principal_acl: &[String],
+    tuning: RetrievalTuning,
 ) -> Result<RetrievalOutcome> {
     validate_query(query)?;
     let mut unique_sources = sources
@@ -193,7 +197,7 @@ pub async fn retrieve_sources_scoped_with_status(
     let principal_acl = principal_acl.to_vec();
     let (fused, mut diagnostics, warning) = run_blocking(move || {
         let mut warning = warning;
-        let mut fused = HashMap::<String, (Evidence, f32)>::new();
+        let mut fused = FusedEvidence::new();
         let mut diagnostics = RetrievalDiagnostics {
             contract_version: RETRIEVAL_RANKING_VERSION,
             ..RetrievalDiagnostics::default()
@@ -207,7 +211,7 @@ pub async fn retrieve_sources_scoped_with_status(
                 Some(source),
                 result_limit,
                 &principal_acl,
-                RetrievalTuning::default(),
+                tuning,
             ) {
                 Ok(rows) => rows,
                 Err(error) if query_embedding.is_some() => {
@@ -224,7 +228,7 @@ pub async fn retrieve_sources_scoped_with_status(
                         Some(source),
                         result_limit,
                         &principal_acl,
-                        RetrievalTuning::default(),
+                        tuning,
                     )?
                 }
                 Err(error) => return Err(error),
@@ -241,31 +245,12 @@ pub async fn retrieve_sources_scoped_with_status(
                 result_limit,
                 rows.0,
             )?;
-            for (rank, evidence) in evidence.into_iter().enumerate() {
-                let key = evidence_dedupe_key(&evidence);
-                let reciprocal_rank = 1.0 / (60.0 + rank as f32 + 1.0);
-                fused
-                    .entry(key)
-                    .and_modify(|(_, score)| *score += reciprocal_rank)
-                    .or_insert((evidence, reciprocal_rank));
-            }
+            add_ranked(&mut fused, evidence);
         }
         Ok((fused, diagnostics, warning))
     })
     .await?;
-    let mut rows = fused
-        .into_values()
-        .map(|(mut evidence, fused_score)| {
-            evidence.score = fused_score;
-            evidence
-        })
-        .collect::<Vec<_>>();
-    rows.sort_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| left.chunk_id.cmp(&right.chunk_id))
-    });
+    let mut rows = ranked_by_fused_score(fused);
     let fused_candidates = rows.len();
     rows.truncate(result_limit);
     diagnostics.fused_candidates = fused_candidates;
@@ -420,7 +405,7 @@ async fn retrieve_with_timeout_status(
 /// on an async worker they stall every other request scheduled there and keep
 /// callers' deadline timers from firing. A panic in the closure is resumed
 /// on the caller so failures look the same as before.
-async fn run_blocking<T, F>(work: F) -> Result<T>
+pub(crate) async fn run_blocking<T, F>(work: F) -> Result<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
@@ -432,6 +417,18 @@ where
     }
 }
 
+/// Whether `query` could equal a code symbol's name or qualified name: one
+/// bounded token without whitespace that contains an identifier character.
+fn could_name_a_symbol(query: &str) -> bool {
+    let query = query.trim();
+    !query.is_empty()
+        && query.len() <= 256
+        && !query.chars().any(char::is_whitespace)
+        && query
+            .chars()
+            .any(|character| character.is_alphanumeric() || character == '_')
+}
+
 fn promote_exact_code_symbols(
     store: &Store,
     query: &str,
@@ -441,14 +438,28 @@ fn promote_exact_code_symbols(
     limit: usize,
     mut evidence: Vec<Evidence>,
 ) -> Result<Vec<Evidence>> {
-    let hits = store.search_code_symbols(
+    // Only a query equal to a symbol's name or qualified name is promoted, and
+    // symbol names never contain whitespace. Prose queries skip the symbol
+    // scan, which parses every visible code index.
+    if !could_name_a_symbol(query) {
+        return Ok(evidence);
+    }
+    // Promotion is an enhancement: a corpus past the symbol-scan budget, or
+    // any other symbol-index failure, must not fail the retrieval itself.
+    let hits = match store.search_code_symbols(
         query,
         project,
         source,
         &crate::code_intelligence::CodeSymbolFilters::default(),
         principal_acl,
         limit.max(1),
-    )?;
+    ) {
+        Ok(hits) => hits,
+        Err(error) => {
+            tracing::debug!(%error, "exact code-symbol promotion skipped");
+            return Ok(evidence);
+        }
+    };
     let exact = hits.into_iter().filter(|hit| hit.exact).collect::<Vec<_>>();
     if exact.is_empty() {
         return Ok(evidence);
@@ -779,6 +790,43 @@ fn dedupe_key(chunk: &StoredChunk) -> (&str, &str) {
         chunk.source.as_str(),
         chunk.uri.as_deref().unwrap_or(chunk.source_id.as_str()),
     )
+}
+
+/// Reciprocal-rank fusion accumulator keyed by document, so the same document
+/// reached through different chunks or result sets is boosted once instead of
+/// occupying several slots.
+pub(crate) type FusedEvidence = HashMap<String, (Evidence, f32)>;
+
+const RRF_K: f32 = 60.0;
+
+/// Add one ranked result set. A document keeps its first (best-ranked) chunk
+/// and accumulates the reciprocal rank of every appearance.
+pub(crate) fn add_ranked(fused: &mut FusedEvidence, rows: Vec<Evidence>) {
+    for (rank, evidence) in rows.into_iter().enumerate() {
+        let contribution = 1.0 / (RRF_K + rank as f32 + 1.0);
+        fused
+            .entry(evidence_dedupe_key(&evidence))
+            .and_modify(|(_, score)| *score += contribution)
+            .or_insert((evidence, contribution));
+    }
+}
+
+/// Fused rows, best first, with the fused score as each row's score.
+pub(crate) fn ranked_by_fused_score(fused: FusedEvidence) -> Vec<Evidence> {
+    let mut rows = fused
+        .into_values()
+        .map(|(mut evidence, fused_score)| {
+            evidence.score = fused_score;
+            evidence
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.chunk_id.cmp(&right.chunk_id))
+    });
+    rows
 }
 
 fn evidence_dedupe_key(evidence: &Evidence) -> String {
@@ -1178,6 +1226,54 @@ mod tests {
         );
         assert_eq!(outcome.evidence[0].metadata["code_evidence"]["exact"], true);
         assert!(outcome.evidence[0].content.contains("pub fn exact_symbol"));
+    }
+
+    #[test]
+    fn only_single_identifier_tokens_reach_the_symbol_scan() {
+        for query in ["exact_symbol", "crate::store::Store", "Foo.bar", "x"] {
+            assert!(could_name_a_symbol(query), "{query}");
+        }
+        for query in ["", "   ", "how does sync work", "a b", "---", "::"] {
+            assert!(!could_name_a_symbol(query), "{query:?}");
+        }
+        assert!(!could_name_a_symbol(&"a".repeat(257)));
+    }
+
+    #[tokio::test]
+    async fn a_failing_symbol_scan_leaves_retrieval_intact() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+        let evidence = vec![Evidence {
+            chunk_id: "chunk".into(),
+            source: "notes".into(),
+            source_id: "note".into(),
+            title: "Note".into(),
+            uri: None,
+            content: "body".into(),
+            score: 1.0,
+            semantic_rank: None,
+            lexical_rank: Some(1),
+            updated_at: Utc::now(),
+            metadata: json!({}),
+        }];
+        // A corrupt code index makes the symbol scan fail; the evidence that
+        // ranking already found must come back unchanged.
+        rusqlite::Connection::open(directory.path().join("store.sqlite3"))
+            .expect("second connection")
+            .execute_batch("DROP TABLE code_indexes")
+            .expect("break the code index");
+        let promoted = promote_exact_code_symbols(
+            &store,
+            "exact_symbol",
+            None,
+            None,
+            &["work".into()],
+            10,
+            evidence.clone(),
+        )
+        .expect("promotion is best-effort");
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].chunk_id, "chunk");
     }
 
     #[tokio::test]

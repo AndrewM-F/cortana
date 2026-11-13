@@ -32,7 +32,6 @@ import {
   registerUpdateServices,
   type UpdateShutdownTiming,
 } from '@adea-ai/app-framework/desktop-updater'
-import changelog from '../../../../CHANGELOG.md' with { type: 'text' }
 import { PACKAGED_IDENTITY, UPDATE_HELPER, appConfig } from '../app-config'
 import {
   bridgeExecutable,
@@ -41,6 +40,7 @@ import {
   createBridge,
   reconcileConnectors,
 } from './bridge'
+import { packagedChangelog } from './changelog'
 import { registerPickerServices } from './desktop-pickers'
 import { registerBridgeServices } from './desktop-services'
 import {
@@ -201,7 +201,7 @@ try {
       entryDirectory: import.meta.dir,
       dataDirectory,
       currentVersion: preparedUpdateStartup.currentVersion,
-      changelog,
+      changelog: packagedChangelog(import.meta.dir),
       helperScript: UPDATE_HELPER,
       startup: {
         savedChannel: preparedUpdateStartup.savedChannel,

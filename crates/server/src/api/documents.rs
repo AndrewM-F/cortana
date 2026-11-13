@@ -1,9 +1,19 @@
 use super::*;
 
+/// Runs on the blocking pool: the store calls below are synchronous SQLite
+/// reads and an audit write that must not stall Tokio's async workers.
 pub(super) async fn list_documents(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<DocumentListParams>,
+) -> Result<Json<DocumentListResponse>, ApiError> {
+    run_store(move || list_documents_blocking(&state, &principal, params)).await
+}
+
+fn list_documents_blocking(
+    state: &AppState,
+    principal: &Principal,
+    params: DocumentListParams,
 ) -> Result<Json<DocumentListResponse>, ApiError> {
     validate_document_scope("project", params.project.as_deref())?;
     validate_document_scope("source", params.source.as_deref())?;
@@ -34,8 +44,8 @@ pub(super) async fn list_documents(
                 None
             };
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "documents.list",
                 params.project.as_deref(),
                 params.source.as_deref(),
@@ -50,8 +60,8 @@ pub(super) async fn list_documents(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "documents.list",
                 params.project.as_deref(),
                 params.source.as_deref(),
@@ -59,16 +69,26 @@ pub(super) async fn list_documents(
                 None,
                 started,
             );
-            state.metrics.record(&principal, PrincipalMetric::Error);
+            state.metrics.record(principal, PrincipalMetric::Error);
             Err(internal_error(error).into())
         }
     }
 }
 
+/// Runs on the blocking pool: the store calls below are synchronous SQLite
+/// reads and an audit write that must not stall Tokio's async workers.
 pub(super) async fn document(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumPath(id): AxumPath<String>,
+) -> Result<Json<crate::store::DocumentDetail>, ApiError> {
+    run_store(move || document_blocking(&state, &principal, id)).await
+}
+
+fn document_blocking(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
 ) -> Result<Json<crate::store::DocumentDetail>, ApiError> {
     validate_document_id(&id)?;
     let started = Instant::now();
@@ -80,8 +100,8 @@ pub(super) async fn document(
         Ok(Some(mut document)) => {
             document.metadata = retrieval::sanitize_evidence_metadata(&document.metadata);
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "documents.read",
                 Some(&document.summary.project),
                 Some(&document.summary.source),
@@ -93,8 +113,8 @@ pub(super) async fn document(
         }
         Ok(None) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "documents.read",
                 None,
                 None,
@@ -109,8 +129,8 @@ pub(super) async fn document(
         }
         Err(error) => {
             record_audit(
-                &state,
-                &principal,
+                state,
+                principal,
                 "documents.read",
                 None,
                 None,
@@ -118,7 +138,7 @@ pub(super) async fn document(
                 None,
                 started,
             );
-            state.metrics.record(&principal, PrincipalMetric::Error);
+            state.metrics.record(principal, PrincipalMetric::Error);
             Err(internal_error(error).into())
         }
     }

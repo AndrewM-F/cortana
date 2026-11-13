@@ -1,26 +1,17 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{Duration as ChronoDuration, Utc};
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 use crate::config::{Config, SourceConfig};
-use crate::oauth_common::{
-    self, ensure_owner_only, reject_symlink, reject_symlink_components, validate_credential,
-};
+use crate::oauth_common::{self, reject_symlink, validate_credential};
 
 const AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-const MAX_CLIENT_FILE_BYTES: u64 = 64 * 1024;
-const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const GMAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
@@ -73,19 +64,14 @@ struct StoredToken<'a> {
 }
 
 pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationOutcome> {
-    validate_source_name(selected)?;
-    let source = config
-        .sources
-        .iter()
-        .find(|source| source.name == selected)
-        .with_context(|| format!("configured source {selected} was not found"))?;
-    anyhow::ensure!(
-        is_google_source(&source.kind),
-        "source {} is not a Google connector",
-        source.name
-    );
+    let source = oauth_common::configured_source(config, selected, "Google", is_google_source)?;
     let token_path = configured_token_path(config, source)?;
-    let client_path = required_secure_path(source, source.oauth_client.as_ref(), "OAuth client")?;
+    let client_path = oauth_common::required_secure_path(
+        "Google",
+        source,
+        source.oauth_client.as_ref(),
+        "OAuth client",
+    )?;
     crate::oauth_common::ensure_outside_filesystem_roots("Google", config, &token_path, "token")?;
     crate::oauth_common::ensure_outside_filesystem_roots(
         "Google",
@@ -148,9 +134,7 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
         client_secret: client.client_secret.as_deref().unwrap_or(""),
         scopes: &scopes,
         token_type: "Bearer",
-        expiry: (Utc::now()
-            + ChronoDuration::seconds(i64::try_from(token.expires_in).unwrap_or(3600)))
-        .to_rfc3339(),
+        expiry: oauth_common::expiry_after_seconds(token.expires_in, "Google")?,
     };
     write_token(&token_path, &stored)?;
 
@@ -164,17 +148,8 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
 }
 
 fn read_client_file(path: &Path) -> Result<InstalledClient> {
-    reject_symlink(path)?;
-    reject_symlink_components(path)?;
-    let metadata =
-        fs::metadata(path).with_context(|| format!("inspect OAuth client {}", path.display()))?;
-    anyhow::ensure!(metadata.is_file(), "OAuth client must be a regular file");
-    ensure_owner_only(&metadata, "OAuth client")?;
-    anyhow::ensure!(
-        metadata.len() <= MAX_CLIENT_FILE_BYTES,
-        "OAuth client file exceeds 64 KiB"
-    );
-    let body = fs::read(path).with_context(|| format!("read OAuth client {}", path.display()))?;
+    let body =
+        oauth_common::read_private_file(path, "OAuth client", oauth_common::MAX_CLIENT_FILE_BYTES)?;
     let client: ClientFile = serde_json::from_slice(&body).context(
         "OAuth client JSON must contain credentials for a Google Desktop app under `installed`",
     )?;
@@ -186,58 +161,28 @@ fn read_client_file(path: &Path) -> Result<InstalledClient> {
 }
 
 fn read_existing_refresh_token(path: &Path) -> Result<Option<String>> {
+    // A dangling symlink must be rejected rather than treated as absent.
     reject_symlink(path)?;
-    reject_symlink_components(path)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let metadata =
-        fs::metadata(path).with_context(|| format!("inspect Google token {}", path.display()))?;
-    anyhow::ensure!(metadata.is_file(), "Google token must be a regular file");
-    ensure_owner_only(&metadata, "Google token")?;
-    anyhow::ensure!(
-        metadata.len() <= MAX_CLIENT_FILE_BYTES,
-        "Google token file exceeds 64 KiB"
-    );
-    let token: ExistingToken = serde_json::from_slice(
-        &fs::read(path).with_context(|| format!("read Google token {}", path.display()))?,
-    )
-    .context("existing Google token JSON is invalid")?;
+    let body = match oauth_common::read_private_file(
+        path,
+        "Google token",
+        oauth_common::MAX_TOKEN_FILE_BYTES,
+    ) {
+        Ok(body) => body,
+        Err(error) if oauth_common::is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let token: ExistingToken =
+        serde_json::from_slice(&body).context("existing Google token JSON is invalid")?;
     if let Some(refresh_token) = token.refresh_token.as_deref() {
         validate_credential("Google refresh token", refresh_token, 16 * 1024)?;
     }
     Ok(token.refresh_token)
 }
 
-fn required_secure_path<'a>(
-    source: &SourceConfig,
-    value: Option<&'a PathBuf>,
-    label: &str,
-) -> Result<&'a Path> {
-    let path = value
-        .map(PathBuf::as_path)
-        .with_context(|| format!("Google source {} requires {label} path", source.name))?;
-    anyhow::ensure!(
-        path.is_absolute()
-            && path.parent().is_some()
-            && path
-                .parent()
-                .is_some_and(|parent| parent.parent().is_some())
-            && !path.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            }),
-        "Google source {} {label} path must be absolute and outside the filesystem root",
-        source.name
-    );
-    Ok(path)
-}
-
 fn configured_token_path(config: &Config, source: &SourceConfig) -> Result<PathBuf> {
-    if let Some(path) = source.token.as_ref() {
-        return Ok(required_secure_path(source, Some(path), "token")?.to_path_buf());
+    if source.token.is_some() {
+        return oauth_common::explicit_token_path("Google", source);
     }
     let token_env = source
         .token_env
@@ -253,7 +198,7 @@ fn configured_token_path(config: &Config, source: &SourceConfig) -> Result<PathB
         format!("Google token path environment variable {token_env} is not set")
     })?;
     let path = PathBuf::from(value.trim());
-    Ok(required_secure_path(source, Some(&path), "token")?.to_path_buf())
+    Ok(oauth_common::required_secure_path("Google", source, Some(&path), "token")?.to_path_buf())
 }
 
 fn scopes_for_token(config: &Config, token_path: &Path) -> Result<Vec<String>> {
@@ -312,33 +257,16 @@ async fn exchange_code(
     verifier: &str,
     code: &str,
 ) -> Result<TokenResponse> {
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .redirect(Policy::none())
-        .build()?;
-    let mut form = vec![
-        ("client_id", client.client_id.as_str()),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("grant_type", "authorization_code"),
-        ("redirect_uri", redirect_uri),
-    ];
-    if let Some(secret) = client.client_secret.as_deref() {
-        form.push(("client_secret", secret));
-    }
-    let response = http
-        .post(TOKEN_ENDPOINT)
-        .form(&form)
-        .send()
-        .await
-        .context("exchange Google authorization code")?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "Google token exchange failed with status {}",
-        response.status().as_u16()
-    );
-    oauth_common::bounded_json(response, MAX_TOKEN_RESPONSE_BYTES, "Google").await
+    oauth_common::exchange_pkce_code(
+        TOKEN_ENDPOINT,
+        &client.client_id,
+        client.client_secret.as_deref(),
+        redirect_uri,
+        verifier,
+        code,
+        "Google",
+    )
+    .await
 }
 
 fn verify_granted_scopes(requested: &[String], granted: Option<&str>) -> Result<()> {
@@ -360,23 +288,6 @@ fn write_token(path: &Path, token: &StoredToken<'_>) -> Result<()> {
     oauth_common::write_owner_only_file(path, &body, "Google token", "cortana-google-token")
 }
 
-fn validate_source_name(value: &str) -> Result<()> {
-    anyhow::ensure!(
-        !value.is_empty()
-            && value.len() <= 64
-            && value.chars().all(|character| {
-                character.is_ascii_lowercase()
-                    || character.is_ascii_digit()
-                    || matches!(character, '-' | '_')
-            })
-            && value.chars().next().is_some_and(
-                |character| character.is_ascii_lowercase() || character.is_ascii_digit()
-            ),
-        "source name is invalid"
-    );
-    Ok(())
-}
-
 fn is_google_source(kind: &str) -> bool {
     matches!(kind, "google-drive" | "gmail" | "google-calendar")
 }
@@ -384,6 +295,7 @@ fn is_google_source(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn authorization_url_uses_pkce_loopback_and_minimal_scopes() {

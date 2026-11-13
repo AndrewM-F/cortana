@@ -340,6 +340,9 @@ pub fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result
         return Err("connector command must use the bundled cortana-connectors executable".into());
     }
     reject_symlink(config_path)?;
+    // Same lock as settings saves, so this read-modify-write cannot interleave
+    // with (and silently undo) a concurrent settings or schedule update.
+    let _config_lock = lock_config_file(config_path)?;
     let mut root = read_config(config_path)?;
     let connectors = root
         .entry("connectors")
@@ -453,13 +456,17 @@ pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<Strin
     if !matches!(scope, "query" | "status" | "admin" | "memory") {
         return Err("unsupported desktop bearer scope".into());
     }
-    let root = read_config(config_path)?;
-    let principals = configured_auth_principals(&root);
+    let inputs = bearer_inputs(config_path)?;
+    let BearerInputs {
+        principals,
+        native,
+        secrets,
+        ..
+    } = inputs.as_ref();
+    let native = *native;
     if principals.is_empty() {
         return Ok(None);
     }
-    let native = secret_storage_backend(&root) == "native";
-    let secrets = read_secret_map(&secret_path(&root, config_path)?)?;
     let has = |principal: &AuthPrincipalSettings, wanted: &str| {
         principal.scopes.iter().any(|value| value == wanted)
     };
@@ -483,12 +490,7 @@ pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<Strin
                 }
             }
         }
-        if let Some(value) = secrets
-            .get(name)
-            .cloned()
-            .or_else(|| std::env::var(name).ok())
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(value) = env_or_file_value(secrets, name) {
             return Ok(Some(value));
         }
     }
@@ -497,9 +499,85 @@ pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<Strin
     }))
 }
 
+/// The parsed config and secret-file inputs of [`desktop_bearer_at`]. Every
+/// `brain_*` request needs a bearer, so they are cached per config path and
+/// reused while neither file has changed (same inode, size and mtime). The
+/// process environment and the OS credential store are still read per call.
+struct BearerInputs {
+    config_stamp: Option<FileStamp>,
+    secret_path: PathBuf,
+    secret_stamp: Option<FileStamp>,
+    principals: Vec<AuthPrincipalSettings>,
+    native: bool,
+    secrets: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+/// The file's identity for cache validation, or `None` when it is absent.
+fn file_stamp(path: &Path) -> Result<Option<FileStamp>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(FileStamp {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            },
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
+    }
+}
+
+static BEARER_INPUTS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<BearerInputs>>>> =
+    OnceLock::new();
+
+fn bearer_inputs(config_path: &Path) -> Result<std::sync::Arc<BearerInputs>, String> {
+    let cache = BEARER_INPUTS.get_or_init(Mutex::default);
+    let config_stamp = file_stamp(config_path)?;
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(config_path)
+        .cloned();
+    if let Some(cached) = cached
+        && cached.config_stamp == config_stamp
+        && cached.secret_stamp == file_stamp(&cached.secret_path)?
+    {
+        return Ok(cached);
+    }
+    let root = read_config(config_path)?;
+    let secret_path = secret_path(&root, config_path)?;
+    let secret_stamp = file_stamp(&secret_path)?;
+    let inputs = std::sync::Arc::new(BearerInputs {
+        // Stamped before the reads, so a write racing them only causes one
+        // extra reload on the next call.
+        config_stamp,
+        secrets: read_secret_map(&secret_path)?,
+        secret_path,
+        secret_stamp,
+        principals: configured_auth_principals(&root),
+        native: secret_storage_backend(&root) == "native",
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(config_path.to_path_buf(), std::sync::Arc::clone(&inputs));
+    Ok(inputs)
+}
+
 /// The value stored for environment variable `name` by the config at
-/// `config_path`: native secure storage, then its secrets file, then the
-/// process environment.
+/// `config_path`: native secure storage, then the process environment, then
+/// its secrets file (the runtime lets the process environment override the
+/// file).
 pub fn secret_value_for_env(config_path: &Path, name: &str) -> Result<Option<String>, String> {
     validate_env_name(name)?;
     let root = read_config(config_path)?;
@@ -510,11 +588,7 @@ pub fn secret_value_for_env(config_path: &Path, name: &str) -> Result<Option<Str
     }
     let path = secret_path(&root, config_path)?;
     let secrets = read_secret_map(&path)?;
-    Ok(secrets
-        .get(name)
-        .cloned()
-        .or_else(|| std::env::var(name).ok())
-        .filter(|value| !value.is_empty()))
+    Ok(env_or_file_value(&secrets, name))
 }
 
 pub fn desktop_audit_events_at(
@@ -688,6 +762,7 @@ impl SettingsStore {
             .map_err(|error| format!("serialize settings: {error}"))?;
         if self.config_path.exists() {
             let backup = self.config_path.with_extension("toml.backup");
+            reject_symlink(&backup)?;
             fs::copy(&self.config_path, &backup)
                 .map_err(|error| format!("back up Cortana settings: {error}"))?;
             set_owner_only(&backup)?;
@@ -2459,22 +2534,46 @@ fn normalize_string_list(
     Ok(())
 }
 
-fn read_config(path: &Path) -> Result<Table, String> {
+/// Read a settings file without following a symlink at `path`, or `None` when
+/// it does not exist. The symlink check and the read happen on one open file
+/// descriptor (`O_NOFOLLOW`), so the file cannot be swapped for a symlink
+/// between the check and the read.
+fn read_settings_file(path: &Path, what: &str) -> Result<Option<String>, String> {
     reject_symlink(path)?;
-    if !path.exists() {
-        return Ok(Table::new());
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
-    let body =
-        fs::read_to_string(path).map_err(|error| format!("read Cortana settings: {error}"))?;
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!("refusing to use symlinked file {}", path.display()));
+        }
+        Err(error) => return Err(format!("read {what}: {error}")),
+    };
+    let mut body = String::new();
+    file.read_to_string(&mut body)
+        .map_err(|error| format!("read {what}: {error}"))?;
+    Ok(Some(body))
+}
+
+fn read_config(path: &Path) -> Result<Table, String> {
+    let Some(body) = read_settings_file(path, "Cortana settings")? else {
+        return Ok(Table::new());
+    };
     toml::from_str(&body).map_err(|error| format!("parse Cortana settings: {error}"))
 }
 
-fn read_secret_map(path: &Path) -> Result<BTreeMap<String, String>, String> {
-    reject_symlink(path)?;
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let body = fs::read_to_string(path).map_err(|error| format!("read secret file: {error}"))?;
+/// Parse an env file with the runtime's semantics (`Config::load_environment`
+/// in `crates/core`): `NAME=value` lines, `#` comments, names of ASCII
+/// alphanumerics and `_`, surrounding quotes trimmed, and a duplicate name or a
+/// NUL in a value rejected rather than resolved last-wins.
+fn parse_secret_map(body: &str) -> Result<BTreeMap<String, String>, String> {
     let mut values = BTreeMap::new();
     for (line_number, raw) in body.lines().enumerate() {
         let line = raw.trim();
@@ -2484,11 +2583,48 @@ fn read_secret_map(path: &Path) -> Result<BTreeMap<String, String>, String> {
         let (name, value) = line
             .split_once('=')
             .ok_or_else(|| format!("invalid secret file line {}", line_number + 1))?;
-        let name = name.trim().to_string();
-        validate_env_name(&name)?;
-        values.insert(name, value.trim().trim_matches(['"', '\'']).to_string());
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|character| character == '_' || character.is_ascii_alphanumeric())
+        {
+            return Err(format!(
+                "invalid environment variable name at secret file line {}",
+                line_number + 1
+            ));
+        }
+        let value = value.trim().trim_matches(['"', '\'']);
+        if value.contains('\0') {
+            return Err(format!(
+                "environment variable value contains NUL at secret file line {}",
+                line_number + 1
+            ));
+        }
+        if values.insert(name.to_string(), value.to_string()).is_some() {
+            return Err(format!(
+                "duplicate environment variable at secret file line {}",
+                line_number + 1
+            ));
+        }
     }
     Ok(values)
+}
+
+fn read_secret_map(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    match read_settings_file(path, "secret file")? {
+        Some(body) => parse_secret_map(&body),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// Resolve `name` the way the runtime does: the process environment overrides
+/// the env file. An empty value counts as unset.
+fn env_or_file_value(secrets: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .or_else(|| secrets.get(name).cloned())
+        .filter(|value| !value.is_empty())
 }
 
 fn render_secrets(values: &BTreeMap<String, String>) -> String {
@@ -2510,14 +2646,33 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(parent).map_err(|error| format!("create settings directory: {error}"))?;
     set_directory_owner_only(parent)?;
+    replace_file_atomically(path, bytes, "settings")?;
+    set_owner_only(path)
+}
+
+/// A temporary file name in `parent` no other writer in this or another
+/// process uses at the same time.
+pub(crate) fn unique_temporary(parent: &Path, label: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let temp = parent.join(format!(
-        ".cortana-settings-{}-{nonce}.tmp",
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(
+        ".cortana-{label}-{}-{nonce}-{sequence}.tmp",
         std::process::id()
-    ));
+    ))
+}
+
+/// Replace `path` with `bytes` (mode 0600 on Unix) so readers see either the
+/// old or the new content: write and sync a unique temporary file beside it,
+/// rename it over `path`, then sync the directory so the rename itself is
+/// durable. The temporary file is removed on any failure.
+pub(crate) fn replace_file_atomically(path: &Path, bytes: &[u8], what: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let temp = unique_temporary(parent, what);
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -2527,12 +2682,31 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let mut file = options
         .open(&temp)
-        .map_err(|error| format!("create temporary settings: {error}"))?;
-    file.write_all(bytes)
+        .map_err(|error| format!("create temporary {what}: {error}"))?;
+    let written = file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|error| format!("write settings: {error}"))?;
-    fs::rename(&temp, path).map_err(|error| format!("replace settings: {error}"))?;
-    set_owner_only(path)
+        .map_err(|error| format!("write {what}: {error}"))
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temp, path).map_err(|error| format!("replace {what}: {error}"))
+        });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    sync_directory(parent);
+    Ok(())
+}
+
+/// Best-effort fsync of a directory so a rename in it survives a crash.
+fn sync_directory(directory: &Path) {
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(directory) {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
 }
 
 fn validate_portable_path(path: &Path, must_exist: bool) -> Result<(), String> {
@@ -2748,8 +2922,11 @@ fn trim_audit_log(path: &Path, max_events: usize) -> Result<(), String> {
         retained.push_back(line);
     }
 
-    let temporary = path.with_extension(format!("jsonl.trim.{}", std::process::id()));
-    reject_symlink(&temporary)?;
+    let temporary = unique_temporary(
+        path.parent()
+            .ok_or_else(|| "desktop audit log has no parent directory".to_string())?,
+        "audit-trim",
+    );
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2830,11 +3007,22 @@ fn set_directory_owner_only(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `url` names the loopback host Cortana treats as local: `localhost`,
+/// `127.0.0.1`, or `::1`. Compares the parsed host, because `host_str()`
+/// renders an IPv6 literal with brackets (`[::1]`).
+pub(crate) fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
 fn provider_kind(base_url: String) -> String {
     let loopback = url::Url::parse(&base_url)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"));
+        .is_some_and(|url| is_loopback_url(&url));
     if loopback {
         "local".into()
     } else {
@@ -2855,7 +3043,7 @@ fn validate_url(name: &str, value: &str) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{name} URL must use HTTP or HTTPS"));
     }
-    let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    let is_loopback = is_loopback_url(&url);
     if url.scheme() == "http" && !is_loopback {
         return Err(format!("{name} cloud URL must use HTTPS"));
     }
@@ -2873,7 +3061,7 @@ fn validate_url(name: &str, value: &str) -> Result<(), String> {
 
 fn validate_provider_url(name: &str, provider: &str, value: &str) -> Result<(), String> {
     let url = url::Url::parse(value).map_err(|_| format!("{name} URL is invalid"))?;
-    let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    let is_loopback = is_loopback_url(&url);
     match (provider, is_loopback) {
         ("local", true) | ("cloud", false) => Ok(()),
         ("local", false) => Err(format!("{name} local provider must use a loopback URL")),
@@ -4351,5 +4539,168 @@ scopes = ["status"]
         let few = desktop_audit_events_at(&config_path, 3).expect("read audit events");
         assert_eq!(few.len(), 3);
         assert_eq!(few[0]["id"], 399);
+    }
+
+    #[test]
+    fn ipv6_loopback_is_local_and_may_use_http() {
+        let parse = |value: &str| url::Url::parse(value).expect("url");
+        assert!(is_loopback_url(&parse("http://[::1]:6999/v1")));
+        assert!(is_loopback_url(&parse("http://localhost:6999/v1")));
+        assert!(is_loopback_url(&parse("http://127.0.0.1:6999/v1")));
+        assert!(!is_loopback_url(&parse("http://[::2]:6999/v1")));
+        assert!(!is_loopback_url(&parse("http://localhost.example.com/v1")));
+        assert_eq!(provider_kind("http://[::1]:6999/v1".into()), "local");
+        assert!(validate_url("embedding", "http://[::1]:6999/v1").is_ok());
+        assert!(validate_provider_url("embedding", "local", "http://[::1]:6999/v1").is_ok());
+        assert!(validate_provider_url("embedding", "cloud", "https://[::1]/v1").is_err());
+    }
+
+    #[test]
+    fn connector_command_waits_for_the_config_lock() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let command = if cfg!(windows) {
+            PathBuf::from(r"C:\opt\cortana\venv\Scripts\cortana-connectors.exe")
+        } else {
+            PathBuf::from("/opt/cortana/venv/bin/cortana-connectors")
+        };
+        let held = lock_config_file(&config_path).expect("hold config lock");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_config = config_path.clone();
+        let worker = std::thread::spawn(move || {
+            let result = configure_connector_command_at(&worker_config, &command);
+            done_tx.send(result).expect("signal completion");
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "configuring the connector must wait for the settings lock"
+        );
+        drop(held);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("configure finished after the lock was released")
+            .expect("configure connector command");
+        worker.join().expect("worker");
+    }
+
+    #[test]
+    fn secret_file_parser_matches_runtime_semantics() {
+        let parsed =
+            parse_secret_map("# comment\nlower_case=1\nQUOTED=\"two\"\n").expect("valid env file");
+        assert_eq!(parsed["lower_case"], "1");
+        assert_eq!(parsed["QUOTED"], "two");
+        assert!(
+            parse_secret_map("A=1\nA=2\n")
+                .expect_err("duplicate names are rejected")
+                .contains("duplicate")
+        );
+        assert!(parse_secret_map("BAD-NAME=1\n").is_err());
+        assert!(parse_secret_map("A=x\0y\n").is_err());
+    }
+
+    #[test]
+    fn process_environment_overrides_the_secret_file() {
+        let name = format!("CORTANA_DESKTOP_ENV_PRECEDENCE_{}", std::process::id());
+        let mut secrets = BTreeMap::new();
+        secrets.insert(name.clone(), "from-file".to_string());
+        assert_eq!(
+            env_or_file_value(&secrets, &name).as_deref(),
+            Some("from-file")
+        );
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var(&name, "from-env") };
+        let value = env_or_file_value(&secrets, &name);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(&name) };
+        assert_eq!(value.as_deref(), Some("from-env"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_reads_refuse_symlinks() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let target = temp.path().join("target.toml");
+        fs::write(&target, "[runtime]\n").expect("target");
+        let linked = temp.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &linked).expect("symlink");
+        assert!(
+            read_config(&linked)
+                .expect_err("symlinked config must fail")
+                .contains("symlinked")
+        );
+        assert!(
+            read_config(&temp.path().join("missing.toml"))
+                .expect("missing config is empty")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn desktop_bearer_cache_follows_config_and_secret_changes() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config.toml");
+        let secrets = temp.path().join("secrets.env");
+        let principal = |name: &str| {
+            format!(
+                "[[auth.tokens]]\nprincipal = \"desk\"\ntoken_env = \"{name}\"\nscopes = [\"query\"]\n"
+            )
+        };
+        fs::write(&config_path, principal("CORTANA_BEARER_CACHE_A")).expect("config");
+        fs::write(&secrets, "CORTANA_BEARER_CACHE_A=first\n").expect("secrets");
+        assert_eq!(
+            desktop_bearer_at(&config_path, "query"),
+            Ok(Some("first".into()))
+        );
+        assert_eq!(
+            desktop_bearer_at(&config_path, "query"),
+            Ok(Some("first".into())),
+            "an unchanged pair of files is served from the cache"
+        );
+        fs::write(&secrets, "CORTANA_BEARER_CACHE_A=second-value\n").expect("rotate secret");
+        assert_eq!(
+            desktop_bearer_at(&config_path, "query"),
+            Ok(Some("second-value".into())),
+            "a rotated secret file is re-read"
+        );
+        fs::write(
+            &secrets,
+            "CORTANA_BEARER_CACHE_A=second-value\nCORTANA_BEARER_CACHE_BB=third\n",
+        )
+        .expect("add secret");
+        fs::write(&config_path, principal("CORTANA_BEARER_CACHE_BB")).expect("config change");
+        assert_eq!(
+            desktop_bearer_at(&config_path, "query"),
+            Ok(Some("third".into())),
+            "a changed config is re-read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_leaves_no_temporary_file_on_failure() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        // Renaming a file over a non-empty directory fails after the
+        // temporary file was written.
+        let target = temp.path().join("occupied");
+        fs::create_dir(&target).expect("directory target");
+        fs::write(target.join("child"), b"x").expect("child");
+        assert!(replace_file_atomically(&target, b"body", "test").is_err());
+        let leftovers = fs::read_dir(temp.path())
+            .expect("list")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "the temporary file is removed");
+
+        let file = temp.path().join("file.toml");
+        replace_file_atomically(&file, b"one", "test").expect("first write");
+        replace_file_atomically(&file, b"two", "test").expect("replace");
+        assert_eq!(fs::read(&file).expect("read"), b"two");
+        assert_ne!(
+            unique_temporary(temp.path(), "x"),
+            unique_temporary(temp.path(), "x")
+        );
     }
 }

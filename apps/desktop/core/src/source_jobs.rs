@@ -302,7 +302,7 @@ fn validate_github_repository_payload(value: &Value) -> Result<(), String> {
             .get("html_url")
             .and_then(Value::as_str)
             .ok_or_else(|| "GitHub repository discovery returned an invalid URL".to_string())?;
-        let url = reqwest::Url::parse(html_url)
+        let url = url::Url::parse(html_url)
             .map_err(|_| "GitHub repository discovery returned an invalid URL".to_string())?;
         if url.scheme() != "https" || url.host_str() != Some("github.com") {
             return Err("GitHub repository discovery returned an unsafe URL".into());
@@ -1121,7 +1121,7 @@ pub fn open_setup(config_path: &Path, source_name: &str) -> Result<SetupOpenOutc
         "source": &source.name,
         "kind": &source.kind,
         "project": &source.project,
-        "url_origin": reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_string)),
+        "url_origin": url::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_string)),
         "secret_values_recorded": false,
     });
     let _ = settings::append_audit_event(config_path, &event);
@@ -1486,20 +1486,23 @@ fn validate_job_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Append one raw output chunk to the job log, keeping the most recent
+/// [`MAX_LOG_BYTES`]: the end of a failing run is what explains it. Chunks are
+/// pipe reads that can split a line anywhere, so they are joined as-is, with
+/// control characters other than newline and tab removed.
 fn append_bounded_log(log: &mut String, bytes: &[u8]) {
-    let line = sanitize_log(&String::from_utf8_lossy(bytes), usize::MAX);
-    if line.is_empty() || log.len() >= MAX_LOG_BYTES {
-        return;
+    log.extend(String::from_utf8_lossy(bytes).chars().filter(|character| {
+        *character == '\n'
+            || *character == '\t'
+            || (!character.is_control() && *character != '\u{1b}')
+    }));
+    if log.len() > MAX_LOG_BYTES {
+        let mut start = log.len() - MAX_LOG_BYTES;
+        while !log.is_char_boundary(start) {
+            start += 1;
+        }
+        log.drain(..start);
     }
-    if !log.is_empty() {
-        log.push('\n');
-    }
-    let remaining = MAX_LOG_BYTES.saturating_sub(log.len());
-    let mut end = line.len().min(remaining);
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    log.push_str(&line[..end]);
 }
 
 fn audit(config_path: &Path, snapshot: &SourceJobSnapshot, phase: &str) {
@@ -1668,6 +1671,22 @@ mod tests {
         assert_eq!(log, "hello[31mworld");
         append_bounded_log(&mut log, &vec![b'x'; MAX_LOG_BYTES * 2]);
         assert!(log.len() <= MAX_LOG_BYTES);
+    }
+
+    #[test]
+    fn logs_keep_the_tail_and_join_split_chunks() {
+        let mut log = String::new();
+        append_bounded_log(&mut log, b"progress 4");
+        append_bounded_log(&mut log, b"2%\nnext line\n");
+        assert_eq!(log, "progress 42%\nnext line\n");
+        append_bounded_log(&mut log, &vec![b'x'; MAX_LOG_BYTES]);
+        append_bounded_log(&mut log, "\u{e9}rror: final cause".as_bytes());
+        assert!(log.len() <= MAX_LOG_BYTES);
+        assert!(
+            log.ends_with("\u{e9}rror: final cause"),
+            "the newest output is kept"
+        );
+        assert!(!log.contains("progress"), "the oldest output is dropped");
     }
 
     #[test]
