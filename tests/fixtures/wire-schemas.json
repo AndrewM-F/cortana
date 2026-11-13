@@ -681,6 +681,14 @@
           "project": {
             "type": "string"
           },
+          "secret_documents_redacted": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "secret_documents_skipped": {
+            "type": "integer",
+            "format": "int64"
+          },
           "source": {
             "type": "string"
           },
@@ -700,7 +708,9 @@
           "progress_bytes",
           "budget_documents",
           "budget_bytes",
-          "budget_seconds"
+          "budget_seconds",
+          "secret_documents_redacted",
+          "secret_documents_skipped"
         ]
       },
       "SourceValidationSummary": {
@@ -754,6 +764,11 @@
           },
           "project": {
             "type": "string"
+          },
+          "secret_paths_skipped": {
+            "type": ["integer", "null"],
+            "format": "uint",
+            "minimum": 0
           },
           "source": {
             "type": "string"
@@ -1574,6 +1589,11 @@
           },
           "project": {
             "type": "string"
+          },
+          "secret_paths_skipped": {
+            "type": ["integer", "null"],
+            "format": "uint",
+            "minimum": 0
           },
           "source": {
             "type": "string"

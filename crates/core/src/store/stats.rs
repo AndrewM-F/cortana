@@ -45,7 +45,8 @@ impl Store {
         let mut sync_statement = connection.prepare(
             "SELECT source,project,status,started_at,completed_at,documents,bytes,deleted,
                     progress_documents,progress_bytes,progress_updated_at,
-                    budget_documents,budget_bytes,budget_seconds
+                    budget_documents,budget_bytes,budget_seconds,
+                    secret_documents_redacted,secret_documents_skipped
              FROM (
                SELECT sync_runs.*,
                       ROW_NUMBER() OVER (
@@ -74,6 +75,8 @@ impl Store {
                     budget_documents: row.get(11)?,
                     budget_bytes: row.get(12)?,
                     budget_seconds: row.get(13)?,
+                    secret_documents_redacted: row.get(14)?,
+                    secret_documents_skipped: row.get(15)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -145,7 +148,8 @@ impl Store {
         let mut sync_statement = connection.prepare(
             "SELECT source,project,status,started_at,completed_at,documents,bytes,deleted,
                     progress_documents,progress_bytes,progress_updated_at,
-                    budget_documents,budget_bytes,budget_seconds
+                    budget_documents,budget_bytes,budget_seconds,
+                    secret_documents_redacted,secret_documents_skipped
              FROM (
                SELECT sync_runs.*,
                       ROW_NUMBER() OVER (
@@ -174,6 +178,8 @@ impl Store {
                     budget_documents: row.get(11)?,
                     budget_bytes: row.get(12)?,
                     budget_seconds: row.get(13)?,
+                    secret_documents_redacted: row.get(14)?,
+                    secret_documents_skipped: row.get(15)?,
                 })
             })?
             .filter_map(|row| match row {

@@ -31,6 +31,127 @@ fn document(source_id: &str, content: &str) -> Document {
     }
 }
 
+#[test]
+fn sensitive_path_cleanup_removes_old_records_only_in_exact_source_scope() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("cortana.sqlite3")).expect("store");
+    let embedding = vec![0.25_f32, -0.5];
+    let mut sensitive_paths = [
+        document(".ssh/config.md", "synthetic old credential fixture"),
+        document(".env.local", "synthetic old credential fixture"),
+    ];
+    for entry in &mut sensitive_paths {
+        entry.source = "work-code".into();
+        entry.project = "work".into();
+        store
+            .upsert(
+                entry,
+                &[("synthetic old credential fixture".into(), embedding.clone())],
+            )
+            .expect("seed previously indexed secret path");
+    }
+    let mut code_path = document(
+        "repo-123:.aws/config.ts",
+        "synthetic old credential fixture",
+    );
+    code_path.source = "work-code".into();
+    code_path.project = "work".into();
+    code_path.metadata = serde_json::json!({"code": {"repository_id": "repo-123"}});
+    store
+        .upsert(
+            &code_path,
+            &[("synthetic old credential fixture".into(), embedding.clone())],
+        )
+        .expect("seed code path under a credential directory");
+    let mut safe = document("notes.md", "ordinary safe fixture");
+    safe.source = "work-code".into();
+    safe.project = "work".into();
+    store
+        .upsert(
+            &safe,
+            &[("ordinary safe fixture".into(), embedding.clone())],
+        )
+        .expect("seed safe source document");
+    let mut other_scope = document(".ssh/keep.md", "other scope fixture");
+    other_scope.source = "other-source".into();
+    other_scope.project = "other".into();
+    store
+        .upsert(&other_scope, &[("other scope fixture".into(), embedding)])
+        .expect("seed matching path in a different scope");
+
+    let removed = store
+        .delete_sensitive_source_documents("work-code", "work")
+        .expect("delete stale sensitive paths");
+
+    assert_eq!(removed, 3);
+    assert_eq!(
+        store
+            .all_chunks(Some("work"), Some("work-code"))
+            .expect("remaining work evidence")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .all_chunks(Some("other"), Some("other-source"))
+            .expect("other scope evidence")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn sensitive_root_cleanup_uses_stored_provenance_and_keeps_old_safe_evidence() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("cortana.sqlite3")).expect("store");
+    let mut from_sensitive_root = document("old-key.md", "synthetic root fixture");
+    from_sensitive_root.source = "work-code".into();
+    from_sensitive_root.project = "work".into();
+    from_sensitive_root.metadata = serde_json::json!({"root": ".ssh"});
+    store
+        .upsert(
+            &from_sensitive_root,
+            &[("synthetic root fixture".into(), vec![0.25, -0.5])],
+        )
+        .expect("seed a record from a previously sensitive root");
+    let mut from_safe_root = document("notes.md", "safe prior root fixture");
+    from_safe_root.source = "work-code".into();
+    from_safe_root.project = "work".into();
+    from_safe_root.metadata = serde_json::json!({"root": "project"});
+    store
+        .upsert(
+            &from_safe_root,
+            &[("safe prior root fixture".into(), vec![0.25, -0.5])],
+        )
+        .expect("seed a record from a previously safe root");
+    let mut other = document("old-key.md", "other scope fixture");
+    other.source = "other-source".into();
+    other.project = "work".into();
+    store
+        .upsert(&other, &[("other scope fixture".into(), vec![0.25, -0.5])])
+        .expect("seed another source record");
+
+    let removed = store
+        .delete_sensitive_source_documents("work-code", "work")
+        .expect("remove records with sensitive stored provenance while current root is safe");
+
+    assert_eq!(removed, 1);
+    assert_eq!(
+        store
+            .all_chunks(Some("work"), Some("work-code"))
+            .expect("safe prior source evidence")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .all_chunks(Some("work"), Some("other-source"))
+            .expect("other source evidence")
+            .len(),
+        1
+    );
+}
+
 fn create_legacy_restore_fixture(path: &Path, metadata: Option<(&str, &str)>) {
     let connection = Connection::open(path).expect("open legacy fixture");
     connection
@@ -3328,6 +3449,42 @@ fn sync_runs_persist_latest_source_outcome_and_budgets() {
     assert_eq!(run.budget_bytes, 4_096);
     assert_eq!(run.budget_seconds, 60);
     assert!(run.completed_at.is_some());
+}
+
+#[test]
+fn sync_runs_and_audit_events_store_secret_scan_counts_only() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    store.configure_audit_limit(10);
+    let run = store
+        .begin_sync("work-code", "work", 100, 10_000, 60)
+        .expect("begin sync");
+
+    store
+        .record_sync_secret_scan(&run, 2, 1)
+        .expect("record scan counts");
+    store
+        .record_secret_scan_audit(2, 1)
+        .expect("record count-only audit events");
+
+    let stats = store.stats().expect("sync stats");
+    assert_eq!(stats.sync_runs[0].secret_documents_redacted, 2);
+    assert_eq!(stats.sync_runs[0].secret_documents_skipped, 1);
+    let events = store.audit_events(10).expect("scan audit events");
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| {
+        event.action == "ingestion.secret_scan" && event.project.is_none() && event.source.is_none()
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.outcome == "redacted" && event.result_count == Some(2) })
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.outcome == "skipped" && event.result_count == Some(1) })
+    );
 }
 
 #[test]

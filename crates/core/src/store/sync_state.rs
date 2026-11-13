@@ -95,6 +95,27 @@ impl Store {
         Ok(())
     }
 
+    /// Accumulate metadata-only secret-scan document counts for an active run.
+    pub fn record_sync_secret_scan(&self, id: &str, redacted: usize, skipped: usize) -> Result<()> {
+        if redacted == 0 && skipped == 0 {
+            return Ok(());
+        }
+        let connection = self.writer();
+        let changed = connection.execute(
+            "UPDATE sync_runs
+             SET secret_documents_redacted=secret_documents_redacted+?2,
+                 secret_documents_skipped=secret_documents_skipped+?3
+             WHERE id=?1 AND status='running'",
+            params![
+                id,
+                i64::try_from(redacted).unwrap_or(i64::MAX),
+                i64::try_from(skipped).unwrap_or(i64::MAX),
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "sync run is missing or already completed");
+        Ok(())
+    }
+
     /// Recover sync runs left `running` by an interrupted process.
     ///
     /// Marks every still-`running` run as `cancelled` with a completion

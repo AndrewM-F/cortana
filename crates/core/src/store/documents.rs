@@ -1438,3 +1438,97 @@ impl StoredDocumentState {
             && code_index_current(document, self.code_index.as_ref())
     }
 }
+
+impl Store {
+    /// Remove previously indexed records whose stored filesystem identity now
+    /// matches the default sensitive-path denylist. The query is scoped to one
+    /// exact source and workspace and never reads paths from the filesystem.
+    pub fn delete_sensitive_source_documents(&self, source: &str, project: &str) -> Result<usize> {
+        anyhow::ensure!(
+            !source.is_empty() && !project.is_empty(),
+            "sensitive document cleanup needs an exact source and workspace"
+        );
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        let candidates = {
+            let mut statement = transaction.prepare(
+                "SELECT id,source_id,metadata_json FROM documents WHERE source=?1 AND project=?2",
+            )?;
+            statement
+                .query_map(params![source, project], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let ids = candidates
+            .into_iter()
+            .filter_map(|(id, source_id, metadata_json)| {
+                let metadata = serde_json::from_str(&metadata_json).unwrap_or_default();
+                (crate::connectors::metadata_has_sensitive_filesystem_root(&metadata)
+                    || crate::connectors::source_id_has_sensitive_path(&source_id, &metadata))
+                .then_some(id)
+            })
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            transaction.commit()?;
+            return Ok(0);
+        }
+        delete_documents_chunk_fts(&transaction, &ids)?;
+        for id in &ids {
+            Self::release_tenant_bytes(&transaction, id)?;
+            transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
+            crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
+        }
+        transaction.execute("DELETE FROM query_cache", [])?;
+        transaction.execute("DELETE FROM embedding_cache", [])?;
+        bump_corpus_revision(&transaction)?;
+        transaction.commit()?;
+        self.vector_cache.invalidate();
+        Ok(ids.len())
+    }
+}
+
+impl Store {
+    /// Remove prior records excluded by a secret scan and flush derived
+    /// caches that could retain the pre-scan text or its vectors.
+    pub fn apply_secret_scan_cleanup(
+        &self,
+        identities: &[(String, String, String)],
+    ) -> Result<usize> {
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        let mut ids = Vec::with_capacity(identities.len());
+        for (source, _project, source_id) in identities {
+            let id = transaction
+                .prepare_cached(
+                    "SELECT id FROM documents
+                     WHERE source=?1 AND source_id=?2",
+                )?
+                .query_row(params![source, source_id], |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(id) = id {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if !ids.is_empty() {
+            delete_documents_chunk_fts(&transaction, &ids)?;
+            for id in &ids {
+                Self::release_tenant_bytes(&transaction, id)?;
+                transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
+                crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
+            }
+            bump_corpus_revision(&transaction)?;
+        }
+        transaction.execute("DELETE FROM query_cache", [])?;
+        transaction.execute("DELETE FROM embedding_cache", [])?;
+        transaction.commit()?;
+        self.vector_cache.invalidate();
+        Ok(ids.len())
+    }
+}

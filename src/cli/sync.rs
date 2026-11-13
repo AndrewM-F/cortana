@@ -341,7 +341,10 @@ pub(crate) async fn sync_configured_sources(
                     Some(scope.bytes),
                     Some(deleted),
                 )?;
-                println!("synced source={} deleted={deleted}", source.name);
+                println!(
+                    "synced source={} deleted={deleted} secret_paths_skipped={}",
+                    source.name, scope.secret_paths_skipped
+                );
             }
             Err(error) => {
                 let status = failure_status(&error);
@@ -405,14 +408,27 @@ pub(crate) async fn sync_source_documents(
             .root
             .as_ref()
             .with_context(|| format!("source {} requires root", source.name))?;
-        let plan = connectors::filesystem_plan(
+        let plan = connectors::filesystem_plan_with_options(
             root,
             &source.exclude,
+            source.exclude_sensitive_files,
             control.limits.max_documents,
             control.limits.max_bytes,
             control.remaining(&source.name)?,
             !reconcile,
         )?;
+        if source.exclude_sensitive_files {
+            let source_identity = source.source.as_deref().unwrap_or(&source.name);
+            let removed =
+                store.delete_sensitive_source_documents(source_identity, &source.project)?;
+            if removed > 0 {
+                tracing::info!(
+                    source = source.name,
+                    removed,
+                    "removed previously indexed sensitive-path documents"
+                );
+            }
+        }
         tracing::info!(
             source = source.name,
             documents = plan.documents,
@@ -421,11 +437,12 @@ pub(crate) async fn sync_source_documents(
             "filesystem source passed ingestion preflight"
         );
         control.check(&source.name)?;
-        let documents = connectors::filesystem_document_iter(
+        let documents = connectors::filesystem_document_iter_with_options(
             root,
             source.source.as_deref().unwrap_or(&source.name),
             &source.project,
             &source.exclude,
+            source.exclude_sensitive_files,
         )?;
         let mut seen = Vec::new();
         let mut batch = Vec::with_capacity(control.limits.batch_capacity());
@@ -467,17 +484,27 @@ pub(crate) async fn sync_source_documents(
                     embedder,
                     std::mem::take(&mut batch),
                     &source.name,
+                    source.secret_policy,
                     control,
                 )
                 .await?;
             }
         }
         if !batch.is_empty() {
-            ingest_documents_controlled(store, embedder, batch, &source.name, control).await?;
+            ingest_documents_controlled(
+                store,
+                embedder,
+                batch,
+                &source.name,
+                source.secret_policy,
+                control,
+            )
+            .await?;
         }
         return Ok(SyncScope {
             documents: seen.len(),
             bytes: content_bytes,
+            secret_paths_skipped: plan.secret_paths_skipped,
             seen,
         });
     }
@@ -516,15 +543,28 @@ pub(crate) async fn sync_source_documents(
                     embedder,
                     std::mem::take(&mut batch),
                     &source.name,
+                    source.secret_policy,
                     control,
                 )
                 .await?;
             }
         }
         if !batch.is_empty() {
-            ingest_documents_controlled(store, embedder, batch, &source.name, control).await?;
+            ingest_documents_controlled(
+                store,
+                embedder,
+                batch,
+                &source.name,
+                source.secret_policy,
+                control,
+            )
+            .await?;
         }
-        Ok(SyncScope { seen, ..scope })
+        Ok(SyncScope {
+            seen,
+            secret_paths_skipped: 0,
+            ..scope
+        })
     }
     .await;
     let _ = std::fs::remove_file(&spool);
@@ -536,4 +576,5 @@ pub(crate) struct SyncScope {
     pub(super) seen: Vec<String>,
     pub(crate) documents: usize,
     pub(crate) bytes: u64,
+    pub(crate) secret_paths_skipped: usize,
 }

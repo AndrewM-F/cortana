@@ -53,13 +53,22 @@ pub(crate) async fn ingest(store: &Store, embedder: &dyn Embedder, input: &str) 
                 embedder,
                 std::mem::take(&mut documents),
                 "direct-ingest",
+                cortana::config::SecretPolicy::Redact,
                 &control,
             )
             .await?;
         }
     }
     if !documents.is_empty() {
-        ingest_documents_controlled(store, embedder, documents, "direct-ingest", &control).await?;
+        ingest_documents_controlled(
+            store,
+            embedder,
+            documents,
+            "direct-ingest",
+            cortana::config::SecretPolicy::Redact,
+            &control,
+        )
+        .await?;
     }
     cancellation.stop();
     Ok(())
@@ -102,6 +111,7 @@ pub(crate) fn import_embeddings(
     let expected_fingerprint = embedder.fingerprint();
     let mut imported = 0_usize;
     let mut unchanged = 0_usize;
+    let mut secret_documents_skipped = 0_usize;
     let mut completed = false;
     let mut identities = std::collections::HashSet::<(String, String)>::new();
     let mut seen = std::collections::HashMap::<(String, String), Vec<String>>::new();
@@ -125,9 +135,9 @@ pub(crate) fn import_embeddings(
                     line_number + 1
                 );
                 anyhow::ensure!(
-                    records == imported + unchanged,
+                    records == imported + unchanged + secret_documents_skipped,
                     "embedded import is incomplete: expected {records} records, received {}",
-                    imported + unchanged
+                    imported + unchanged + secret_documents_skipped
                 );
                 completed = true;
                 continue;
@@ -165,6 +175,21 @@ pub(crate) fn import_embeddings(
             "duplicate embedded document identity at line {}",
             line_number + 1
         );
+        let mut scanned_document = (*document).clone();
+        let document_scan = cortana::secret_scanning::redact_document(&mut scanned_document);
+        let contains_secret_chunk = embedded_chunks
+            .iter()
+            .any(|chunk| cortana::secret_scanning::contains_secret(&chunk.content));
+        if document_scan.findings > 0 || contains_secret_chunk {
+            store.apply_secret_scan_cleanup(&[(
+                document.source.clone(),
+                document.project.clone(),
+                document.source_id.clone(),
+            )])?;
+            secret_documents_skipped = secret_documents_skipped.saturating_add(1);
+            store.record_secret_scan_audit(0, 1)?;
+            continue;
+        }
         let chunks = embedded_chunks
             .into_iter()
             .map(|chunk| {
@@ -211,7 +236,9 @@ pub(crate) fn import_embeddings(
         }
     }
     store.prune_embedding_cache(cache_max_entries)?;
-    println!("imported embeddings changed={imported} unchanged={unchanged} deleted={deleted}");
+    println!(
+        "imported embeddings changed={imported} unchanged={unchanged} skipped_secrets={secret_documents_skipped} deleted={deleted}"
+    );
     Ok(())
 }
 
@@ -234,8 +261,15 @@ pub(super) async fn ingest_documents(
         cancellation: &cancellation,
         progress: None,
     };
-    let result =
-        ingest_documents_controlled(store, embedder, documents, "direct-ingest", &control).await;
+    let result = ingest_documents_controlled(
+        store,
+        embedder,
+        documents,
+        "direct-ingest",
+        cortana::config::SecretPolicy::Redact,
+        &control,
+    )
+    .await;
     cancellation.stop();
     result
 }
@@ -245,23 +279,66 @@ pub(super) async fn ingest_documents_controlled(
     embedder: &dyn Embedder,
     documents: Vec<Document>,
     source: &str,
+    secret_policy: cortana::config::SecretPolicy,
     control: &SourceControl<'_>,
 ) -> Result<()> {
-    let mut changed = 0;
-    let mut unchanged = 0;
-    let mut pending = Vec::new();
-    let mut pending_chunks = 0;
-    let mut processed_documents = 0usize;
-    let mut processed_bytes = 0u64;
-    for document in documents {
+    let mut documents_to_ingest = Vec::with_capacity(documents.len());
+    let mut identities_to_delete = Vec::new();
+    let mut secret_documents_redacted = 0_usize;
+    let mut secret_documents_skipped = 0_usize;
+    let mut processed_documents = 0_usize;
+    let mut processed_bytes = 0_u64;
+    for mut document in documents {
         control.check(source)?;
         processed_documents = processed_documents.saturating_add(1);
         processed_bytes = processed_bytes
             .saturating_add(u64::try_from(document.content.len()).unwrap_or(u64::MAX));
+        let report =
+            match cortana::secret_scanning::redact_document_with_cancellation(&mut document, || {
+                control.check(source).is_err()
+            }) {
+                Some(report) => report,
+                None => {
+                    control.check(source)?;
+                    anyhow::bail!("source {source} secret scan was interrupted")
+                }
+            };
+        if report.findings > 0 {
+            identities_to_delete.push((
+                document.source.clone(),
+                document.project.clone(),
+                document.source_id.clone(),
+            ));
+            if report.unsafe_identity || secret_policy == cortana::config::SecretPolicy::Skip {
+                secret_documents_skipped = secret_documents_skipped.saturating_add(1);
+                continue;
+            }
+            secret_documents_redacted = secret_documents_redacted.saturating_add(1);
+        }
+        documents_to_ingest.push(document);
+    }
+    if secret_documents_redacted > 0 || secret_documents_skipped > 0 {
+        store.apply_secret_scan_cleanup(&identities_to_delete)?;
+        store.record_secret_scan_audit(secret_documents_redacted, secret_documents_skipped)?;
+        if let Some(progress) = &control.progress {
+            progress.store.record_sync_secret_scan(
+                &progress.run_id,
+                secret_documents_redacted,
+                secret_documents_skipped,
+            )?;
+        }
+    }
+
+    let mut changed = 0_usize;
+    let mut unchanged = 0_usize;
+    let mut pending = Vec::new();
+    let mut pending_chunks = 0;
+    for document in documents_to_ingest {
+        control.check(source)?;
         if !store.needs_structured_update(&document)? {
             store.refresh_timestamp(&document)?;
             unchanged += 1;
-            if processed_documents.is_multiple_of(64) {
+            if unchanged.is_multiple_of(64) {
                 control.record_progress(processed_documents, processed_bytes)?;
             }
             continue;

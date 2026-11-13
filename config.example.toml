@@ -172,6 +172,12 @@ source = "work-code"
 acl = ["work"]
 # Relative paths to omit from this source. Generated directories are always skipped.
 exclude = ["second-brain"]
+# Secret-bearing files and credential directories are excluded by default.
+# Set false only when this source is intentionally allowed to index those paths.
+# exclude_sensitive_files = true
+# Normalized document text is scanned before indexing. `skip` drops any document
+# with a detected secret instead of storing redacted text.
+# secret_policy = "redact"
 # Optional tighter or larger source-specific budgets.
 # max_documents = 1000
 # max_bytes = 67108864

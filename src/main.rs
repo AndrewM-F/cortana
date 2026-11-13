@@ -472,6 +472,7 @@ async fn run(cli: Cli) -> Result<()> {
         None
     };
     let store = Store::open(&config.database_path())?;
+    store.configure_audit_limit(config.auth.audit_max_events);
     store.configure_memory_limit(config.memory.max_active)?;
     store.configure_vector_cache(
         config.query.vector_cache,

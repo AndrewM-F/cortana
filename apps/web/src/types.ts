@@ -176,6 +176,9 @@ export type SourceSyncSummary = {
   progress_documents?: number
   progress_bytes?: number
   progress_updated_at?: string | null
+  /** Count only; absent when talking to an older server. */
+  secret_documents_redacted?: number
+  secret_documents_skipped?: number
   budget_documents: number
   budget_bytes: number
   budget_seconds: number
@@ -277,6 +280,7 @@ export type ConfiguredSourceSummary = {
     complete?: boolean | null
     documents: number | null
     bytes: number | null
+    secret_paths_skipped?: number | null
     max_documents: number
     max_bytes: number
     max_seconds: number
