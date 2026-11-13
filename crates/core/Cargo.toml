@@ -1,6 +1,6 @@
 [package]
 name = "cortana-core"
-description = "Core storage, memory, and ingestion engine for the Cortana second brain"
+description = "Core storage, memory, and ingestion engine for the Cortana knowledge stack"
 version = "0.75.0"
 edition.workspace = true
 rust-version.workspace = true
