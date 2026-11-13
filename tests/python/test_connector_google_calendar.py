@@ -632,7 +632,7 @@ def test_concurrent_calendar_fetches_cannot_cross_cache_scopes(
     original = google._iter_cached_calendar_documents
 
     def wrapped(db: sqlite3.Connection, calendar_id: str, calendar: dict[str, Any], project: str):
-        if threading.current_thread().name.startswith("calendar-a") and not db.in_transaction:
+        if threading.current_thread().name.startswith("calendar-a"):
             waiting.set()
             assert release.wait(10)
         yield from original(db, calendar_id, calendar, project)

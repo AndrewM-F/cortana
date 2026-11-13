@@ -208,7 +208,8 @@ channel's cache updates commit only after its full history fetch succeeds. Cache
 non-decimal timestamp strings and ambiguous numeric spellings, including variants of an existing
 cached ID; stored message IDs are never rewritten. Malformed records also fail full runs; a corrupt
 cached thread fails the run and forces a full refresh on the next attempt. At most once per day Slack performs a full
-history refresh to capture edits and deletions. Bounded
+history refresh to capture edits, deletions, and new replies on threads older than the cursor, so
+those replies can lag by up to 24 hours. Bounded
 validation disables the cache, and a bounded trial or initial sync never prunes cached threads it
 did not enumerate.
 

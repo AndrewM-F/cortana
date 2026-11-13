@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import sqlite3
 import subprocess
@@ -394,11 +395,7 @@ def test_google_gmail_full_mode_rejects_conversion_failure(tmp_path: Path) -> No
         return response(
             {
                 "id": "m1",
-                "payload": {
-                    "headers": [{"name": "Date", "value": "not-a-date"}],
-                    "mimeType": "text/plain",
-                    "body": {"data": base64.urlsafe_b64encode(b"body").decode()},
-                },
+                "payload": {"mimeType": "text/plain", "body": {"data": "not base64!"}},
             },
             request=request,
         )
@@ -406,6 +403,42 @@ def test_google_gmail_full_mode_rejects_conversion_failure(tmp_path: Path) -> No
     client = httpx.Client(transport=httpx.MockTransport(handler))
     with pytest.raises(RuntimeError, match="Gmail message conversion failed: id=m1"):
         list(fetch_gmail(token, "work", client=client))
+
+
+@pytest.mark.parametrize("internal_date", ["1700000000000", None])
+def test_google_gmail_malformed_date_header_does_not_fail_full_sync(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], internal_date: str | None
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    message: dict[str, Any] = {
+        "id": "m1",
+        "payload": {
+            "headers": [{"name": "Date", "value": "not-a-date"}],
+            "mimeType": "text/plain",
+            "body": {"data": base64.urlsafe_b64encode(b"body").decode()},
+        },
+    }
+    if internal_date is not None:
+        message["internalDate"] = internal_date
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        return response(message, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    [document] = list(fetch_gmail(token, "work", client=client))
+
+    # internalDate is authoritative and the sender-controlled header is never
+    # parsed when it is present; without it, a malformed header degrades to a
+    # warning instead of refusing the whole snapshot.
+    warning = "Gmail message timestamp skipped: id=m1 reason=invalid Date header"
+    if internal_date is not None:
+        assert document.updated_at == dt.datetime.fromtimestamp(1_700_000_000, dt.UTC)
+        assert warning not in capsys.readouterr().err
+    else:
+        assert warning in capsys.readouterr().err
 
 
 def test_google_gmail_reuses_private_message_cache(tmp_path: Path) -> None:
@@ -529,6 +562,68 @@ def test_google_gmail_applies_history_delta_to_persisted_snapshot(tmp_path: Path
     finally:
         connection.close()
     assert cursor == ("120",)
+    assert cached_ids == [("m2",), ("m3",)]
+
+
+def test_gmail_history_treats_trash_and_spam_as_deletions(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access","email":"owner@example.test"}')
+    cache = tmp_path / "cache"
+    phase = "full"
+    labels = {"m1": ["INBOX"], "m2": ["INBOX"], "m3": ["INBOX"], "m4": ["SPAM"]}
+
+    def message(message_id: str, history_id: str) -> dict[str, Any]:
+        return {
+            "id": message_id,
+            "historyId": history_id,
+            "labelIds": labels[message_id],
+            "payload": {
+                "headers": [{"name": "Subject", "value": message_id}],
+                "mimeType": "text/plain",
+                "body": {"data": base64.urlsafe_b64encode(message_id.encode()).decode()},
+            },
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/messages"):
+            assert phase == "full"
+            return response(
+                {"messages": [{"id": "m1"}, {"id": "m2"}, {"id": "m3"}]}, request=request
+            )
+        if path.endswith("/history"):
+            return response(
+                {
+                    "historyId": "130",
+                    "history": [
+                        # m1 moved to trash; m4 arrived straight into spam;
+                        # m2 was trashed and restored, so it stays indexed.
+                        {"id": "110", "labelsAdded": [{"message": {"id": "m1"}}]},
+                        {"id": "115", "messagesAdded": [{"message": {"id": "m4"}}]},
+                        {"id": "120", "labelsAdded": [{"message": {"id": "m2"}}]},
+                        {"id": "125", "labelsRemoved": [{"message": {"id": "m2"}}]},
+                    ],
+                },
+                request=request,
+            )
+        message_id = path.rsplit("/", 1)[-1]
+        return response(message(message_id, "100" if phase == "full" else "130"), request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    first = list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    phase = "delta"
+    labels["m1"] = ["TRASH"]
+    second = list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+
+    assert [document.source_id for document in first] == ["m1", "m2", "m3"]
+    # The delta must match what a full listing (which omits trash and spam)
+    # would return.
+    assert [document.source_id for document in second] == ["m2", "m3"]
+    connection = sqlite3.connect(cache / "gmail.sqlite3")
+    try:
+        cached_ids = connection.execute("SELECT id FROM messages ORDER BY id").fetchall()
+    finally:
+        connection.close()
     assert cached_ids == [("m2",), ("m3",)]
 
 
@@ -769,7 +864,7 @@ def test_google_gmail_detail_retries_a_throttled_403(
         if request.url.path.endswith("/messages"):
             return response({"messages": [{"id": "throttled"}]}, request=request)
         attempts += 1
-        # Outlast the session's two cheap retries: this is the sustained
+        # Outlast the session's short retries: this is the sustained
         # throttle that used to be misread as an inaccessible message.
         if attempts <= 4:
             return response(

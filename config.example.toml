@@ -64,6 +64,13 @@ max_active = 100000
 default_confidence = 0.7
 default_importance = 0.5
 
+# [knowledge_graph]
+# Released edge derivations, kebab-case. Omitting a kind disables only that
+# projection; documents, memories, and stored provenance are unchanged. The
+# default enables contains, references, backlink, nearby, same-thread,
+# authored-by, mentions, temporal, supports, contradicts, and derives.
+# enabled_edge_kinds = ["contains", "references", "backlink", "same-thread"]
+
 [auth]
 # Query audit stores metadata only (never query text, evidence, or tokens).
 audit_max_events = 10000
@@ -123,9 +130,18 @@ sync_freshness_hours = 48
 
 [connectors]
 # Change this when Cortana is installed into a dedicated virtual environment.
-command = ["uv", "run", "python", "-m", "cortana.connectors"]
+# The `ingestion` extra installs pypdf, which Google Drive PDF extraction needs.
+command = ["uv", "run", "--extra", "ingestion", "python", "-m", "cortana.connectors"]
 # Prevent a wedged external API process from holding the single-writer sync lock forever.
 timeout_seconds = 21600
+
+# Optional workspaces group sources in the desktop app. Once any workspace is
+# declared, every source's `project` must name a workspace `id`.
+# [[workspaces]]
+# id = "work"
+# name = "Work"
+# account_label = "me@example.com"
+# color = "#E8A83B"
 
 [[sources]]
 name = "work-code"
@@ -164,7 +180,10 @@ name = "personal-gmail"
 kind = "gmail"
 project = "personal"
 token = "/secure/path/google-token.json"
-query = "newer_than:5y"
+# A `query` or `labels` filter forces a full mailbox listing every run because
+# the incremental history cursor only certifies an unfiltered snapshot.
+# query = "newer_than:5y"
+# labels = ["INBOX"]
 
 [[sources]]
 name = "personal-calendar"

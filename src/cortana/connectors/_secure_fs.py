@@ -26,6 +26,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import sys
 from pathlib import Path
 
 DESCRIPTOR_RELATIVE = (
@@ -175,3 +176,33 @@ def _is_symlink(name: str, dir_fd: int | None) -> bool:
         return stat.S_ISLNK(os.lstat(name, dir_fd=dir_fd).st_mode)
     except OSError:
         return False
+
+
+def symlink_component(path: Path) -> Path | None:
+    """Return the deepest existing symlink along ``path``, or None.
+
+    Missing components are allowed. The macOS system aliases ``/tmp``, ``/var``
+    and ``/etc`` are root-owned links and do not count. This is a path check,
+    not a fence against concurrent replacement; ``OSError`` other than a missing
+    component propagates to the caller.
+    """
+    current = path
+    while True:
+        try:
+            metadata: os.stat_result | None = current.lstat()
+        except FileNotFoundError:
+            metadata = None
+        if (
+            metadata is not None
+            and stat.S_ISLNK(metadata.st_mode)
+            and not _is_system_alias(current)
+        ):
+            return current
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def _is_system_alias(path: Path) -> bool:
+    return sys.platform == "darwin" and path in {Path("/tmp"), Path("/var"), Path("/etc")}

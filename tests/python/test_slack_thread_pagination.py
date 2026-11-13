@@ -1119,3 +1119,33 @@ def test_incomplete_prior_thread_rechecks_before_replacement(
         )
         assert ("reply" in docs[0].content) == (outcome == "retained")
     assert calls == ["/api/conversations.replies"]
+
+
+def test_rate_limit_reads_persisted_deadline_once_per_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(chat.time, "time", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chat.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    chat._SlackRateLimit(tmp_path).record_delay(30)
+    opened: list[str] = []
+    original = chat._slack_database
+
+    def counting(cache_dir: Path, name: str):
+        opened.append(name)
+        return original(cache_dir, name)
+
+    monkeypatch.setattr(chat, "_slack_database", counting)
+    limit = chat._SlackRateLimit(tmp_path)
+    for _ in range(5):
+        limit.wait_before_request()
+
+    # The persisted deadline is honoured once, then requests use memory only.
+    assert clock[0] == 1030.0
+    assert opened == ["slack-rate-limit.sqlite3"]
+    limit.record_delay(10)
+    assert opened == ["slack-rate-limit.sqlite3"] * 2
+    limit.wait_before_request()
+    assert clock[0] == 1040.0
+    assert opened == ["slack-rate-limit.sqlite3"] * 2
