@@ -22,7 +22,6 @@ impl Store {
     pub(super) fn read_stats_from_connection(connection: &Connection) -> Result<StoreStats> {
         let documents =
             connection.query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))?;
-        let chunks = connection.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
         let embedding_fingerprint = connection
             .query_row(
                 "SELECT value FROM meta WHERE key='embedding_fingerprint'",
@@ -40,18 +39,9 @@ impl Store {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let mut statement = connection.prepare(SOURCE_STATS_QUERY)?;
-        let sources = statement
-            .query_map([], |row| {
-                Ok(SourceStats {
-                    source: row.get(0)?,
-                    project: row.get(1)?,
-                    documents: row.get(2)?,
-                    chunks: row.get(3)?,
-                    latest_updated_at: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The chunk-count pass reads every chunk's vector-index entry, so it
+        // also counts them (a separate COUNT(*) read the wide chunk index).
+        let (sources, chunks) = source_stats(connection, None)?;
         let mut sync_statement = connection.prepare(
             "SELECT source,project,status,started_at,completed_at,documents,bytes,deleted,
                     progress_documents,progress_bytes,progress_updated_at,
@@ -145,24 +135,7 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
 
-        // Keep ACL filtering in SQLite so status does one grouped read rather
-        // than materializing and parsing every document's ACL in Rust while
-        // holding the store mutex. The JSON shape checks mirror
-        // `serde_json::from_str::<Vec<String>>`: malformed/non-array/mixed-type
-        // ACL values remain hidden instead of becoming public documents.
-        let principal_acl_json = serde_json::to_string(principal_acl)?;
-        let mut source_statement = connection.prepare(SCOPED_SOURCE_STATS_QUERY)?;
-        let sources = source_statement
-            .query_map([principal_acl_json], |row| {
-                Ok(SourceStats {
-                    source: row.get(0)?,
-                    project: row.get(1)?,
-                    documents: row.get(2)?,
-                    chunks: row.get(3)?,
-                    latest_updated_at: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (sources, _) = source_stats(connection, Some(principal_acl))?;
         let documents = sources.iter().map(|source| source.documents).sum();
         let chunks = sources.iter().map(|source| source.chunks).sum();
         let allowed_sources = sources

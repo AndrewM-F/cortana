@@ -412,9 +412,11 @@ fn status_windows() -> Result<ServiceReport> {
     // No unfiltered `schtasks /Query` here: listing every task on the machine
     // made each status poll slow. A missing or unreachable Task Scheduler
     // shows as "not installed" through the per-task queries below.
-    let services = managed_services()
-        .map(|(name, label)| windows_service_status(name, label))
-        .collect();
+    // Each task is a separate `schtasks` process, so query the five
+    // concurrently, as the launchd path does.
+    let services = in_parallel(managed_services(), |(name, label)| {
+        windows_service_status(name, label)
+    });
     Ok(ServiceReport {
         platform: std::env::consts::OS,
         supported: true,
@@ -1067,20 +1069,23 @@ fn uninstall_systemd() -> Result<()> {
 }
 
 fn status_systemd() -> Result<ServiceReport> {
-    if !systemd_user_available() {
-        return Ok(ServiceReport {
-            platform: std::env::consts::OS,
-            supported: false,
-            services: unsupported_services(),
-        });
-    }
-    let unit_directory = systemd_unit_directory()?;
     let units = SYSTEMD_SERVICE_UNITS
         .iter()
         .chain(SYSTEMD_TIMER_UNITS.iter())
         .copied()
         .collect::<Vec<_>>();
-    let shows = systemd_show_units(&units);
+    // The Desktop polls this report. One `systemctl show` both reads every
+    // unit and answers whether the user manager is reachable (it exits
+    // non-zero when it is not), so no separate `show-environment` probe
+    // process runs on each poll.
+    let Some(shows) = systemd_show_units(&units) else {
+        return Ok(ServiceReport {
+            platform: std::env::consts::OS,
+            supported: false,
+            services: unsupported_services(),
+        });
+    };
+    let unit_directory = systemd_unit_directory()?;
     let services = managed_services()
         .map(|(name, label)| systemd_service_status(name, label, &unit_directory, &shows))
         .collect::<Vec<_>>();
@@ -1176,9 +1181,10 @@ fn systemd_run(args: &[&str]) -> Result<()> {
 }
 
 /// Reads the status properties of every unit with one `systemctl show`
-/// call, keyed by unit name. Units systemd cannot report are absent.
-fn systemd_show_units(units: &[&str]) -> std::collections::HashMap<String, String> {
-    let Ok(output) = Command::new("systemctl")
+/// call, keyed by unit name. Units systemd cannot report are absent; `None`
+/// when the user manager cannot be reached at all.
+fn systemd_show_units(units: &[&str]) -> Option<std::collections::HashMap<String, String>> {
+    let output = Command::new("systemctl")
         .args([
             "--user",
             "show",
@@ -1187,10 +1193,11 @@ fn systemd_show_units(units: &[&str]) -> std::collections::HashMap<String, Strin
         ])
         .args(units)
         .output()
-    else {
-        return std::collections::HashMap::new();
-    };
-    parse_systemd_show_units(&String::from_utf8_lossy(&output.stdout))
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_systemd_show_units(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Splits `systemctl show` output for several units (blank-line separated

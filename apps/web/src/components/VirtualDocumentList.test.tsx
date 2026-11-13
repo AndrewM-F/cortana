@@ -320,6 +320,155 @@ test('End and Home keep the active option mounted in a large virtualized list', 
   }
 })
 
+test('scrolling rebinds the mounted rows instead of building new ones', async () => {
+  const documents = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `recycled-${index}`,
+    title: `Recycled ${index}`,
+  }))
+  const opened: string[] = []
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument=""
+      loading={false}
+      hasMore={false}
+      onSelect={(id) => opened.push(id)}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.scrollTop = 700
+  fireEvent.scroll(list)
+  await waitFor(() => expect(document.getElementById('document-option-recycled-25')).toBeTruthy())
+  const mounted = new Set(screen.getAllByRole('option'))
+  list.scrollTop = 1_400
+  fireEvent.scroll(list)
+  await waitFor(() => expect(document.getElementById('document-option-recycled-50')).toBeTruthy())
+  const rows = screen.getAllByRole('option')
+  expect(rows).toHaveLength(mounted.size)
+  expect(rows.every((row) => mounted.has(row))).toBe(true)
+  // Each rebound row carries its new document in DOM order, and acts on it.
+  const ids = rows.map((row) => Number(row.id.replace('document-option-recycled-', '')))
+  expect(ids).toEqual(ids.map((_, offset) => ids[0] + offset))
+  const row = document.getElementById('document-option-recycled-50')!
+  expect(row.textContent).toContain('Recycled 50')
+  fireEvent.click(row)
+  expect(opened).toEqual(['recycled-50'])
+})
+
+test('scrolling leaves the rows that stay visible in place and focused', async () => {
+  const documents = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `kept-${index}`,
+    title: `Kept ${index}`,
+  }))
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument=""
+      loading={false}
+      hasMore={false}
+      onSelect={() => {}}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.scrollTop = 700
+  fireEvent.scroll(list)
+  await waitFor(() => expect(document.getElementById('document-option-kept-30')).toBeTruthy())
+  const visible = screen.getAllByRole('option')
+  const focused = visible[visible.length - 3]
+  const focusedId = focused.id
+  focused.focus()
+  const before = screen.getAllByRole('option').map((row) => row.id)
+  const moved: Node[] = []
+  const observer = new MutationObserver((records) => {
+    for (const record of records) moved.push(...record.removedNodes)
+  })
+  let item: HTMLElement = focused
+  while (item.parentElement!.childElementCount < 2) item = item.parentElement!
+  observer.observe(item.parentElement!, { childList: true })
+  list.scrollTop = 840
+  fireEvent.scroll(list)
+  await waitFor(() => expect(document.getElementById('document-option-kept-24')).toBeNull())
+  observer.disconnect()
+  const after = new Set(screen.getAllByRole('option').map((row) => row.id))
+  const left = before.filter((id) => !after.has(id)).length
+  expect(moved).toHaveLength(left)
+  expect(moved.some((node) => node.contains(focused))).toBe(false)
+  expect(document.getElementById(focusedId)).toBe(focused)
+  expect(document.activeElement).toBe(focused)
+})
+
+test('rows added after the first measurement are sized by the observer, not a forced read', async () => {
+  const originalBounds = HTMLElement.prototype.getBoundingClientRect
+  let rowReads = 0
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    if (!this.hasAttribute('data-m7-document-row')) return originalBounds.call(this)
+    rowReads += 1
+    return new DOMRect(0, 0, 200, 28)
+  }
+  try {
+    const documents = Array.from({ length: 100 }, (_, index) => ({
+      ...firstDocumentsPage.documents[0],
+      id: `observed-${index}`,
+    }))
+    render(() => (
+      <VirtualDocumentList
+        documents={documents}
+        selectedDocument=""
+        loading={false}
+        hasMore={false}
+        onSelect={() => {}}
+        onLoadMore={() => {}}
+      />
+    ))
+    await waitFor(() => expect(rowReads).toBeGreaterThan(0))
+    const before = screen.getAllByRole('option').length
+    rowReads = 0
+    // Scrolling off the top grows the window by its leading overscan rows.
+    const list = screen.getByRole('listbox', { name: 'Documents' })
+    list.scrollTop = 1_400
+    fireEvent.scroll(list)
+    await waitFor(() => expect(screen.getAllByRole('option').length).toBeGreaterThan(before))
+    await Promise.resolve()
+    expect(rowReads).toBe(0)
+  } finally {
+    cleanup()
+    HTMLElement.prototype.getBoundingClientRect = originalBounds
+  }
+})
+
+const documentsWithIds = (ids: string[]) =>
+  ids.map((id) => ({ ...firstDocumentsPage.documents[0], id, title: id }))
+
+test('the keyboard cursor follows the selected document when the list changes around it', () => {
+  const make = documentsWithIds
+  const [documents, setDocuments] = createSignal(make(['a', 'b', 'c']))
+  render(() => (
+    <VirtualDocumentList
+      documents={documents()}
+      selectedDocument="b"
+      loading={false}
+      hasMore={false}
+      onSelect={() => {}}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.focus()
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-b')
+  // An appended page keeps the selected row where it was.
+  setDocuments(make(['a', 'b', 'c', 'd']))
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-b')
+  // A reordered list moves the cursor to the selected row's new place.
+  setDocuments(make(['d', 'c', 'a', 'b']))
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-b')
+  setDocuments(make(['x', 'y']))
+  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-x')
+})
+
 test('infinite scroll re-arms when a load settles without a loading transition', async () => {
   const documents = firstDocumentsPage.documents.slice(0, 2)
   let calls = 0

@@ -654,14 +654,7 @@ impl Store {
             |row| row.get(0),
         )?;
         anyhow::ensure!(!paused, "memory consolidation is paused");
-        let active_count: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM memories
-             WHERE status='active'
-               AND (valid_until IS NULL OR julianday(valid_until)>julianday(?1))",
-            [&now],
-            |row| row.get(0),
-        )?;
-        if active_count >= i64::try_from(active_ceiling).unwrap_or(i64::MAX)
+        if super::memories::active_memories_at_least(&transaction, &now, active_ceiling)?
             && matches!(
                 report.decision,
                 ConsolidationDecision::AutoRetain

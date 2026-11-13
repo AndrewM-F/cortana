@@ -209,6 +209,8 @@ pub(super) struct AuditLedger {
     writer: Arc<Mutex<Connection>>,
     /// Configured retention cap; see [`Store::configure_audit_limit`].
     max_events: AtomicUsize,
+    /// Set while a flush queued by `record` is pending or running.
+    flushing: AtomicBool,
 }
 
 /// Audit retention used before any caller supplies its configured cap.
@@ -224,10 +226,11 @@ impl AuditLedger {
             }),
             writer,
             max_events: AtomicUsize::new(DEFAULT_AUDIT_MAX_EVENTS),
+            flushing: AtomicBool::new(false),
         }
     }
 
-    fn record(&self, row: AuditRow, max_events: usize) {
+    fn record(self: &Arc<Self>, row: AuditRow, max_events: usize) {
         let due = {
             let mut pending = lock_recovering(&self.pending, "audit ledger");
             pending.max_events = max_events;
@@ -238,11 +241,20 @@ impl AuditLedger {
             pending.rows.len() >= AUDIT_MAX_PENDING
                 || pending.since.elapsed() >= AUDIT_FLUSH_INTERVAL
         };
-        if due
-            && let Ok(connection) = self.writer.try_lock()
-            && let Err(error) = self.flush_with(&connection, false)
-        {
-            tracing::warn!(%error, "audit flush failed");
+        // A request thread only queues the flush: writing up to
+        // `AUDIT_MAX_PENDING` rows and trimming the table is a write
+        // transaction, which used to run inline on the async worker that
+        // happened to record the row. One flush is in flight at a time.
+        if due && !self.flushing.swap(true, AtomicOrdering::AcqRel) {
+            let ledger = Arc::clone(self);
+            super::locking::off_async_worker(move || {
+                if let Ok(connection) = ledger.writer.try_lock()
+                    && let Err(error) = ledger.flush_with(&connection, false)
+                {
+                    tracing::warn!(%error, "audit flush failed");
+                }
+                ledger.flushing.store(false, AtomicOrdering::Release);
+            });
         }
     }
 

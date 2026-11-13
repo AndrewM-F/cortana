@@ -70,6 +70,60 @@ def test_github_stops_when_server_retry_exceeds_budget(
     assert sleeps == []
 
 
+def test_github_retries_rate_limit_403_and_transport_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(github.time, "sleep", sleeps.append)
+    monkeypatch.setattr(github.time, "time", lambda: 1000.0)
+    outcomes: list[object] = [
+        httpx.ReadTimeout("slow"),
+        {"retry-after": "3"},
+        {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1005"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        outcome = outcomes.pop(0) if outcomes else None
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, dict):
+            return httpx.Response(403, headers=outcome, request=request)
+        return _response(request, {"ok": True})
+
+    with _client(handler) as client:
+        assert github._get_json(client, "/repos/a/b", "token") == {"ok": True}
+    assert sleeps == [0.5, 3.0, 5.0]
+
+
+@pytest.mark.parametrize(
+    ("headers", "failure"),
+    [
+        ({}, r"\(403\)$"),
+        ({"x-ratelimit-remaining": "0", "x-ratelimit-reset": "999999"}, r"\(403: rate limited\)$"),
+    ],
+)
+def test_github_does_not_retry_denials_or_long_rate_limit_resets(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], failure: str
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+    monkeypatch.setattr(github.time, "sleep", sleeps.append)
+    monkeypatch.setattr(github.time, "time", lambda: 1000.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(403, headers=headers, request=request)
+
+    with (
+        _client(handler) as client,
+        pytest.raises(RuntimeError, match=r"GitHub API request failed " + failure),
+    ):
+        github._get_json(client, "/repos/a/b", "token")
+    assert calls == 1
+    assert sleeps == []
+
+
 def test_github_fetches_only_selected_text_blobs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
     blob = base64.b64encode(b"print('hello')\n").decode()
@@ -515,6 +569,155 @@ def test_github_fetch_validates_known_git_blob_vector(monkeypatch: pytest.Monkey
     assert [(doc.source_id, doc.content) for doc in docs] == [
         (f"acme/project:hello.py:{sha}", "hello\n")
     ]
+
+
+def _cache_repository(files: dict[str, bytes], requests: list[str]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/repos/acme/project":
+            return _response(
+                request, {"default_branch": "main", "pushed_at": "2026-08-01T12:00:00Z"}
+            )
+        if request.url.path.endswith("/git/trees/main"):
+            return _response(
+                request,
+                {
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": path, "sha": _sha(raw), "size": len(raw)}
+                        for path, raw in files.items()
+                    ],
+                },
+            )
+        for raw in files.values():
+            if request.url.path.endswith(f"/git/blobs/{_sha(raw)}"):
+                return _response(
+                    request, {"encoding": "base64", "content": base64.b64encode(raw).decode()}
+                )
+        raise AssertionError(f"unexpected GitHub request: {request.url}")
+
+    return handler
+
+
+def _blob_requests(requests: list[str]) -> list[str]:
+    return [path for path in requests if "/git/blobs/" in path]
+
+
+def test_github_blob_cache_skips_unchanged_blobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+    files = {"a.py": b"print('a')\n", "b.md": b"# b\n", "c.bin.py": b"\x00binary"}
+    requests: list[str] = []
+    cache = tmp_path / "cache"
+
+    def run() -> list[str]:
+        return [
+            document.as_json()
+            for document in github.fetch(
+                ["acme/project"],
+                "work",
+                token_env="GITHUB_TEST_TOKEN",
+                client=_client(_cache_repository(files, requests)),
+                cache_dir=cache,
+            )
+        ]
+
+    first = run()
+    assert len(_blob_requests(requests)) == 3
+    assert stat.S_IMODE((cache / "github-blobs.sqlite3").stat().st_mode) == 0o600
+    requests.clear()
+    files["b.md"] = b"# b changed\n"
+    second = run()
+    # Only the changed blob is downloaded; binary blobs are cached too.
+    assert _blob_requests(requests) == [f"/repos/acme/project/git/blobs/{_sha(files['b.md'])}"]
+    assert len(second) == len(first) == 2
+    assert second[0] == first[0]
+    assert "b changed" in second[1]
+
+
+def test_github_blob_cache_redownloads_damaged_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sqlite3
+
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+    files = {"a.py": b"print('a')\n"}
+    requests: list[str] = []
+    cache = tmp_path / "cache"
+    fetch = lambda: list(  # noqa: E731
+        github.fetch(
+            ["acme/project"],
+            "work",
+            token_env="GITHUB_TEST_TOKEN",
+            client=_client(_cache_repository(files, requests)),
+            cache_dir=cache,
+        )
+    )
+    fetch()
+    with sqlite3.connect(cache / "github-blobs.sqlite3") as db:
+        db.execute("UPDATE blobs SET raw=?", (b"print('b')\n",))
+    requests.clear()
+    documents = fetch()
+    assert len(_blob_requests(requests)) == 1
+    assert documents[0].content == "print('a')\n"
+
+
+def test_github_blob_cache_prunes_only_after_a_complete_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sqlite3
+
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+    files = {"a.py": b"a = 1\n", "b.py": b"b = 2\n"}
+    requests: list[str] = []
+    cache = tmp_path / "cache"
+
+    def run(max_documents: int | None = None) -> None:
+        list(
+            github.fetch(
+                ["acme/project"],
+                "work",
+                token_env="GITHUB_TEST_TOKEN",
+                client=_client(_cache_repository(files, requests)),
+                cache_dir=cache,
+                max_documents=max_documents,
+            )
+        )
+
+    def cached() -> set[str]:
+        with sqlite3.connect(cache / "github-blobs.sqlite3") as db:
+            return {row[0] for row in db.execute("SELECT sha FROM blobs")}
+
+    run()
+    old = _sha(files["b.py"])
+    assert old in cached()
+    del files["b.py"]
+    files["c.py"] = b"c = 3\n"
+    run(max_documents=1)
+    assert old in cached()
+    run()
+    assert cached() == {_sha(files["a.py"]), _sha(files["c.py"])}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("src/main.PY", True),
+        ("docs/README.Md", True),
+        (".py", True),
+        ("tools/Dockerfile", True),
+        ("dockerfile", False),
+        ("archive.tar.gz", False),
+        ("main.py.bak", False),
+        ("noext", False),
+        ("trailing.", False),
+        ("a/.github/workflow.yml", False),
+        ("a//b.py", False),
+    ],
+)
+def test_github_indexable_paths_match_by_final_extension(path: str, expected: bool) -> None:
+    assert github._is_indexable_path(path) is expected
 
 
 @pytest.mark.parametrize("primary_limit", [True, False])

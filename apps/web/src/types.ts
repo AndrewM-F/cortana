@@ -894,6 +894,15 @@ export type AgentMemory = {
   updated_at: string
 }
 
+/**
+ * A page of canonical memories. `truncated` is set when the runtime's export
+ * response budget cut the list short; narrow by project to see the rest.
+ */
+export type CanonicalMemoryPage = {
+  memories: AgentMemory[]
+  truncated: boolean
+}
+
 export type MemoryCandidate = {
   id: string
   observation_kind: string

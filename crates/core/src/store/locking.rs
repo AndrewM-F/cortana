@@ -14,6 +14,16 @@ use std::sync::{
 
 use rusqlite::Connection;
 
+/// Run `work` on tokio's blocking pool when the caller is on a runtime
+/// thread, so a buffered-ledger flush (a SQLite write transaction) never
+/// stalls an async worker; without a runtime (CLI, sync) run it inline.
+pub(super) fn off_async_worker(work: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => drop(handle.spawn_blocking(work)),
+        Err(_) => work(),
+    }
+}
+
 /// State behind a store mutex that can be made consistent again after a
 /// panic poisoned its lock.
 pub trait RecoverAfterPanic {

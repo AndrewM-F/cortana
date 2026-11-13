@@ -153,6 +153,29 @@ pub(crate) fn manage_memory(config: &Config, store: &Store, action: &MemoryActio
                     println!("{}", serde_json::json!({"id": id, "forgotten": true}));
                     Ok(())
                 }
+                // The CLI acts as the owner, so a memory that is already
+                // retracted is an idempotent repeat rather than an error.
+                Ok(false)
+                    if store
+                        .memory(id)?
+                        .is_some_and(|memory| memory.status == "retracted") =>
+                {
+                    record_cli_memory_audit(
+                        store,
+                        config.auth.audit_max_events,
+                        "forget",
+                        None,
+                        None,
+                        "already_forgotten",
+                        Some(1),
+                        started,
+                    );
+                    println!(
+                        "{}",
+                        serde_json::json!({"id": id, "forgotten": true, "already_forgotten": true})
+                    );
+                    Ok(())
+                }
                 Ok(false) => {
                     record_cli_memory_audit(
                         store,
@@ -164,7 +187,7 @@ pub(crate) fn manage_memory(config: &Config, store: &Store, action: &MemoryActio
                         Some(0),
                         started,
                     );
-                    anyhow::bail!("memory not found or already retracted: {id}");
+                    anyhow::bail!("memory not found or no longer active: {id}");
                 }
                 Err(error) => {
                     record_cli_memory_audit(

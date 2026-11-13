@@ -27,4 +27,3 @@ uuid.workspace = true
 axum.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
-toml.workspace = true

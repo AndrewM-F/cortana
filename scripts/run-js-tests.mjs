@@ -4,7 +4,7 @@ import { readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { buildTestGroups, resolveMaxParallel, scheduleGroups } from './js-test-groups.mjs'
+import { buildTestGroups, resolveMaxParallel, runScheduledGroups } from './js-test-groups.mjs'
 import { describeTestGroup, runTestGroup } from './js-test-group-runner.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -90,7 +90,14 @@ const exclusiveNames = new Set([
   'sourceJobs.test.ts',
   'prepare-desktop-resources.test.mjs',
 ])
-const groups = buildTestGroups(tests, isolatedNames)
+// The shared group's web component suites run in this many groups beside its
+// scripts/tooling group; JS_WEB_TEST_CHUNKS overrides it (1 keeps one group).
+const webChunks = Number(process.env.JS_WEB_TEST_CHUNKS ?? 2)
+if (!Number.isInteger(webChunks) || webChunks < 1) {
+  console.error('JS_WEB_TEST_CHUNKS must be a positive integer')
+  process.exit(2)
+}
+const groups = buildTestGroups(tests, isolatedNames, webChunks)
 const maxParallel = resolveMaxParallel(groups.length)
 
 // Local group output is buffered until Bun exits. In CI, use Bun's named
@@ -126,13 +133,7 @@ function runGroup(group) {
   })
 }
 
-const results = Array(groups.length)
-for (const batch of scheduleGroups(groups, maxParallel, exclusiveNames)) {
-  const batchResults = await Promise.all(batch.map((index) => runGroup(groups[index])))
-  batch.forEach((index, offset) => {
-    results[index] = batchResults[offset]
-  })
-}
+const results = await runScheduledGroups(groups, maxParallel, exclusiveNames, runGroup)
 
 for (const result of results) {
   const timeoutMark = result.timedOut ? ' — TIMED OUT, partial output follows' : ''

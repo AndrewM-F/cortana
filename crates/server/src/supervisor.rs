@@ -53,6 +53,10 @@ pub async fn run_embedding(config: &Config) -> Result<()> {
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(10));
+    // A restart can wait minutes for the child to become healthy; the default
+    // burst would then fire every missed tick back to back and probe a
+    // just-started service many times in a row.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut consecutive_probe_failures = 0;
     loop {
         tokio::select! {

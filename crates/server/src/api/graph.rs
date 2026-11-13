@@ -6,15 +6,19 @@ pub(super) async fn graph(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     AxumQuery(params): AxumQuery<GraphParams>,
-) -> Result<Json<GraphResponse>, ApiError> {
-    run_store(move || graph_blocking(&state, &principal, params)).await
+) -> Result<Response, ApiError> {
+    let body = run_store(move || graph_blocking(&state, &principal, params)).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
+/// Returns the encoded response body: the size budget needs the exact encoded
+/// length anyway, so those bytes are sent as they are instead of encoding the
+/// response again for the reply.
 fn graph_blocking(
     state: &AppState,
     principal: &Principal,
     params: GraphParams,
-) -> Result<Json<GraphResponse>, ApiError> {
+) -> Result<Vec<u8>, ApiError> {
     if params.include_derived && !principal.has_scope(MEMORY_SCOPE) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -755,24 +759,30 @@ fn graph_blocking(
                     failures: Vec::new(),
                 },
             };
-            fit_graph_response(&mut response, MAX_GRAPH_RESPONSE_BYTES).map_err(internal_error)?;
-            loop {
-                let response_bytes = graph_response_bytes(&mut response).map_err(internal_error)?;
-                if response_bytes <= MAX_GRAPH_RESPONSE_BYTES {
-                    break;
-                }
-                response.truncated = true;
-                if response.edges.pop().is_some() {
-                    continue;
-                }
-                if response.nodes.pop().is_none() {
-                    return Err(ApiError::new(
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        "graph response cannot fit the configured byte budget".into(),
-                    ));
+            // Almost every page fits on its first encoding; only an oversized
+            // one pays for per-item sizing and trimming.
+            let mut body = encode_graph_response(&mut response).map_err(internal_error)?;
+            if body.len() > MAX_GRAPH_RESPONSE_BYTES {
+                fit_graph_response(&mut response, MAX_GRAPH_RESPONSE_BYTES)
+                    .map_err(internal_error)?;
+                loop {
+                    body = encode_graph_response(&mut response).map_err(internal_error)?;
+                    if body.len() <= MAX_GRAPH_RESPONSE_BYTES {
+                        break;
+                    }
+                    response.truncated = true;
+                    if response.edges.pop().is_some() {
+                        continue;
+                    }
+                    if response.nodes.pop().is_none() {
+                        return Err(ApiError::new(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "graph response cannot fit the configured byte budget".into(),
+                        ));
+                    }
                 }
             }
-            Ok(Json(response))
+            Ok(body)
         }
         Err(error) => {
             record_audit(
@@ -845,15 +855,47 @@ pub(super) fn fit_graph_response(response: &mut GraphResponse, budget: usize) ->
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn graph_response_bytes(response: &mut GraphResponse) -> Result<usize> {
-    for _ in 0..4 {
-        let bytes = serde_json::to_vec(response)?.len();
-        if response.response_bytes == bytes {
-            return Ok(bytes);
+    encode_graph_response(response).map(|body| body.len())
+}
+
+/// Encodes the response once, with `response_bytes` set to the length of
+/// that encoding. The field is written as `0` and then replaced by the final
+/// length, whose digit count is folded into the length it reports.
+pub(super) fn encode_graph_response(response: &mut GraphResponse) -> Result<Vec<u8>> {
+    const PLACEHOLDER: &[u8] = b",\"response_bytes\":0,";
+    response.response_bytes = 0;
+    let mut body = serde_json::to_vec(response)?;
+    // The field follows the constant contract version and the numeric
+    // revision, so its first occurrence is near the start of the body.
+    let Some(at) = body
+        .windows(PLACEHOLDER.len())
+        .take(256)
+        .position(|window| window == PLACEHOLDER)
+    else {
+        anyhow::bail!("graph response encoding has no response_bytes field");
+    };
+    let without_value = body.len() - 1;
+    let mut bytes = body.len();
+    loop {
+        let next = without_value + decimal_digits(bytes);
+        if next == bytes {
+            break;
         }
-        response.response_bytes = bytes;
+        bytes = next;
     }
-    Ok(serde_json::to_vec(response)?.len())
+    let value = at + PLACEHOLDER.len() - 2;
+    body.splice(value..=value, bytes.to_string().into_bytes());
+    debug_assert_eq!(body.len(), bytes);
+    response.response_bytes = bytes;
+    Ok(body)
+}
+
+fn decimal_digits(value: usize) -> usize {
+    value
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
 }
 
 fn graph_cursor_scope(

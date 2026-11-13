@@ -99,44 +99,51 @@ pub(super) async fn status(
 ) -> Result<Json<Status>, ApiError> {
     let acl = principal.acl_labels();
     let owner = principal.is_owner();
-    // Refreshing reads the validation state files from disk.
-    let ingestion = {
-        let ingestion = state.ingestion.clone();
-        run_store(move || ingestion.refreshed()).await
-    }
-    .visible_to(&principal);
-    let visible_sync_sources = ingestion.visible_sync_source_keys();
-    let cache_key = if owner {
-        "owner".to_string()
-    } else {
-        let mut source_keys = visible_sync_sources.iter().cloned().collect::<Vec<_>>();
-        source_keys.sort();
-        let fallback_key = format!("scoped:{acl:?}:{source_keys:?}");
-        serde_json::to_string(&(acl.clone(), source_keys)).unwrap_or(fallback_key)
-    };
-    // Main and memory statistics use separate read-only connections; collect
-    // them together so the request waits for the slower one, not the sum.
-    // (Core already reuses a snapshot until the database's data_version
-    // changes, so a quiet store does not recompute either aggregate.)
-    let main_stats = async {
-        if owner {
-            store_stats_with_timeout(state.store.clone(), READY_STORE_STATS_TIMEOUT).await
-        } else {
-            store_stats_scoped_with_timeout(
-                state.store.clone(),
-                acl,
-                visible_sync_sources,
-                READY_STORE_STATS_TIMEOUT,
-            )
-            .await
-        }
-    };
+    // Memory statistics do not depend on the ingestion snapshot, so they start
+    // at once; a scoped principal's main statistics need the visible sync
+    // sources, which come from the validation-state refresh. Main and memory
+    // statistics use separate read-only connections, so the request waits for
+    // the slower path, not the sum. (Core already reuses a snapshot until the database's
+    // data_version changes, so a quiet store does not recompute either
+    // aggregate.)
     let memory_stats = memory_stats_with_timeout(
         state.store.clone(),
         (!owner).then(|| principal.visible_acl()),
         READY_STORE_STATS_TIMEOUT,
     );
-    let (fresh_stats, memory) = tokio::join!(main_stats, memory_stats);
+    // Refreshing reads the validation state files from disk.
+    let ingestion = {
+        let ingestion = state.ingestion.clone();
+        run_store(move || ingestion.refreshed())
+    };
+    let main_stats = async {
+        if owner {
+            // The owner's statistics do not depend on the visible sources,
+            // so they do not wait for the validation refresh either.
+            let (ingestion, stats) = tokio::join!(
+                ingestion,
+                store_stats_with_timeout(state.store.clone(), READY_STORE_STATS_TIMEOUT)
+            );
+            return (ingestion, "owner".to_string(), stats);
+        }
+        let ingestion = ingestion.await.visible_to(&principal);
+        let visible_sync_sources = ingestion.visible_sync_source_keys();
+        let cache_key = {
+            let mut source_keys = visible_sync_sources.iter().cloned().collect::<Vec<_>>();
+            source_keys.sort();
+            let fallback_key = format!("scoped:{acl:?}:{source_keys:?}");
+            serde_json::to_string(&(acl.clone(), source_keys)).unwrap_or(fallback_key)
+        };
+        let stats = store_stats_scoped_with_timeout(
+            state.store.clone(),
+            acl,
+            visible_sync_sources,
+            READY_STORE_STATS_TIMEOUT,
+        )
+        .await;
+        (ingestion, cache_key, stats)
+    };
+    let ((ingestion, cache_key, fresh_stats), memory) = tokio::join!(main_stats, memory_stats);
     let (stats, stats_stale, stats_age_seconds, mut stats_warning) = match fresh_stats {
         Ok(stats) => {
             state.cache_status_stats(cache_key.clone(), stats.clone());

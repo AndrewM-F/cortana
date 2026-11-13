@@ -152,8 +152,15 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.hyper-util]
 opt-level = 2
+# The two C libraries built by build scripts get no debug info: cargo passes
+# DEBUG=true for line-tables-only, which `cc` turns into full `-g`. Dropping it
+# cuts the single-file SQLite compile (on the cold-check critical path) by a
+# fifth and ~28 MB of static archives without changing the optimization level.
+[profile.dev.package.aws-lc-sys]
+debug = false
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
+debug = false
 [profile.dev.package.reqwest]
 opt-level = 2
 [profile.dev.package.rusqlite]

@@ -20,6 +20,18 @@ const MAX_DOCUMENT_CURSOR_LENGTH: usize = 1024;
 const MAX_DOCUMENT_ID_LENGTH: usize = 128;
 const MAX_BACKEND_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const STATUS_WARMUP_MESSAGE: &str = "Cortana is warming up; live status will be available shortly";
+/// Room for the runtime's JSON error envelope around the warm-up message.
+const MAX_WARMUP_BODY_BYTES: u64 = 1024;
+
+/// Whether a 503 body is the runtime's warm-up reply: the JSON error envelope
+/// current runtimes send (`{"message": ...}`), or the bare text of older ones.
+fn is_warmup_body(body: &str) -> bool {
+    let body = body.trim();
+    body == STATUS_WARMUP_MESSAGE
+        || serde_json::from_str::<Value>(body).is_ok_and(|envelope| {
+            envelope.get("message").and_then(Value::as_str) == Some(STATUS_WARMUP_MESSAGE)
+        })
+}
 
 /// HTTP client for the fixed loopback Cortana runtime. Requests carry the
 /// narrowest desktop credential for their route and never follow redirects.
@@ -62,6 +74,19 @@ impl BackendClient {
         url: Url,
         body: Option<Value>,
     ) -> Result<Box<RawValue>, String> {
+        self.request_url_with_headers(method, url, body)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    /// [`Self::request_url`], also returning the response headers for routes
+    /// that report metadata there.
+    async fn request_url_with_headers(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<Value>,
+    ) -> Result<(reqwest::header::HeaderMap, Box<RawValue>), String> {
         let scope = required_scope_for_path(url.path());
         // The lookup reads the config, the secret file and possibly the OS
         // credential store, so it runs on the blocking pool.
@@ -86,10 +111,10 @@ impl BackendClient {
             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
                 && response
                     .content_length()
-                    .is_some_and(|length| length <= STATUS_WARMUP_MESSAGE.len() as u64 + 64)
+                    .is_some_and(|length| length <= MAX_WARMUP_BODY_BYTES)
             {
                 let body = response.text().await.unwrap_or_default();
-                if body.trim() == STATUS_WARMUP_MESSAGE {
+                if is_warmup_body(&body) {
                     return Err(STATUS_WARMUP_MESSAGE.into());
                 }
             }
@@ -106,6 +131,7 @@ impl BackendClient {
                 "Cortana runtime response exceeded the {MAX_BACKEND_RESPONSE_BYTES} byte Desktop safety limit"
             ));
         }
+        let headers = std::mem::take(response.headers_mut());
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -122,8 +148,9 @@ impl BackendClient {
         // Validate the JSON but keep it as text: the bridge passes it to the
         // host verbatim instead of parsing up to 8 MB into a tree and
         // re-encoding it.
-        serde_json::from_slice::<Box<RawValue>>(&body)
-            .map_err(|error| format!("Cortana runtime returned an invalid response: {error}"))
+        let body = serde_json::from_slice::<Box<RawValue>>(&body)
+            .map_err(|error| format!("Cortana runtime returned an invalid response: {error}"))?;
+        Ok((headers, body))
     }
     pub async fn status(&self) -> Result<Box<RawValue>, String> {
         self.request(Method::GET, "/v1/status", None).await
@@ -160,23 +187,7 @@ impl BackendClient {
         path: &str,
         request: MemoryListRequest,
     ) -> Result<Box<RawValue>, String> {
-        validate_memory_list_request(&request)?;
-        let mut url = Url::parse(BACKEND_ORIGIN)
-            .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
-        url.set_path(path);
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("limit", &request.limit.to_string());
-            if let Some(project) = request.project {
-                query.append_pair("project", &project);
-            }
-            if let Some(search) = request.query {
-                query.append_pair("query", &search);
-            }
-            if let Some(status) = request.status {
-                query.append_pair("status", &status);
-            }
-        }
+        let url = memory_list_url(path, request)?;
         self.request_url(Method::GET, url, None).await
     }
 
@@ -194,8 +205,16 @@ impl BackendClient {
         self.memory_list("/v1/memory/derived", request).await
     }
 
+    /// Canonical memories as `{"memories": [...], "truncated": bool}`. The
+    /// runtime keeps the export body a bare array for older clients and
+    /// reports a response-budget cut only in `x-cortana-truncated`, so the
+    /// flag is carried into the reply here, where the renderer can see it.
     pub async fn memory_export(&self, request: MemoryListRequest) -> Result<Box<RawValue>, String> {
-        self.memory_list("/v1/memory/export", request).await
+        let url = memory_list_url("/v1/memory/export", request)?;
+        let (headers, memories) = self
+            .request_url_with_headers(Method::GET, url, None)
+            .await?;
+        memory_export_reply(&headers, &memories)
     }
 
     pub async fn memory_candidate_action(
@@ -422,6 +441,43 @@ pub struct MemoryListRequest {
     pub status: Option<String>,
 }
 
+fn memory_list_url(path: &str, request: MemoryListRequest) -> Result<Url, String> {
+    validate_memory_list_request(&request)?;
+    let mut url = Url::parse(BACKEND_ORIGIN)
+        .map_err(|error| format!("invalid fixed Cortana runtime URL: {error}"))?;
+    url.set_path(path);
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("limit", &request.limit.to_string());
+        if let Some(project) = request.project {
+            query.append_pair("project", &project);
+        }
+        if let Some(search) = request.query {
+            query.append_pair("query", &search);
+        }
+        if let Some(status) = request.status {
+            query.append_pair("status", &status);
+        }
+    }
+    Ok(url)
+}
+
+/// Wrap the export's bare array, verbatim, with the runtime's truncation
+/// header.
+fn memory_export_reply(
+    headers: &reqwest::header::HeaderMap,
+    memories: &RawValue,
+) -> Result<Box<RawValue>, String> {
+    let truncated = headers
+        .get("x-cortana-truncated")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
+    RawValue::from_string(format!(
+        "{{\"memories\":{},\"truncated\":{truncated}}}",
+        memories.get()
+    ))
+    .map_err(|error| format!("encode canonical memory reply: {error}"))
+}
+
 fn validate_retrieval_request(request: &RetrievalRequest) -> Result<(), String> {
     let query = request.query.trim();
     if query.is_empty() {
@@ -606,6 +662,46 @@ mod tests {
             "Cortana is warming up; live status will be available shortly"
         );
         assert!(STATUS_WARMUP_MESSAGE.len() < 256);
+    }
+
+    #[test]
+    fn warmup_is_recognized_in_the_error_envelope_and_as_bare_text() {
+        let envelope = serde_json::json!({
+            "code": "internal_error",
+            "message": STATUS_WARMUP_MESSAGE,
+            "retryable": true,
+            "contract_version": "cortana.api.v1",
+            "correlation_id": "00000000-0000-4000-8000-000000000000",
+        })
+        .to_string();
+        assert!(envelope.len() as u64 <= MAX_WARMUP_BODY_BYTES);
+        assert!(is_warmup_body(&envelope));
+        assert!(is_warmup_body(&format!("{STATUS_WARMUP_MESSAGE}\n")));
+        assert!(!is_warmup_body(
+            &serde_json::json!({"message": "Cortana could not complete the request"}).to_string()
+        ));
+        assert!(!is_warmup_body("service unavailable"));
+    }
+
+    #[test]
+    fn memory_export_reply_carries_the_truncation_header_into_the_body() {
+        let memories = RawValue::from_string(r#"[{"id":"m1"}]"#.into()).expect("raw");
+        let mut headers = reqwest::header::HeaderMap::new();
+        let reply = |headers: &reqwest::header::HeaderMap| -> Value {
+            serde_json::from_str(
+                memory_export_reply(headers, &memories)
+                    .expect("reply")
+                    .get(),
+            )
+            .expect("JSON")
+        };
+        assert_eq!(
+            reply(&headers),
+            serde_json::json!({"memories": [{"id": "m1"}], "truncated": false})
+        );
+        headers.insert("x-cortana-truncated", "true".parse().expect("header"));
+        assert_eq!(reply(&headers)["truncated"], true);
+        assert_eq!(reply(&headers)["memories"][0]["id"], "m1");
     }
 
     #[test]

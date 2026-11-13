@@ -31,23 +31,36 @@ impl Store {
             usize::try_from(index_count).unwrap_or(usize::MAX) <= MAX_CODE_INDEX_SCAN,
             "code symbol index scan budget exceeded"
         );
+        // A symbol matches only when the query occurs in one of its text
+        // fields, and those fields are stored verbatim in `output_json`
+        // whenever the query has no character JSON escapes. Such a query
+        // skips every projection that cannot contain it without parsing it
+        // (400 code files of 21 KB: 17.7 -> 2.5 ms). A space could join two
+        // fields in the match below; ASCII makes `LIKE`'s case folding the
+        // same as `to_ascii_lowercase`. `_` and `%` in the query only widen
+        // the pattern, which is safe for a prefilter, and the length bound
+        // stays far below SQLite's LIKE pattern limit.
+        let prefilter = query.len() <= 1024
+            && query.is_ascii()
+            && !query
+                .chars()
+                .any(|character| matches!(character, '"' | '\\' | ' ') || character.is_control());
         let mut statement = connection.prepare(&format!(
-            "SELECT ci.output_json,d.acl_json FROM code_indexes ci
+            "SELECT ci.document_id,ci.output_json,d.acl_json FROM code_indexes ci
              JOIN documents d ON d.id=ci.document_id
-             WHERE {scope}"
+             WHERE {scope} AND (?3 IS NULL OR ci.output_json LIKE ?3)"
         ))?;
-        let rows = statement.query_map(params![project, source], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let pattern = prefilter.then(|| format!("%{query}%"));
+        let mut rows = statement.query(params![project, source, pattern])?;
+        let mut acl_decisions = HashMap::<String, Option<bool>>::new();
         let mut matches = Vec::new();
         let mut scanned = 0_usize;
-        for row in rows {
-            let (output_json, acl_json) = row?;
-            let acl: Vec<String> = serde_json::from_str(&acl_json)?;
-            if !acl_allows(&acl, principal_acl) {
+        while let Some(row) = rows.next()? {
+            let Some(output) =
+                visible_code_index_output::<ParseOutput>(row, &mut acl_decisions, principal_acl)?
+            else {
                 continue;
-            }
-            let output: ParseOutput = serde_json::from_str(&output_json)?;
+            };
             for symbol in output.symbols {
                 scanned = scanned.saturating_add(1);
                 anyhow::ensure!(
@@ -141,21 +154,22 @@ impl Store {
             "code relation index scan budget exceeded"
         );
         let mut statement = connection.prepare(&format!(
-            "SELECT ci.output_json,d.acl_json FROM code_indexes ci
+            "SELECT ci.document_id,ci.output_json,d.acl_json FROM code_indexes ci
              JOIN documents d ON d.id=ci.document_id WHERE {scope}"
         ))?;
-        let rows = statement.query_map(params![project, Option::<&str>::None], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let mut rows = statement.query(params![project, Option::<&str>::None])?;
+        let mut acl_decisions = HashMap::<String, Option<bool>>::new();
         let mut relations = Vec::<CodeRelation>::new();
         let mut symbols = HashMap::<(Option<String>, Option<String>, String), Vec<String>>::new();
-        for row in rows {
-            let (output_json, acl_json) = row?;
-            let acl: Vec<String> = serde_json::from_str(&acl_json)?;
-            if !acl_allows(&acl, principal_acl) {
+        while let Some(row) = rows.next()? {
+            let Some(output) = visible_code_index_output::<RelationScanOutput>(
+                row,
+                &mut acl_decisions,
+                principal_acl,
+            )?
+            else {
                 continue;
-            }
-            let output: ParseOutput = serde_json::from_str(&output_json)?;
+            };
             for symbol in output.symbols {
                 for name in [symbol.name, symbol.qualified_name] {
                     symbols
@@ -272,15 +286,78 @@ impl Store {
     }
 }
 
+/// Decode one `(document_id, output_json, acl_json)` row of a code-index
+/// scan when the principal may see it. A row whose ACL or projection does
+/// not parse is skipped with a warning instead of failing every symbol and
+/// relation query; `StoredDocumentState` reports such a document as stale,
+/// so the next sync of it rebuilds the row.
+fn visible_code_index_output<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    acl_decisions: &mut HashMap<String, Option<bool>>,
+    principal_acl: &[String],
+) -> Result<Option<T>> {
+    let acl_json = row.get_ref(2)?.as_str()?;
+    let decision = match acl_decisions.get(acl_json) {
+        Some(decision) => *decision,
+        None => {
+            let decision = serde_json::from_str::<Vec<String>>(acl_json)
+                .ok()
+                .map(|acl| acl_allows(&acl, principal_acl));
+            acl_decisions.insert(acl_json.to_owned(), decision);
+            decision
+        }
+    };
+    match decision {
+        Some(true) => {}
+        Some(false) => return Ok(None),
+        None => {
+            tracing::warn!(
+                document_id = row.get_ref(0)?.as_str()?,
+                "skipping code index of a document with an unreadable ACL"
+            );
+            return Ok(None);
+        }
+    }
+    match serde_json::from_str::<T>(row.get_ref(1)?.as_str()?) {
+        Ok(output) => Ok(Some(output)),
+        Err(error) => {
+            tracing::warn!(
+                document_id = row.get_ref(0)?.as_str()?,
+                %error,
+                "skipping unreadable code index projection; it is rebuilt on the next sync"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// The part of a stored [`ParseOutput`] that relation queries read. Symbol
+/// signatures, documentation, spans and diagnostics are skipped by the
+/// parser instead of being allocated for every visible file on every query
+/// (400 files of 21 KB each).
+#[derive(serde::Deserialize)]
+struct RelationScanOutput {
+    symbols: Vec<RelationScanSymbol>,
+    relations: Vec<CodeRelation>,
+}
+
+#[derive(serde::Deserialize)]
+struct RelationScanSymbol {
+    id: String,
+    name: String,
+    qualified_name: String,
+    repository_id: Option<String>,
+    revision: Option<String>,
+}
+
 pub(super) fn replace_code_index(
     transaction: &Transaction<'_>,
     document_id: &str,
     document: &Document,
 ) -> Result<()> {
-    transaction.execute(
-        "DELETE FROM code_indexes WHERE document_id=?1",
-        [document_id],
-    )?;
+    transaction
+        .prepare_cached("DELETE FROM code_indexes WHERE document_id=?1")?
+        .execute([document_id])?;
     if document.metadata.get("code").is_none() {
         return Ok(());
     }
@@ -312,6 +389,9 @@ pub(super) struct StoredCodeIndex {
     /// `None` for rows written before the column existed and not backfilled;
     /// such a projection is rebuilt.
     pub(super) cache_key: Option<String>,
+    /// Whether `output_json` holds a JSON object with symbol and relation
+    /// arrays. A damaged projection is rebuilt even when its key matches.
+    pub(super) readable: bool,
 }
 
 /// Compare the stored projection's columns with the document's parser cache
@@ -321,7 +401,8 @@ pub(super) fn code_index_current(document: &Document, stored: Option<&StoredCode
         return stored.is_none();
     }
     stored.is_some_and(|stored| {
-        stored.parser_version == crate::code_intelligence::BOUNDED_PARSER_VERSION
+        stored.readable
+            && stored.parser_version == crate::code_intelligence::BOUNDED_PARSER_VERSION
             && stored.cache_key.as_deref()
                 == Some(parser_cache_key(document, &ParseLimits::default()).as_str())
     })

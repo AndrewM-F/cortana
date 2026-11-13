@@ -86,18 +86,21 @@ function client(): MemoryReviewClient & {
         relations: [],
       }),
     listCanonical: () =>
-      Promise.resolve([
-        {
-          id: 'memory-1',
-          kind: 'preference',
-          project: 'work',
-          title: 'Release preference',
-          content: 'Prefer concise release notes.',
-          confidence: 0.9,
-          importance: 0.8,
-          updated_at: '2026-08-25T00:00:00Z',
-        },
-      ]),
+      Promise.resolve({
+        memories: [
+          {
+            id: 'memory-1',
+            kind: 'preference',
+            project: 'work',
+            title: 'Release preference',
+            content: 'Prefer concise release notes.',
+            confidence: 0.9,
+            importance: 0.8,
+            updated_at: '2026-08-25T00:00:00Z',
+          },
+        ],
+        truncated: false,
+      }),
     act: (_id, action) => {
       actions.push(action)
       return Promise.resolve({
@@ -116,6 +119,8 @@ function client(): MemoryReviewClient & {
       }),
   }
 }
+// This render keeps the production refresh debounce; the rest pass
+// refreshDelayMs={0} so each test does not wait out 200 ms per load.
 test('shadcn renderer composes memory review controls from shared primitives', async () => {
   render(() => <MemoryReview client={client()} />)
   expect(document.querySelector('[data-m7-memory-review]')).toBeTruthy()
@@ -179,7 +184,7 @@ test('virtualizes the memory queue using measured row and viewport sizes', async
     }))
     api.listCandidates = (_project, query) =>
       Promise.resolve(query ? candidates.slice(0, 4) : candidates)
-    render(() => <MemoryReview client={api} />)
+    render(() => <MemoryReview refreshDelayMs={0} client={api} />)
     const list = await screen.findByRole('list', { name: 'Memory candidate queue' })
     await waitFor(() =>
       expect(
@@ -233,7 +238,7 @@ test('virtualizes the memory queue using measured row and viewport sizes', async
 })
 test('renders a bounded searchable queue with inspectable policy and provenance', async () => {
   const api = client()
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   expect(
     await screen.findByRole('list', {
       name: 'Memory candidate queue',
@@ -280,7 +285,7 @@ test('a filter change keeps the queue inert until its results replace it', async
     if (calls === 1) return Promise.resolve([candidate])
     return new Promise((resolve) => pending.push(resolve))
   }
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   expect(await screen.findByRole('button', { name: 'Reject' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
   await waitFor(() => expect(pending).toHaveLength(1))
@@ -303,7 +308,7 @@ test('typing a search keeps the queue on screen until the results arrive', async
   let resolveSearch!: (value: (typeof candidate)[]) => void
   api.listCandidates = (_project, query) =>
     query ? new Promise((resolve) => (resolveSearch = resolve)) : Promise.resolve([candidate])
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   const row = await screen.findByRole('checkbox', { name: /Select Release preference/ })
   fireEvent.input(screen.getByRole('searchbox', { name: /Search/ }), {
     target: { value: 'release' },
@@ -323,7 +328,7 @@ test('a refresh of the selected candidate does not classify it again', async () 
     classifications += 1
     return classify(id)
   }
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   fireEvent.click(await screen.findByRole('button', { name: /Release preference/ }))
   await waitFor(() => expect(classifications).toBe(1))
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
@@ -343,7 +348,7 @@ test('reject and redact ask before acting, one candidate or in bulk', async () =
     return answer
   })
   try {
-    render(() => <MemoryReview client={api} />)
+    render(() => <MemoryReview refreshDelayMs={0} client={api} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
     await waitFor(() => expect(questions).toHaveLength(1))
     expect(questions[0]).toContain('reject for 1 candidate')
@@ -363,7 +368,7 @@ test('reject and redact ask before acting, one candidate or in bulk', async () =
 })
 test('pausing consolidation reports that it paused, and resuming that it resumed', async () => {
   const api = client()
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   const pause = screen.getByRole('button', { name: 'Pause consolidation' })
   await waitFor(() => expect(isActionDisabled(pause)).toBe(false))
   fireEvent.click(pause)
@@ -380,7 +385,7 @@ test('changing project immediately clears the previous memory layers', async () 
       ? new Promise((resolve) => (resolveNext = resolve))
       : Promise.resolve([candidate])
   const [project, setProject] = createSignal('work')
-  render(() => <MemoryReview client={api} project={project()} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} project={project()} />)
   expect(await screen.findByText(/Concise notes are preferred/)).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
   setProject('next')
@@ -395,7 +400,7 @@ test('a confirmation cannot act on a candidate after its project changes', async
   const [project, setProject] = createSignal('work')
   render(() => (
     <SettingsConfirmProvider>
-      <MemoryReview client={api} project={project()} />
+      <MemoryReview refreshDelayMs={0} client={api} project={project()} />
     </SettingsConfirmProvider>
   ))
   fireEvent.click(await screen.findByRole('button', { name: 'Approve canonical memory' }))
@@ -412,7 +417,7 @@ test('an action completing after unmount does not refresh memory', async () => {
   api.act = () => new Promise((resolve) => (finish = resolve))
   const originalConfirm = window.confirm
   window.confirm = mock(() => true)
-  const app = render(() => <MemoryReview client={api} />)
+  const app = render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
   await waitFor(() => expect(finish).toBeDefined())
   window.confirm = originalConfirm
@@ -428,7 +433,7 @@ test('requires confirmation for canonical approval and keeps queue controls expl
   const api = client()
   const originalConfirm = window.confirm
   window.confirm = mock(() => true)
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   fireEvent.click(
     await screen.findByRole('button', {
       name: /Release preference/,
@@ -456,7 +461,7 @@ test('keeps the review queue available while disabling owner-only consolidation 
       paused: false,
       canControl: false,
     })
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   expect(
     await screen.findByRole('list', {
       name: 'Memory candidate queue',
@@ -476,20 +481,31 @@ test('surfaces bounded-response truncation instead of presenting a partial queue
   const api = client()
   api.listCandidates = () =>
     Promise.reject(new Error('List truncated. Narrow the search or filter.'))
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   expect((await screen.findByRole('alert')).textContent).toMatch(/truncated.*narrow/i)
   // The failed queue is not an empty queue: the Empty state stays hidden.
   expect(screen.queryByText('No candidates match this view')).toBeNull()
 })
+test('says when the canonical memory export was cut short by its size limit', async () => {
+  const api = client()
+  const complete = await api.listCanonical()
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  await screen.findByRole('list', { name: 'Canonical memory records' })
+  expect(screen.queryByText(/Partial list/)).toBeNull()
+  cleanup()
+  api.listCanonical = () => Promise.resolve({ ...complete, truncated: true })
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  expect((await screen.findByText(/Partial list/)).textContent).toMatch(/choose a project/i)
+})
 test('shows the empty queue state once a successful load finds no candidates', async () => {
   const api = client()
   api.listCandidates = () => Promise.resolve([])
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   expect(await screen.findByText('No candidates match this view')).toBeTruthy()
   expect(screen.queryByRole('alert')).toBeNull()
 })
 test('shows the refresh spinner at button size without a spoken label', async () => {
-  render(() => <MemoryReview client={client()} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={client()} />)
   const refresh = screen.getByRole('button', { name: 'Refresh' })
   const spinner = refresh.querySelector('[data-slot="spinner"]')!
   expect(spinner.getAttribute('class')).toContain('size-3.5')
@@ -498,14 +514,14 @@ test('shows the refresh spinner at button size without a spoken label', async ()
   await screen.findByRole('checkbox', { name: /Select Release preference/ })
 })
 test('groups the bulk actions bar for assistive technology', async () => {
-  render(() => <MemoryReview client={client()} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={client()} />)
   expect(screen.queryByRole('group', { name: 'Bulk-safe candidate actions' })).toBeNull()
   fireEvent.click(await screen.findByRole('checkbox', { name: /Select Release preference/ }))
   const bar = await screen.findByRole('group', { name: 'Bulk-safe candidate actions' })
   expect(bar.textContent).toContain('1/25 selected')
 })
 test('formats the expiry and evaluation timestamps like other app dates', async () => {
-  render(() => <MemoryReview client={client()} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={client()} />)
   fireEvent.click(await screen.findByRole('button', { name: /Release preference/ }))
   expect(await screen.findByText(new Date(candidate.expires_at).toLocaleDateString())).toBeTruthy()
   expect(
@@ -552,7 +568,7 @@ for (const locale of ['de-DE', 'ja-JP']) {
     )
     const restore = useDefaultLocale(locale)
     try {
-      render(() => <MemoryReview client={client()} />)
+      render(() => <MemoryReview refreshDelayMs={0} client={client()} />)
       fireEvent.click(await screen.findByRole('button', { name: /Release preference/ }))
       expect(await screen.findByText(expected.expires)).toBeTruthy()
       expect(screen.getByText(expected.evaluated)).toBeTruthy()
@@ -575,7 +591,7 @@ test('keeps an unparseable evaluation timestamp as written under a non-English l
     ])
   const restore = useDefaultLocale('de-DE')
   try {
-    render(() => <MemoryReview client={api} />)
+    render(() => <MemoryReview refreshDelayMs={0} client={api} />)
     fireEvent.click(await screen.findByRole('button', { name: /Release preference/ }))
     expect(await screen.findByText('never')).toBeTruthy()
     expect(screen.getByText('not-a-date')).toBeTruthy()
@@ -586,7 +602,7 @@ test('keeps an unparseable evaluation timestamp as written under a non-English l
 test('keeps an unparseable stored timestamp as written', async () => {
   const api = client()
   api.listCandidates = () => Promise.resolve([{ ...candidate, expires_at: 'never' }])
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   fireEvent.click(await screen.findByRole('button', { name: /Release preference/ }))
   expect(await screen.findByText('never')).toBeTruthy()
 })
@@ -607,7 +623,7 @@ test('reports review-only supersession without claiming a canonical write', asyn
   }
   const originalConfirm = window.confirm
   window.confirm = mock(() => true)
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   fireEvent.click(
     await screen.findByRole('button', {
       name: /Release preference/,
@@ -643,7 +659,7 @@ test('terminal candidates show stored outcome without reclassification or action
     classifications += 1
     return Promise.reject(new Error('must not classify terminal candidates'))
   }
-  render(() => <MemoryReview client={api} />)
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
   fireEvent.click(
     await screen.findByRole('button', {
       name: /Release preference/,

@@ -69,8 +69,7 @@ mod cli;
 
 use cli::*;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CONNECTOR_SUPERVISOR_ARG))
     {
@@ -92,6 +91,29 @@ async fn main() -> Result<()> {
     configure_desktop_process_group()?;
     init_tracing();
     let cli = Cli::parse();
+    // A bare `cortana` only reports the version: no configuration, store or
+    // embedding provider is needed, and a broken one must not fail it.
+    if cli.command.is_none() {
+        println!("cortana {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    // Status/start/stop/restart/uninstall only talk to the service manager:
+    // run them before loading the configuration so a broken config can still
+    // stop services and status polls stay cheap. They need no async runtime
+    // either, so a polled status never starts its worker threads.
+    if let Some(Command::Service { action }) = cli.command.as_ref()
+        && !matches!(action, ServiceAction::Install { .. })
+    {
+        return manage_installed_service(action);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("start the async runtime")?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Init {
         connector_command,
         data_dir,
@@ -208,14 +230,6 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         anyhow::ensure!(report.passed, "model-backed evaluation thresholds failed");
         return Ok(());
-    }
-    // Status/start/stop/restart/uninstall only talk to the service manager:
-    // run them before loading the configuration so a broken config can still
-    // stop services and status polls stay cheap.
-    if let Some(Command::Service { action }) = cli.command.as_ref()
-        && !matches!(action, ServiceAction::Install { .. })
-    {
-        return manage_installed_service(action);
     }
     let config_path = cli.config.clone().unwrap_or_else(default_config_path);
     let mut config = Config::load(Some(&config_path))?;
@@ -860,10 +874,6 @@ async fn main() -> Result<()> {
             api::serve(
                 api::AppState::new(store, embedder)
                     .with_config(&config, service::sync_job_installed())
-                    .with_memory_defaults(
-                        config.memory.default_confidence,
-                        config.memory.default_importance,
-                    )
                     .with_answer_engine(answer)
                     .with_auth_policy(auth)
                     .with_auth_config_path(config_path.clone())
@@ -913,7 +923,12 @@ async fn main() -> Result<()> {
                 )
                 .with_retrieval_tuning(config.query.retrieval_tuning())
                 .with_source_groups(code_sources, message_sources)
-                .with_configured_sources(configured_sources);
+                .with_configured_sources(configured_sources)
+                .with_validation_state(
+                    config.data_dir.clone(),
+                    config.ingestion.validation_max_age_hours,
+                    validation_fingerprints,
+                );
             let server = if let Some(token_env) = reloadable_token_env {
                 server.with_reloadable_principal(config_path.clone(), token_env)
             } else {
@@ -942,11 +957,8 @@ async fn main() -> Result<()> {
             | Command::ExportVault { .. }
             | Command::Sync { plan: true, .. }
             | Command::SyncFiles { plan: true, .. },
-        ) => unreachable!(),
-        None => {
-            println!("cortana {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
+        )
+        | None => unreachable!(),
     }
 }
 

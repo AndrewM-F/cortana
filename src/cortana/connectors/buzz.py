@@ -111,12 +111,18 @@ def fetch(
                     ) from error
                 continue
             raw, modified = _read_log(descriptor, path)
-            content = (
-                raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-            )
+            size = len(raw)
+            content = raw.decode("utf-8", errors="replace")
+            # This frame stays alive while the Document is encoded and written;
+            # holding the bytes too kept a second log-sized copy at that peak.
+            del raw
+            # A membership test is a fast scan; a two-character replace that
+            # finds nothing still walks every newline of a large log.
+            if "\r" in content:
+                content = content.replace("\r\n", "\n").replace("\r", "\n")
             # The JSONL emitter omits blank content. A bounded scan must not use
             # up its document budget on a log that the emitter will discard.
-            if max_documents is not None and not content.strip():
+            if max_documents is not None and (not content or content.isspace()):
                 continue
             yield Document(
                 source="buzz",
@@ -126,7 +132,7 @@ def fetch(
                 uri=path.as_uri(),
                 updated_at=dt.datetime.fromtimestamp(modified, dt.UTC),
                 project=project,
-                metadata={"kind": "agent-log", "bytes": len(raw)},
+                metadata={"kind": "agent-log", "bytes": size},
             )
             emitted += 1
             if max_documents is not None and emitted >= max_documents:

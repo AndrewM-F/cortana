@@ -482,7 +482,7 @@ pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<Strin
             continue;
         }
         if native {
-            match secure_storage::get(name) {
+            match secure_storage::get_cached(name) {
                 Ok(Some(value)) => return Ok(Some(value)),
                 Ok(None) => {}
                 Err(error) => {
@@ -502,7 +502,8 @@ pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<Strin
 /// The parsed config and secret-file inputs of [`desktop_bearer_at`]. Every
 /// `brain_*` request needs a bearer, so they are cached per config path and
 /// reused while neither file has changed (same inode, size and mtime). The
-/// process environment and the OS credential store are still read per call.
+/// process environment is still read per call, and the OS credential store
+/// through `secure_storage::get_cached`.
 struct BearerInputs {
     config_stamp: Option<FileStamp>,
     secret_path: PathBuf,

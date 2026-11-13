@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite'
+import { lazyPlugins } from 'vite-plus'
 import solid from 'vite-plugin-solid'
 import tailwindcss from '@tailwindcss/vite'
 import { tailwindSources } from '@adea-ai/ui/vite'
@@ -29,6 +30,38 @@ const fontPackagePaths = [
   '@fontsource-variable/geist',
   '@fontsource-variable/geist-mono',
 ].map((name) => realpathSync(dirname(sharedRequire.resolve(`${name}/package.json`))))
+
+// vite-plugin-solid resolves the `solid` export condition, which points lucide-solid at its JSX
+// barrel: Babel then compiled the barrel and every icon it pulls in on each build (about 3 s of
+// an 11 s build). Its published ESM build is the same components already compiled for the DOM.
+const lucideSolidModule = fileURLToPath(import.meta.resolve('lucide-solid'))
+
+const LUCIDE_ICON_MODULE = /[\\/]lucide-solid[\\/]dist[\\/]esm[\\/]icons[\\/][^\\/]+\.mjs$/
+
+/**
+ * Each lucide-solid icon module ships React-style `key` props (Solid renders them as stray `key`
+ * attributes), the default `size: 24`, and a bare `__iconData.node;` deprecation read that the
+ * minifier must keep. Dropping them trims every icon without changing what renders.
+ */
+function lucideIconData(): Plugin {
+  return {
+    name: 'cortana-lucide-icon-data',
+    apply: 'build',
+    enforce: 'pre',
+    transform: {
+      filter: { id: LUCIDE_ICON_MODULE },
+      handler(code) {
+        return {
+          code: code
+            .replace(/,\s*key: '[^']*'/g, '')
+            .replace(/^\s*size: 24,\n/m, '')
+            .replace(/^__iconData\.node;\n/m, ''),
+          map: null,
+        }
+      },
+    },
+  }
+}
 
 const THEME_BOOT_FILE = 'theme-boot.js'
 const webRoot = fileURLToPath(new URL('.', import.meta.url))
@@ -156,7 +189,9 @@ function themeBoot(): Plugin {
 export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) {
   const { hashedOutput, clientAssetManifest } = frameworkClientAssets()
   return defineConfig({
-    plugins: [
+    // `vp run` resolves this config only to look for tasks; lazyPlugins skips the plugins
+    // then, so the Tailwind source scan (about 2 s) runs for real builds and dev only.
+    plugins: lazyPlugins(() => [
       themeBoot(),
       tailwindSources({
         name: 'cortana',
@@ -167,14 +202,16 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
           ? { repositoryRoot: options.tailwindSourcesRepositoryRoot }
           : {}),
       }),
+      lucideIconData(),
       solid(),
       tailwindcss(),
       clientAssetManifest,
-    ],
+    ]),
     resolve: {
-      alias: {
-        '@': fileURLToPath(new URL('./src', import.meta.url)),
-      },
+      alias: [
+        { find: '@', replacement: fileURLToPath(new URL('./src', import.meta.url)) },
+        { find: /^lucide-solid$/, replacement: lucideSolidModule },
+      ],
     },
     server: {
       host: '127.0.0.1',

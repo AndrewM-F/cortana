@@ -46,14 +46,38 @@ pub(super) async fn resolve_sync_conflict(
     let started = Instant::now();
     let store = state.store.clone();
     let accept_remote = request.accept_remote;
-    run_store(move || store.sync_resolve_conflict(conflict_id, accept_remote))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                "unknown or already-resolved conflict".into(),
-            )
-        })?;
+    if let Err(error) =
+        run_store(move || store.sync_resolve_conflict(conflict_id, accept_remote)).await
+    {
+        // A database failure is not an unknown conflict: report it as one
+        // rather than telling the operator there is nothing to resolve.
+        let database_failure = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|error| !matches!(error, rusqlite::Error::QueryReturnedNoRows))
+        });
+        record_audit(
+            &state,
+            &principal,
+            "sync.resolve",
+            None,
+            None,
+            if database_failure {
+                "failed"
+            } else {
+                "not_found"
+            },
+            None,
+            started,
+        );
+        if database_failure {
+            return Err(internal_error(error).into());
+        }
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown or already-resolved conflict".into(),
+        ));
+    }
     record_audit(
         &state,
         &principal,

@@ -250,9 +250,18 @@ pub struct BrainServer {
     code_sources: Vec<String>,
     message_sources: Vec<String>,
     configured_sources: Vec<ConfiguredSourceStatus>,
+    validation_state: Option<Arc<ValidationState>>,
     retrieval_fallbacks: Arc<AtomicU64>,
     memory_defaults: crate::memory::MemoryDefaults,
     retrieval_tuning: RetrievalTuning,
+}
+
+/// Where the persisted source validations live, so status reports their
+/// current freshness instead of the freshness when the server started.
+struct ValidationState {
+    data_dir: PathBuf,
+    max_age_hours: u64,
+    fingerprints: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -383,6 +392,7 @@ impl BrainServer {
             code_sources: Vec::new(),
             message_sources: Vec::new(),
             configured_sources: Vec::new(),
+            validation_state: None,
             retrieval_fallbacks: Arc::new(AtomicU64::new(0)),
             memory_defaults: crate::memory::MemoryDefaults::default(),
             retrieval_tuning: RetrievalTuning::default(),
@@ -428,6 +438,17 @@ impl BrainServer {
         self.principal.resolve()
     }
 
+    /// Run synchronous store work on the blocking pool so a slow query or a
+    /// write waiting on SQLite's lock never stalls the stdio service.
+    async fn on_store<T, F>(&self, work: F) -> T
+    where
+        F: FnOnce(&Store) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.store.clone();
+        run_store(move || work(&store)).await
+    }
+
     pub fn with_audit_limit(mut self, max_events: usize) -> Self {
         self.audit_max_events = max_events;
         self
@@ -445,6 +466,23 @@ impl BrainServer {
 
     pub fn with_configured_sources(mut self, sources: Vec<ConfiguredSourceStatus>) -> Self {
         self.configured_sources = sources;
+        self
+    }
+
+    /// Re-read the persisted source validations for every status call, as the
+    /// HTTP status route does: an MCP session can outlive a validation's
+    /// freshness window or a new validation by days.
+    pub fn with_validation_state(
+        mut self,
+        data_dir: impl Into<PathBuf>,
+        max_age_hours: u64,
+        fingerprints: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.validation_state = Some(Arc::new(ValidationState {
+            data_dir: data_dir.into(),
+            max_age_hours,
+            fingerprints,
+        }));
         self
     }
 
@@ -595,7 +633,42 @@ impl BrainServer {
             return Err(format!("invalid request: {error}"));
         }
         let acl = principal.visible_acl();
-        match retrieval::retrieve_scoped_with_status_tuned(
+        // Memory recall and the revision reads are synchronous SQLite work
+        // that does not depend on retrieval: run them on the blocking pool
+        // while retrieval embeds the query and ranks evidence.
+        let include_memory = principal.has_scope(MEMORY_SCOPE);
+        let memory_work = {
+            let store = self.store.clone();
+            let query = params.query.clone();
+            let project = params.project.clone();
+            let limit = params
+                .limit
+                .unwrap_or(20)
+                .clamp(1, crate::memory::MAX_MEMORY_RECALL_LIMIT);
+            let owner = principal.is_owner();
+            let acl = acl.clone();
+            run_store(move || {
+                let memories = if !include_memory {
+                    Vec::new()
+                } else {
+                    let recalled = if owner {
+                        store.recall_memories_as_owner(&query, project.as_deref(), None, limit)
+                    } else {
+                        store.recall_memories(&query, project.as_deref(), None, limit, &acl)
+                    };
+                    recalled.unwrap_or_else(|error| {
+                        tracing::warn!(
+                            %error,
+                            "native memory recall unavailable while building MCP context"
+                        );
+                        Vec::new()
+                    })
+                };
+                let memory_revision = include_memory.then(|| store.memory_revision()).transpose();
+                (memories, memory_revision, store.corpus_revision())
+            })
+        };
+        let retrieval_work = retrieval::retrieve_scoped_with_status_tuned(
             &self.store,
             &self.embedder,
             &params.query,
@@ -607,43 +680,14 @@ impl BrainServer {
                 .clamp(1, retrieval::MAX_RESULT_LIMIT),
             &acl,
             self.retrieval_tuning,
-        )
-        .await
-        {
+        );
+        let (retrieval, (memories, memory_revision, corpus_revision)) =
+            tokio::join!(retrieval_work, memory_work);
+        match retrieval {
             Ok(retrieval) => {
                 if retrieval.degraded() {
                     self.retrieval_fallbacks.fetch_add(1, Ordering::Relaxed);
                 }
-                let memories = if principal.has_scope(MEMORY_SCOPE) {
-                    let recalled = if principal.is_owner() {
-                        self.store.recall_memories_as_owner(
-                            &params.query,
-                            params.project.as_deref(),
-                            None,
-                            params
-                                .limit
-                                .unwrap_or(20)
-                                .clamp(1, crate::memory::MAX_MEMORY_RECALL_LIMIT),
-                        )
-                    } else {
-                        self.store.recall_memories(
-                            &params.query,
-                            params.project.as_deref(),
-                            None,
-                            params
-                                .limit
-                                .unwrap_or(20)
-                                .clamp(1, crate::memory::MAX_MEMORY_RECALL_LIMIT),
-                            &acl,
-                        )
-                    };
-                    recalled.unwrap_or_else(|error| {
-                            tracing::warn!(%error, "native memory recall unavailable while building MCP context");
-                            Vec::new()
-                        })
-                } else {
-                    Vec::new()
-                };
                 self.audit_principal(
                     &principal,
                     "mcp.context",
@@ -658,18 +702,10 @@ impl BrainServer {
                     started,
                 );
                 let max_tokens = params.max_tokens.unwrap_or(8_000);
-                let corpus_revision = match self.store.corpus_revision() {
-                    Ok(revision) => revision,
-                    Err(error) => return Err(format!("context contract error: {error}")),
-                };
-                let memory_revision = if principal.has_scope(MEMORY_SCOPE) {
-                    match self.store.memory_revision() {
-                        Ok(revision) => Some(revision),
-                        Err(error) => return Err(format!("context contract error: {error}")),
-                    }
-                } else {
-                    None
-                };
+                let corpus_revision =
+                    corpus_revision.map_err(|error| format!("context contract error: {error}"))?;
+                let memory_revision =
+                    memory_revision.map_err(|error| format!("context contract error: {error}"))?;
                 let bundle = context::build_with_retrieval_and_memory(
                     &params.query,
                     &retrieval.evidence,
@@ -825,16 +861,20 @@ impl BrainServer {
             qualified_name: params.qualified_name.clone(),
         };
         let acl = principal.visible_acl();
-        match self.store.search_code_symbols(
-            &params.query,
-            params.project.as_deref(),
-            None,
-            &filters,
-            &acl,
-            params.limit.unwrap_or(20).min(retrieval::MAX_RESULT_LIMIT),
-        ) {
-            Ok(results) => {
-                let corpus_revision = match self.store.corpus_revision() {
+        let looked_up = {
+            let query = params.query.clone();
+            let project = params.project.clone();
+            let limit = params.limit.unwrap_or(20).min(retrieval::MAX_RESULT_LIMIT);
+            self.on_store(move |store| {
+                store
+                    .search_code_symbols(&query, project.as_deref(), None, &filters, &acl, limit)
+                    .map(|results| (results, store.corpus_revision()))
+            })
+            .await
+        };
+        match looked_up {
+            Ok((results, corpus_revision)) => {
+                let corpus_revision = match corpus_revision {
                     Ok(revision) => revision,
                     Err(_) => {
                         self.audit_principal(
@@ -850,13 +890,13 @@ impl BrainServer {
                     }
                 };
                 let result_count = results.len();
-                let response = serde_json::json!({
-                    "contract_version": API_CONTRACT_VERSION,
-                    "correlation_id": uuid::Uuid::new_v4().to_string(),
-                    "corpus_revision": corpus_revision,
-                    "embedding_fingerprint": self.embedder.fingerprint(),
-                    "results": results,
-                });
+                let response = CodeSymbolToolResponse {
+                    contract_version: API_CONTRACT_VERSION,
+                    corpus_revision,
+                    correlation_id: uuid::Uuid::new_v4().to_string(),
+                    embedding_fingerprint: self.embedder.fingerprint(),
+                    results,
+                };
                 let encoded = match bounded_code_json(&response) {
                     Ok(encoded) => encoded,
                     Err(error) => {
@@ -1027,15 +1067,25 @@ impl BrainServer {
             },
             None => None,
         };
-        match self.store.code_relations(
-            &params.symbol_id,
-            params.project.as_deref(),
-            &acl,
-            query,
-            depth,
-            cursor.as_deref(),
-            params.limit.unwrap_or(20).min(retrieval::MAX_RESULT_LIMIT),
-        ) {
+        let relations = {
+            let symbol_id = params.symbol_id.clone();
+            let project = params.project.clone();
+            let acl = acl.clone();
+            let limit = params.limit.unwrap_or(20).min(retrieval::MAX_RESULT_LIMIT);
+            self.on_store(move |store| {
+                store.code_relations(
+                    &symbol_id,
+                    project.as_deref(),
+                    &acl,
+                    query,
+                    depth,
+                    cursor.as_deref(),
+                    limit,
+                )
+            })
+            .await
+        };
+        match relations {
             Ok(mut page) => {
                 if let Some(after_id) = page.next_cursor.take() {
                     page.next_cursor = match encode_relation_cursor(
@@ -1063,13 +1113,13 @@ impl BrainServer {
                     };
                 }
                 let result_count = page.relations.len();
-                let response = serde_json::json!({
-                    "contract_version": API_CONTRACT_VERSION,
-                    "correlation_id": uuid::Uuid::new_v4().to_string(),
-                    "corpus_revision": corpus_revision,
-                    "embedding_fingerprint": self.embedder.fingerprint(),
-                    "page": page,
-                });
+                let response = CodeRelationToolResponse {
+                    contract_version: API_CONTRACT_VERSION,
+                    corpus_revision,
+                    correlation_id: uuid::Uuid::new_v4().to_string(),
+                    embedding_fingerprint: self.embedder.fingerprint(),
+                    page,
+                };
                 let encoded = match bounded_code_json(&response) {
                     Ok(encoded) => encoded,
                     Err(error) => {
@@ -1215,10 +1265,15 @@ impl BrainServer {
             Ok(axes) => axes,
             Err(error) => return Err(format!("invalid memory axes: {error}")),
         };
-        match self
-            .store
-            .remember_scoped_with_axes(&input, &visible_acl, principal.is_owner(), axes)
-        {
+        let (input, remembered) = {
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                let remembered = store.remember_scoped_with_axes(&input, &visible_acl, owner, axes);
+                (input, remembered)
+            })
+            .await
+        };
+        match remembered {
             Ok(memory) => {
                 self.audit_principal(
                     &principal,
@@ -1330,12 +1385,15 @@ impl BrainServer {
             provenance: serde_json::Value::Object(params.provenance.into_iter().collect()),
             expires_at: params.expires_at,
         };
-        match self.store.propose_memory_candidate(
-            &input,
-            &principal.name,
-            &visible_acl,
-            principal.is_owner(),
-        ) {
+        let proposed = {
+            let principal_name = principal.name.clone();
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                store.propose_memory_candidate(&input, &principal_name, &visible_acl, owner)
+            })
+            .await
+        };
+        match proposed {
             Ok(candidate) => {
                 self.audit_principal(
                     &principal,
@@ -1352,8 +1410,8 @@ impl BrainServer {
                 self.audit_principal(
                     &principal,
                     "mcp.memory_candidate.create",
-                    Some(&input.project),
-                    Some(&input.source),
+                    Some(&params.project),
+                    Some(&params.source),
                     "rejected",
                     None,
                     started,
@@ -1378,15 +1436,28 @@ impl BrainServer {
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
         }
-        match self.store.list_memory_candidates(
-            params.project.as_deref(),
-            params.observation_kind.as_deref(),
-            params.scope.as_deref(),
-            params.limit.unwrap_or(100),
-            &principal.name,
-            &principal.visible_acl(),
-            principal.is_owner(),
-        ) {
+        let candidates = {
+            let project = params.project.clone();
+            let observation_kind = params.observation_kind;
+            let scope = params.scope;
+            let limit = params.limit.unwrap_or(100);
+            let principal_name = principal.name.clone();
+            let visible_acl = principal.visible_acl();
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                store.list_memory_candidates(
+                    project.as_deref(),
+                    observation_kind.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                    &principal_name,
+                    &visible_acl,
+                    owner,
+                )
+            })
+            .await
+        };
+        match candidates {
             Ok(candidates) => {
                 self.audit_principal(
                     &principal,
@@ -1429,15 +1500,28 @@ impl BrainServer {
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
         }
-        match self.store.export_memory_candidates(
-            params.project.as_deref(),
-            params.observation_kind.as_deref(),
-            params.scope.as_deref(),
-            params.limit.unwrap_or(100),
-            &principal.name,
-            &principal.visible_acl(),
-            principal.is_owner(),
-        ) {
+        let candidates = {
+            let project = params.project.clone();
+            let observation_kind = params.observation_kind;
+            let scope = params.scope;
+            let limit = params.limit.unwrap_or(100);
+            let principal_name = principal.name.clone();
+            let visible_acl = principal.visible_acl();
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                store.export_memory_candidates(
+                    project.as_deref(),
+                    observation_kind.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                    &principal_name,
+                    &visible_acl,
+                    owner,
+                )
+            })
+            .await
+        };
+        match candidates {
             Ok(candidates) => {
                 self.audit_principal(
                     &principal,
@@ -1489,12 +1573,17 @@ impl BrainServer {
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
         }
-        match self.store.classify_memory_candidate(
-            &params.id,
-            &principal.name,
-            &principal.visible_acl(),
-            principal.is_owner(),
-        ) {
+        let classified = {
+            let id = params.id.clone();
+            let principal_name = principal.name.clone();
+            let visible_acl = principal.visible_acl();
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                store.classify_memory_candidate(&id, &principal_name, &visible_acl, owner)
+            })
+            .await
+        };
+        match classified {
             Ok(result) => {
                 self.audit_principal(
                     &principal,
@@ -1592,14 +1681,25 @@ impl BrainServer {
             enabled: params.enabled,
             ..Default::default()
         };
-        match self.store.consolidate_memory_candidate(
-            &params.id,
-            &policy,
-            &principal.name,
-            &principal.visible_acl(),
-            principal.is_owner(),
-            params.explicit_approval,
-        ) {
+        let consolidated = {
+            let id = params.id;
+            let principal_name = principal.name.clone();
+            let visible_acl = principal.visible_acl();
+            let owner = principal.is_owner();
+            let explicit_approval = params.explicit_approval;
+            self.on_store(move |store| {
+                store.consolidate_memory_candidate(
+                    &id,
+                    &policy,
+                    &principal_name,
+                    &visible_acl,
+                    owner,
+                    explicit_approval,
+                )
+            })
+            .await
+        };
+        match consolidated {
             Ok(outcome) => {
                 self.audit_principal(
                     &principal,
@@ -1641,20 +1741,19 @@ impl BrainServer {
         } else {
             "mcp.memory_candidate.cancel"
         };
-        let result = if redact {
-            self.store.redact_memory_candidate_scoped(
-                &id,
-                &principal.name,
-                &principal.visible_acl(),
-                principal.is_owner(),
-            )
-        } else {
-            self.store.cancel_memory_candidate_scoped(
-                &id,
-                &principal.name,
-                &principal.visible_acl(),
-                principal.is_owner(),
-            )
+        let result = {
+            let id = id.clone();
+            let principal_name = principal.name.clone();
+            let visible_acl = principal.visible_acl();
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                if redact {
+                    store.redact_memory_candidate_scoped(&id, &principal_name, &visible_acl, owner)
+                } else {
+                    store.cancel_memory_candidate_scoped(&id, &principal_name, &visible_acl, owner)
+                }
+            })
+            .await
         };
         match result {
             Ok(true) => {
@@ -1732,27 +1831,37 @@ impl BrainServer {
             );
             return Err(format!("invalid request: {error}"));
         }
-        let recalled = if principal.is_owner() {
-            self.store.recall_memories_with_axes_as_owner(
-                &params.query,
-                params.project.as_deref(),
-                params.kind.as_deref(),
-                params.content_type.as_deref(),
-                params.retention_tier.as_deref(),
-                params.scope.as_deref(),
-                params.limit.unwrap_or(10),
-            )
-        } else {
-            self.store.recall_memories_with_axes(
-                &params.query,
-                params.project.as_deref(),
-                params.kind.as_deref(),
-                params.content_type.as_deref(),
-                params.retention_tier.as_deref(),
-                params.scope.as_deref(),
-                params.limit.unwrap_or(10),
-                &principal.visible_acl(),
-            )
+        let recalled = {
+            let query = params.query;
+            let project = params.project.clone();
+            let kind = params.kind;
+            let content_type = params.content_type;
+            let retention_tier = params.retention_tier;
+            let scope = params.scope;
+            let limit = params.limit.unwrap_or(10);
+            let visible_acl = (!principal.is_owner()).then(|| principal.visible_acl());
+            self.on_store(move |store| match visible_acl {
+                None => store.recall_memories_with_axes_as_owner(
+                    &query,
+                    project.as_deref(),
+                    kind.as_deref(),
+                    content_type.as_deref(),
+                    retention_tier.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                ),
+                Some(visible_acl) => store.recall_memories_with_axes(
+                    &query,
+                    project.as_deref(),
+                    kind.as_deref(),
+                    content_type.as_deref(),
+                    retention_tier.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                    &visible_acl,
+                ),
+            })
+            .await
         };
         match recalled {
             Ok(memories) => {
@@ -1814,15 +1923,26 @@ impl BrainServer {
             );
             return Err("authorization error: memory scope required".into());
         }
+        let visible_acl = principal.visible_acl();
+        let owner = principal.is_owner();
+        // An unknown ID and one outside the principal's scope or ACL answer
+        // the same way, as the HTTP route does, so the reply never confirms
+        // that a foreign memory exists.
         let memory = match self.store.memory(&params.id) {
-            Ok(Some(memory)) => memory,
-            Ok(None) => {
+            Ok(Some(memory)) if crate::memory::forget_permitted(&memory, &visible_acl, owner) => {
+                memory
+            }
+            Ok(found) => {
                 self.audit_principal(
                     &principal,
                     "mcp.forget",
                     None,
                     None,
-                    "not_found",
+                    if found.is_some() {
+                        "forbidden"
+                    } else {
+                        "not_found"
+                    },
                     None,
                     started,
                 );
@@ -1830,46 +1950,52 @@ impl BrainServer {
             }
             Err(error) => return Err(format!("memory error: {error}")),
         };
-        if !principal.is_owner() && !acl_allows(&memory.acl, &principal.visible_acl()) {
+        let audit = |outcome: &str, count: Option<usize>| {
             self.audit_principal(
                 &principal,
                 "mcp.forget",
                 Some(&memory.project),
                 Some(&memory.source),
-                "forbidden",
-                None,
+                outcome,
+                count,
                 started,
             );
-            return Err("authorization error: memory ACL denied".into());
-        }
-        match self.store.forget_memory_scoped(
-            &params.id,
-            &principal.visible_acl(),
-            principal.is_owner(),
-        ) {
-            Ok(forgotten) => {
-                self.audit_principal(
-                    &principal,
-                    "mcp.forget",
-                    Some(&memory.project),
-                    Some(&memory.source),
-                    "succeeded",
-                    Some(usize::from(forgotten)),
-                    started,
-                );
-                Ok(serde_json::json!({"id": params.id, "forgotten": forgotten}).to_string())
+        };
+        // Already retracted (a repeat, or one that raced this call):
+        // forgetting is idempotent for a principal that could see it.
+        let (forgotten, already_forgotten) = {
+            let id = params.id.clone();
+            self.on_store(move |store| {
+                let forgotten = store.forget_memory_scoped(&id, &visible_acl, owner);
+                let already_forgotten = matches!(forgotten, Ok(false))
+                    && store.memory(&id).ok().flatten().is_some_and(|memory| {
+                        crate::memory::already_forgotten_by(&memory, &visible_acl, owner)
+                    });
+                (forgotten, already_forgotten)
+            })
+            .await
+        };
+        match forgotten {
+            Ok(true) => {
+                audit("succeeded", Some(1));
+                Ok(serde_json::json!({"id": params.id, "forgotten": true}).to_string())
+            }
+            Ok(false) if already_forgotten => {
+                audit("already_forgotten", Some(1));
+                Ok(serde_json::json!({
+                    "id": params.id,
+                    "forgotten": true,
+                    "already_forgotten": true,
+                })
+                .to_string())
+            }
+            Ok(false) => {
+                audit("not_found", None);
+                Err("memory not found".into())
             }
             Err(error) if crate::memory::is_authorization_error(&error) => {
-                self.audit_principal(
-                    &principal,
-                    "mcp.forget",
-                    Some(&memory.project),
-                    Some(&memory.source),
-                    "forbidden",
-                    None,
-                    started,
-                );
-                Err("authorization error: memory ACL denied".into())
+                audit("forbidden", None);
+                Err("memory not found".into())
             }
             Err(error) => Err(format!("memory error: {error}")),
         }
@@ -1914,25 +2040,33 @@ impl BrainServer {
             .limit
             .unwrap_or(10_000)
             .min(crate::memory::MAX_MEMORY_EXPORT_LIMIT);
-        let exported = if principal.is_owner() {
-            self.store.export_memories_with_axes_as_owner(
-                params.project.as_deref(),
-                params.kind.as_deref(),
-                params.content_type.as_deref(),
-                params.retention_tier.as_deref(),
-                params.scope.as_deref(),
-                limit,
-            )
-        } else {
-            self.store.export_memories_with_axes(
-                params.project.as_deref(),
-                params.kind.as_deref(),
-                params.content_type.as_deref(),
-                params.retention_tier.as_deref(),
-                params.scope.as_deref(),
-                limit,
-                &principal.visible_acl(),
-            )
+        let exported = {
+            let project = params.project.clone();
+            let kind = params.kind;
+            let content_type = params.content_type;
+            let retention_tier = params.retention_tier;
+            let scope = params.scope;
+            let visible_acl = (!principal.is_owner()).then(|| principal.visible_acl());
+            self.on_store(move |store| match visible_acl {
+                None => store.export_memories_with_axes_as_owner(
+                    project.as_deref(),
+                    kind.as_deref(),
+                    content_type.as_deref(),
+                    retention_tier.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                ),
+                Some(visible_acl) => store.export_memories_with_axes(
+                    project.as_deref(),
+                    kind.as_deref(),
+                    content_type.as_deref(),
+                    retention_tier.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                    &visible_acl,
+                ),
+            })
+            .await
         };
         match exported {
             Ok(memories) => {
@@ -1984,13 +2118,21 @@ impl BrainServer {
             .limit
             .unwrap_or(64)
             .clamp(1, crate::derived::MAX_DERIVED_INPUTS);
-        let result = crate::derived::derive_authorized_memory(
-            &self.store,
-            params.project.as_deref(),
-            limit,
-            &principal.visible_acl(),
-            principal.is_owner(),
-        );
+        let result = {
+            let project = params.project.clone();
+            let visible_acl = principal.visible_acl();
+            let owner = principal.is_owner();
+            self.on_store(move |store| {
+                crate::derived::derive_authorized_memory(
+                    store,
+                    project.as_deref(),
+                    limit,
+                    &visible_acl,
+                    owner,
+                )
+            })
+            .await
+        };
         match result {
             Ok(response) => {
                 self.audit_principal(
@@ -2066,41 +2208,67 @@ impl BrainServer {
             return Err("authorization error: status scope required".into());
         }
         let acl = principal.visible_acl();
-        match if principal.is_owner() {
-            let store = self.store.clone();
-            stats_with_timeout(STATS_TIMEOUT, move || store.stats()).await
-        } else {
-            let store = self.store.clone();
-            let stats_acl = acl.clone();
-            let allowed_sync_sources = self
-                .configured_sources
-                .iter()
-                .filter(|source| acl_allows(&source.acl, &acl))
-                .map(|source| (source.source.clone(), source.project.clone()))
-                .collect::<HashSet<_>>();
-            stats_with_timeout(STATS_TIMEOUT, move || {
-                store.stats_scoped(&stats_acl, &allowed_sync_sources)
+        let visible_sources = self
+            .configured_sources
+            .iter()
+            .filter(|source| acl_allows(&source.acl, &acl))
+            .cloned()
+            .collect::<Vec<_>>();
+        // The validation files, the main statistics and the memory statistics
+        // are independent reads: run them side by side.
+        let configured_sources = async {
+            let Some(state) = self.validation_state.clone() else {
+                return visible_sources;
+            };
+            run_store(move || {
+                let mut sources = visible_sources;
+                if let Err(message) = crate::source_status::refresh_source_validations(
+                    &mut sources,
+                    &state.data_dir,
+                    state.max_age_hours,
+                    &state.fingerprints,
+                ) {
+                    tracing::warn!(%message, "failed to load source validation state for MCP status");
+                    for source in &mut sources {
+                        source.validation = None;
+                    }
+                }
+                sources
             })
             .await
-        } {
+        };
+        let memory = memory_stats_with_timeout(
+            self.store.clone(),
+            (!principal.is_owner()).then(|| acl.clone()),
+            STATS_TIMEOUT,
+        );
+        let stats = async {
+            if principal.is_owner() {
+                let store = self.store.clone();
+                stats_with_timeout(STATS_TIMEOUT, move || store.stats()).await
+            } else {
+                let store = self.store.clone();
+                let stats_acl = acl.clone();
+                let allowed_sync_sources = self
+                    .configured_sources
+                    .iter()
+                    .filter(|source| acl_allows(&source.acl, &acl))
+                    .map(|source| (source.source.clone(), source.project.clone()))
+                    .collect::<HashSet<_>>();
+                stats_with_timeout(STATS_TIMEOUT, move || {
+                    store.stats_scoped(&stats_acl, &allowed_sync_sources)
+                })
+                .await
+            }
+        };
+        let (stats, memory, configured_sources) = tokio::join!(stats, memory, configured_sources);
+        match stats {
             Ok(stats) => {
                 let count = usize::try_from(stats.documents).ok();
-                let memory = memory_stats_with_timeout(
-                    self.store.clone(),
-                    (!principal.is_owner()).then(|| acl.clone()),
-                    STATS_TIMEOUT,
-                )
-                .await
-                .unwrap_or_default();
                 let result = serde_json::to_string(&BrainStatus {
                     stats,
-                    memory,
-                    configured_sources: self
-                        .configured_sources
-                        .iter()
-                        .filter(|source| acl_allows(&source.acl, &acl))
-                        .cloned()
-                        .collect(),
+                    memory: memory.unwrap_or_default(),
+                    configured_sources,
                     retrieval_fallbacks_total: self.retrieval_fallbacks.load(Ordering::Relaxed),
                 });
                 match result {
@@ -2143,6 +2311,20 @@ impl BrainServer {
                 Err(format!("status error: {error}"))
             }
         }
+    }
+}
+
+/// Run synchronous store work on Tokio's blocking pool, resuming a panic on
+/// the caller so failures look the same as running inline.
+async fn run_store<T, F>(work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("store task was cancelled: {error}"),
     }
 }
 
@@ -2390,12 +2572,33 @@ fn validate_code_filter(name: &str, value: Option<&str>, max: usize) -> Result<(
 
 const MAX_CODE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+// Fields in key order, matching the sorted objects these replies used to be
+// built as, without converting the results into a `serde_json::Value` first.
+#[derive(Serialize)]
+struct CodeSymbolToolResponse {
+    contract_version: &'static str,
+    corpus_revision: u64,
+    correlation_id: String,
+    embedding_fingerprint: String,
+    results: Vec<crate::code_intelligence::SymbolSearchHit>,
+}
+
+#[derive(Serialize)]
+struct CodeRelationToolResponse {
+    contract_version: &'static str,
+    corpus_revision: u64,
+    correlation_id: String,
+    embedding_fingerprint: String,
+    page: crate::code_intelligence::RelationPage,
+}
+
 fn bounded_code_json(value: &impl Serialize) -> Result<String, &'static str> {
-    let encoded = serde_json::to_vec(value).map_err(|_| "code index error: query unavailable")?;
+    let encoded =
+        serde_json::to_string(value).map_err(|_| "code index error: query unavailable")?;
     if encoded.len() > MAX_CODE_RESPONSE_BYTES {
         return Err("code index error: response budget exceeded");
     }
-    String::from_utf8(encoded).map_err(|_| "code index error: query unavailable")
+    Ok(encoded)
 }
 
 /// Serialize a tool's success payload; a serialization failure is a tool error.
@@ -2414,9 +2617,37 @@ fn code_error(code: &str, message: &str, retryable: bool) -> String {
     .to_string()
 }
 
+/// How long a recorded audit row may wait in memory while the session is
+/// idle. Agent hosts usually stop MCP servers with a signal rather than by
+/// closing stdin, so rows still buffered at that moment would be lost.
+const AUDIT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
 pub async fn serve(server: BrainServer) -> anyhow::Result<()> {
-    server.serve(stdio()).await?.waiting().await?;
-    Ok(())
+    let store = server.store.clone();
+    let flusher = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(AUDIT_FLUSH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let store = store.clone();
+                if let Err(error) = run_store(move || store.flush_audit()).await {
+                    tracing::warn!(%error, "could not flush buffered MCP audit events");
+                }
+            }
+        })
+    };
+    let served = async {
+        server.serve(stdio()).await?.waiting().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    flusher.abort();
+    if let Err(error) = run_store(move || store.flush_audit()).await {
+        tracing::warn!(%error, "could not flush buffered MCP audit events at shutdown");
+    }
+    served
 }
 
 #[cfg(test)]
@@ -2470,6 +2701,71 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                 .expect("secure fixture");
         }
+    }
+
+    #[tokio::test]
+    async fn forget_is_idempotent_and_hides_memories_outside_the_principal_acl() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
+        let remember = |project: &str, acl: &str| {
+            store
+                .remember(&MemoryInput {
+                    kind: "semantic".into(),
+                    project: project.into(),
+                    title: format!("{project} memory"),
+                    content: format!("A {project} fact."),
+                    source: "agent".into(),
+                    source_id: String::new(),
+                    dedupe_key: Some(format!("test:forget-{project}")),
+                    confidence: 0.9,
+                    importance: 0.8,
+                    acl: vec![acl.into()],
+                    provenance: serde_json::json!({"test": true}),
+                    supersedes_id: None,
+                    valid_until: None,
+                })
+                .expect("memory")
+        };
+        let work = remember("work", "work");
+        let personal = remember("personal", "personal");
+        let mut config = Config::default();
+        config
+            .environment
+            .insert("MEMORY_TOKEN".into(), "memory-secret".into());
+        config.auth.tokens = vec![AuthTokenConfig {
+            principal: "memory-agent".into(),
+            token_env: "MEMORY_TOKEN".into(),
+            scopes: vec![MEMORY_SCOPE.into()],
+            acl: vec!["work".into()],
+        }];
+        let principal = AuthPolicy::from_config(&config)
+            .expect("policy")
+            .authenticate("memory-secret")
+            .expect("principal");
+        let server = BrainServer::new(store.clone(), embedder).with_principal(principal);
+        let forget = |id: &str| server.forget(Parameters(MemoryForgetParams { id: id.into() }));
+
+        let first: serde_json::Value =
+            serde_json::from_str(&forget(&work.id).await.expect("forget")).expect("JSON");
+        assert_eq!(first, serde_json::json!({"id": work.id, "forgotten": true}));
+        let repeat: serde_json::Value =
+            serde_json::from_str(&forget(&work.id).await.expect("repeat")).expect("JSON");
+        assert_eq!(repeat["forgotten"], true);
+        assert_eq!(repeat["already_forgotten"], true);
+
+        // Foreign memories, active or retracted, answer like unknown IDs.
+        let foreign = forget(&personal.id).await;
+        assert_eq!(foreign, forget("no-such-memory").await);
+        assert_eq!(foreign, Err("memory not found".to_string()));
+        assert!(store.forget_memory(&personal.id).expect("owner forget"));
+        assert_eq!(forget(&personal.id).await, foreign);
+        assert!(
+            store
+                .memory(&work.id)
+                .expect("read")
+                .is_some_and(|memory| memory.status == "retracted")
+        );
     }
 
     #[tokio::test]
@@ -3479,6 +3775,41 @@ mod tests {
         )
         .expect("status JSON");
         assert_eq!(status["configured_sources"][0]["validation"]["fresh"], true);
+
+        // A long-running server re-reads the validation state on every call
+        // instead of reporting what it saw when it started.
+        let long_running = BrainServer::new(store.clone(), embedder.clone())
+            .with_configured_sources(configured_sources(&config))
+            .with_validation_state(
+                config.data_dir.clone(),
+                config.ingestion.validation_max_age_hours,
+                crate::source_status::validation_fingerprints(&config),
+            );
+        source_validation::record(
+            &config.data_dir,
+            SourceValidationStatus {
+                source: "drive".into(),
+                project: "work".into(),
+                kind: "google-drive".into(),
+                status: "failed".into(),
+                validated_at: chrono::Utc::now(),
+                documents: None,
+                bytes: None,
+                max_documents: 25,
+                max_bytes: 1024,
+                max_seconds: 60,
+                configuration_fingerprint: Some(fingerprint.clone()),
+                complete: None,
+                error: Some("authorization expired".into()),
+            },
+        )
+        .expect("newer validation");
+        let status: serde_json::Value =
+            serde_json::from_str(&long_running.brain_status().await.text()).expect("status JSON");
+        assert_eq!(
+            status["configured_sources"][0]["validation"]["status"],
+            "failed"
+        );
 
         // A configuration change invalidates the persisted fingerprint, so the
         // validation disappears even though the record is fresh.

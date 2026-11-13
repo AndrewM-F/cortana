@@ -3832,6 +3832,82 @@ async fn forget_answers_unknown_and_foreign_memories_identically() {
     assert_eq!(value["forgotten"], true);
 }
 
+#[tokio::test]
+async fn forget_is_idempotent_only_for_memories_the_caller_could_see() {
+    let (_directory, state) = test_state();
+    let work = state
+        .store
+        .remember(&memory_input("work", "work-repeat", "Work phrase"))
+        .expect("work memory");
+    let personal = state
+        .store
+        .remember(&memory_input(
+            "personal",
+            "personal-repeat",
+            "Private phrase",
+        ))
+        .expect("personal memory");
+    // The owner retracted the foreign memory; the work agent never could see it.
+    assert!(
+        state
+            .store
+            .forget_memory(&personal.id)
+            .expect("owner forget")
+    );
+    let app = memory_agent_app(state.clone());
+    let forget = |id: String| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = memory_agent_call(
+                &app,
+                "POST",
+                "/v1/memory/forget",
+                Some(serde_json::json!({ "id": id })),
+            )
+            .await;
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
+            )
+        }
+    };
+
+    let (first_status, first) = forget(work.id.clone()).await;
+    assert_eq!(first_status, StatusCode::OK);
+    assert_eq!(first["forgotten"], true);
+    assert!(
+        first.get("already_forgotten").is_none(),
+        "a first forget keeps the original response shape: {first}"
+    );
+
+    let (repeat_status, repeat) = forget(work.id.clone()).await;
+    assert_eq!(repeat_status, StatusCode::OK, "{repeat}");
+    assert_eq!(repeat["forgotten"], true);
+    assert_eq!(repeat["already_forgotten"], true);
+    assert_eq!(repeat["id"], work.id);
+
+    // A retraction outside the caller's ACL still reads as unknown.
+    let (foreign_status, foreign) = forget(personal.id.clone()).await;
+    let (unknown_status, unknown) = forget("no-such-memory".into()).await;
+    assert_eq!(foreign_status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_status, StatusCode::NOT_FOUND);
+    assert_eq!(foreign["message"], unknown["message"]);
+
+    state.store.flush_audit().expect("flush audit");
+    let outcomes = state
+        .store
+        .audit_events(10)
+        .expect("audit")
+        .into_iter()
+        .filter(|event| event.action == "memory.forget")
+        .map(|event| event.outcome)
+        .collect::<Vec<_>>();
+    assert!(
+        outcomes.contains(&"already_forgotten".to_string()),
+        "{outcomes:?}"
+    );
+}
+
 #[test]
 fn memory_store_errors_split_storage_failures_from_validation() {
     let locked = anyhow::Error::new(rusqlite::Error::SqliteFailure(
@@ -3991,6 +4067,54 @@ fn graph_trimming_fits_the_budget_in_one_pass_and_keeps_what_fits() {
         if response.edges.len() < 40 && response.nodes.len() == 20 {
             assert!(serde_json::to_vec(&grown).expect("encode").len() + 64 > budget);
         }
+    }
+}
+
+#[tokio::test]
+async fn provider_capabilities_serve_the_current_descriptor() {
+    let (_directory, state) = test_state();
+    let app = router(state);
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/provider/capabilities")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+        assert_eq!(
+            value,
+            serde_json::to_value(crate::provider::CapabilityDescriptor::current())
+                .expect("descriptor")
+        );
+    }
+}
+
+#[test]
+fn graph_encoding_reports_its_own_exact_length() {
+    // Each extra revision digit grows the body by one byte, so the sweep
+    // walks the lengths across the 1,000 and 10,000 byte digit boundaries.
+    let shapes = [(0, 0), (1, 0), (2, 0), (3, 2), (20, 40), (60, 120)];
+    for ((nodes, edges), exponent) in shapes
+        .into_iter()
+        .flat_map(|shape| (0..20).map(move |exponent| (shape, exponent)))
+    {
+        let mut response = graph_fixture(nodes, edges);
+        response.corpus_revision = 10_u64.pow(exponent);
+        let body = encode_graph_response(&mut response).expect("encode");
+        assert_eq!(body.len(), response.response_bytes);
+        assert_eq!(body, serde_json::to_vec(&response).expect("reencode"));
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert_eq!(value["response_bytes"], body.len());
     }
 }
 

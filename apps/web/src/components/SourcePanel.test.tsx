@@ -2,6 +2,14 @@ import { afterEach, expect, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, within } from 'solid-testing-library'
 import { createSignal } from 'solid-js'
 import { Bot, Code2, Cloud, Database, GitBranch, MessageCircle } from 'lucide-solid'
+import {
+  siApple,
+  siDiscord,
+  siGithub,
+  siGmail,
+  siGooglecalendar,
+  siGoogledrive,
+} from 'simple-icons'
 import type {
   BrainDocumentSummary,
   BrainStatus,
@@ -384,6 +392,18 @@ test('source icons keep brand fidelity for Notes and Drive and fall back to luci
   expect(filesSvg?.getAttribute('fill')).toBe('none')
   expect(filesSvg?.querySelector('path')).toBeTruthy()
 })
+test('source brand marks match the installed simple-icons glyphs', () => {
+  for (const [kind, icon] of [
+    ['apple-notes', siApple],
+    ['google-drive', siGoogledrive],
+    ['gmail', siGmail],
+    ['google-calendar', siGooglecalendar],
+    ['github', siGithub],
+    ['discord', siDiscord],
+  ] as const) {
+    expect(sourceBrandForKind(kind)?.path).toBe(icon.path)
+  }
+})
 test('source selection is scoped to the active workspace when names repeat', () => {
   const duplicateStatus: BrainStatus = {
     ...demoStatus,
@@ -721,4 +741,23 @@ test('active source jobs lock a source that uses a canonical label', () => {
     name: 'Disable work-code',
   })
   expect(toggle.hasAttribute('data-disabled')).toBe(true)
+})
+test('an emptied document list stays mounted for the next scope and starts it from the top', () => {
+  const [documents, setDocuments] = createSignal<BrainDocumentSummary[]>(explorerDocs)
+  const [loading, setLoading] = createSignal(false)
+  render(() => (
+    <SourcePanel {...basePanelProps} documents={documents()} documentsLoading={loading()} />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  list.scrollTop = 120
+  setLoading(true)
+  setDocuments([])
+  expect(screen.getByText('Loading documents…')).toBeTruthy()
+  expect(screen.queryByRole('listbox', { name: 'Documents' })).toBeNull()
+  setDocuments(explorerDocs.slice(1))
+  setLoading(false)
+  expect(screen.getByRole('listbox', { name: 'Documents' })).toBe(list)
+  expect(list.scrollTop).toBe(0)
+  expect(screen.queryByText('Loading documents…')).toBeNull()
+  expect(screen.getAllByRole('option')).toHaveLength(explorerDocs.length - 1)
 })

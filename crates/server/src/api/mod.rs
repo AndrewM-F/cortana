@@ -108,7 +108,9 @@ struct CachedStatusStats {
 
 #[derive(Clone)]
 struct AuthRuntime {
-    policy: AuthPolicy,
+    /// Shared, so the per-request snapshot clones a pointer rather than every
+    /// credential and principal.
+    policy: Arc<AuthPolicy>,
     /// A remote listener must never be left without a bearer policy after a
     /// reload. Loopback-only services may use local-owner mode.
     remote_listener: bool,
@@ -117,7 +119,7 @@ struct AuthRuntime {
 impl AuthRuntime {
     fn new(policy: AuthPolicy, remote_listener: bool) -> Self {
         Self {
-            policy,
+            policy: Arc::new(policy),
             remote_listener,
         }
     }
@@ -208,7 +210,7 @@ impl AppState {
     }
 
     pub fn auth_policy(&self) -> AuthPolicy {
-        self.auth_snapshot().policy
+        self.auth_snapshot().policy.as_ref().clone()
     }
 
     pub fn with_auth_policy(mut self, auth: AuthPolicy) -> Self {
@@ -276,7 +278,7 @@ impl AppState {
             !runtime.remote_listener || policy.requires_token(),
             "remote listeners must retain at least one configured bearer principal"
         );
-        runtime.policy = policy;
+        runtime.policy = Arc::new(policy);
         Ok(())
     }
 
@@ -578,6 +580,10 @@ fn default_memory_candidate_limit() -> usize {
 struct MemoryForgetResponse {
     id: String,
     forgotten: bool,
+    /// Present (true) when the memory was already retracted, so this repeat
+    /// changed nothing; a forget is idempotent for a caller that can see it.
+    #[serde(skip_serializing_if = "is_false")]
+    already_forgotten: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -793,16 +799,14 @@ impl IngestionStatus {
         status
     }
 
-    fn visible_to(&self, principal: &Principal) -> Self {
-        let acl = principal.acl_labels();
-        let mut status = self.clone();
+    fn visible_to(mut self, principal: &Principal) -> Self {
         if principal.is_owner() {
-            return status;
+            return self;
         }
-        status
-            .configured_sources
+        let acl = principal.acl_labels();
+        self.configured_sources
             .retain(|source| acl_allows(&source.acl, &acl));
-        status
+        self
     }
 
     /// Canonical (source, project) keys of the ACL-visible configured sources.
@@ -901,10 +905,16 @@ pub fn router(state: AppState) -> Router {
             Duration::from_secs(60),
         ))
         .layer(middleware::from_fn(render_error_envelope))
+        // Per-request spans and response lines are DEBUG: at INFO they cost
+        // about 50 us per request (formatting plus a stderr write), more than
+        // a cached status or capability call itself, and a polled local
+        // service filled its log with them. Server errors still log through
+        // the default `on_failure`; `RUST_LOG=tower_http=debug` restores the
+        // access log.
         .layer(
             TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
-                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+                .make_span_with(DefaultMakeSpan::new().level(Level::DEBUG))
+                .on_response(DefaultOnResponse::new().level(Level::DEBUG)),
         )
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
@@ -1003,14 +1013,15 @@ async fn authorize(
         }
         return ApiError::new(StatusCode::FORBIDDEN, "query scope required".into()).into_response();
     }
-    let audit_principal = principal.clone();
-    let code_action = code_audit_action(path);
+    // Only the code routes audit here after the handler runs; every other
+    // request hands its principal over without a copy.
+    let code_audit = code_audit_action(path).map(|action| (action, principal.clone()));
     request.extensions_mut().insert(principal);
     let response = next.run(request).await;
     // A code handler audits its own outcome and renders its own error body;
     // only failures it never saw (extractor rejections, the body limit, the
     // request timeout) are audited and rendered here.
-    if let Some(action) = code_action
+    if let Some((action, audit_principal)) = code_audit
         && response
             .extensions()
             .get::<code::CodeRequestAudited>()
@@ -1174,8 +1185,23 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn provider_capabilities() -> Json<crate::provider::CapabilityDescriptor> {
-    Json(crate::provider::CapabilityDescriptor::current())
+/// The descriptor is a process constant: encode it once and hand out the
+/// shared bytes.
+async fn provider_capabilities() -> Response {
+    static ENCODED: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    let body = ENCODED.get_or_init(|| {
+        serde_json::to_vec(&crate::provider::CapabilityDescriptor::current())
+            .map(Bytes::from)
+            .expect("the capability descriptor encodes")
+    });
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body.clone(),
+    )
+        .into_response()
 }
 
 fn default_document_limit() -> usize {
@@ -1327,6 +1353,19 @@ pub async fn serve(
     // Audit rows are buffered in memory; background tasks can keep a store
     // handle alive past shutdown, so flush explicitly once serving stops.
     let store = state.store.clone();
+    // A client's first `/v1/status` would otherwise pay for the full-corpus
+    // statistics (about 10 ms on a 4,000-document index, most of a cold
+    // start). Compute the owner snapshot while the listener comes up; the
+    // store reuses it until the database changes. Fire and forget: a
+    // failure here only means the first request computes it itself.
+    {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = store.stats() {
+                tracing::debug!(%error, "could not prewarm status statistics");
+            }
+        });
+    }
     // Recording only flushes when a later row arrives, so an idle server
     // would otherwise hold its last rows in memory until shutdown.
     let flusher = {

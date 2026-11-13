@@ -20,7 +20,7 @@ hkdf.workspace = true
 ignore.workspace = true
 open.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -438,7 +438,10 @@ impl Embedder for CachedEmbedder {
 
 #[derive(Clone)]
 pub struct OpenAiEmbedder {
-    client: Client,
+    /// Built on the first request: building a client loads the TLS roots,
+    /// which every CLI start paid even for commands that never embed.
+    /// Clones share it.
+    client: Arc<std::sync::OnceLock<Client>>,
     config: EmbeddingConfig,
     api_key: Option<String>,
 }
@@ -446,16 +449,26 @@ pub struct OpenAiEmbedder {
 impl OpenAiEmbedder {
     pub fn new(config: EmbeddingConfig, api_key: Option<String>) -> Result<Self> {
         validate_provider_base_url("embedding", &config.base_url)?;
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(config.request_timeout_seconds.max(1)))
-            .redirect(Policy::none())
-            .build()?;
         Ok(Self {
-            client,
+            client: Arc::new(std::sync::OnceLock::new()),
             config,
             api_key,
         })
+    }
+
+    fn client(&self) -> Result<&Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(
+                self.config.request_timeout_seconds.max(1),
+            ))
+            .redirect(Policy::none())
+            .build()?;
+        // A concurrent first request may have won; either client is equal.
+        Ok(self.client.get_or_init(|| client))
     }
 }
 
@@ -479,9 +492,10 @@ struct EmbedItem {
 impl Embedder for OpenAiEmbedder {
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
         let url = format!("{}/embeddings", self.config.base_url.trim_end_matches('/'));
+        let client = self.client()?;
         let mut response = None;
         for attempt in 0..8 {
-            let mut request = self.client.post(&url).json(&EmbedRequest {
+            let mut request = client.post(&url).json(&EmbedRequest {
                 model: &self.config.model,
                 input,
             });

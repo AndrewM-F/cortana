@@ -68,7 +68,10 @@ beforeEach(() => {
   state.savedUpdates = []
   state.saved = null
 })
-mock.module('../api/api', () => ({
+// Settings reaches the desktop through both API modules; one double serves them.
+const realSettingsApi = await import('../api/settingsApi')
+const apiDouble = {
+  ...realSettingsApi,
   ...realApi,
   ...settingsApiMock(state),
   listDesktopProviderModels: (kind: ProviderModelKind) => {
@@ -76,7 +79,9 @@ mock.module('../api/api', () => ({
     if (state.refreshError) return Promise.reject(state.refreshError)
     return Promise.resolve(state.refreshResult)
   },
-}))
+}
+mock.module('../api/api', () => apiDouble)
+mock.module('../api/settingsApi', () => apiDouble)
 const { SettingsView } = await import('./SettingsView')
 async function renderEmbeddingSettings() {
   render(() => (

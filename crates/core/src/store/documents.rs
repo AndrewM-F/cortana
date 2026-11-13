@@ -45,7 +45,9 @@ impl Store {
         let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         delete_document_chunk_fts(&transaction, &id)?;
-        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+        transaction
+            .prepare_cached("DELETE FROM chunks WHERE document_id=?1")?
+            .execute([&id])?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
             insert_ordinal_chunk(
@@ -138,6 +140,12 @@ impl Store {
                         "UPDATE chunks SET embedding_json='[]',embedding_blob=?2 WHERE id=?1",
                         params![existing.id, encode_embedding(embedding)],
                     )?;
+                    transaction
+                        .prepare_cached(
+                            "UPDATE chunk_vectors SET quantized=?2
+                             WHERE chunk_rowid=(SELECT rowid FROM chunks WHERE id=?1)",
+                        )?
+                        .execute(params![existing.id, quantize_embedding(embedding)])?;
                 }
                 if let Some(fingerprint) = embedding_fingerprint {
                     cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
@@ -154,7 +162,9 @@ impl Store {
         // this import contract, so replace the complete derived chunk set.
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         delete_document_chunk_fts(&transaction, &id)?;
-        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+        transaction
+            .prepare_cached("DELETE FROM chunks WHERE document_id=?1")?
+            .execute([&id])?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
             insert_ordinal_chunk(
@@ -282,33 +292,19 @@ impl Store {
         let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         delete_document_chunk_fts(&transaction, &id)?;
-        transaction.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
-        transaction.execute(
-            "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title,uri=excluded.uri,
-             content_hash=excluded.content_hash,updated_at=excluded.updated_at,project=excluded.project,
-             acl_json=excluded.acl_json,metadata_json=excluded.metadata_json,content=excluded.content",
-            params![id, document.source, document.source_id, document.title, document.uri, hash,
-                document.updated_at.to_rfc3339(), document.project,
-                serde_json::to_string(&document.acl)?, document.metadata.to_string(),
-                document.content],
-        )?;
-        transaction.execute("DELETE FROM document_links WHERE document_id=?1", [&id])?;
-        for target in metadata_reference_strings(&document.metadata) {
-            transaction.execute(
-                "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
-                params![id, target],
-            )?;
-        }
+        transaction
+            .prepare_cached("DELETE FROM chunks WHERE document_id=?1")?
+            .execute([&id])?;
+        write_document_and_links(&transaction, &id, &hash, document)?;
         for (spec, embedding) in chunks {
             let chunk_id = format!("{id}:{}", spec.key);
-            transaction.execute(
+            transaction.prepare_cached(
                 "INSERT INTO chunks(
                    id,document_id,ordinal,content,embedding_json,embedding_blob,
                    chunk_key,strategy,parent_key,previous_key,next_key,start_byte,end_byte,policy_version
                  ) VALUES(?1,?2,?3,?4,'[]',?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                params![
+            )?
+            .execute(params![
                     chunk_id,
                     id,
                     spec.ordinal as i64,
@@ -322,9 +318,15 @@ impl Store {
                     spec.start_byte as i64,
                     spec.end_byte as i64,
                     spec.policy_version,
-                ],
+                ])?;
+            index_inserted_chunk(
+                &transaction,
+                &id,
+                &chunk_id,
+                &document.title,
+                &spec.content,
+                embedding,
             )?;
-            index_inserted_chunk(&transaction, &chunk_id, &document.title, &spec.content)?;
         }
         replace_code_index(&transaction, &id, document)?;
         crate::sync_engine::journal_in_transaction(&transaction, "document", &id)?;
@@ -407,8 +409,8 @@ impl Store {
                 .query_map(params![source, project], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
+        delete_documents_chunk_fts(&transaction, &stale)?;
         for id in &stale {
-            delete_document_chunk_fts(&transaction, id)?;
             Self::release_tenant_bytes(&transaction, id)?;
             transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
             crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
@@ -435,7 +437,7 @@ impl Store {
         // expensive on large corpora, so compute them only after ACL filtering
         // has identified the rows that will be returned. The read transaction
         // keeps candidate metadata and summaries on one database snapshot.
-        let mut statement = transaction.prepare(&format!(
+        let mut statement = transaction.prepare_cached(&format!(
             "WITH page AS MATERIALIZED (
                SELECT d.id FROM documents d
                WHERE {}
@@ -576,11 +578,10 @@ impl Store {
                  FROM documents d WHERE d.id=?1",
                 [id],
                 |row| {
-                    let acl_json = row.get::<_, String>(7)?;
-                    let acl = serde_json::from_str::<Vec<String>>(&acl_json).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(7, Type::Text, Box::new(error))
-                    })?;
-                    Ok(DocumentSummary {
+                    let Some(acl) = readable_acl(row.get_ref(7)?.as_str()?, id) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(DocumentSummary {
                         id: row.get(0)?,
                         source: row.get(1)?,
                         source_id: row.get(2)?,
@@ -593,10 +594,11 @@ impl Store {
                             .unwrap_or(usize::MAX),
                         acl,
                         content_revision: row.get(8)?,
-                    })
+                    }))
                 },
             )
-            .optional()?;
+            .optional()?
+            .flatten();
         Ok(record.filter(|document| acl_allows(&document.acl, principal_acl)))
     }
 
@@ -612,7 +614,7 @@ impl Store {
         let connection = self.reader();
         let document_ids_json = serde_json::to_string(document_ids)?;
         let scan_limit = limit.clamp(1, 400).saturating_mul(4);
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "WITH page_documents(id) AS (
                SELECT value FROM json_each(?1) WHERE type='text'
              ), candidate_links(source_id,target_id) AS (
@@ -750,7 +752,7 @@ impl Store {
         }
         let connection = self.reader();
         let document_ids_json = serde_json::to_string(document_ids)?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "WITH page_documents(id) AS (
                SELECT value FROM json_each(?1) WHERE type='text'
              )
@@ -879,7 +881,9 @@ impl Store {
         else {
             return Ok(None);
         };
-        let acl: Vec<String> = serde_json::from_str(&acl_json)?;
+        let Some(acl) = readable_acl(&acl_json, id) else {
+            return Ok(None);
+        };
         if !acl_allows(&acl, principal_acl) {
             return Ok(None);
         }
@@ -945,7 +949,7 @@ impl Store {
         principal_acl: &[String],
     ) -> Result<Option<Document>> {
         let connection = self.reader();
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT source,source_id,title,uri,updated_at,project,acl_json,metadata_json,content
              FROM documents WHERE source_id=?1 AND (?2 IS NULL OR project=?2)
              ORDER BY updated_at DESC LIMIT 8",
@@ -1102,12 +1106,22 @@ fn document_backlinks(
     project: &str,
     principal_acl: &[String],
 ) -> Result<Vec<DocumentReference>> {
-    let mut statement = connection.prepare(
-        "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json
-         FROM document_links l JOIN documents d ON d.id=l.document_id
+    // Each way a link can name this document is one lookup on the link
+    // target index. A single join with the two conditions OR-ed made SQLite
+    // walk every document of the project and probe its links instead
+    // (16k documents: 6.6 ms -> 0.3 ms per detail view).
+    let mut statement = connection.prepare_cached(
+        "WITH linking(id) AS (
+           SELECT l.document_id FROM document_links l
+           CROSS JOIN documents d ON d.id=l.document_id
+           WHERE l.target=?4 AND d.source=?3
+           UNION
+           SELECT l.document_id FROM document_links l
+           WHERE ?5 IS NOT NULL AND l.target=?5
+         )
+         SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json
+         FROM linking CROSS JOIN documents d ON d.id=linking.id
          WHERE d.id<>?1 AND d.project=?2
-           AND ((d.source=?3 AND l.target=?4) OR (?5 IS NOT NULL AND l.target=?5))
-         GROUP BY d.id
          ORDER BY d.updated_at DESC,d.id DESC
          LIMIT 200",
     )?;
@@ -1129,8 +1143,8 @@ fn document_backlinks(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut references = Vec::with_capacity(12);
     for (reference, acl_json) in rows {
-        let acl: Vec<String> = serde_json::from_str(&acl_json)?;
-        if acl_allows(&acl, principal_acl) {
+        if readable_acl(&acl_json, &reference.id).is_some_and(|acl| acl_allows(&acl, principal_acl))
+        {
             references.push(reference);
             if references.len() == 12 {
                 break;
@@ -1218,8 +1232,8 @@ fn surrounding_documents(
     candidates.truncate(CANDIDATES);
     let mut references = Vec::with_capacity(8);
     for (reference, acl_json) in candidates {
-        let acl: Vec<String> = serde_json::from_str(&acl_json)?;
-        if acl_allows(&acl, principal_acl) {
+        if readable_acl(&acl_json, &reference.id).is_some_and(|acl| acl_allows(&acl, principal_acl))
+        {
             references.push(reference);
             if references.len() == 8 {
                 break;
@@ -1230,34 +1244,88 @@ fn surrounding_documents(
 }
 
 /// Remove the FTS rows of one document's chunks.
-///
-/// The `chunk_id` guard never matches a row an older binary stored under a
-/// different rowid, so a mis-keyed index loses no other chunk's row.
+pub(crate) fn delete_document_chunk_fts(connection: &Connection, document_id: &str) -> Result<()> {
+    delete_documents_chunk_fts(connection, std::slice::from_ref(&document_id))
+}
+
+/// Remove the FTS rows of several documents' chunks, in ascending rowid
+/// order.
 ///
 /// Every `chunks_fts` row is stored under its chunk's rowid, so this is one
 /// rowid lookup per chunk. Matching on the UNINDEXED `chunk_id` column instead
 /// scans the whole FTS corpus for every replaced document. The implicit
 /// `chunks` rowid is stable: the table has a primary-key index, and SQLite's
 /// VACUUM and VACUUM INTO keep the rowids of indexed tables.
-pub(crate) fn delete_document_chunk_fts(connection: &Connection, document_id: &str) -> Result<()> {
-    connection
-        .prepare_cached(
-            "DELETE FROM chunks_fts WHERE rowid IN
-             (SELECT rowid FROM chunks WHERE document_id=?1)
-             AND chunk_id IN (SELECT id FROM chunks WHERE document_id=?1)",
-        )?
-        .execute([document_id])?;
-    Ok(())
+///
+/// The `chunk_id` guard never matches a row an older binary stored under a
+/// different rowid, so a mis-keyed index loses no other chunk's row.
+///
+/// FTS5 buffers a transaction's index changes in memory only while their
+/// rowids ascend; a change below the last rowid written flushes the buffer
+/// as a new on-disk segment. Deleting document by document in arbitrary
+/// order wrote one small segment per document, and the merges that follow
+/// made each removed chunk cost 40-80 us instead of 7 us.
+pub(crate) fn delete_documents_chunk_fts<S: AsRef<str>>(
+    connection: &Connection,
+    document_ids: &[S],
+) -> Result<()> {
+    let mut pending = PendingChunkFtsDeletes::default();
+    for document_id in document_ids {
+        pending.collect(connection, document_id.as_ref())?;
+    }
+    pending.flush(connection)
 }
 
-/// Index the chunk row this connection inserted last under the same rowid.
-/// `OR REPLACE` overwrites an orphaned FTS row that a damaged index might
-/// still hold for a reused rowid instead of failing the ingest.
+/// The FTS rows of chunks a transaction is about to delete, removed later
+/// in one ascending-rowid pass (see [`delete_documents_chunk_fts`]).
+///
+/// A sync bundle replaces or deletes its documents one entry at a time, in
+/// the peer's journal order; collecting across the whole bundle and
+/// flushing before commit writes one FTS segment instead of one per
+/// document. Collect each document before its chunks are deleted, and
+/// flush before anything in the transaction reads `chunks_fts` or inserts
+/// chunks (a new chunk could reuse a deleted rowid). The `chunk_id` guard
+/// keeps a flush from removing any other chunk's row.
+#[derive(Default)]
+pub(crate) struct PendingChunkFtsDeletes(Vec<(i64, String)>);
+
+impl PendingChunkFtsDeletes {
+    pub(crate) fn collect(&mut self, connection: &Connection, document_id: &str) -> Result<()> {
+        let mut statement =
+            connection.prepare_cached("SELECT rowid,id FROM chunks WHERE document_id=?1")?;
+        let mut rows = statement.query([document_id])?;
+        while let Some(row) = rows.next()? {
+            self.0
+                .push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self, connection: &Connection) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        self.0.sort_unstable_by_key(|(rowid, _)| *rowid);
+        let mut delete =
+            connection.prepare_cached("DELETE FROM chunks_fts WHERE rowid=?1 AND chunk_id=?2")?;
+        for (rowid, chunk_id) in self.0.drain(..) {
+            delete.execute(params![rowid, chunk_id])?;
+        }
+        Ok(())
+    }
+}
+
+/// Index the chunk row this connection inserted last under the same rowid:
+/// its FTS row and its quantized vector. `OR REPLACE` overwrites an orphaned
+/// row that a damaged index might still hold for a reused rowid instead of
+/// failing the ingest.
 fn index_inserted_chunk(
     connection: &Connection,
+    document_id: &str,
     chunk_id: &str,
     title: &str,
     content: &str,
+    embedding: &[f32],
 ) -> Result<()> {
     let rowid = connection.last_insert_rowid();
     connection
@@ -1266,6 +1334,12 @@ fn index_inserted_chunk(
              VALUES(?1,?2,?3,?4)",
         )?
         .execute(params![rowid, chunk_id, title, content])?;
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO chunk_vectors(chunk_rowid,document_rowid,quantized)
+             VALUES(?1,(SELECT rowid FROM documents WHERE id=?2),?3)",
+        )?
+        .execute(params![rowid, document_id, quantize_embedding(embedding)])?;
     Ok(())
 }
 
@@ -1292,7 +1366,14 @@ fn insert_ordinal_chunk(
             content,
             encode_embedding(embedding)
         ])?;
-    index_inserted_chunk(connection, &chunk_id, title, content)
+    index_inserted_chunk(
+        connection,
+        document_id,
+        &chunk_id,
+        title,
+        content,
+        embedding,
+    )
 }
 
 /// The stored facts every "is this document unchanged?" check reads. Body
@@ -1303,6 +1384,9 @@ pub(super) struct StoredDocumentState {
     has_content: bool,
     has_chunks: bool,
     chunk_policy: Option<String>,
+    /// Whether `acl_json` is a JSON array; a damaged ACL is rewritten by
+    /// the next upsert even when the content hash still matches.
+    acl_readable: bool,
     code_index: Option<StoredCodeIndex>,
 }
 
@@ -1314,7 +1398,13 @@ impl StoredDocumentState {
                         EXISTS(SELECT 1 FROM chunks WHERE document_id=d.id),
                         (SELECT c.policy_version FROM chunks c
                          WHERE c.document_id=d.id ORDER BY c.ordinal LIMIT 1),
-                        ci.document_id IS NOT NULL,ci.parser_version,ci.cache_key
+                        ci.document_id IS NOT NULL,ci.parser_version,ci.cache_key,
+                        CASE WHEN json_valid(d.acl_json)
+                             THEN json_type(d.acl_json) IS 'array' ELSE 0 END,
+                        CASE WHEN json_valid(ci.output_json)
+                             THEN json_type(ci.output_json,'$.symbols') IS 'array'
+                                  AND json_type(ci.output_json,'$.relations') IS 'array'
+                             ELSE 0 END
                  FROM documents d LEFT JOIN code_indexes ci ON ci.document_id=d.id
                  WHERE d.id=?1",
             )?
@@ -1324,10 +1414,12 @@ impl StoredDocumentState {
                     has_content: row.get(1)?,
                     has_chunks: row.get(2)?,
                     chunk_policy: row.get(3)?,
+                    acl_readable: row.get(7)?,
                     code_index: if row.get::<_, bool>(4)? {
                         Some(StoredCodeIndex {
                             parser_version: row.get(5)?,
                             cache_key: row.get(6)?,
+                            readable: row.get(8)?,
                         })
                     } else {
                         None
@@ -1337,10 +1429,12 @@ impl StoredDocumentState {
             .optional()?)
     }
 
-    /// Same canonical hash, a stored body, and a current code projection.
+    /// Same canonical hash, a stored body, a readable ACL, and a current
+    /// code projection.
     fn is_current(&self, hash: &str, document: &Document) -> bool {
         self.hash == hash
             && self.has_content
+            && self.acl_readable
             && code_index_current(document, self.code_index.as_ref())
     }
 }

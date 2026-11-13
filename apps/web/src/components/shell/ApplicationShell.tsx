@@ -164,6 +164,8 @@ export type HeaderProps = {
    * the presence check does not build a second, never-inserted copy.
    */
   systemActions?: () => JSX.Element
+  /** Reports the system status popover opening and closing. */
+  onSystemStatusOpenChange?: (open: boolean) => void
 }
 
 const navigationItems = [
@@ -178,7 +180,11 @@ const navigationItems = [
 /** The toolbar slots Cortana fills in the shared shell. */
 function headerSlots(props: HeaderProps) {
   const actionsRef = { current: null as HTMLButtonElement | null }
-  const [systemOpen, setSystemOpen] = createSignal(false)
+  const [systemOpen, setSystemOpenState] = createSignal(false)
+  const setSystemOpen = (open: boolean) => {
+    setSystemOpenState(open)
+    props.onSystemStatusOpenChange?.(open)
+  }
   const [statusTrigger, setStatusTrigger] = createSignal<HTMLElement>()
   const navigation = useCortanaNavigation()
   // Mapped once per workspace object, so the switcher's rows keep their
@@ -315,6 +321,8 @@ function headerSlots(props: HeaderProps) {
             </form>
           </PopoverContent>
         </Popover>
+        {/* systemActions is a render function, so this presence check does
+            not build a discarded copy of the status controls at startup. */}
         <Show when={props.systemActions}>
           <Popover
             open={systemOpen()}

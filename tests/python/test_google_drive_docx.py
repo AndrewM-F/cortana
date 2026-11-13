@@ -64,7 +64,7 @@ def test_drive_docx_parser_receives_the_open_download_handle(
 ) -> None:
     body = make_docx()
     session, client = make_session(tmp_path, body)
-    zipfile_factory = google.zipfile.ZipFile
+    zipfile_factory = zipfile.ZipFile
     received: list[object] = []
 
     def inspect_handle(source: object, *args: object, **kwargs: object) -> zipfile.ZipFile:
@@ -77,7 +77,7 @@ def test_drive_docx_parser_receives_the_open_download_handle(
         received.append(source)
         return zipfile_factory(source, *args, **kwargs)
 
-    monkeypatch.setattr(google.zipfile, "ZipFile", inspect_handle)
+    monkeypatch.setattr(zipfile, "ZipFile", inspect_handle)
     try:
         result = google._drive_content(
             session,

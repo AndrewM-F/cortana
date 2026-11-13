@@ -6,6 +6,7 @@ import type { BrainGraphPage } from '../types'
 const realApi = await import('./api?transport-test')
 mock.module('./api', () => realApi)
 const { getGraph, getReflection, getStatus } = realApi
+const { listCanonicalMemories } = await import('./memoryApi')
 const originalFetch = globalThis.fetch
 afterEach(() => {
   globalThis.fetch = originalFetch
@@ -22,6 +23,31 @@ describe('status transport', () => {
     await expect(getStatus()).rejects.toThrow(
       'Cortana is warming up; live status will be available shortly'
     )
+  })
+  test('reports the warm-up message from the JSON error envelope', async () => {
+    globalThis.fetch = mock(() =>
+      Promise.resolve(
+        Response.json(
+          {
+            code: 'unavailable',
+            message: 'Cortana is warming up; live status will be available shortly',
+            retryable: true,
+          },
+          { status: 503 }
+        )
+      )
+    ) as unknown as typeof fetch
+    await expect(getStatus()).rejects.toThrow(
+      'Cortana is warming up; live status will be available shortly'
+    )
+  })
+  test('keeps an unknown enveloped status failure generic', async () => {
+    globalThis.fetch = mock(() =>
+      Promise.resolve(
+        Response.json({ code: 'internal', message: 'private database details' }, { status: 503 })
+      )
+    ) as unknown as typeof fetch
+    await expect(getStatus()).rejects.toThrow('Status request failed (503)')
   })
   test('keeps unknown status failures generic', async () => {
     globalThis.fetch = mock(() =>
@@ -228,6 +254,34 @@ describe('reflection transport', () => {
       provider_policy: 'deterministic-only',
       deadline_ms: 5000,
       source: 'github',
+    })
+  })
+})
+describe('canonical memory transport', () => {
+  const memory = {
+    id: 'memory-1',
+    kind: 'preference',
+    project: 'work',
+    title: 'Release preference',
+    content: 'Prefer concise release notes.',
+    confidence: 0.9,
+    importance: 0.8,
+    updated_at: '2026-08-25T00:00:00Z',
+  }
+  test('reads the export truncation header into the page', async () => {
+    globalThis.fetch = mock(() =>
+      Promise.resolve(Response.json([memory], { headers: { 'x-cortana-truncated': 'true' } }))
+    ) as unknown as typeof fetch
+    await expect(listCanonicalMemories('work')).resolves.toEqual({
+      memories: [memory],
+      truncated: true,
+    })
+    globalThis.fetch = mock(() =>
+      Promise.resolve(Response.json([memory]))
+    ) as unknown as typeof fetch
+    await expect(listCanonicalMemories('work')).resolves.toEqual({
+      memories: [memory],
+      truncated: false,
     })
   })
 })

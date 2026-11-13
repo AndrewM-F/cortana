@@ -41,20 +41,22 @@ import { sourceDisplayName } from '../sourceIconData'
 import {
   cancelDesktopSourceValidation,
   getDesktopSourceValidation,
+  openDesktopSourceSetup,
+  startDesktopSourceAuthorization,
+} from '../../api/api'
+import {
   listDesktopBuzzCommunities,
   listDesktopDiscordChannels,
   listDesktopDiscordServers,
   listDesktopGithubRepositories,
   listDesktopSlackWorkspaces,
-  openDesktopSourceSetup,
   pickDesktopPath,
   planDesktopInitialSync,
   startDesktopInitialSync,
-  startDesktopSourceAuthorization,
   startDesktopSourceConnectionCheck,
   startDesktopSourceTrialSync,
   startDesktopSourceValidation,
-} from '../../api/api'
+} from '../../api/settingsApi'
 import { INITIAL_SYNC_BUDGETS } from '../../types'
 import type {
   BuzzCommunitySummary,
@@ -102,6 +104,7 @@ import { NativeSelect } from '@adea-ai/ui/components/ui/native-select'
 import { Switch } from '@adea-ai/ui/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@adea-ai/ui/components/ui/tabs'
 import { Textarea } from '@adea-ai/ui/components/ui/textarea'
+import { pollIntervals } from '../../pollIntervals'
 const SOURCE_KINDS: Array<{
   value: SourceKind
   label: string
@@ -512,7 +515,7 @@ export function SourcesSection(
             setError(caught instanceof Error ? caught.message : 'Source validation status failed')
           }
         })
-    }, 700)
+    }, pollIntervals.standaloneSourceJobMs)
     return onCleanup(() => {
       active = false
       window.clearTimeout(timer)

@@ -7,6 +7,8 @@
     ".": {
       "entry": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
       "project": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
+      // scripts/run-lint.mjs (`bun run lint`) runs the oxlint binary.
+      "ignoreDependencies": ["oxlint"],
     },
     "apps/web": {
       "entry": ["tooling/**/*.ts"],

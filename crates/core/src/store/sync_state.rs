@@ -124,9 +124,10 @@ impl Store {
     /// Enforce tenant data-plane quotas inside the caller's transaction.
     ///
     /// Only tenant data planes carry the marker bounds; local stores have no
-    /// quota meta and pay nothing. New documents count against the document
-    /// quota; storage accounting tracks content bytes incrementally so
-    /// updates and deletions correct the running total.
+    /// quota meta and pay one lookup. New documents count against the
+    /// document quota through the maintained `tenant.documents` count (see
+    /// [`tenant_document_count`]); storage accounting tracks content bytes
+    /// incrementally so updates and deletions correct the running total.
     pub(crate) fn enforce_tenant_quota(
         transaction: &Transaction<'_>,
         document_id: &str,
@@ -134,11 +135,10 @@ impl Store {
     ) -> Result<()> {
         let meta_value = |key: &str| -> Option<u64> {
             transaction
-                .query_row(
-                    "SELECT value FROM meta WHERE key = ?1",
-                    params![key],
-                    |row| row.get::<_, String>(0),
-                )
+                .prepare_cached("SELECT value FROM meta WHERE key = ?1")
+                .and_then(|mut statement| {
+                    statement.query_row(params![key], |row| row.get::<_, String>(0))
+                })
                 .ok()
                 .and_then(|value| value.parse().ok())
         };
@@ -146,18 +146,15 @@ impl Store {
             return Ok(());
         };
         let exists: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1)",
-                params![document_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1)")?
+            .query_row(params![document_id], |row| row.get(0))
             .unwrap_or(false);
         if !exists {
-            let count: i64 =
-                transaction.query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))?;
-            if count as u64 >= max_documents {
+            let count = tenant_document_count(transaction)?;
+            if count >= max_documents {
                 bail!("tenant document quota exceeded: {count} of {max_documents} documents");
             }
+            put_tenant_document_count(transaction, count + 1)?;
         }
         let Some(storage_quota) = meta_value("tenant.storage_quota_bytes") else {
             return Ok(());
@@ -185,7 +182,8 @@ impl Store {
         Ok(())
     }
 
-    /// Correct the tenant byte accounting after a document deletion.
+    /// Correct the tenant byte accounting and document count before a
+    /// document is deleted. Nothing changes when it does not exist.
     pub(crate) fn release_tenant_bytes(
         transaction: &Transaction<'_>,
         document_id: &str,
@@ -200,14 +198,18 @@ impl Store {
         if !marked {
             return Ok(());
         }
-        let freed: u64 = transaction
-            .query_row(
+        let Some(freed) = transaction
+            .prepare_cached(
                 "SELECT COALESCE(octet_length(content), 0) FROM documents WHERE id = ?1",
-                params![document_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .unsigned_abs();
+            )?
+            .query_row(params![document_id], |row| row.get::<_, i64>(0))
+            .optional()?
+            .map(i64::unsigned_abs)
+        else {
+            return Ok(());
+        };
+        let count = tenant_document_count(transaction)?;
+        put_tenant_document_count(transaction, count.saturating_sub(1))?;
         let used: u64 = transaction
             .query_row(
                 "SELECT value FROM meta WHERE key = 'tenant.bytes_used'",
@@ -225,4 +227,58 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// The document count of a tenant data plane, kept in `tenant.documents` so
+/// the document quota is checked without counting the documents table on
+/// every new document. Every write path that adds a document checks the
+/// quota and every delete path releases its bytes, and both adjust the
+/// count in the writing transaction; `Store::open` recounts it, which
+/// repairs any drift from a writer that does not (an older binary, raw
+/// SQL). A missing count is taken from the table once.
+pub(super) fn tenant_document_count(connection: &Connection) -> Result<u64> {
+    let stored = connection
+        .prepare_cached("SELECT value FROM meta WHERE key='tenant.documents'")?
+        .query_row([], |row| row.get::<_, String>(0))
+        .optional()?
+        .and_then(|value| value.parse::<u64>().ok());
+    match stored {
+        Some(count) => Ok(count),
+        None => Ok(connection
+            .query_row("SELECT COUNT(*) FROM documents", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .unsigned_abs()),
+    }
+}
+
+fn put_tenant_document_count(connection: &Connection, count: u64) -> Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT INTO meta(key, value) VALUES('tenant.documents', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )?
+        .execute([count.to_string()])?;
+    Ok(())
+}
+
+/// Recount `tenant.documents` on a tenant data plane, writing only when it
+/// changed. Counting walks the smallest documents index (a few ms at a
+/// million documents), once per open.
+pub(super) fn recount_tenant_documents(connection: &Connection) -> Result<()> {
+    let marked: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='tenant.max_documents')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !marked {
+        return Ok(());
+    }
+    connection.execute(
+        "INSERT INTO meta(key,value) SELECT 'tenant.documents',CAST(count(*) AS TEXT) FROM documents
+         WHERE true
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
+        [],
+    )?;
+    Ok(())
 }

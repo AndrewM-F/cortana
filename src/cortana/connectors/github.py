@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import unicodedata
 from collections.abc import Iterable
@@ -15,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import _token_path
+from . import _cache_dir, _token_path
 from .http import json_payload, retry_after_seconds
 from .model import Document
 
@@ -81,6 +82,16 @@ MAX_TOKEN_FILE_BYTES = _token_path.MAX_TOKEN_FILE_BYTES
 MAX_REQUEST_ATTEMPTS = 4
 MAX_RETRY_WAIT_SECONDS = 30.0
 _TRANSIENT_STATUSES = {500, 502, 503, 504}
+_BLOB_CACHE_NAME = "github-blobs.sqlite3"
+_BLOB_CACHE_COMMIT_EVERY = 256
+_BLOB_SHA = re.compile(r"[0-9a-f]{40}")
+# Failures where the request may never have reached GitHub, or the reply was
+# lost; a GET is safe to repeat. Configuration errors (bad URL, proxy) are not.
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 
 def fetch(
@@ -90,12 +101,17 @@ def fetch(
     token_path: Path | None = None,
     max_documents: int | None = None,
     client: httpx.Client | None = None,
+    cache_dir: Path | None = None,
 ) -> Iterable[Document]:
     """Fetch bounded, text-only snapshots from explicitly selected repositories.
 
     Repository selection is intentionally an allowlist. The connector never
     searches a user's account or follows links supplied by repository content.
     A complete snapshot fails closed when GitHub reports a truncated tree.
+
+    With ``cache_dir``, blob bodies are cached by their Git object id. A blob
+    id names its exact content, so an unchanged file is never downloaded
+    again; every cached body is re-verified against that id before use.
     """
 
     normalized = _normalize_repositories(repositories)
@@ -117,6 +133,8 @@ def fetch(
     session = client or httpx.Client(
         base_url="https://api.github.com", timeout=60, follow_redirects=False
     )
+    blobs = _BlobCache.open(cache_dir) if cache_dir is not None else None
+    complete = False
     try:
         emitted = 0
         for repository in normalized:
@@ -171,7 +189,7 @@ def fetch(
                 size = _positive_int(entry.get("size"))
                 if (
                     not isinstance(blob_sha, str)
-                    or re.fullmatch(r"[0-9a-f]{40}", blob_sha) is None
+                    or _BLOB_SHA.fullmatch(blob_sha) is None
                     or size is None
                 ):
                     raise RuntimeError(
@@ -179,12 +197,19 @@ def fetch(
                     )
                 if size > MAX_BLOB_BYTES:
                     continue
-                payload = _get_json(
-                    session,
-                    f"/repos/{repository}/git/blobs/{quote(blob_sha, safe='')}",
-                    token,
-                )
-                content = _decode_blob(payload, repository, path, size, blob_sha)
+                raw = blobs.get(blob_sha, size) if blobs is not None else None
+                if raw is None:
+                    payload = _get_json(
+                        session,
+                        f"/repos/{repository}/git/blobs/{quote(blob_sha, safe='')}",
+                        token,
+                    )
+                    raw = _blob_bytes(payload, repository, path, size, blob_sha)
+                    if blobs is not None:
+                        blobs.put(blob_sha, raw)
+                elif blobs is not None:
+                    blobs.touch(blob_sha)
+                content = _blob_text(raw)
                 if content is None or not content.strip():
                     continue
                 owner, repo = repository.split("/", 1)
@@ -204,9 +229,74 @@ def fetch(
                     },
                 )
                 emitted += 1
+        complete = max_documents is None
     finally:
         if owns_client:
             session.close()
+        if blobs is not None:
+            # Only a complete snapshot proves which blobs are still referenced;
+            # a bounded or failed run keeps every cached body.
+            blobs.close(prune=complete)
+
+
+class _BlobCache:
+    """Content-addressed blob bodies, keyed and verified by Git object id."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._db = connection
+        self._pending = 0
+
+    @classmethod
+    def open(cls, cache_dir: Path) -> _BlobCache:
+        _cache_dir.prepare_private_cache_directory(cache_dir, "GitHub")
+        path = cache_dir / _BLOB_CACHE_NAME
+        if path.is_symlink():
+            raise RuntimeError(f"GitHub cache path must not be a symlink: {path}")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        os.close(os.open(path, flags, 0o600))
+        path.chmod(0o600)
+        connection = sqlite3.connect(path, timeout=30)
+        try:
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS blobs(sha TEXT PRIMARY KEY,raw BLOB NOT NULL)"
+            )
+            connection.execute("CREATE TEMP TABLE IF NOT EXISTS used(sha TEXT PRIMARY KEY)")
+        except sqlite3.DatabaseError as error:
+            connection.close()
+            raise RuntimeError(f"GitHub blob cache is unreadable; remove {path}") from error
+        return cls(connection)
+
+    def get(self, sha: str, size: int) -> bytes | None:
+        row = self._db.execute("SELECT raw FROM blobs WHERE sha=?", (sha,)).fetchone()
+        if row is None:
+            return None
+        raw = bytes(row[0])
+        if len(raw) != size or _git_blob_sha(raw) != sha:
+            # A damaged row is dropped and the blob is downloaded again.
+            self._db.execute("DELETE FROM blobs WHERE sha=?", (sha,))
+            return None
+        return raw
+
+    def touch(self, sha: str) -> None:
+        self._db.execute("INSERT OR IGNORE INTO used(sha) VALUES(?)", (sha,))
+
+    def put(self, sha: str, raw: bytes) -> None:
+        self._db.execute("INSERT OR REPLACE INTO blobs(sha,raw) VALUES(?,?)", (sha, raw))
+        self.touch(sha)
+        self._pending += 1
+        if self._pending >= _BLOB_CACHE_COMMIT_EVERY:
+            self._db.commit()
+            self._pending = 0
+
+    def close(self, *, prune: bool) -> None:
+        try:
+            if prune:
+                self._db.execute("DELETE FROM blobs WHERE sha NOT IN (SELECT sha FROM used)")
+            self._db.commit()
+        finally:
+            self._db.close()
 
 
 def _normalize_repositories(repositories: list[str]) -> list[str]:
@@ -262,7 +352,13 @@ def _get_json(client: httpx.Client, path: str, token: str) -> Any:
         "X-GitHub-Api-Version": "2022-11-28",
     }
     for attempt in range(MAX_REQUEST_ATTEMPTS):
-        response = client.get(path, headers=headers)
+        try:
+            response = client.get(path, headers=headers)
+        except _TRANSIENT_TRANSPORT_ERRORS:
+            if attempt >= MAX_REQUEST_ATTEMPTS - 1:
+                raise
+            time.sleep(min(MAX_RETRY_WAIT_SECONDS, 0.5 * float(2**attempt)))
+            continue
         rate_limited = _rate_limited(response)
         if (rate_limited or response.status_code in _TRANSIENT_STATUSES) and (
             attempt < MAX_REQUEST_ATTEMPTS - 1
@@ -294,11 +390,11 @@ def _retry_after(response: httpx.Response, attempt: int) -> float | None:
     """Return None when a server-directed wait exceeds the per-retry budget."""
     delay = retry_after_seconds(response.headers.get("retry-after"))
     if delay is None and response.headers.get("x-ratelimit-remaining") == "0":
-        # A primary rate limit names the epoch second its window resets.
-        try:
-            delay = float(response.headers.get("x-ratelimit-reset", "")) - time.time()
-        except ValueError:
-            delay = None
+        # Without Retry-After, an exhausted limit resets at this epoch second;
+        # retrying sooner only spends attempts on the same refusal.
+        reset = retry_after_seconds(response.headers.get("x-ratelimit-reset"))
+        if reset is not None:
+            delay = reset - time.time()
     if delay is not None:
         return max(0.1, delay) if delay <= MAX_RETRY_WAIT_SECONDS else None
     return min(MAX_RETRY_WAIT_SECONDS, 0.5 * float(2**attempt))
@@ -307,6 +403,19 @@ def _retry_after(response: httpx.Response, attempt: int) -> float | None:
 def _decode_blob(
     payload: Any, repository: str, path: str, expected_size: int, expected_sha: str
 ) -> str | None:
+    return _blob_text(_blob_bytes(payload, repository, path, expected_size, expected_sha))
+
+
+def _git_blob_sha(raw: bytes) -> str:
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- Git's blob id is SHA-1 by format; checks integrity, not a security boundary
+    digest = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii"), usedforsecurity=False)
+    digest.update(raw)
+    return digest.hexdigest()
+
+
+def _blob_bytes(
+    payload: Any, repository: str, path: str, expected_size: int, expected_sha: str
+) -> bytes:
     if not isinstance(payload, dict) or payload.get("encoding") != "base64":
         raise RuntimeError(f"GitHub blob has an unsupported encoding: {repository}:{path}")
     encoded = payload.get("content")
@@ -319,10 +428,12 @@ def _decode_blob(
         raise RuntimeError(f"GitHub blob has invalid base64: {repository}:{path}") from error
     if len(raw) != expected_size:
         raise RuntimeError(f"GitHub blob size does not match tree: {repository}:{path}")
-    header = f"blob {len(raw)}\0".encode("ascii")
-    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- Git's blob id is SHA-1 by format; checks integrity, not a security boundary
-    if hashlib.sha1(header + raw, usedforsecurity=False).hexdigest() != expected_sha:
+    if _git_blob_sha(raw) != expected_sha:
         raise RuntimeError(f"GitHub blob identity does not match tree: {repository}:{path}")
+    return raw
+
+
+def _blob_text(raw: bytes) -> str | None:
     if b"\x00" in raw:
         return None
     try:
@@ -339,7 +450,12 @@ def _is_indexable_path(path: str) -> bool:
     if any(not part or part in {".", ".."} or part in _EXCLUDED_PARTS for part in parts):
         return False
     name = parts[-1]
-    return name in _TEXT_NAMES or any(name.lower().endswith(suffix) for suffix in _TEXT_SUFFIXES)
+    if name in _TEXT_NAMES:
+        return True
+    # Every suffix is a single extension, so this is one set lookup instead of
+    # an endswith() per suffix (the scan runs for every tree entry).
+    dot = name.rfind(".")
+    return dot >= 0 and name[dot:].lower() in _TEXT_SUFFIXES
 
 
 def _safe_ref(value: str) -> bool:

@@ -52,13 +52,13 @@ use self::audit::record_audit_in_transaction;
 use self::code_index::{
     StoredCodeIndex, backfill_code_index_cache_keys, code_index_current, replace_code_index,
 };
+pub(crate) use self::documents::PendingChunkFtsDeletes;
 use self::documents::backfill_document_links;
-pub(crate) use self::documents::delete_document_chunk_fts;
 use self::locking::{ReadPool, read_pool_size};
 pub(crate) use self::memories::{delete_memory_fts, index_memory_fts};
 use self::migrations::{
-    column_exists, ensure_column, ensure_document_content_column, migrate_embedding_blobs,
-    migrate_fts_rowids, migrate_memory_axes, migrate_memory_candidates,
+    column_exists, ensure_column, ensure_document_content_column, migrate_chunk_vectors,
+    migrate_embedding_blobs, migrate_fts_rowids, migrate_memory_axes, migrate_memory_candidates,
     migrate_memory_dedupe_scope,
 };
 #[cfg(test)]
@@ -71,7 +71,15 @@ use self::{
 };
 
 const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const READER_MMAP_PRAGMA: &str = "PRAGMA mmap_size=268435456";
+/// Map up to SQLite's default compile-time ceiling (just under 2 GiB). Only
+/// the file's current size is mapped, so this reserves address space, not
+/// memory. A 256 MiB window covered little more than half of a 16k-document
+/// store (424 MB), and the rest of every full scan went through the
+/// connection's 2 MB page cache: stepping all 64k chunk rows took 72 ms
+/// instead of 52 ms.
+const READER_MMAP_PRAGMA: &str = "PRAGMA mmap_size=2147418112";
+const READER_STATEMENT_CACHE_CAPACITY: usize = 64;
+const WRITER_STATEMENT_CACHE_CAPACITY: usize = 64;
 const SYNC_RUNS_PER_SOURCE: usize = 100;
 const MAX_CODE_INDEX_SCAN: usize = 10_000;
 const MAX_CODE_SYMBOL_SCAN: usize = 100_000;
@@ -135,20 +143,22 @@ struct ExistingConsolidationJob {
 }
 
 pub(crate) fn bump_corpus_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-    transaction.execute(
-        "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
-         WHERE key='corpus_revision'",
-        [],
-    )?;
+    transaction
+        .prepare_cached(
+            "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+             WHERE key='corpus_revision'",
+        )?
+        .execute([])?;
     Ok(())
 }
 
 pub(crate) fn bump_memory_revision(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-    transaction.execute(
-        "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
-         WHERE key='memory_revision'",
-        [],
-    )?;
+    transaction
+        .prepare_cached(
+            "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+             WHERE key='memory_revision'",
+        )?
+        .execute([])?;
     Ok(())
 }
 
@@ -362,45 +372,159 @@ pub struct SourceStats {
     pub latest_updated_at: Option<String>,
 }
 
-const SOURCE_STATS_QUERY: &str = "SELECT d.source,d.project,COUNT(*),
-            SUM((SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id)),
-            MAX(d.updated_at)
-     FROM documents d
-     GROUP BY d.source,d.project ORDER BY d.project,d.source";
+/// Every document's ACL, read from the covering scope index rather than the
+/// document rows, which carry the bodies.
+const DOCUMENT_ACLS_QUERY: &str = "SELECT id,acl_json FROM documents";
 
-const SCOPED_SOURCE_STATS_QUERY: &str = "WITH visible_documents AS (
-       SELECT d.id,d.source,d.project,d.updated_at
-       FROM documents d
-       WHERE json_valid(d.acl_json)
-         AND json_type(d.acl_json)='array'
-         AND NOT EXISTS (
-           SELECT 1 FROM json_each(d.acl_json) AS document_acl
-           WHERE document_acl.type<>'text'
-         )
-         AND (
-           json_array_length(d.acl_json)=0
-           OR EXISTS (
-             SELECT 1 FROM json_each(?1) AS principal_acl
-             WHERE principal_acl.type='text'
-               AND (
-                 principal_acl.value='*'
-                 OR EXISTS (
-                   SELECT 1 FROM json_each(d.acl_json) AS document_acl
-                   WHERE document_acl.type='text'
-                     AND document_acl.value=principal_acl.value
-                 )
-               )
-           )
-         )
-     )
-     SELECT visible_documents.source,visible_documents.project,
-            COUNT(*),
-            SUM((SELECT COUNT(*) FROM chunks c
-                 WHERE c.document_id=visible_documents.id)),
-            MAX(visible_documents.updated_at)
-     FROM visible_documents
-     GROUP BY visible_documents.source,visible_documents.project
-     ORDER BY visible_documents.source,visible_documents.project";
+/// One pass over the covering scope index; ACLs are decided in Rust with
+/// [`acl_allows`], once per distinct ACL.
+const DOCUMENT_STATS_QUERY: &str = "SELECT source,project,updated_at,rowid,acl_json FROM documents";
+
+/// Chunks per document rowid, in rowid order, from the integer index on
+/// `chunk_vectors`. The scoped statistics used to evaluate every document's
+/// ACL with nested `json_each` scans plus a correlated chunk count per
+/// document (16k documents: 50 -> 17 ms). Grouping the chunk index by its
+/// 64-character document ids instead read 10 MB of index for 32k documents
+/// and matched them through a map of owned id strings.
+const CHUNK_COUNTS_QUERY: &str = "SELECT document_rowid,COUNT(*) FROM chunk_vectors
+     GROUP BY document_rowid ORDER BY document_rowid";
+
+/// [`CHUNK_COUNTS_QUERY`] read from `chunks` itself, joining each chunk to its
+/// document; chunks without a document report a NULL rowid.
+const UNALIGNED_CHUNK_COUNTS_QUERY: &str = "SELECT d.rowid,COUNT(*)
+     FROM chunks c LEFT JOIN documents d ON d.id=c.document_id
+     GROUP BY d.rowid ORDER BY d.rowid";
+
+/// Whether every chunk has its `chunk_vectors` row. This binary writes both
+/// in one transaction and triggers remove rows with their chunks, so the
+/// only gap is chunks appended by another writer: they sit above the
+/// highest rowid with a vector row. Two rowid lookups.
+pub(crate) fn chunk_vectors_aligned(connection: &Connection) -> Result<bool> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT (SELECT max(rowid) FROM chunks) IS (SELECT max(chunk_rowid) FROM chunk_vectors)",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
+/// Per-(source, project) document and chunk counts, restricted to documents
+/// `principal_acl` may see when it is given, and the number of chunks in the
+/// store. An ACL that does not parse as a string array hides its document.
+/// Rows are ordered by (project, source) for the owner view and by (source,
+/// project) for a scoped view, as before.
+///
+/// Documents arrive grouped by (project, source) from the scope index, so a
+/// row reuses the previous row's group without allocating its key. Chunk
+/// counts arrive by document rowid and are matched to the documents, sorted
+/// by rowid, in one merge.
+fn source_stats(
+    connection: &Connection,
+    principal_acl: Option<&[String]>,
+) -> Result<(Vec<SourceStats>, i64)> {
+    let mut groups = Vec::<SourceStats>::new();
+    let mut group_index = HashMap::<(String, String), usize>::new();
+    let mut acl_decisions = HashMap::<String, bool>::new();
+    // (document rowid, group) of every visible document.
+    let mut documents = Vec::<(i64, usize)>::new();
+    let mut current_group: Option<usize> = None;
+    let mut statement = connection.prepare(DOCUMENT_STATS_QUERY)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(principal_acl) = principal_acl {
+            let acl_json = row.get_ref(4)?.as_str()?;
+            let visible = match acl_decisions.get(acl_json) {
+                Some(visible) => *visible,
+                None => {
+                    let visible = serde_json::from_str::<Vec<String>>(acl_json)
+                        .is_ok_and(|acl| acl_allows(&acl, principal_acl));
+                    acl_decisions.insert(acl_json.to_owned(), visible);
+                    visible
+                }
+            };
+            if !visible {
+                continue;
+            }
+        }
+        let source = row.get_ref(0)?.as_str()?;
+        let project = row.get_ref(1)?.as_str()?;
+        let updated_at = row.get_ref(2)?.as_str()?;
+        let index = match current_group {
+            Some(index) if groups[index].source == source && groups[index].project == project => {
+                index
+            }
+            _ => {
+                let key = (source.to_owned(), project.to_owned());
+                let index = *group_index.entry(key).or_insert_with(|| {
+                    groups.push(SourceStats {
+                        source: source.to_owned(),
+                        project: project.to_owned(),
+                        documents: 0,
+                        chunks: 0,
+                        latest_updated_at: None,
+                    });
+                    groups.len() - 1
+                });
+                current_group = Some(index);
+                index
+            }
+        };
+        let group = &mut groups[index];
+        group.documents += 1;
+        // The index yields a group's rows by ascending `updated_at`, so
+        // nearly every row is a new latest: reuse the buffer.
+        match &mut group.latest_updated_at {
+            Some(latest) if updated_at > latest.as_str() => {
+                latest.clear();
+                latest.push_str(updated_at);
+            }
+            Some(_) => {}
+            None => group.latest_updated_at = Some(updated_at.to_owned()),
+        }
+        documents.push((row.get(3)?, index));
+    }
+    documents.sort_unstable();
+    // Chunks another process inserted without vector rows (an older binary,
+    // or a direct SQLite write) are counted through the wide chunk index
+    // until the next open fills them in.
+    let aligned = chunk_vectors_aligned(connection)?;
+    let mut statement = connection.prepare(if aligned {
+        CHUNK_COUNTS_QUERY
+    } else {
+        UNALIGNED_CHUNK_COUNTS_QUERY
+    })?;
+    let mut rows = statement.query([])?;
+    let mut total_chunks = 0_i64;
+    let mut next = 0_usize;
+    while let Some(row) = rows.next()? {
+        let chunks = row.get::<_, i64>(1)?;
+        total_chunks += chunks;
+        // Chunks whose document row is unknown have no group.
+        let Some(document_rowid) = row.get::<_, Option<i64>>(0)? else {
+            continue;
+        };
+        while documents
+            .get(next)
+            .is_some_and(|(rowid, _)| *rowid < document_rowid)
+        {
+            next += 1;
+        }
+        if let Some(&(rowid, group)) = documents.get(next)
+            && rowid == document_rowid
+        {
+            groups[group].chunks += chunks;
+        }
+    }
+    if principal_acl.is_some() {
+        groups.sort_by(|left, right| {
+            (&left.source, &left.project).cmp(&(&right.source, &right.project))
+        });
+    } else {
+        groups.sort_by(|left, right| {
+            (&left.project, &left.source).cmp(&(&right.project, &right.source))
+        });
+    }
+    Ok((groups, total_chunks))
+}
 
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct SourceSyncStats {
@@ -726,8 +850,12 @@ impl Store {
                memory_id UNINDEXED, title, content, tokenize='unicode61');
              CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                chunk_id UNINDEXED, title, content, tokenize='unicode61');
-             CREATE INDEX IF NOT EXISTS idx_documents_scope_updated
-               ON documents(project, source, updated_at, id);
+             -- acl_json makes this index cover the scoped statistics and
+             -- the ACL pass of a full vector scan, which otherwise read
+             -- whole document rows, bodies included.
+             CREATE INDEX IF NOT EXISTS idx_documents_scope_acl
+               ON documents(project, source, updated_at, id, acl_json);
+             DROP INDEX IF EXISTS idx_documents_scope_updated;
              DROP INDEX IF EXISTS idx_documents_scope;
              CREATE INDEX IF NOT EXISTS idx_documents_browse
                ON documents(updated_at DESC,id DESC);
@@ -823,6 +951,8 @@ impl Store {
         migrate_memory_dedupe_scope(&mut connection)?;
         migrate_memory_candidates(&mut connection)?;
         migrate_fts_rowids(&mut connection)?;
+        migrate_chunk_vectors(&mut connection)?;
+        sync_state::recount_tenant_documents(&connection)?;
         backfill_code_index_cache_keys(&mut connection)?;
         ensure_column(
             &connection,
@@ -872,16 +1002,30 @@ impl Store {
                 // mapping is read-only and pages still in the WAL are read
                 // normally.
                 reader.execute_batch(READER_MMAP_PRAGMA)?;
+                // Request reads cache a few dozen distinct statements
+                // (search, browse, graph, detail, memory, scope variants);
+                // rusqlite's default of 16 evicts and recompiles them in
+                // rotation once several features are in use.
+                reader.set_prepared_statement_cache_capacity(READER_STATEMENT_CACHE_CAPACITY);
+                search::register_lexical_scope_function(&reader)?;
                 Ok(reader)
             })
             .collect::<Result<Vec<_>>>()?;
+        // The statistics connections scan whole tables and indexes too; with
+        // only a private 2 MB page cache, every recomputation after a write
+        // read the corpus through it.
         let stats_connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         stats_connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        stats_connection.execute_batch(READER_MMAP_PRAGMA)?;
         let memory_stats_connection =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         memory_stats_connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        memory_stats_connection.execute_batch(READER_MMAP_PRAGMA)?;
         let probe_connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         probe_connection.busy_timeout(Duration::from_millis(250))?;
+        // Ingest runs a few dozen distinct statements per document; keep
+        // them all compiled (rusqlite caches 16 by default).
+        connection.set_prepared_statement_cache_capacity(WRITER_STATEMENT_CACHE_CAPACITY);
         let connection = Arc::new(Mutex::new(connection));
         Ok(Self {
             cache_hits: Arc::new(cache_hits::HitLedger::new(Arc::clone(&connection))),
@@ -1036,7 +1180,7 @@ impl Store {
     /// Read one bounded metadata value from the key-value meta table.
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         let connection = self.reader();
-        let mut statement = connection.prepare("SELECT value FROM meta WHERE key = ?1")?;
+        let mut statement = connection.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
         let mut rows = statement.query([key])?;
         match rows.next()? {
             Some(row) => Ok(Some(row.get(0)?)),
@@ -1284,6 +1428,21 @@ fn secure_database_files(database: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A stored ACL, or `None` (logged) when it is not a JSON string array.
+/// Request reads hide such a document from every principal, as status
+/// statistics and the code index do, instead of failing the whole search or
+/// page; `StoredDocumentState` reports it stale, so its next sync rewrites
+/// it.
+pub(crate) fn readable_acl(acl_json: &str, document: &str) -> Option<Vec<String>> {
+    match serde_json::from_str::<Vec<String>>(acl_json) {
+        Ok(acl) => Some(acl),
+        Err(error) => {
+            tracing::warn!(document, %error, "skipping a document with an unreadable ACL");
+            None
+        }
+    }
+}
+
 fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
     let mut chunk = row_to_chunk_without_embedding(row)?;
     let embedding_blob: Option<Vec<u8>> = row.get(7)?;
@@ -1405,6 +1564,67 @@ fn decode_embedding(value: &[u8]) -> Result<Vec<f32>> {
         .collect())
 }
 
+/// Symmetric int8 quantization of one embedding for the vector-scan
+/// prefilter: each component scaled by 127 / max |component|. Cosine
+/// similarity does not depend on the scale, so it is not stored. A vector
+/// that cannot be quantized (empty, all zeros, or not finite) is stored as
+/// an empty blob, which the scan always rescores exactly.
+fn quantize_embedding(embedding: &[f32]) -> Vec<u8> {
+    let maximum = embedding
+        .iter()
+        .fold(0.0_f32, |maximum, value| maximum.max(value.abs()));
+    if !maximum.is_finite() || maximum == 0.0 || embedding.iter().any(|value| !value.is_finite()) {
+        return Vec::new();
+    }
+    let scale = 127.0 / maximum;
+    embedding
+        .iter()
+        .map(|value| (value * scale).round().clamp(-127.0, 127.0) as i8 as u8)
+        .collect()
+}
+
+/// Approximate cosine similarity between `query` and an int8 vector from
+/// [`quantize_embedding`] of the same dimension. (An integer dot product
+/// with an `i16`-scaled query measured no faster: the scan is bound by
+/// stepping rows, not by this arithmetic.)
+fn cosine_with_quantized(query: &[f32], query_norm: f32, quantized: &[u8]) -> f32 {
+    let (dot, stored_norm) = dot_and_stored_norm(query, quantized, |value| f32::from(value as i8));
+    cosine_from_parts(dot, query_norm, stored_norm)
+}
+
+/// Quantize every pending chunk vector (`quantized IS NULL`): chunks
+/// re-embedded since, by this binary or an older one, or rows the open-time
+/// migration backfilled. The partial index finds them without a scan.
+pub(crate) fn quantize_pending_vectors(connection: &Connection) -> Result<usize> {
+    let pending = {
+        let mut statement = connection.prepare_cached(
+            "SELECT v.chunk_rowid,c.embedding_blob,c.embedding_json
+             FROM chunk_vectors v JOIN chunks c ON c.rowid=v.chunk_rowid
+             WHERE v.quantized IS NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            let quantized = match row.get_ref(1)? {
+                ValueRef::Blob(blob) => decode_embedding(blob)
+                    .map(|embedding| quantize_embedding(&embedding))
+                    .unwrap_or_default(),
+                _ => serde_json::from_str::<Vec<f32>>(row.get_ref(2)?.as_str().unwrap_or(""))
+                    .map(|embedding| quantize_embedding(&embedding))
+                    .unwrap_or_default(),
+            };
+            pending.push((row.get::<_, i64>(0)?, quantized));
+        }
+        pending
+    };
+    let mut update =
+        connection.prepare_cached("UPDATE chunk_vectors SET quantized=?2 WHERE chunk_rowid=?1")?;
+    for (rowid, quantized) in &pending {
+        update.execute(params![rowid, quantized])?;
+    }
+    Ok(pending.len())
+}
+
 fn embedding_is_compatible(embedding: &[f32], expected_dimension: Option<usize>) -> bool {
     !embedding.is_empty()
         && expected_dimension.is_none_or(|dimension| embedding.len() == dimension)
@@ -1421,8 +1641,8 @@ fn embedding_norm(embedding: &[f32]) -> f32 {
 
 /// Cosine similarity between `query` (whose norm the caller computed once)
 /// and a little-endian `f32` blob, without decoding the blob into a vector.
-/// The accumulation order matches [`cosine`], so both return bit-identical
-/// scores for the same inputs.
+/// Both this and [`cosine`] accumulate through [`dot_and_stored_norm`], so
+/// they return bit-identical scores for the same inputs.
 fn cosine_with_encoded(query: &[f32], query_norm: f32, encoded: &[u8]) -> Result<f32> {
     let (values, remainder) = encoded.as_chunks::<4>();
     anyhow::ensure!(
@@ -1432,33 +1652,61 @@ fn cosine_with_encoded(query: &[f32], query_norm: f32, encoded: &[u8]) -> Result
     if values.len() != query.len() || query.is_empty() {
         return Ok(0.0);
     }
-    let mut dot = 0.0_f32;
-    let mut stored_norm = 0.0_f32;
-    for (left, bytes) in query.iter().zip(values) {
-        let right = f32::from_le_bytes(*bytes);
-        dot += left * right;
-        stored_norm += right * right;
-    }
-    let stored_norm = stored_norm.sqrt();
-    Ok(if query_norm == 0.0 || stored_norm == 0.0 {
-        0.0
-    } else {
-        dot / (query_norm * stored_norm)
-    })
+    let (dot, stored_norm) = dot_and_stored_norm(query, values, f32::from_le_bytes);
+    Ok(cosine_from_parts(dot, query_norm, stored_norm))
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f32 {
     if left.len() != right.len() || left.is_empty() {
         return 0.0;
     }
-    let dot = left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
-    let left_norm = left.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let right_norm = right.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if left_norm == 0.0 || right_norm == 0.0 {
+    let (dot, right_norm) = dot_and_stored_norm(left, right, |value| value);
+    cosine_from_parts(dot, embedding_norm(left), right_norm)
+}
+
+fn cosine_from_parts(dot: f32, query_norm: f32, stored_norm: f32) -> f32 {
+    let stored_norm = stored_norm.sqrt();
+    if query_norm == 0.0 || stored_norm == 0.0 {
         0.0
     } else {
-        dot / (left_norm * right_norm)
+        dot / (query_norm * stored_norm)
     }
+}
+
+/// The dot product of `query` and `stored`, and the squared norm of
+/// `stored`, summed in eight independent lanes. One running sum is a serial
+/// dependency chain the compiler may not reorder; eight lanes let it use
+/// SIMD, which halves the vector-scan cost of a full-corpus search. The
+/// lanes are combined in a fixed order, so results are deterministic.
+/// Callers guarantee equal lengths.
+#[inline]
+fn dot_and_stored_norm<T: Copy>(
+    query: &[f32],
+    stored: &[T],
+    value: impl Fn(T) -> f32,
+) -> (f32, f32) {
+    const LANES: usize = 8;
+    let (query_lanes, query_tail) = query.as_chunks::<LANES>();
+    let (stored_lanes, stored_tail) = stored.as_chunks::<LANES>();
+    let mut dot = [0.0_f32; LANES];
+    let mut norm = [0.0_f32; LANES];
+    for (left, right) in query_lanes.iter().zip(stored_lanes) {
+        for lane in 0..LANES {
+            let right = value(right[lane]);
+            dot[lane] += left[lane] * right;
+            norm[lane] += right * right;
+        }
+    }
+    let mut dot_sum =
+        ((dot[0] + dot[1]) + (dot[2] + dot[3])) + ((dot[4] + dot[5]) + (dot[6] + dot[7]));
+    let mut norm_sum =
+        ((norm[0] + norm[1]) + (norm[2] + norm[3])) + ((norm[4] + norm[5]) + (norm[6] + norm[7]));
+    for (left, right) in query_tail.iter().zip(stored_tail) {
+        let right = value(*right);
+        dot_sum += left * right;
+        norm_sum += right * right;
+    }
+    (dot_sum, norm_sum)
 }
 
 pub(crate) fn stable_id(source: &str, source_id: &str) -> String {
@@ -1502,20 +1750,21 @@ fn cache_embedding_with_connection(
     embedding: &[f32],
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
-    connection.execute(
-        "INSERT INTO embedding_cache(
-           fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
-         VALUES(?1,?2,'[]',?3,0,?4,?4)
-         ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
-           embedding_json='[]',embedding_blob=excluded.embedding_blob,
-           last_used_at=excluded.last_used_at",
-        params![
+    connection
+        .prepare_cached(
+            "INSERT INTO embedding_cache(
+               fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
+             VALUES(?1,?2,'[]',?3,0,?4,?4)
+             ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
+               embedding_json='[]',embedding_blob=excluded.embedding_blob,
+               last_used_at=excluded.last_used_at",
+        )?
+        .execute(params![
             fingerprint,
             hex_digest(content.as_bytes()),
             encode_embedding(embedding),
             now
-        ],
-    )?;
+        ])?;
     Ok(())
 }
 
@@ -1525,23 +1774,24 @@ fn write_document_and_links(
     hash: &str,
     document: &Document,
 ) -> Result<()> {
-    transaction.execute(
+    transaction.prepare_cached(
         "INSERT INTO documents(id,source,source_id,title,uri,content_hash,updated_at,project,acl_json,metadata_json,content)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(id) DO UPDATE SET title=excluded.title,uri=excluded.uri,
          content_hash=excluded.content_hash,updated_at=excluded.updated_at,project=excluded.project,
          acl_json=excluded.acl_json,metadata_json=excluded.metadata_json,content=excluded.content",
-        params![id, document.source, document.source_id, document.title, document.uri, hash,
-            document.updated_at.to_rfc3339(), document.project,
-            serde_json::to_string(&document.acl)?, document.metadata.to_string(),
-            document.content],
-    )?;
-    transaction.execute("DELETE FROM document_links WHERE document_id=?1", [id])?;
+    )?
+    .execute(params![id, document.source, document.source_id, document.title, document.uri, hash,
+        document.updated_at.to_rfc3339(), document.project,
+        serde_json::to_string(&document.acl)?, document.metadata.to_string(),
+        document.content])?;
+    transaction
+        .prepare_cached("DELETE FROM document_links WHERE document_id=?1")?
+        .execute([id])?;
+    let mut insert_link = transaction
+        .prepare_cached("INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)")?;
     for target in metadata_reference_strings(&document.metadata) {
-        transaction.execute(
-            "INSERT OR IGNORE INTO document_links(document_id,target) VALUES(?1,?2)",
-            params![id, target],
-        )?;
+        insert_link.execute(params![id, target])?;
     }
     Ok(())
 }

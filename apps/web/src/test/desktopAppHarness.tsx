@@ -29,6 +29,18 @@ import type {
   DesktopUpdate,
   SourceSettings,
 } from '../types'
+import { pollIntervals } from '../pollIntervals'
+
+// The suites drive the shell's real pollers; a short cadence lets each poll land within a few
+// milliseconds instead of the production second.
+Object.assign(pollIntervals, {
+  sourceJobMs: 25,
+  installerMs: 25,
+  updateProgressMs: 25,
+  updateDialogMs: 25,
+  standaloneSourceJobMs: 25,
+  standaloneInstallerMs: 25,
+})
 
 // The footer label tracks the installed desktop version; the fixture derives
 // it from package.json so this matcher cannot drift from the release.
@@ -765,13 +777,18 @@ const updateServices: Record<string, (args?: Record<string, unknown>) => Promise
     apiMock.installDesktopUpdate(String(args?.['expectedVersion']), args?.['restart'] === true),
   desktop_update_cancel: () => apiMock.cancelDesktopUpdate(),
 }
-mock.module('../api/api', () => ({
+// Settings reaches the desktop through both API modules; one double serves them.
+const realSettingsApi = await import('../api/settingsApi')
+const apiDouble = {
+  ...realSettingsApi,
   ...apiMock,
   invokeDesktopUpdate: (command: string, args?: Record<string, unknown>) => {
     const service = updateServices[command]
     return service ? service(args) : Promise.reject(new Error(`unexpected ${command}`))
   },
-}))
+}
+mock.module('../api/api', () => apiDouble)
+mock.module('../api/settingsApi', () => apiDouble)
 export const { App, ServiceHealthIndicator } = await import('../App')
 export const { SettingsView } = await import('../components/SettingsView')
 export async function flushDesktopBootstrap() {

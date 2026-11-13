@@ -467,6 +467,20 @@ pub fn is_authorization_error(error: &anyhow::Error) -> bool {
         || message.contains("ACL exceeds principal visibility")
 }
 
+/// Whether a principal may forget `memory`: the scope and ACL rule
+/// `Store::forget_memory_scoped` enforces. Interfaces use it on a forget that
+/// changed nothing to tell a retraction the caller could see (an idempotent
+/// repeat) from a memory it never could.
+pub fn forget_permitted(memory: &MemoryRecord, principal_acl: &[String], owner: bool) -> bool {
+    owner || (memory.scope != "owner-global" && crate::auth::acl_allows(&memory.acl, principal_acl))
+}
+
+/// Whether `memory` is a retraction tombstone the principal could forget,
+/// so a repeated forget answers as success instead of "not found".
+pub fn already_forgotten_by(memory: &MemoryRecord, principal_acl: &[String], owner: bool) -> bool {
+    memory.status == "retracted" && forget_permitted(memory, principal_acl, owner)
+}
+
 pub(crate) fn fts_query(query: &str) -> Result<String> {
     let terms = query_terms(query)?;
     Ok(terms.join(" AND "))

@@ -1,16 +1,14 @@
-import { createEffect, createSignal, onCleanup } from 'solid-js'
+import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
 
 import { getDesktopSourceJobs, getDesktopSourceValidation, isDesktopApp } from './api/api'
 import { formatDuration } from './lib/formatDuration'
 import { useDesktopForeground } from './lib/foreground'
+import { pollIntervals } from './pollIntervals'
 import type { DesktopSourceJob } from './types'
 
 /** Bounded snapshot list: the most recent job snapshots, newest first. */
 export const MAX_SOURCE_JOB_SNAPSHOTS = 8
-
-/** Polling cadence for active source jobs. */
-const SOURCE_JOB_POLL_MS = 1000
 
 export function isActiveJob(job: DesktopSourceJob): boolean {
   return job.status === 'running' || job.status === 'cancelling'
@@ -182,6 +180,7 @@ export function useSourceJobs() {
   const [error, setError] = createSignal('')
   const foreground = useDesktopForeground()
   const [retryNonce, setRetryNonce] = createSignal(0)
+  const hasActiveJob = createMemo(() => jobs.some(isActiveJob))
   let pollEpoch = 0
   let revision = 0
   const revisions = new Map<string, number>()
@@ -246,7 +245,14 @@ export function useSourceJobs() {
         // active poller.
         setError(caught instanceof Error ? caught.message : 'Source job history unavailable')
       })
-    const timer = window.setInterval(() => {
+    // The poll exists only while a job is active, so an idle shell runs no
+    // timer at all.
+    createEffect(() => {
+      if (!hasActiveJob()) return
+      const timer = window.setInterval(poll, pollIntervals.sourceJobMs)
+      onCleanup(() => window.clearInterval(timer))
+    })
+    function poll() {
       if (!foreground() || polling) return
       const ids = activeJobIds(jobs)
       if (ids.length === 0) return
@@ -282,10 +288,9 @@ export function useSourceJobs() {
         .finally(() => {
           polling = false
         })
-    }, SOURCE_JOB_POLL_MS)
+    }
     onCleanup(() => {
       disposed = true
-      window.clearInterval(timer)
     })
   })
   const retry = () => {

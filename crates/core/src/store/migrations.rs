@@ -471,6 +471,95 @@ pub(super) fn migrate_fts_rowids(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Create and backfill `chunk_vectors`, the narrow table the vector scan
+/// reads: one int8-quantized vector per chunk (about 400 bytes against the
+/// 4 KiB page each wide `chunks` row occupies), keyed by the chunk's rowid
+/// and carrying its document's rowid for the ACL decision.
+///
+/// Write paths insert a chunk's vector row next to its FTS row. Plain-SQL
+/// triggers cover what every writer, older binaries included, can do to an
+/// existing chunk: a re-embedded chunk's row turns pending (`quantized IS
+/// NULL`, found through a partial index) and a deleted chunk's row goes,
+/// also under a document's cascading delete. An insert trigger would cover
+/// older binaries' inserts too, but SQLite then journals every chunk insert
+/// statement (16k-document ingest: 12.0 -> 14.9 s), so those are caught
+/// here instead: an older binary appends chunks above the highest rowid
+/// that has a vector row. The scan rescores pending rows exactly; opening
+/// the store fills them and any missing rows.
+///
+/// The first backfill runs in one immediate transaction and is recorded in
+/// `meta`; reopening a current store costs two rowid lookups and an index
+/// probe.
+pub(super) fn migrate_chunk_vectors(connection: &mut Connection) -> Result<()> {
+    const MARKER: &str = "chunk_vectors_schema";
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chunk_vectors(
+           chunk_rowid INTEGER PRIMARY KEY,
+           document_rowid INTEGER,
+           quantized BLOB);
+         CREATE INDEX IF NOT EXISTS idx_chunk_vectors_pending
+           ON chunk_vectors(chunk_rowid) WHERE quantized IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_chunk_vectors_document
+           ON chunk_vectors(document_rowid);
+         CREATE TRIGGER IF NOT EXISTS chunk_vectors_after_update
+         AFTER UPDATE OF document_id,embedding_blob,embedding_json ON chunks
+         BEGIN
+           INSERT OR REPLACE INTO chunk_vectors(chunk_rowid,document_rowid,quantized)
+           VALUES(new.rowid,(SELECT rowid FROM documents WHERE id=new.document_id),NULL);
+         END;
+         CREATE TRIGGER IF NOT EXISTS chunk_vectors_after_delete AFTER DELETE ON chunks
+         BEGIN
+           DELETE FROM chunk_vectors WHERE chunk_rowid=old.rowid;
+         END;",
+    )?;
+    let complete = |connection: &Connection| -> Result<bool> {
+        Ok(connection
+            .query_row("SELECT value FROM meta WHERE key=?1", [MARKER], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .as_deref()
+            == Some("1"))
+    };
+    let current = |connection: &Connection| -> Result<bool> {
+        Ok(super::chunk_vectors_aligned(connection)?
+            && !connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunk_vectors WHERE quantized IS NULL)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+    };
+    if complete(connection)? && current(connection)? {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if complete(&transaction)? {
+        // Rows for chunks an older binary inserted.
+        transaction.execute(
+            "INSERT INTO chunk_vectors(chunk_rowid,document_rowid,quantized)
+             SELECT c.rowid,d.rowid,NULL
+             FROM chunks c LEFT JOIN documents d ON d.id=c.document_id
+             WHERE c.rowid>COALESCE((SELECT max(chunk_rowid) FROM chunk_vectors),0)",
+            [],
+        )?;
+    } else {
+        transaction.execute_batch(
+            "DELETE FROM chunk_vectors;
+             INSERT INTO chunk_vectors(chunk_rowid,document_rowid,quantized)
+               SELECT c.rowid,d.rowid,NULL
+               FROM chunks c LEFT JOIN documents d ON d.id=c.document_id;",
+        )?;
+        transaction.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,'1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [MARKER],
+        )?;
+    }
+    super::quantize_pending_vectors(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 pub(super) fn ensure_column(
     connection: &Connection,
     table: &str,

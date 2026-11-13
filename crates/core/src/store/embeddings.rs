@@ -1,19 +1,36 @@
 use super::*;
 
 impl Store {
+    /// Check the configured embedding generation against the index and
+    /// record it when the index has none yet.
+    ///
+    /// Every CLI command and server start calls this, so the common case (the
+    /// generation is already recorded) is a read on a pooled reader: it used
+    /// to run an `INSERT OR IGNORE` on the writer, a write transaction (and
+    /// a wait for the write lock) even for read-only commands like `search`.
     pub fn ensure_fingerprint(&self, fingerprint: &str) -> Result<()> {
-        let connection = self.writer();
-        let current: Option<String> = connection
-            .query_row(
-                "SELECT value FROM meta WHERE key='embedding_fingerprint'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(index_fingerprint) = current.as_deref().filter(|value| *value != fingerprint) {
-            bail!(
+        let read_fingerprint = |connection: &Connection| -> Result<Option<String>> {
+            Ok(connection
+                .prepare_cached("SELECT value FROM meta WHERE key='embedding_fingerprint'")?
+                .query_row([], |row| row.get(0))
+                .optional()?)
+        };
+        let mismatch = |index_fingerprint: &str| {
+            anyhow::anyhow!(
                 "embedding model differs from this index (index: {index_fingerprint}; configured: {fingerprint}); rebuild into a new generation"
-            );
+            )
+        };
+        match read_fingerprint(&self.reader())? {
+            Some(current) if current == fingerprint => return Ok(()),
+            Some(current) => return Err(mismatch(&current)),
+            None => {}
+        }
+        let connection = self.writer();
+        // Another writer may have recorded a generation since the read.
+        if let Some(current) = read_fingerprint(&connection)?
+            && current != fingerprint
+        {
+            return Err(mismatch(&current));
         }
         connection.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('embedding_fingerprint',?1)",
@@ -226,6 +243,7 @@ impl Store {
         transaction.execute("DELETE FROM query_cache", [])?;
         bump_corpus_revision(&transaction)?;
         transaction.execute("DROP TABLE embedding_rebuild", [])?;
+        quantize_pending_vectors(&transaction)?;
         transaction.commit()?;
         Ok(usize::try_from(total).unwrap_or(usize::MAX))
     }
@@ -260,12 +278,13 @@ impl Store {
         // fails the dimension contract takes the writer, to evict it.
         let value: Option<(Option<Vec<u8>>, String)> = self
             .reader()
-            .query_row(
+            .prepare_cached(
                 "SELECT embedding_blob,embedding_json FROM embedding_cache
                  WHERE fingerprint=?1 AND content_hash=?2",
-                params![fingerprint, hash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            )?
+            .query_row(params![fingerprint, hash], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
         let Some((blob, json)) = value else {
             return Ok(None);
@@ -328,12 +347,13 @@ impl Store {
             for (content, embedding) in embeddings {
                 let hash = hex_digest(content.as_bytes());
                 let cached: Option<(Option<Vec<u8>>, String)> = transaction
-                    .query_row(
+                    .prepare_cached(
                         "SELECT embedding_blob,embedding_json FROM embedding_cache
                          WHERE fingerprint=?1 AND content_hash=?2",
-                        params![fingerprint, hash],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
+                    )?
+                    .query_row(params![fingerprint, hash], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
                     .optional()?;
                 let compatible = cached.and_then(|(blob, json)| {
                     let decoded = match blob.as_deref() {
@@ -343,24 +363,26 @@ impl Store {
                     embedding_is_compatible(&decoded, expected_dimension).then_some(decoded)
                 });
                 if let Some(vector) = compatible {
-                    transaction.execute(
-                        "UPDATE embedding_cache SET hits=hits+1,last_used_at=?3
-                         WHERE fingerprint=?1 AND content_hash=?2",
-                        params![fingerprint, hash, now],
-                    )?;
+                    transaction
+                        .prepare_cached(
+                            "UPDATE embedding_cache SET hits=hits+1,last_used_at=?3
+                             WHERE fingerprint=?1 AND content_hash=?2",
+                        )?
+                        .execute(params![fingerprint, hash, now])?;
                     selected.push(vector);
                     continue;
                 }
 
-                transaction.execute(
-                    "INSERT INTO embedding_cache(
-                       fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
-                     VALUES(?1,?2,'[]',?3,0,?4,?4)
-                     ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
-                       embedding_json='[]',embedding_blob=excluded.embedding_blob,
-                       last_used_at=excluded.last_used_at",
-                    params![fingerprint, hash, encode_embedding(embedding), now],
-                )?;
+                transaction
+                    .prepare_cached(
+                        "INSERT INTO embedding_cache(
+                           fingerprint,content_hash,embedding_json,embedding_blob,hits,created_at,last_used_at)
+                         VALUES(?1,?2,'[]',?3,0,?4,?4)
+                         ON CONFLICT(fingerprint,content_hash) DO UPDATE SET
+                           embedding_json='[]',embedding_blob=excluded.embedding_blob,
+                           last_used_at=excluded.last_used_at",
+                    )?
+                    .execute(params![fingerprint, hash, encode_embedding(embedding), now])?;
                 selected.push(embedding.to_vec());
             }
             transaction.commit()?;

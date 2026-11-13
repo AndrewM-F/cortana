@@ -247,7 +247,10 @@ def _run_export(args: list[str], timeout: int) -> subprocess.CompletedProcess[st
                     target.extend(chunk[: max(0, limit - len(target))])
         if export_returncode is None:
             raise RuntimeError("Apple Notes export supervisor returned no exporter result")
-        text = bytes(stdout).decode("utf-8")
+        # Decode the buffer in place; ``bytes(stdout)`` would hold a third
+        # export-sized copy at the moment of peak memory.
+        text = stdout.decode("utf-8")
+        stdout.clear()
         error_text = bytes(stderr).decode("utf-8", errors="replace")
         if export_returncode:
             raise subprocess.CalledProcessError(
@@ -413,11 +416,15 @@ def fetch(
         raise RuntimeError(
             "Apple Notes export failed; open Notes and verify Automation access for Cortana"
         ) from error
+    export = result.stdout
+    del result
     # _run_export already bounds stdout to MAX_EXPORT_BYTES while reading it.
     try:
-        rows: Any = json.loads(result.stdout)
+        rows: Any = json.loads(export)
     except json.JSONDecodeError as error:
         raise RuntimeError("Apple Notes returned malformed JSON") from error
+    # The parsed rows are all that is needed while documents are yielded.
+    del export
     if not isinstance(rows, list):
         raise RuntimeError("Apple Notes returned an invalid export shape")
     emitted = 0

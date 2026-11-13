@@ -171,43 +171,11 @@ pub(super) async fn context(
     let started = Instant::now();
     state.metrics.record(&principal, PrincipalMetric::Context);
     let acl = principal.visible_acl();
-    let retrieval = match retrieval::retrieve_scoped_with_status_tuned(
-        &state.store,
-        &state.embedder,
-        &request.query,
-        request.project.as_deref(),
-        request.source.as_deref(),
-        request.limit.min(50),
-        &acl,
-        state.retrieval_tuning,
-    )
-    .await
-    {
-        Ok(retrieval) => retrieval,
-        Err(error) => {
-            record_audit(
-                &state,
-                &principal,
-                "context",
-                request.project.as_deref(),
-                request.source.as_deref(),
-                "failed",
-                None,
-                started,
-            );
-            state.metrics.record(&principal, PrincipalMetric::Error);
-            return Err(internal_error(error).into());
-        }
-    };
-    if retrieval.degraded() {
-        state
-            .metrics
-            .record(&principal, PrincipalMetric::RetrievalFallback);
-    }
-    // Memory recall and the revision reads are synchronous SQLite work; run
-    // them together on the blocking pool rather than on the request worker.
+    // Memory recall and the revision reads are synchronous SQLite work that
+    // does not depend on retrieval: run them on the blocking pool while
+    // retrieval embeds the query and ranks evidence.
     let include_memory = principal.has_scope(MEMORY_SCOPE);
-    let (memories, memory_revision, corpus_revision) = {
+    let memory_work = {
         let store = state.store.clone();
         let query = request.query.clone();
         let project = request.project.clone();
@@ -234,8 +202,41 @@ pub(super) async fn context(
             let memory_revision = include_memory.then(|| store.memory_revision()).transpose();
             (memories, memory_revision, store.corpus_revision())
         })
-        .await
     };
+    let retrieval_work = retrieval::retrieve_scoped_with_status_tuned(
+        &state.store,
+        &state.embedder,
+        &request.query,
+        request.project.as_deref(),
+        request.source.as_deref(),
+        request.limit.min(50),
+        &acl,
+        state.retrieval_tuning,
+    );
+    let (retrieval, (memories, memory_revision, corpus_revision)) =
+        tokio::join!(retrieval_work, memory_work);
+    let retrieval = match retrieval {
+        Ok(retrieval) => retrieval,
+        Err(error) => {
+            record_audit(
+                &state,
+                &principal,
+                "context",
+                request.project.as_deref(),
+                request.source.as_deref(),
+                "failed",
+                None,
+                started,
+            );
+            state.metrics.record(&principal, PrincipalMetric::Error);
+            return Err(internal_error(error).into());
+        }
+    };
+    if retrieval.degraded() {
+        state
+            .metrics
+            .record(&principal, PrincipalMetric::RetrievalFallback);
+    }
     record_audit(
         &state,
         &principal,

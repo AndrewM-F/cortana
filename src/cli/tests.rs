@@ -1958,14 +1958,31 @@ fn local_memory_commands_record_metadata_only_audit_events() {
         },
     )
     .expect("recall command");
-    manage_memory(&config, &store, &MemoryAction::Forget { id }).expect("forget command");
+    manage_memory(&config, &store, &MemoryAction::Forget { id: id.clone() })
+        .expect("forget command");
+    // A repeat is idempotent; an unknown id is still an error.
+    manage_memory(&config, &store, &MemoryAction::Forget { id }).expect("repeated forget");
+    assert!(
+        manage_memory(
+            &config,
+            &store,
+            &MemoryAction::Forget {
+                id: "no-such-memory".into()
+            }
+        )
+        .is_err()
+    );
     let audit = store.audit_events(10).expect("audit");
-    assert_eq!(audit.len(), 3);
-    assert_eq!(audit[0].action, "local-cli/memory/forget");
-    assert_eq!(audit[1].action, "local-cli/memory/recall");
-    assert_eq!(audit[2].action, "local-cli/memory/remember");
-    assert_eq!(audit[2].project.as_deref(), Some("work"));
-    assert_eq!(audit[2].source.as_deref(), Some("agent"));
+    assert_eq!(audit.len(), 5);
+    assert_eq!(audit[0].outcome, "not_found");
+    assert_eq!(audit[1].action, "local-cli/memory/forget");
+    assert_eq!(audit[1].outcome, "already_forgotten");
+    assert_eq!(audit[2].action, "local-cli/memory/forget");
+    assert_eq!(audit[2].outcome, "succeeded");
+    assert_eq!(audit[3].action, "local-cli/memory/recall");
+    assert_eq!(audit[4].action, "local-cli/memory/remember");
+    assert_eq!(audit[4].project.as_deref(), Some("work"));
+    assert_eq!(audit[4].source.as_deref(), Some("agent"));
 }
 
 #[test]

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -118,6 +121,63 @@ def test_connector_entrypoint_reports_expected_failures(
 
     assert connector_cli.entrypoint() == 1
     assert capsys.readouterr().err == "connector error: expected failure\n"
+
+
+def test_certify_choices_match_builtin_manifests() -> None:
+    from cortana.connectors.certification import BUILTIN_MANIFESTS
+
+    assert tuple(sorted(BUILTIN_MANIFESTS)) == connector_cli.CERTIFIABLE_CONNECTORS
+
+
+def test_local_connector_run_imports_only_its_own_module(tmp_path: Path) -> None:
+    # Startup cost matters for every scheduled run: a local connector must not
+    # import httpx or the other connector modules.
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    with sqlite3.connect(logs.parent / "retention.db") as connection:
+        connection.execute(
+            "CREATE TABLE persona_events (kind, pubkey, d_tag, content, created_at, raw_event)"
+        )
+    (logs / "agent.log").write_text("event", encoding="utf-8")
+    script = (
+        "import sys\n"
+        "from cortana.connectors.__main__ import main\n"
+        f"code = main(['buzz', '--root', {str(tmp_path)!r}])\n"
+        "loaded = sorted(name for name in sys.modules if name == 'httpx' or "
+        "name.startswith('cortana.connectors.'))\n"
+        "print(','.join(loaded), file=sys.stderr)\n"
+        "raise SystemExit(code)\n"
+    )
+    # Import the package under test, not whichever checkout is installed.
+    source_root = str(Path(connector_cli.__file__).resolve().parents[2])
+    env = {**os.environ, "PYTHONPATH": source_root}
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env
+    )
+    loaded = set(result.stderr.strip().splitlines()[-1].split(","))
+    assert "httpx" not in loaded
+    assert "cortana.connectors.buzz" in loaded
+    assert not loaded & {
+        "cortana.connectors.chat",
+        "cortana.connectors.certification",
+        "cortana.connectors.github",
+        "cortana.connectors.google",
+    }
+    assert json.loads(result.stdout)["source"] == "buzz"
+
+
+def test_entrypoint_reports_http_errors_after_lazy_import(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    def fail(_argv: list[str] | None = None) -> int:
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(connector_cli, "main", fail)
+
+    assert connector_cli.entrypoint() == 1
+    assert capsys.readouterr().err == "connector error: offline\n"
 
 
 @pytest.mark.parametrize(

@@ -640,14 +640,31 @@ fn rank_with_tuning(
 ) -> Result<(Vec<Evidence>, RetrievalDiagnostics)> {
     let tuning = tuning.bounded();
     let candidate_limit = limit.saturating_mul(tuning.candidate_multiplier).max(32);
-    let semantic = query_embedding.map_or_else(
-        || Ok(Vec::new()),
-        |embedding| {
-            store.semantic_ids_scoped(embedding, project, source, candidate_limit, principal_acl)
-        },
-    )?;
-    let lexical =
-        store.lexical_ids_scoped(query, project, source, candidate_limit, principal_acl)?;
+    let lexical_ids =
+        || store.lexical_ids_scoped(query, project, source, candidate_limit, principal_acl);
+    let (semantic, lexical) = match query_embedding {
+        // The vector scan and the FTS ranking are independent reads, and the
+        // store has two pooled readers: run them side by side so a hybrid
+        // query costs the slower of the two instead of their sum (16k
+        // documents: about 74 ms + 28 ms).
+        Some(embedding) => std::thread::scope(|scope| {
+            let lexical = scope.spawn(lexical_ids);
+            let semantic = store.semantic_ids_scoped(
+                embedding,
+                project,
+                source,
+                candidate_limit,
+                principal_acl,
+            );
+            let lexical = lexical
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (semantic, lexical)
+        }),
+        None => (Ok(Vec::new()), lexical_ids()),
+    };
+    let semantic = semantic?;
+    let lexical = lexical?;
     let candidate_ids = semantic
         .iter()
         .map(|(id, _)| id.clone())
@@ -842,9 +859,14 @@ fn idf_overlap(query: &str, chunks: &[StoredChunk]) -> HashMap<String, f32> {
     if query_terms.is_empty() || chunks.is_empty() {
         return HashMap::new();
     }
+    // Tokens of "title content", without building that string per chunk.
     let chunk_terms = chunks
         .iter()
-        .map(|chunk| tokenize(&format!("{} {}", chunk.title, chunk.content)))
+        .map(|chunk| {
+            let mut terms = tokenize(&chunk.title);
+            terms.extend(tokenize(&chunk.content));
+            terms
+        })
         .collect::<Vec<_>>();
     let mut document_frequency = HashMap::<&str, usize>::new();
     for term in &query_terms {

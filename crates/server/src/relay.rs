@@ -20,7 +20,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tower_http::timeout::TimeoutLayer;
 
 use cortana_core::store::lock_recovering;
 
@@ -42,7 +43,7 @@ struct RelayState {
 }
 
 pub struct RelayServer {
-    state: std::sync::Arc<RelayState>,
+    state: Arc<RelayState>,
 }
 
 fn open_database(data_dir: &std::path::Path) -> Result<rusqlite::Connection> {
@@ -66,7 +67,7 @@ fn open_database(data_dir: &std::path::Path) -> Result<rusqlite::Connection> {
 impl RelayServer {
     pub fn open(data_dir: &Path, token: Option<String>) -> Result<Self> {
         Ok(Self {
-            state: std::sync::Arc::new(RelayState {
+            state: Arc::new(RelayState {
                 connection: Mutex::new(open_database(data_dir)?),
                 token,
             }),
@@ -86,6 +87,12 @@ impl RelayServer {
                 get(fetch_bundle).delete(delete_bundle),
             )
             .layer(DefaultBodyLimit::max(BUNDLE_BYTE_LIMIT))
+            // A client that stalls mid-upload must not hold a connection
+            // (and an 8 MiB buffer) forever.
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                RELAY_REQUEST_TIMEOUT,
+            ))
             .with_state(self.state.clone())
     }
 
@@ -122,6 +129,26 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Run SQLite work under the relay's connection on the blocking pool: an
+/// upload writes and syncs up to 8 MiB, which must not stall the async
+/// workers serving other mailboxes.
+async fn with_connection<T, F>(state: &Arc<RelayState>, work: F) -> Result<T, StatusCode>
+where
+    F: FnOnce(&mut rusqlite::Connection) -> Result<T, StatusCode> + Send + 'static,
+    T: Send + 'static,
+{
+    let state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        work(&mut lock_recovering(&state.connection, "relay"))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 fn sweep_expired(connection: &rusqlite::Connection) -> Result<()> {
     connection.execute(
         "DELETE FROM relay_bundles WHERE created_at < datetime('now', ?1)",
@@ -152,6 +179,31 @@ fn enforce_mailbox_bound(connection: &rusqlite::Connection, recipient: &str) -> 
     Ok(removed)
 }
 
+/// Sweep, bound and insert commit together: one durable write per upload
+/// instead of three.
+fn store_bundle(
+    connection: &mut rusqlite::Connection,
+    recipient: &str,
+    ciphertext: &[u8],
+) -> Result<i64> {
+    let transaction = connection.transaction()?;
+    sweep_expired(&transaction)?;
+    enforce_mailbox_bound(&transaction, recipient)?;
+    transaction.execute(
+        "INSERT INTO relay_bundles(recipient, bytes, ciphertext, created_at)
+         VALUES(?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            recipient,
+            ciphertext.len() as i64,
+            ciphertext,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )?;
+    let id = transaction.last_insert_rowid();
+    transaction.commit()?;
+    Ok(id)
+}
+
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "contract_version": RELAY_CONTRACT, "status": "ok" }))
 }
@@ -162,7 +214,7 @@ struct UploadQuery {
 }
 
 async fn upload_bundle(
-    State(state): State<std::sync::Arc<RelayState>>,
+    State(state): State<Arc<RelayState>>,
     AxumPath(recipient): AxumPath<String>,
     axum::extract::Query(query): axum::extract::Query<UploadQuery>,
     headers: axum::http::HeaderMap,
@@ -178,97 +230,94 @@ async fn upload_bundle(
     if body.len() > BUNDLE_BYTE_LIMIT {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let connection = lock_recovering(&state.connection, "relay");
-    sweep_expired(&connection).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    enforce_mailbox_bound(&connection, &recipient)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    connection
-        .execute(
-            "INSERT INTO relay_bundles(recipient, bytes, ciphertext, created_at)
-             VALUES(?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                recipient,
-                body.len() as i64,
-                body.as_ref(),
-                chrono::Utc::now().to_rfc3339()
-            ],
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let id = connection.last_insert_rowid();
+    let bytes = body.len();
+    let (recipient, id) = with_connection(&state, move |connection| {
+        let id = store_bundle(connection, &recipient, &body)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok((recipient, id))
+    })
+    .await?;
     Ok(Json(json!({
         "contract_version": RELAY_CONTRACT,
         "id": id,
         "recipient": recipient,
-        "bytes": body.len(),
+        "bytes": bytes,
         "sender": query.sender,
     })))
 }
 
 async fn list_bundles(
-    State(state): State<std::sync::Arc<RelayState>>,
+    State(state): State<Arc<RelayState>>,
     AxumPath(recipient): AxumPath<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let connection = lock_recovering(&state.connection, "relay");
-    sweep_expired(&connection).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT id, bytes, created_at FROM relay_bundles
-             WHERE recipient = ?1 ORDER BY id",
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let bundles = statement
-        .query_map(rusqlite::params![recipient], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "bytes": row.get::<_, i64>(1)?,
-                "created_at": row.get::<_, String>(2)?,
-            }))
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bundles = with_connection(&state, move |connection| {
+        sweep_expired(connection).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT id, bytes, created_at FROM relay_bundles
+                 WHERE recipient = ?1 ORDER BY id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        statement
+            .query_map(rusqlite::params![recipient], |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "bytes": row.get::<_, i64>(1)?,
+                    "created_at": row.get::<_, String>(2)?,
+                }))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await?;
     Ok(Json(
         json!({ "contract_version": RELAY_CONTRACT, "bundles": bundles }),
     ))
 }
 
 async fn fetch_bundle(
-    State(state): State<std::sync::Arc<RelayState>>,
+    State(state): State<Arc<RelayState>>,
     AxumPath((recipient, id)): AxumPath<(String, i64)>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     authorize(&state, &headers)?;
-    let connection = lock_recovering(&state.connection, "relay");
-    let result: Result<Vec<u8>, rusqlite::Error> = connection.query_row(
-        "SELECT ciphertext FROM relay_bundles WHERE recipient = ?1 AND id = ?2",
-        rusqlite::params![recipient, id],
-        |row| row.get(0),
-    );
-    match result {
-        Ok(ciphertext) => Ok((
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            ciphertext,
-        )),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    let ciphertext = with_connection(&state, move |connection| {
+        connection
+            .query_row(
+                "SELECT ciphertext FROM relay_bundles WHERE recipient = ?1 AND id = ?2",
+                rusqlite::params![recipient, id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            })
+    })
+    .await?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        ciphertext,
+    ))
 }
 
 async fn delete_bundle(
-    State(state): State<std::sync::Arc<RelayState>>,
+    State(state): State<Arc<RelayState>>,
     AxumPath((recipient, id)): AxumPath<(String, i64)>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let connection = lock_recovering(&state.connection, "relay");
-    let removed = connection
-        .execute(
-            "DELETE FROM relay_bundles WHERE recipient = ?1 AND id = ?2",
-            rusqlite::params![recipient, id],
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let removed = with_connection(&state, move |connection| {
+        connection
+            .execute(
+                "DELETE FROM relay_bundles WHERE recipient = ?1 AND id = ?2",
+                rusqlite::params![recipient, id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await?;
     if removed == 0 {
         return Err(StatusCode::NOT_FOUND);
     }

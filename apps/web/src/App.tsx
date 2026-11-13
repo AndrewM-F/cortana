@@ -43,7 +43,7 @@ import {
   startDesktopSourceAuthorization,
 } from './api/api'
 import { isGraphEdgeKind, isGraphEdgeKindList, isGraphEdgeOrigin } from './graphEdgeKinds'
-import { mergeGraphPages } from './graphPages'
+import { pollIntervals } from './pollIntervals'
 
 function edgeKindFilter(
   value: BrainGraphPage['edges'][number]['kind'] | 'all'
@@ -166,6 +166,18 @@ import { createBoundedCache } from './lib/boundedCache'
 import { NEW_ISSUE_URL, PROJECT_URL } from './lib/project'
 import './shadcn.css'
 const loadSettingsView = () => import('./components/SettingsView')
+// Only the graph view merges graph pages, so the merge code loads with it.
+type GraphPages = typeof import('./graphPages')
+let graphPages: GraphPages | undefined
+let graphPagesLoad: Promise<GraphPages> | undefined
+const loadGraphPages = () =>
+  (graphPagesLoad ??= import('./graphPages').then(
+    (module) => (graphPages = module),
+    (error: unknown) => {
+      graphPagesLoad = undefined
+      throw error
+    }
+  ))
 const ActivityInbox = lazy(() =>
   import('./components/shell/ActivityInbox').then((module) => ({
     default: module.ActivityInbox,
@@ -221,7 +233,6 @@ const prefetchDeferredSurfaces = () => {
   })
 }
 const STATUS_REFRESH_MS = 15_000
-const INSTALLER_POLL_MS = 1_000
 const MAX_DOCUMENT_QUERY_BYTES = 256
 const textEncoder = new TextEncoder()
 
@@ -239,6 +250,24 @@ function boundDocumentQuery(boundedQuery: string) {
   }
   return parts.join('')
 }
+function sameSummary(current: BrainDocumentSummary, next: BrainDocumentSummary) {
+  if (current === next) return true
+  const keys = Object.keys(next) as (keyof BrainDocumentSummary)[]
+  return (
+    keys.length === Object.keys(current).length && keys.every((key) => current[key] === next[key])
+  )
+}
+
+// Polls answer with a fresh object every time. An unchanged snapshot keeps the
+// previous one, so the status bar, source tree and panels do not re-render on
+// every tick.
+function sameSnapshot<T>(current: T | null, next: T | null) {
+  return (
+    current === next ||
+    (current !== null && next !== null && JSON.stringify(current) === JSON.stringify(next))
+  )
+}
+
 function isAbort(caught: unknown) {
   return caught instanceof DOMException
     ? caught.name === 'AbortError'
@@ -343,7 +372,7 @@ function CortanaApplication() {
   const { setSelection: setThemeSelection } = useTheme()
   const confirm = useSettingsConfirm()
   const [activeQuery, setActiveQuery] = createSignal(query())
-  const [status, setStatus] = createSignal<BrainStatus | null>(null)
+  const [status, setStatus] = createSignal<BrainStatus | null>(null, { equals: sameSnapshot })
   // Evidence rows are keyed by chunk_id so repeated queries keep stable row
   // identity instead of rebuilding the result list.
   const [evidence, setEvidenceStore] = createStore<Evidence[]>([])
@@ -426,8 +455,11 @@ function CortanaApplication() {
   }
   const [desktopSettings, setDesktopSettings] = createSignal<DesktopSettings | null>(null)
   const [desktopInfo, setDesktopInfo] = createSignal<DesktopInfo | null>(null)
-  const [desktopServices, setDesktopServices] = createSignal<DesktopServiceReport | null>(null)
+  const [desktopServices, setDesktopServices] = createSignal<DesktopServiceReport | null>(null, {
+    equals: sameSnapshot,
+  })
   const [desktopServicesError, setDesktopServicesError] = createSignal('')
+  const [systemStatusOpen, setSystemStatusOpen] = createSignal(false)
   const [settingsSection, setSettingsSection] = createSignal<
     'readiness' | 'services' | 'sources' | 'memory' | 'workspaces'
   >('readiness')
@@ -461,6 +493,7 @@ function CortanaApplication() {
     openExternal: (url: string) => openExternal(url),
     onStatus: setDesktopUpdate,
     isDesktopRuntime: () => isDesktopApp,
+    pollIntervalMs: pollIntervals.updateDialogMs,
   })
   const [desktopReadiness, setDesktopReadiness] = createSignal<DesktopReadiness | null>(null)
   const [readinessActivity, setReadinessActivity] = createSignal<DesktopReadinessActivity | null>(
@@ -475,7 +508,29 @@ function CortanaApplication() {
   // across refetches, and so scope caches can restore a snapshot without a
   // list rebuild.
   const [documents, setDocumentsStore] = createStore<BrainDocumentSummary[]>([])
-  const setDocuments = (next: BrainDocumentSummary[]) => setDocumentsStore(reconcile(next))
+  // A list with the same ids in the same order (a restored snapshot, or a
+  // revalidation that found nothing new) only patches the summaries that
+  // changed. A different list is reconciled from a copy: reconcile unwraps its
+  // argument in place, and snapshots keep the store's own item proxies (see
+  // snapshotDocuments) so that unwrap is a lookup per item, not a walk.
+  const setDocuments = (next: BrainDocumentSummary[]) =>
+    untrack(() => {
+      const current = unwrap(documents)
+      const plain = next.map((item) => unwrap(item))
+      if (
+        current.length !== plain.length ||
+        plain.some((item, index) => item.id !== current[index].id)
+      ) {
+        setDocumentsStore(reconcile(next.slice()))
+        return
+      }
+      batch(() => {
+        plain.forEach((item, index) => {
+          if (!sameSummary(current[index], item)) setDocumentsStore(index, reconcile(item))
+        })
+      })
+    })
+  const snapshotDocuments = () => untrack(() => documents.slice())
   const [documentCursor, setDocumentCursor] = createSignal<string | null>(null)
   const [documentsLoading, setDocumentsLoading] = createSignal(view() === 'knowledge')
   const [documentsError, setDocumentsError] = createSignal('')
@@ -867,7 +922,6 @@ function CortanaApplication() {
         cursor = page.next_cursor
         if (!cursor) break
       }
-      documentListCache.set(scope, { documents: refreshed, cursor, pageCount })
       // A fresh list page is the cheapest invalidation signal the API
       // offers: if a summary's updated_at moved, its cached detail is stale.
       for (const item of refreshed) {
@@ -880,6 +934,9 @@ function CortanaApplication() {
         setDocuments(refreshed)
         setDocumentCursor(cursor)
       })
+      // The snapshot keeps the store's own item proxies, so restoring it
+      // later only patches the summaries that changed.
+      documentListCache.set(scope, { documents: snapshotDocuments(), cursor, pageCount })
       // The open document survives a revalidation; refresh it when the index
       // reports a newer revision than the one on screen.
       const open = activeDocument()
@@ -961,6 +1018,9 @@ function CortanaApplication() {
     const selectedSource = source() || undefined
     const graphQuery = graphRequestQuery() || undefined
     const requestedEdgeKind = graphEdgeKind()
+    const graphPagesLoaded = loadGraphPages()
+    // A superseded refresh may return before awaiting it.
+    graphPagesLoaded.catch(() => {})
     void (async () => {
       const pages: BrainGraphPage[] = []
       let cursor: string | undefined
@@ -984,6 +1044,7 @@ function CortanaApplication() {
         cursor = page.next_cursor ?? undefined
         if (!cursor) break
       }
+      const { mergeGraphPages } = graphPages ?? (await graphPagesLoaded)
       if (
         graphRequestId !== requestId ||
         controller.signal.aborted ||
@@ -1029,18 +1090,21 @@ function CortanaApplication() {
     const cachedPageCount = graphCache.get(scope)?.pageCount ?? 1
     const requestId = ++graphAppendRequestId
     setGraphAppendLoading(true)
-    void getGraph(
-      effectiveWorkspace() || undefined,
-      source() || undefined,
-      graphRequestQuery() || undefined,
-      cursor,
-      undefined,
-      graphRequestOptions()
-    )
-      .then((result) => {
+    void Promise.all([
+      getGraph(
+        effectiveWorkspace() || undefined,
+        source() || undefined,
+        graphRequestQuery() || undefined,
+        cursor,
+        undefined,
+        graphRequestOptions()
+      ),
+      loadGraphPages(),
+    ])
+      .then(([result, { appendGraphPage, mergeGraphPages }]) => {
         if (graphAppendRequestId !== requestId) return null
         setGraph((previous) => {
-          const merged = previous ? mergeGraphPages([previous, result]) : result
+          const merged = previous ? appendGraphPage(previous, result) : mergeGraphPages([result])
           // Keep the accumulated page in the scope cache so leaving and
           // reopening the graph restores the full loaded window.
           graphCache.set(scope, {
@@ -1158,46 +1222,60 @@ function CortanaApplication() {
       }
     })
   })
+  // Each service read runs the bundled runtime's `service status`, and only the
+  // system status popover and Settings show the report. The shell reads it on
+  // every return to the foreground; it keeps polling only while one of those
+  // is open, and opening one re-reads a snapshot older than the poll interval.
+  let desktopServicesInFlight = false
+  let desktopServicesReadAt = Number.NEGATIVE_INFINITY
+  // A timer tick skips while a read is in flight; a forced refresh (after a
+  // settings save) supersedes it so the result reflects the saved state.
+  const refreshDesktopServices = (force = false) => {
+    if (desktopServicesInFlight && !force) return
+    desktopServicesInFlight = true
+    desktopServicesReadAt = Date.now()
+    const requestId = ++desktopServicesRequestId
+    void getDesktopServices()
+      .then((result) => {
+        if (desktopServicesRequestId !== requestId) return null
+        batch(() => {
+          setDesktopServices(result)
+          if (result.activity) setServiceActivity(result.activity)
+          setDesktopServicesError('')
+        })
+        return null
+      })
+      .catch((caught: unknown) => {
+        if (desktopServicesRequestId !== requestId) return
+        setDesktopServicesError(
+          caught instanceof Error ? caught.message : 'Service status is unavailable'
+        )
+      })
+      .finally(() => {
+        if (desktopServicesRequestId === requestId) desktopServicesInFlight = false
+      })
+  }
+  const forceDesktopServicesRefresh = () => refreshDesktopServices(true)
   createEffect(() => {
     if (!isDesktopApp || !pageVisible()) return
-    let disposed = false
-    let requestInFlight = false
-    // A timer tick skips while a read is in flight; an explicit refresh (after
-    // a settings save) supersedes it so the result reflects the saved state.
-    const refresh = (force = false) => {
-      if (disposed || (requestInFlight && !force)) return
-      requestInFlight = true
-      const requestId = ++desktopServicesRequestId
-      void getDesktopServices()
-        .then((result) => {
-          if (disposed || desktopServicesRequestId !== requestId) return null
-          batch(() => {
-            setDesktopServices(result)
-            if (result.activity) setServiceActivity(result.activity)
-            setDesktopServicesError('')
-          })
-          return null
-        })
-        .catch((caught: unknown) => {
-          if (disposed || desktopServicesRequestId !== requestId) return
-          setDesktopServicesError(
-            caught instanceof Error ? caught.message : 'Service status is unavailable'
-          )
-        })
-        .finally(() => {
-          if (desktopServicesRequestId === requestId) requestInFlight = false
-        })
-    }
-    const forceRefresh = () => refresh(true)
-    servicesRefresh = forceRefresh
-    refresh()
-    const timer = window.setInterval(refresh, STATUS_REFRESH_MS)
-    return onCleanup(() => {
-      disposed = true
-      window.clearInterval(timer)
+    untrack(() => refreshDesktopServices())
+    servicesRefresh = forceDesktopServicesRefresh
+    // A read that finishes after the window left the foreground is dropped,
+    // and no longer blocks the next one.
+    onCleanup(() => {
       desktopServicesRequestId += 1
-      if (servicesRefresh === forceRefresh) servicesRefresh = null
+      desktopServicesInFlight = false
+      servicesRefresh = null
     })
+  })
+  const desktopServicesWatched = () => systemStatusOpen() || view() === 'settings'
+  createEffect(() => {
+    if (!isDesktopApp || !pageVisible() || !desktopServicesWatched()) return
+    if (Date.now() - desktopServicesReadAt >= STATUS_REFRESH_MS) {
+      untrack(() => refreshDesktopServices())
+    }
+    const timer = window.setInterval(() => refreshDesktopServices(), STATUS_REFRESH_MS)
+    onCleanup(() => window.clearInterval(timer))
   })
   createEffect(() => {
     if (!isDesktopApp) return
@@ -1239,7 +1317,7 @@ function CortanaApplication() {
         })
     }
     poll()
-    const timer = window.setInterval(poll, INSTALLER_POLL_MS)
+    const timer = window.setInterval(poll, pollIntervals.installerMs)
     return onCleanup(() => {
       disposed = true
       window.clearInterval(timer)
@@ -1289,7 +1367,7 @@ function CortanaApplication() {
         })
     }
     poll()
-    const timer = window.setInterval(poll, 400)
+    const timer = window.setInterval(poll, pollIntervals.updateProgressMs)
     return onCleanup(() => {
       disposed = true
       window.clearInterval(timer)
@@ -1316,7 +1394,13 @@ function CortanaApplication() {
       setContextError('')
     })
   }
-  const clearScopedResults = (): void => {
+  // A scope switch paints the next scope's remembered list straight away: an
+  // empty list in between would unmount every row only for the revalidating
+  // effect to rebuild them from the same snapshot.
+  const clearScopedResults = (nextWorkspace: string, nextSource: string): void => {
+    const cached = documentListCache.get(
+      `${nextWorkspace}\u0000${nextSource}\u0000${debouncedDocumentQuery()}`
+    )
     documentListRequestId += 1
     documentListAbort?.abort()
     documentSelectRequestId += 1
@@ -1324,9 +1408,9 @@ function CortanaApplication() {
     graphAbort?.abort()
     documentPageLoading = false
     batch(() => {
-      setDocuments([])
-      setDocumentCursor(null)
-      setDocumentsLoading(true)
+      setDocuments(cached?.documents ?? [])
+      setDocumentCursor(cached?.cursor ?? null)
+      setDocumentsLoading(!cached)
       setDocumentsError('')
       setDocumentLoading(false)
       setAnswer(null)
@@ -1710,12 +1794,14 @@ function CortanaApplication() {
     const nextWorkspace = requestedWorkspace || (workspaces()[0]?.id ?? '')
     const sameScope = toggle && source() === next && workspace() === nextWorkspace
     const nextSource = sameScope ? '' : next
-    // One update for the whole switch: unbatched, the workspace write would
-    // start a document read for the old source that the source write aborts.
+    // One update for the whole switch: unbatched, each of the resets below
+    // re-ran its dependents (rows, panels, the list and graph effects) on its
+    // own, and the workspace write would start a document read for the old
+    // source that the source write aborts.
     batch(() => {
       abortSearchRequest()
       abortContextRequest()
-      clearScopedResults()
+      clearScopedResults(nextWorkspace, nextSource)
       scopeSources(nextWorkspace, nextSource)
       if (project || workspace() !== nextWorkspace) {
         setWorkspace(nextWorkspace)
@@ -1730,24 +1816,23 @@ function CortanaApplication() {
       setLeftOpen(false)
     })
   }
-  const chooseWorkspace = (next: string) => {
-    const nextWorkspace = next || (workspaces()[0]?.id ?? '')
-    const nextSource = ''
+  const chooseWorkspace = (next: string) =>
     batch(() => {
+      const nextWorkspace = next || (workspaces()[0]?.id ?? '')
+      const nextSource = ''
       if (nextWorkspace !== effectiveWorkspace() || source() !== nextSource) {
         abortSearchRequest()
         abortContextRequest()
-        clearScopedResults()
+        clearScopedResults(nextWorkspace, nextSource)
         scopeSources(nextWorkspace, nextSource)
       }
       setWorkspace(nextWorkspace)
       setSource(nextSource)
+      if (isDesktopApp) {
+        writeWorkspacePreference(nextWorkspace)
+        writeSourceSelectionPreference(nextSource)
+      }
     })
-    if (isDesktopApp) {
-      writeWorkspacePreference(nextWorkspace)
-      writeSourceSelectionPreference(nextSource)
-    }
-  }
   function focusGraphNode(node: BrainGraphNode) {
     if (node.kind === 'document' && node.document_id) {
       navigateGraphFocus(node.document_id)
@@ -1796,15 +1881,20 @@ function CortanaApplication() {
       )
       if (documentListRequestId !== requestId) return
       if (documentScope() !== requestedScope) return
+      // Append the page in place. Reconciling the merged list walked and diffed
+      // every loaded row (and the duplicate check scanned them per new row), so
+      // each page cost more than the last.
       const loaded = unwrap(documents)
-      const loadedIds = new Set(loaded.map((item) => item.id))
-      const merged = [...loaded, ...page.documents.filter((item) => !loadedIds.has(item.id))]
+      const known = new Set(loaded.map((item) => item.id))
+      const start = loaded.length
       batch(() => {
-        setDocuments(merged)
+        page.documents
+          .filter((item) => !known.has(item.id))
+          .forEach((item, offset) => setDocumentsStore(start + offset, item))
         setDocumentCursor(page.next_cursor)
       })
       documentListCache.set(requestedScope, {
-        documents: merged,
+        documents: snapshotDocuments(),
         cursor: page.next_cursor,
         pageCount: (documentListCache.get(requestedScope)?.pageCount ?? 1) + 1,
       })
@@ -2120,6 +2210,8 @@ function CortanaApplication() {
   const contextPaneActive = () => contextPaneVisible() && !graphFullScreen()
   const minimumWorkspaceWidth = () =>
     graphFullScreen() || !sourcePaneVisible() ? 0 : contextPaneVisible() ? 520 : 300
+  // Read by the top bar, both panes and both resize handles: a drag would
+  // otherwise recompute the layout once per reader on every pointer move.
   const paneWidths = createMemo(() => {
     const available = paneAreaWidth()
     const minimumWorkspace = minimumWorkspaceWidth()
@@ -2179,10 +2271,13 @@ function CortanaApplication() {
     if (!sourceChanged && !contextChanged) return
     setSourceWidth(boundedSource)
     setContextWidth(boundedContext)
+  }
+  // A drag reports every pointer move; the widths are saved once it ends.
+  const persistPaneWidths = () => {
     try {
       window.localStorage.setItem(
         paneWidthsStorageKey,
-        JSON.stringify({ source: boundedSource, context: boundedContext })
+        JSON.stringify({ source: sourceWidth(), context: contextWidth() })
       )
     } catch {
       // Resizing remains available when browser storage is disabled.
@@ -2348,6 +2443,7 @@ function CortanaApplication() {
           },
           searchRef,
           searchTriggerRef,
+          onSystemStatusOpenChange: setSystemStatusOpen,
           get searchOpen() {
             return searchOpen()
           },
@@ -2522,11 +2618,13 @@ function CortanaApplication() {
                         (!effectiveWorkspace() || item.project === effectiveWorkspace())
                     )
                   ) {
-                    abortSearchRequest()
-                    abortContextRequest()
-                    clearScopedResults()
-                    scopeSources(effectiveWorkspace(), '')
-                    setSource('')
+                    batch(() => {
+                      abortSearchRequest()
+                      abortContextRequest()
+                      clearScopedResults(effectiveWorkspace(), '')
+                      scopeSources(effectiveWorkspace(), '')
+                      setSource('')
+                    })
                     if (isDesktopApp) writeSourceSelectionPreference('')
                   }
                 }}
@@ -2701,6 +2799,7 @@ function CortanaApplication() {
                   minimum={220}
                   maximum={sourceMaximum()}
                   onChange={(width) => updatePaneWidths({ source: width })}
+                  onCommit={persistPaneWidths}
                 />
               </Show>
               <Show when={contextPaneActive()}>
@@ -2711,6 +2810,7 @@ function CortanaApplication() {
                   minimum={280}
                   maximum={contextMaximum()}
                   onChange={(width) => updatePaneWidths({ context: width })}
+                  onCommit={persistPaneWidths}
                 />
               </Show>
             </div>

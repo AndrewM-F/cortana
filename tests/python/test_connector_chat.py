@@ -1178,3 +1178,105 @@ def test_chat_connector_rejects_missing_token(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv("MISSING_TOKEN", raising=False)
     with pytest.raises(RuntimeError, match="MISSING_TOKEN is required"):
         list(chat.fetch_slack(["C1"], "work", "MISSING_TOKEN"))
+
+
+def test_slack_cache_prunes_channels_removed_from_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "secret")
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/conversations.history"):
+            channel = request.url.params["channel"]
+            messages = [{"ts": "10.0", "user": "U1", "text": f"Hello {channel}"}]
+            return response(
+                {"ok": True, "messages": messages, "response_metadata": {"next_cursor": ""}},
+                request=request,
+            )
+        raise AssertionError(f"unexpected Slack request: {request.url}")
+
+    monkeypatch.setattr(
+        chat.httpx,
+        "Client",
+        lambda **_kwargs: real_client(
+            base_url="https://slack.test",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    cache = tmp_path / "cache"
+    first = list(chat.fetch_slack(["C1", "C2"], "work", "SLACK_TEST_TOKEN", cache_dir=cache))
+    second = list(chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache))
+
+    assert sorted(document.source_id for document in first) == ["C1:10.0", "C2:10.0"]
+    assert [document.source_id for document in second] == ["C1:10.0"]
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        assert connection.execute("SELECT DISTINCT channel_id FROM slack_threads").fetchall() == [
+            ("C1",)
+        ]
+        assert connection.execute("SELECT channel_id FROM slack_channels").fetchall() == [("C1",)]
+
+
+def test_slack_cache_keeps_removed_channels_when_a_refresh_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SLACK_TEST_TOKEN", "secret")
+    real_client = httpx.Client
+    fail = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if fail:
+            return response({"ok": False, "error": "channel_not_found"}, request=request)
+        messages = [{"ts": "10.0", "user": "U1", "text": "Hello"}]
+        return response(
+            {"ok": True, "messages": messages, "response_metadata": {"next_cursor": ""}},
+            request=request,
+        )
+
+    monkeypatch.setattr(
+        chat.httpx,
+        "Client",
+        lambda **_kwargs: real_client(
+            base_url="https://slack.test",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    cache = tmp_path / "cache"
+    list(chat.fetch_slack(["C1", "C2"], "work", "SLACK_TEST_TOKEN", cache_dir=cache))
+    fail = True
+    with pytest.raises(RuntimeError):
+        list(chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", cache_dir=cache))
+
+    with sqlite3.connect(cache / "slack.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT channel_id FROM slack_threads ORDER BY channel_id"
+        ).fetchall() == [("C1",), ("C2",)]
+
+
+def test_discord_cache_prunes_channels_removed_from_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "discord-rpc-token.json"
+    client = tmp_path / "discord-rpc-client.json"
+    write_token(token, '{"access_token":"secret","expiry":"2099-01-01T00:00:00Z"}')
+    write_token(client, '{"client_id":"client"}')
+    monkeypatch.setattr(chat, "_DiscordRpc", FakeDiscordRpc)
+    cache = tmp_path / "cache"
+    message = {
+        "id": "99",
+        "content": "Status",
+        "attachments": [],
+        "timestamp": "2026-07-29T12:00:00Z",
+        "author": {"id": "u1", "username": "Ada"},
+    }
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [message])
+    list(chat.fetch_discord(["D1"], "work", token, client, cache_dir=cache))
+    monkeypatch.setattr(FakeDiscordRpc, "messages", [{**message, "id": "100"}])
+    documents = list(chat.fetch_discord(["D2"], "work", token, client, cache_dir=cache))
+
+    assert [document.source_id for document in documents] == ["100"]
+    with sqlite3.connect(cache / "discord.sqlite3") as connection:
+        assert connection.execute("SELECT id,channel_id FROM discord_messages").fetchall() == [
+            ("100", "D2")
+        ]
+        assert connection.execute("SELECT channel_id FROM channels").fetchall() == [("D2",)]

@@ -634,6 +634,114 @@ fn code_observation_time_does_not_reindex_unchanged_searchable_payload() {
 }
 
 #[test]
+fn corrupt_code_index_rows_are_skipped_and_rebuilt() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let code_document = |path: &str, content: &str| {
+        let mut document = document(path, content);
+        document.source = "code".into();
+        document.acl = vec!["work".into()];
+        document.metadata = serde_json::json!({
+            "code": {"repository_id": "repo", "revision": "aaa:main:committed"}
+        });
+        document
+    };
+    let first = code_document("repo:src/first.rs", "pub fn first_symbol() {}");
+    let second = code_document("repo:src/second.rs", "pub fn second_symbol() {}");
+    for document in [&first, &second] {
+        store
+            .upsert(document, &[(document.content.clone(), vec![1.0])])
+            .expect("index code");
+    }
+    let find = |query: &str| {
+        store
+            .search_code_symbols(
+                query,
+                None,
+                None,
+                &CodeSymbolFilters::default(),
+                &["work".into()],
+                10,
+            )
+            .expect("symbol search must not fail on one damaged row")
+            .len()
+    };
+    let second_id = find_symbol_id(&store, "second_symbol");
+    let relations = |store: &Store| {
+        store
+            .code_relations(
+                &second_id,
+                None,
+                &["work".into()],
+                RelationQuery::Neighborhood,
+                1,
+                None,
+                10,
+            )
+            .expect("relation query must not fail on one damaged row")
+    };
+
+    // A damaged projection is skipped, and the document reads as stale.
+    store
+        .writer()
+        .execute(
+            "UPDATE code_indexes SET output_json='{\"symbols\":[' WHERE document_id=?1",
+            [stable_id(&first.source, &first.source_id)],
+        )
+        .expect("corrupt projection");
+    assert_eq!(find("first_symbol"), 0);
+    assert_eq!(find("second_symbol"), 1);
+    relations(&store);
+    assert!(store.needs_update(&first).expect("first needs update"));
+    assert!(!store.needs_update(&second).expect("second is current"));
+    assert!(
+        store
+            .upsert(&first, &[(first.content.clone(), vec![1.0])])
+            .expect("rebuild first")
+    );
+    assert_eq!(find("first_symbol"), 1);
+    assert!(!store.needs_update(&first).expect("first rebuilt"));
+
+    // A damaged document ACL hides that document's symbols instead of
+    // failing the query, and the next upsert rewrites the row.
+    store
+        .writer()
+        .execute(
+            "UPDATE documents SET acl_json='[\"work\"' WHERE id=?1",
+            [stable_id(&second.source, &second.source_id)],
+        )
+        .expect("corrupt acl");
+    assert_eq!(find("second_symbol"), 0);
+    assert_eq!(find("first_symbol"), 1);
+    relations(&store);
+    assert!(store.needs_update(&second).expect("second needs update"));
+    assert!(
+        store
+            .upsert(&second, &[(second.content.clone(), vec![1.0])])
+            .expect("rebuild second")
+    );
+    assert_eq!(find("second_symbol"), 1);
+}
+
+fn find_symbol_id(store: &Store, query: &str) -> String {
+    store
+        .search_code_symbols(
+            query,
+            None,
+            None,
+            &CodeSymbolFilters::default(),
+            &["*".into()],
+            1,
+        )
+        .expect("symbol search")
+        .into_iter()
+        .next()
+        .expect("symbol hit")
+        .symbol
+        .id
+}
+
+#[test]
 fn stale_parser_projection_forces_derived_rebuild_without_content_change() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
@@ -1847,6 +1955,241 @@ fn resumes_partially_applied_memory_axes_migration_without_losing_legacy_meaning
 }
 
 #[test]
+fn lexical_scope_filter_applies_before_the_candidate_limit() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    // Thirty better-ranked matches in another project come first in FTS
+    // rank order, well past the candidate limit of a one-result query.
+    for index in 0..30 {
+        let mut other = document(&format!("other-{index}"), "alpha alpha alpha");
+        other.project = "other".into();
+        store
+            .upsert(&other, &[(other.content.clone(), vec![1.0])])
+            .expect("other project");
+    }
+    let wanted = document("wanted", "alpha beta gamma delta epsilon zeta");
+    store
+        .upsert(&wanted, &[(wanted.content.clone(), vec![1.0])])
+        .expect("wanted project");
+    let ids = store
+        .lexical_ids_scoped("alpha", Some("demo"), None, 1, &["*".into()])
+        .expect("scoped lexical");
+    assert_eq!(ids, vec![format!("{}:0", stable_id("test", "wanted"))]);
+    let unscoped = store
+        .lexical_ids_scoped("alpha", None, None, 5, &["*".into()])
+        .expect("unscoped lexical");
+    assert_eq!(unscoped.len(), 5);
+    assert!(!unscoped.contains(&ids[0]), "weaker match ranks last");
+}
+
+/// The lexical search as it ran before scoped rankings were bounded: rank
+/// every match, resolve each through its chunk id, keep the first
+/// `8 * limit` in scope per search and the visible ones among them.
+fn reference_lexical_ids(
+    connection: &Connection,
+    query: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    limit: usize,
+    principal_acl: &[String],
+) -> Vec<String> {
+    let terms = lexical_query_terms(query);
+    if terms.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut searches = Vec::new();
+    if terms.len() > 1 {
+        if terms.len() > 2 {
+            searches.push(terms.join(" AND "));
+        }
+        for right in 1..terms.len().min(12) {
+            searches.push(format!("{} AND {}", terms[0], terms[right]));
+        }
+    }
+    searches.push(terms.join(" OR "));
+    let candidate_limit = limit * 8;
+    let mut allowed = Vec::new();
+    let mut seen = HashSet::new();
+    for search in searches {
+        let rows = connection
+            .prepare(
+                "SELECT c.id,d.acl_json FROM chunks_fts f
+                 JOIN chunks c ON c.id=f.chunk_id
+                 JOIN documents d ON d.id=c.document_id
+                 WHERE chunks_fts MATCH ?1
+                   AND (?2 IS NULL OR d.project=?2)
+                   AND (?3 IS NULL OR d.source=?3)
+                 ORDER BY bm25(chunks_fts),f.rowid",
+            )
+            .expect("reference ranking")
+            .query_map(params![search, project, source], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("reference rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("reference rows");
+        for (id, acl_json) in rows.into_iter().take(candidate_limit) {
+            let acl = serde_json::from_str::<Vec<String>>(&acl_json).expect("acl");
+            if acl_allows(&acl, principal_acl) && seen.insert(id.clone()) {
+                allowed.push(id);
+                if allowed.len() == limit {
+                    return allowed;
+                }
+            }
+        }
+    }
+    allowed
+}
+
+#[test]
+fn bounded_lexical_rankings_match_the_unbounded_reference() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    const WORDS: [&str; 6] = ["alpha", "beta", "gamma", "delta", "omega", "sigma"];
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for index in 0..240 {
+        let mut value = document(&format!("doc-{index}"), "");
+        value.project = ["demo", "other", "third"][index % 3].into();
+        value.source = ["test", "mail"][(index / 3) % 2].into();
+        value.acl = match index % 4 {
+            0 => Vec::new(),
+            1 => vec!["team-a".into()],
+            2 => vec!["team-b".into()],
+            _ => vec!["team-a".into(), "team-b".into()],
+        };
+        let chunks = (0..3)
+            .map(|_| {
+                let words = 2 + next(12);
+                let text = (0..words)
+                    .map(|_| WORDS[next(WORDS.len())])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (text, vec![1.0_f32, 0.0])
+            })
+            .collect::<Vec<_>>();
+        value.content = chunks
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        store.upsert(&value, &chunks).expect("upsert");
+    }
+    let compare = |store: &Store| {
+        let writer = store.writer();
+        for query in [
+            "alpha",
+            "alpha beta",
+            "gamma delta omega",
+            "sigma beta alpha delta",
+        ] {
+            for (project, source) in [
+                (None, None),
+                (Some("demo"), None),
+                (None, Some("mail")),
+                (Some("other"), Some("test")),
+                (Some("missing"), None),
+            ] {
+                for principal in [vec!["*".to_string()], vec!["team-a".to_string()]] {
+                    for limit in [1, 3, 10, 40] {
+                        let expected = reference_lexical_ids(
+                            &writer, query, project, source, limit, &principal,
+                        );
+                        let actual = store
+                            .lexical_ids_scoped(query, project, source, limit, &principal)
+                            .expect("lexical");
+                        assert_eq!(
+                            actual, expected,
+                            "{query:?} {project:?} {source:?} {principal:?} {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+    compare(&store);
+    // An FTS row under a chunk's rowid but naming another chunk is in the
+    // scope set and fails to resolve: the bounded rankings read past it.
+    store
+        .writer()
+        .execute_batch(
+            "UPDATE chunks_fts SET chunk_id='gone:'||rowid WHERE rowid%7=0 AND rowid<600;",
+        )
+        .expect("mis-keyed FTS rows");
+    compare(&store);
+    // FTS rows whose chunks are gone, above every chunk rowid, rank first
+    // and never resolve.
+    store
+        .writer()
+        .execute_batch(
+            "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM n WHERE value<40)
+             INSERT INTO chunks_fts(rowid,chunk_id,title,content)
+             SELECT 100000+value,'orphan:'||value,'alpha','alpha alpha alpha beta gamma' FROM n;",
+        )
+        .expect("orphan FTS rows");
+    let best: i64 = store
+        .writer()
+        .query_row(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'alpha'
+             ORDER BY bm25(chunks_fts),rowid LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("best match");
+    assert!(best > 100_000, "the orphaned rows rank first");
+    compare(&store);
+    // An older binary keys new FTS rows by its own counter: scoped searches
+    // fall back to filtering the full ranking.
+    store
+        .writer()
+        .execute_batch(
+            "INSERT INTO chunks_fts(chunk_id,title,content)
+             SELECT id,'moved','alpha omega' FROM chunks WHERE rowid<=12;",
+        )
+        .expect("misaligned FTS rows");
+    compare(&store);
+}
+
+#[test]
+fn memory_recall_breaks_bm25_ties_by_importance_past_the_candidate_limit() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    // Identical text scores identically in FTS; the most important memory is
+    // written last, so it is the last of the tie in FTS order and falls
+    // beyond the candidate limit (4 for one result) unless ties are ranked
+    // by the secondary keys.
+    for index in 0..8 {
+        store
+            .remember(&crate::memory::MemoryInput {
+                kind: "semantic".into(),
+                project: "work".into(),
+                title: "shared note".into(),
+                content: "deployment window is friday".into(),
+                source: "agent".into(),
+                source_id: format!("note-{index}"),
+                dedupe_key: Some(format!("note-{index}")),
+                confidence: 0.8,
+                importance: if index == 7 { 0.9 } else { 0.1 },
+                acl: Vec::new(),
+                provenance: serde_json::json!({}),
+                supersedes_id: None,
+                valid_until: None,
+            })
+            .expect("remember");
+    }
+    let results = store
+        .recall_memories("deployment friday", Some("work"), None, 1, &["*".into()])
+        .expect("recall");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].memory.source_id, "note-7");
+}
+
+#[test]
 fn recall_filters_memory_axes_independently_and_keeps_idempotent_revision() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
@@ -2238,41 +2581,42 @@ fn document_browser_does_not_wait_for_memory_stats_connection() {
 }
 
 #[test]
-fn status_source_stats_use_covering_chunk_index() {
+fn status_source_stats_use_covering_indexes() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
     let connection = store.reader();
 
-    for (name, query, parameters) in [
-        ("owner", SOURCE_STATS_QUERY, None),
-        ("scoped", SCOPED_SOURCE_STATS_QUERY, Some("[\"work\"]")),
+    for (name, query, index) in [
+        (
+            "document ACLs",
+            DOCUMENT_ACLS_QUERY,
+            "USING COVERING INDEX idx_documents_scope_acl",
+        ),
+        (
+            "documents",
+            DOCUMENT_STATS_QUERY,
+            "USING COVERING INDEX idx_documents_scope_acl",
+        ),
+        (
+            "chunks",
+            CHUNK_COUNTS_QUERY,
+            "USING COVERING INDEX idx_chunk_vectors_document",
+        ),
     ] {
-        let mut statement = connection
+        let plan = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
-            .expect("explain source stats query");
-        let plan = match parameters {
-            Some(parameters) => statement
-                .query_map([parameters], |row| row.get::<_, String>(3))
-                .expect("query plan")
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .expect("plan details"),
-            None => statement
-                .query_map([], |row| row.get::<_, String>(3))
-                .expect("query plan")
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .expect("plan details"),
-        };
-
+            .expect("explain source stats query")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query plan")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("plan details");
         assert!(
-            plan.iter().any(|detail| {
-                detail.contains("USING COVERING INDEX idx_chunks_document_ordinal")
-            }),
-            "{name} status source stats should count chunks from the covering index; plan: {plan:?}"
+            plan.iter().any(|detail| detail.contains(index)),
+            "{name} pass should read only a covering index; plan: {plan:?}"
         );
         assert!(
-            plan.iter()
-                .all(|detail| !detail.contains("USE TEMP B-TREE FOR count(DISTINCT)")),
-            "{name} status source stats should not deduplicate joined chunk rows; plan: {plan:?}"
+            plan.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+            "{name} pass should not sort; plan: {plan:?}"
         );
     }
 }
@@ -6959,6 +7303,26 @@ fn encoded_cosine_matches_decoded_cosine_bit_for_bit() {
             cosine(&query, &stored).to_bits()
         );
     }
+    // Long enough for the eight-lane body plus a tail.
+    let query = (0..21)
+        .map(|index| (index as f32 * 0.37).sin())
+        .collect::<Vec<_>>();
+    let query_norm = embedding_norm(&query);
+    for stored in [
+        (0..21)
+            .map(|index| (index as f32 * 1.13).cos())
+            .collect::<Vec<_>>(),
+        query.clone(),
+        vec![0.0; 21],
+    ] {
+        let encoded = encode_embedding(&stored);
+        assert_eq!(
+            cosine_with_encoded(&query, query_norm, &encoded)
+                .expect("valid blob")
+                .to_bits(),
+            cosine(&query, &stored).to_bits()
+        );
+    }
     assert_eq!(
         cosine_with_encoded(&query, query_norm, &encode_embedding(&[1.0, 2.0])).expect("valid"),
         0.0,
@@ -7407,15 +7771,38 @@ fn chunk_fts_rows_share_chunk_rowids_through_replace_and_reconcile() {
         .expect("reconcile");
     assert_eq!(chunk_fts_alignment(&store.writer()), (1, 0, 1));
 
+    // Reconcile removes several documents whose chunk rowids interleave
+    // with the survivors' and come back in no particular order.
+    for (index, source_id) in ["c", "d", "e", "f", "g"].iter().enumerate() {
+        store
+            .upsert(
+                &document(source_id, "omega"),
+                &[
+                    (format!("omega {index} one"), vec![0.1, 0.2]),
+                    (format!("omega {index} two"), vec![0.2, 0.1]),
+                ],
+            )
+            .expect("upsert");
+    }
+    store
+        .reconcile(
+            "test",
+            "demo",
+            &["a".to_string(), "d".to_string(), "f".to_string()],
+        )
+        .expect("reconcile several");
+    assert_eq!(chunk_fts_alignment(&store.writer()), (5, 0, 5));
+    let omega = store
+        .lexical_ids("omega", None, None, 20)
+        .expect("lexical after reconcile");
+    assert_eq!(omega.len(), 4, "{omega:?}");
+
     // The delete is a rowid lookup, not a scan of the UNINDEXED chunk_id.
     let plan = store
         .writer()
-        .prepare(
-            "EXPLAIN QUERY PLAN DELETE FROM chunks_fts WHERE rowid IN
-             (SELECT rowid FROM chunks WHERE document_id=?1)",
-        )
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM chunks_fts WHERE rowid=?1 AND chunk_id=?2")
         .expect("plan")
-        .query_map(["x"], |row| row.get::<_, String>(3))
+        .query_map(["x", "y"], |row| row.get::<_, String>(3))
         .expect("plan rows")
         .collect::<rusqlite::Result<Vec<_>>>()
         .expect("plan rows");
@@ -7608,6 +7995,68 @@ fn audit_rows_are_buffered_off_the_writer_and_flushed_for_reads_and_drop() {
 }
 
 #[test]
+fn a_due_audit_flush_runs_on_the_blocking_pool_inside_a_runtime() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .expect("runtime");
+    runtime.block_on({
+        let store = store.clone();
+        async move {
+            tokio::spawn(async move {
+                for index in 0..AUDIT_TEST_ROWS {
+                    store
+                        .record_audit("agent", "search", None, None, "ok", Some(index), 1, 10_000)
+                        .expect("record audit");
+                }
+            })
+            .await
+            .expect("worker task")
+        }
+    });
+    // The 256th row queues a flush on the blocking pool; it lands without
+    // any explicit flush.
+    let started = std::time::Instant::now();
+    while store.audit.pending_len() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "queued audit flush never ran"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(runtime);
+    let stored: i64 = Connection::open(&path)
+        .expect("raw connection")
+        .query_row("SELECT count(*) FROM audit_events", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(stored, AUDIT_TEST_ROWS as i64);
+}
+
+const AUDIT_TEST_ROWS: usize = 256;
+
+#[test]
+fn ensure_fingerprint_does_not_write_once_the_generation_is_recorded() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    store.ensure_fingerprint("model:a").expect("record");
+    // Another process holds the write lock: a matching check must not wait
+    // for it (the old INSERT OR IGNORE timed out here after 5 s).
+    let other = Connection::open(&path).expect("raw connection");
+    other.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+    let started = std::time::Instant::now();
+    store
+        .ensure_fingerprint("model:a")
+        .expect("matching generation");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(store.ensure_fingerprint("model:b").is_err());
+    other.execute_batch("ROLLBACK").expect("release");
+}
+
+#[test]
 fn audit_rows_do_not_invalidate_status_statistics_per_request() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
@@ -7672,6 +8121,78 @@ fn pure_reads_do_not_need_the_writer_connection() {
     let backup = directory.path().join("backup.sqlite3");
     store.backup(&backup).expect("backup from a reader");
     Store::verify(&backup).expect("verify backup");
+}
+
+#[track_caller]
+fn assert_tenant_document_count(store: &Store, expected: u64) {
+    let writer = store.writer();
+    let actual: u64 = sync_state::tenant_document_count(&writer).expect("tenant count");
+    let counted: i64 = writer
+        .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(actual, counted.unsigned_abs(), "tenant.documents drifted");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn tenant_document_count_stays_exact_through_adds_updates_and_deletes() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    store
+        .upsert(&document("early", "before the markers"), &[])
+        .expect("early");
+    store.meta_set("tenant.max_documents", "6").expect("quota");
+    store
+        .meta_set("tenant.storage_quota_bytes", "100000")
+        .expect("quota");
+    // The first check counts the table once.
+    store.upsert(&document("a", "alpha"), &[]).expect("a");
+    assert_tenant_document_count(&store, 2);
+    store
+        .upsert(&document("a", "alpha two"), &[])
+        .expect("update");
+    assert_tenant_document_count(&store, 2);
+    let structured = document("s", "# One\nalpha\n\n# Two\nbeta");
+    let specs = crate::chunking::chunk_document(&structured)
+        .into_iter()
+        .map(|spec| (spec, vec![0.0_f32, 1.0]))
+        .collect::<Vec<_>>();
+    store
+        .upsert_structured(&structured, &specs)
+        .expect("structured");
+    let imported = document("p", "one");
+    store
+        .upsert_preserving_project(&imported, &[("one".into(), vec![1.0, 1.0])])
+        .expect("import");
+    store
+        .upsert_preserving_project(&imported, &[("two".into(), vec![1.0, 1.0])])
+        .expect("reimport");
+    assert_tenant_document_count(&store, 4);
+    // A refused write changes nothing.
+    store.upsert(&document("b", "b"), &[]).expect("b");
+    store.upsert(&document("c", "c"), &[]).expect("c");
+    assert!(store.upsert(&document("d", "d"), &[]).is_err());
+    assert_tenant_document_count(&store, 6);
+    store
+        .reconcile("test", "demo", &["a".into(), "s".into(), "c".into()])
+        .expect("reconcile");
+    assert_tenant_document_count(&store, 3);
+    store.reconcile("test", "demo", &[]).expect("reconcile all");
+    assert_tenant_document_count(&store, 0);
+    store.upsert(&document("d", "d"), &[]).expect("room again");
+    assert_tenant_document_count(&store, 1);
+    // A writer that bypasses the count (an older binary, raw SQL) is
+    // corrected when the store is next opened.
+    store
+        .writer()
+        .execute("DELETE FROM documents", [])
+        .expect("raw delete");
+    drop(store);
+    let store = Store::open(&path).expect("reopen");
+    assert_tenant_document_count(&store, 0);
+    let stored: Option<String> = store.meta_get("tenant.documents").expect("meta");
+    assert_eq!(stored.as_deref(), Some("0"));
 }
 
 #[test]
@@ -7796,12 +8317,32 @@ fn code_index_freshness_uses_backfilled_cache_key_column() {
         .expect("simulate legacy rows");
     let store = Store::open(&path).expect("reopen");
     assert!(!store.needs_update(&code).expect("backfilled key is fresh"));
-    // Freshness reads the columns, not the stored projection JSON.
+    // Freshness reads the columns, not the stored projection's contents;
+    // only its shape is checked, so a damaged projection is rebuilt.
+    store
+        .writer()
+        .execute(
+            "UPDATE code_indexes SET output_json='{\"symbols\":[],\"relations\":[]}'",
+            [],
+        )
+        .expect("projection body");
+    assert!(!store.needs_update(&code).expect("columns decide"));
     store
         .writer()
         .execute("UPDATE code_indexes SET output_json='{}'", [])
+        .expect("damaged projection body");
+    assert!(
+        store
+            .needs_update(&code)
+            .expect("damaged projection is stale")
+    );
+    store
+        .writer()
+        .execute(
+            "UPDATE code_indexes SET output_json='{\"symbols\":[],\"relations\":[]}'",
+            [],
+        )
         .expect("projection body");
-    assert!(!store.needs_update(&code).expect("columns decide"));
     store
         .writer()
         .execute("UPDATE code_indexes SET cache_key='stale'", [])
@@ -7952,4 +8493,421 @@ fn consolidation_dead_letters_a_canonical_write_the_policy_refuses() {
         "{last_error}"
     );
     assert_eq!(store.audit_max_events(), 7);
+}
+
+/// Deterministic xorshift for the vector-prefilter tests.
+fn test_vectors(seed: u64, count: usize, dimension: usize) -> Vec<Vec<f32>> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            (0..dimension)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// (chunk_vectors rows, rows without a chunk, chunks without a row, pending).
+fn chunk_vector_alignment(connection: &Connection) -> (i64, i64, i64, i64) {
+    connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM chunk_vectors),
+                    (SELECT count(*) FROM chunk_vectors v
+                     WHERE NOT EXISTS(SELECT 1 FROM chunks c WHERE c.rowid=v.chunk_rowid)),
+                    (SELECT count(*) FROM chunks c
+                     WHERE NOT EXISTS(SELECT 1 FROM chunk_vectors v
+                                      WHERE v.chunk_rowid=c.rowid
+                                        AND v.document_rowid IS
+                                            (SELECT rowid FROM documents d
+                                             WHERE d.id=c.document_id))),
+                    (SELECT count(*) FROM chunk_vectors WHERE quantized IS NULL)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("chunk vector alignment")
+}
+
+#[test]
+fn quantized_vector_prefilter_returns_the_exact_ranking() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let vectors = test_vectors(0x5eed, 240, 24);
+    for (index, chunk_vectors) in vectors.chunks(3).enumerate() {
+        let mut document = document(&format!("doc-{index:03}"), "text");
+        document.project = ["alpha", "beta"][index % 2].into();
+        document.source = ["mail", "notes", "wiki"][index % 3].into();
+        document.acl = match index % 4 {
+            0 => Vec::new(),
+            1 => vec!["team-a".into()],
+            2 => vec!["team-b".into()],
+            _ => vec!["team-a".into(), "team-b".into()],
+        };
+        // Every fifth document repeats one vector, so equal scores straddle
+        // the prefilter boundary and must be ordered by chunk id.
+        let chunks = chunk_vectors
+            .iter()
+            .enumerate()
+            .map(|(ordinal, vector)| {
+                let vector = if index % 5 == 0 {
+                    vectors[7].clone()
+                } else {
+                    vector.clone()
+                };
+                (format!("chunk {index} {ordinal}"), vector)
+            })
+            .collect::<Vec<_>>();
+        store.upsert(&document, &chunks).expect("upsert");
+    }
+    assert_eq!(chunk_vector_alignment(&store.writer()), (240, 0, 0, 0));
+    let queries = test_vectors(0xfeed, 6, 24)
+        .into_iter()
+        .chain([vectors[7].clone(), vectors[100].clone()])
+        .collect::<Vec<_>>();
+    let principals: [&[String]; 3] = [&["*".into()], &["team-a".into()], &["team-b".into()]];
+    let scopes = [
+        (None, None),
+        (Some("alpha"), None),
+        (None, Some("notes")),
+        (Some("beta"), Some("wiki")),
+    ];
+    for query in &queries {
+        for principal in principals {
+            for (project, source) in scopes {
+                for limit in [1, 5, 20, 400] {
+                    let exact = store
+                        .semantic_ids_exact_scoped(query, project, source, limit, principal)
+                        .expect("exact");
+                    let approximate = store
+                        .semantic_ids_scoped(query, project, source, limit, principal)
+                        .expect("prefiltered");
+                    assert_eq!(
+                        approximate, exact,
+                        "{principal:?} {project:?} {source:?} limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+    // A zero query scores everything zero; the ranking is by id.
+    let zero = store
+        .semantic_ids_scoped(&[0.0; 24], None, None, 3, &["*".into()])
+        .expect("zero query");
+    assert_eq!(
+        zero,
+        store
+            .semantic_ids_exact_scoped(&[0.0; 24], None, None, 3, &["*".into()])
+            .expect("exact zero query")
+    );
+}
+
+#[test]
+fn chunk_vectors_follow_chunk_writes_from_any_writer() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    store
+        .upsert(
+            &document("a", "alpha"),
+            &[
+                ("alpha one".into(), vec![1.0, 0.0]),
+                ("alpha two".into(), vec![0.0, 1.0]),
+            ],
+        )
+        .expect("upsert a");
+    store
+        .upsert(&document("b", "beta"), &[("beta".into(), vec![0.6, 0.8])])
+        .expect("upsert b");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (3, 0, 0, 0));
+
+    // Replacing, re-embedding in place, and cascading deletes keep the rows.
+    store
+        .upsert(
+            &document("a", "alpha revised"),
+            &[("alpha only".into(), vec![0.0, 1.0])],
+        )
+        .expect("replace a");
+    store
+        .upsert_preserving_project(&document("b", "beta"), &[("beta".into(), vec![0.0, 1.0])])
+        .expect("re-embed b");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (2, 0, 0, 0));
+    let top = store
+        .semantic_ids(&[0.0, 1.0], None, None, 1)
+        .expect("search");
+    assert!((top[0].1 - 1.0).abs() < 1e-6, "{top:?}");
+    store
+        .reconcile("test", "demo", &["b".to_string()])
+        .expect("reconcile");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (1, 0, 0, 0));
+
+    // An older binary re-embeds in place: the row turns pending, the scan
+    // scores it exactly, and reopening the store quantizes it again.
+    let document_id = stable_id("test", "b");
+    let b_chunk = format!("{document_id}:0");
+    store
+        .writer()
+        .execute(
+            "UPDATE chunks SET embedding_blob=?2 WHERE id=?1",
+            params![b_chunk, encode_embedding(&[1.0, 0.0])],
+        )
+        .expect("legacy re-embed");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (1, 0, 0, 1));
+    let found = store
+        .semantic_ids(&[1.0, 0.0], None, None, 1)
+        .expect("search with pending row");
+    assert_eq!(found[0].0, b_chunk);
+    assert!((found[0].1 - 1.0).abs() < 1e-6, "{found:?}");
+
+    // An older binary inserts a chunk, with no vector row; reopening the
+    // store adds and quantizes it.
+    store
+        .writer()
+        .execute(
+            "INSERT INTO chunks(id,document_id,ordinal,content,embedding_json,embedding_blob)
+             VALUES(?1,?2,5,'legacy','[]',?3)",
+            params![
+                format!("{document_id}:5"),
+                document_id,
+                encode_embedding(&[0.6, 0.8])
+            ],
+        )
+        .expect("legacy insert");
+    assert_eq!(chunk_vector_alignment(&store.writer()).2, 1);
+    // Until then the search notices the gap and scans exactly.
+    let found = store
+        .semantic_ids(&[0.6, 0.8], None, None, 1)
+        .expect("search with a missing vector row");
+    assert_eq!(found[0].0, format!("{document_id}:5"));
+    drop(store);
+    let store = Store::open(&path).expect("reopen");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (2, 0, 0, 0));
+    let found = store
+        .semantic_ids(&[0.6, 0.8], None, None, 1)
+        .expect("search after reopen");
+    assert_eq!(found[0].0, format!("{document_id}:5"));
+}
+
+#[test]
+fn chunk_vector_migration_backfills_a_store_from_the_previous_schema() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    for (name, vector) in [("a", vec![1.0, 0.0]), ("b", vec![0.6, 0.8])] {
+        store
+            .upsert(&document(name, name), &[(name.into(), vector)])
+            .expect("upsert");
+    }
+    let before = store
+        .semantic_ids(&[0.6, 0.8], None, None, 2)
+        .expect("search");
+    drop(store);
+
+    // The previous schema had no vector table, triggers, or marker.
+    let connection = Connection::open(&path).expect("raw connection");
+    connection
+        .execute_batch(
+            "DROP TRIGGER chunk_vectors_after_update;
+             DROP TRIGGER chunk_vectors_after_delete;
+             DROP TABLE chunk_vectors;
+             DELETE FROM meta WHERE key='chunk_vectors_schema';",
+        )
+        .expect("downgrade schema");
+    drop(connection);
+
+    let store = Store::open(&path).expect("migrate");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (2, 0, 0, 0));
+    assert_eq!(
+        store
+            .semantic_ids(&[0.6, 0.8], None, None, 2)
+            .expect("search"),
+        before
+    );
+    drop(store);
+    // Idempotent: reopening changes nothing.
+    let store = Store::open(&path).expect("reopen");
+    assert_eq!(chunk_vector_alignment(&store.writer()), (2, 0, 0, 0));
+}
+
+#[test]
+fn vector_search_skips_documents_with_unreadable_acls() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    for (name, vector) in [("good", vec![0.9, 0.1]), ("bad", vec![1.0, 0.0])] {
+        store
+            .upsert(&document(name, name), &[(name.into(), vector)])
+            .expect("upsert");
+    }
+    store
+        .writer()
+        .execute(
+            "UPDATE documents SET acl_json='not json' WHERE id=?1",
+            [stable_id("test", "bad")],
+        )
+        .expect("damage ACL");
+    for (project, source) in [(None, None), (Some("demo"), None)] {
+        let hits = store
+            .semantic_ids(&[1.0, 0.0], project, source, 5)
+            .expect("search skips the damaged document");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].0.starts_with(&stable_id("test", "good")));
+        let exact = store
+            .semantic_ids_exact_scoped(&[1.0, 0.0], project, source, 5, &["*".into()])
+            .expect("exact scan skips the damaged document");
+        assert_eq!(exact, hits);
+    }
+}
+
+#[test]
+fn source_stats_match_chunk_counts_across_interleaved_groups() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    // Document ids (hashes) interleave across groups; chunk counts differ.
+    let mut expected = HashMap::<(String, String), (i64, i64)>::new();
+    for index in 0..40_usize {
+        let mut item = document(&format!("doc-{index}"), "text");
+        item.project = ["alpha", "beta", "gamma"][index % 3].into();
+        item.source = ["mail", "notes"][index % 2].into();
+        item.acl = if index % 4 == 0 {
+            vec!["secret".into()]
+        } else {
+            Vec::new()
+        };
+        let chunks = (0..=(index % 5))
+            .map(|ordinal| (format!("chunk {ordinal}"), vec![1.0, 0.0]))
+            .collect::<Vec<_>>();
+        store.upsert(&item, &chunks).expect("upsert");
+        if index % 4 != 0 {
+            let entry = expected
+                .entry((item.source.clone(), item.project.clone()))
+                .or_default();
+            entry.0 += 1;
+            entry.1 += chunks.len() as i64;
+        }
+    }
+    let owner = store.stats().expect("owner stats");
+    let total: i64 = store
+        .writer()
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .expect("chunk count");
+    assert_eq!(owner.chunks, total);
+    assert_eq!(
+        owner
+            .sources
+            .iter()
+            .map(|source| source.chunks)
+            .sum::<i64>(),
+        total
+    );
+    let scoped = store
+        .stats_scoped(&["public".into()], &HashSet::new())
+        .expect("scoped stats");
+    let actual = scoped
+        .sources
+        .iter()
+        .map(|source| {
+            (
+                (source.source.clone(), source.project.clone()),
+                (source.documents, source.chunks),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        scoped.chunks,
+        expected.values().map(|(_, chunks)| chunks).sum::<i64>()
+    );
+}
+
+#[test]
+fn memory_recall_reads_past_a_ranking_page_of_filtered_rows() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    // Equal bm25 scores rank by rowid, so the 80 other-project memories
+    // fill the first ranking page (64 rows) ahead of the wanted ones.
+    for index in 0..80 {
+        let mut input = fts_memory_input("Shared", "paging marker text", &format!("other-{index}"));
+        input.project = "other".into();
+        store.remember(&input).expect("remember other");
+    }
+    for index in 0..3 {
+        store
+            .remember(&fts_memory_input(
+                "Shared",
+                "paging marker text",
+                &format!("work-{index}"),
+            ))
+            .expect("remember work");
+    }
+    let hits = store
+        .recall_memories("paging marker", Some("work"), None, 1, &["work".into()])
+        .expect("recall");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.project, "work");
+    let all = store
+        .recall_memories("paging marker", Some("work"), None, 10, &["work".into()])
+        .expect("recall all");
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn request_reads_skip_documents_with_unreadable_acls() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut good = document("good", "shared needle good");
+    good.metadata = serde_json::json!({"links": ["bad"]});
+    let mut bad = document("bad", "shared needle bad");
+    bad.metadata = serde_json::json!({"links": ["good"]});
+    for item in [&good, &bad] {
+        store
+            .upsert(item, &[(item.content.clone(), vec![1.0, 0.0])])
+            .expect("upsert");
+    }
+    let bad_id = stable_id("test", "bad");
+    let good_id = stable_id("test", "good");
+    store
+        .writer()
+        .execute(
+            "UPDATE documents SET acl_json='{\"not\":\"a list\"}' WHERE id=?1",
+            [&bad_id],
+        )
+        .expect("damage ACL");
+    let everyone: &[String] = &["*".into()];
+
+    let lexical = store
+        .lexical_ids_scoped("needle", None, None, 10, everyone)
+        .expect("lexical search skips the damaged document");
+    assert_eq!(lexical, [format!("{good_id}:0")]);
+    let chunks = store
+        .chunks_by_ids_scoped(&[format!("{good_id}:0"), format!("{bad_id}:0")], everyone)
+        .expect("chunks skip the damaged document");
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].source_id, "good");
+    let neighbors = store
+        .neighboring_content_scoped(&[format!("{bad_id}:0")], 1, 1024, everyone)
+        .expect("neighbors skip the damaged document");
+    assert!(neighbors.is_empty());
+
+    // The damaged document is hidden; its neighbour still opens, without it.
+    assert!(
+        store
+            .document_scoped(&bad_id, everyone, 1024)
+            .expect("detail of the damaged document")
+            .is_none()
+    );
+    assert!(
+        store
+            .document_summary_scoped(&bad_id, everyone)
+            .expect("summary of the damaged document")
+            .is_none()
+    );
+    let detail = store
+        .document_scoped(&good_id, everyone, 1024)
+        .expect("detail beside a damaged document")
+        .expect("visible document");
+    assert!(detail.backlinks.iter().all(|link| link.id != bad_id));
+    assert!(detail.surrounding.iter().all(|item| item.id != bad_id));
 }

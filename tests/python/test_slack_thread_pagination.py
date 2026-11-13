@@ -1121,6 +1121,64 @@ def test_incomplete_prior_thread_rechecks_before_replacement(
     assert calls == ["/api/conversations.replies"]
 
 
+def test_slack_retries_a_dropped_connection_then_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(chat.time, "sleep", sleeps.append)
+    failures: list[Exception] = [
+        httpx.ReadTimeout("slow"),
+        httpx.RemoteProtocolError("server disconnected"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if failures:
+            raise failures.pop(0)
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = chat._get_with_backoff(client, "https://api.test/history", params={})
+        assert response.status_code == 200
+        assert sleeps == [1.0, 2.0]
+
+        failures.extend([httpx.ConnectError("down")] * 2)
+        with pytest.raises(httpx.ConnectError):
+            chat._get_with_backoff(client, "https://api.test/history", params={}, max_attempts=2)
+        # Configuration errors are not transient and are never retried.
+        failures.append(httpx.UnsupportedProtocol("bad scheme"))
+        with pytest.raises(httpx.UnsupportedProtocol):
+            chat._get_with_backoff(client, "https://api.test/history", params={})
+    assert sleeps == [1.0, 2.0, 1.0]
+
+
+def test_slack_thread_keeps_one_copy_of_a_parent_repeated_on_each_page() -> None:
+    parent = {"ts": "1.0", "user": "U1", "text": "Question", "reply_count": 2}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        reply = {"ts": "3.0" if cursor else "2.0", "user": "U2", "text": f"Answer {cursor}"}
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": [dict(parent), reply],
+                "response_metadata": {"next_cursor": "" if cursor else "next"},
+            },
+            request=request,
+        )
+
+    with httpx.Client(
+        base_url="https://slack.test", transport=httpx.MockTransport(handler)
+    ) as client:
+        thread = chat._slack_thread_messages(client, "C1", parent, strict=True)
+    document = chat._slack_document_from_thread("C1", "work", parent, thread)
+
+    assert [message["ts"] for message in thread] == ["1.0", "2.0", "3.0"]
+    assert document is not None
+    assert document.content.count("Question") == 1
+    assert document.metadata["message_count"] == 3
+
+
 def test_rate_limit_reads_persisted_deadline_once_per_run(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
