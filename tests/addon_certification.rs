@@ -210,6 +210,7 @@ fn token_policy() -> AuthPolicy {
         });
     }
     config.auth.tokens = tokens;
+    config.auth.allowed_hosts = vec!["127.0.0.1".into()];
     AuthPolicy::from_config(&config).unwrap()
 }
 
@@ -231,6 +232,7 @@ async fn call(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {token}"));
     let body = match body {
         Some(value) => {

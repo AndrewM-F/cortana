@@ -78,9 +78,25 @@ default_importance = 0.5
 [auth]
 # Query audit stores metadata only (never query text, evidence, or tokens).
 audit_max_events = 10000
+# Init and server startup create a per-install owner token when none exists.
+# CLI stores it in secrets.env with mode 0600. Desktop migrates its managed
+# owner token to a per-install OS-keychain entry and sends it from the bridge.
+# Unsafe script compatibility: with no bearer principals, true permits
+# unauthenticated loopback owner access. Configured tokens still require auth.
+allow_unauthenticated_loopback = false
+# Loopback mode accepts only localhost, 127.0.0.1 and [::1] Host values.
+# Remote mode requires --allow-remote, bearer auth and an exact host allowlist.
+# Ports are ignored; do not use wildcards or URLs here.
+allowed_hosts = []
+
+[auth.rate_limit]
+# Per-principal token bucket; policy changes apply at auth reload boundaries.
+# HTTP returns 429 with Retry-After (seconds). MCP returns isError with a retry hint.
+requests_per_minute = 120
+burst = 30
+owner_unlimited = true
 
 # Optional multi-principal bearer tokens. Values come only from the environment/private env file.
-# When no tokens are configured, the loopback-only server uses an implicit local owner.
 # [[auth.tokens]]
 # principal = "shared-agent"
 # token_env = "CORTANA_SHARED_AGENT_TOKEN"

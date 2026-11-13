@@ -10,6 +10,7 @@ use std::{
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
+use zeroize::Zeroizing;
 
 use crate::secure_storage;
 
@@ -26,6 +27,8 @@ const DEFAULT_AUDIT_MAX_EVENTS: usize = 10_000;
 const MAX_DESKTOP_AUDIT_EVENTS: usize = 1_000_000;
 const MAX_PORTABLE_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
 const PORTABLE_SETTINGS_VERSION: u32 = 1;
+const OWNER_PRINCIPAL: &str = "owner";
+const OWNER_TOKEN_ENV: &str = "CORTANA_OWNER_TOKEN";
 const SOURCE_KINDS: &[&str] = &[
     "filesystem",
     "apple-notes",
@@ -447,23 +450,31 @@ pub fn configured_source(config_path: &Path, name: &str) -> Result<SourceSetting
 /// principal holding both `admin` and `scope` is preferred (the desktop is the
 /// owner-local control plane, so a narrow agent's ACL must not stand in for
 /// the whole corpus), then any principal holding `scope`. Each candidate's
-/// value comes from native secure storage when that backend is configured,
-/// then the secret file, then the process environment. The config and secret
-/// file are read once, and the credential store is asked only about
-/// candidates, in order, until one has a value. `None` when no auth principal
-/// is configured.
+/// value comes from its selected native keychain entry, or from the secret
+/// file/process environment when file storage is selected. Native entries are
+/// keychain-only and never fall back to plaintext values. `None` when no auth
+/// principal is configured.
 pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<String>, String> {
     if !matches!(scope, "query" | "status" | "admin" | "memory") {
         return Err("unsupported desktop bearer scope".into());
     }
     let inputs = bearer_inputs(config_path)?;
+    desktop_bearer_from_inputs(inputs.as_ref(), scope, secure_storage::get_cached)
+}
+
+fn desktop_bearer_from_inputs(
+    inputs: &BearerInputs,
+    scope: &str,
+    mut get_native: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
     let BearerInputs {
         principals,
         native,
+        owner_native,
+        owner_keychain_name,
         secrets,
         ..
-    } = inputs.as_ref();
-    let native = *native;
+    } = inputs;
     if principals.is_empty() {
         return Ok(None);
     }
@@ -481,14 +492,21 @@ pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<Strin
         if !tried.insert(name) || validate_env_name(name).is_err() {
             continue;
         }
-        if native {
-            match secure_storage::get_cached(name) {
+        let native_only = *native || (*owner_native && principal.principal == OWNER_PRINCIPAL);
+        if native_only {
+            let keychain_name = if *owner_native && principal.principal == OWNER_PRINCIPAL {
+                owner_keychain_name.as_deref().unwrap_or(name)
+            } else {
+                name
+            };
+            match get_native(keychain_name) {
                 Ok(Some(value)) => return Ok(Some(value)),
                 Ok(None) => {}
                 Err(error) => {
                     storage_error.get_or_insert(error);
                 }
             }
+            continue;
         }
         if let Some(value) = env_or_file_value(secrets, name) {
             return Ok(Some(value));
@@ -510,6 +528,8 @@ struct BearerInputs {
     secret_stamp: Option<FileStamp>,
     principals: Vec<AuthPrincipalSettings>,
     native: bool,
+    owner_native: bool,
+    owner_keychain_name: Option<String>,
     secrets: BTreeMap<String, String>,
 }
 
@@ -567,6 +587,8 @@ fn bearer_inputs(config_path: &Path) -> Result<std::sync::Arc<BearerInputs>, Str
         secret_stamp,
         principals: configured_auth_principals(&root),
         native: secret_storage_backend(&root) == "native",
+        owner_native: auth_flag(&root, "owner_token_native"),
+        owner_keychain_name: owner_keychain_entry_name(&root)?,
     });
     cache
         .lock()
@@ -576,16 +598,14 @@ fn bearer_inputs(config_path: &Path) -> Result<std::sync::Arc<BearerInputs>, Str
 }
 
 /// The value stored for environment variable `name` by the config at
-/// `config_path`: native secure storage, then the process environment, then
-/// its secrets file (the runtime lets the process environment override the
-/// file).
+/// `config_path`: native secure storage when selected, otherwise the process
+/// environment followed by its secrets file. A missing native value never
+/// falls back to plaintext storage.
 pub fn secret_value_for_env(config_path: &Path, name: &str) -> Result<Option<String>, String> {
     validate_env_name(name)?;
     let root = read_config(config_path)?;
-    if secret_storage_backend(&root) == "native"
-        && let Some(value) = secure_storage::get(name)?
-    {
-        return Ok(Some(value));
+    if secret_storage_backend(&root) == "native" {
+        return secure_storage::get(name);
     }
     let path = secret_path(&root, config_path)?;
     let secrets = read_secret_map(&path)?;
@@ -704,7 +724,9 @@ impl SettingsStore {
         validate_update_with_legacy_scopes(&mut update, &legacy_source_scopes)?;
         let secret_path = secret_path(&root, &self.config_path)?;
         let previous_secret_names = referenced_secret_names(&root);
-        let next_secret_names = update_secret_names(&update);
+        let retained_auth_tokens = retained_auth_token_names(&root);
+        let mut next_secret_names = update_secret_names(&update);
+        next_secret_names.extend(retained_auth_tokens.iter().cloned());
         let removed_secret_names = previous_secret_names
             .difference(&next_secret_names)
             .cloned()
@@ -713,11 +735,12 @@ impl SettingsStore {
             .into_iter()
             .map(|principal| principal.token_env)
             .collect::<BTreeSet<_>>();
-        let next_auth_tokens = update
+        let mut next_auth_tokens = update
             .auth_principals
             .iter()
             .map(|principal| principal.token_env.clone())
             .collect::<BTreeSet<_>>();
+        next_auth_tokens.extend(retained_auth_tokens);
         let removed_auth_tokens = previous_auth_tokens
             .difference(&next_auth_tokens)
             .cloned()
@@ -1117,7 +1140,10 @@ fn snapshot(
 ) -> SettingsSnapshot {
     let workspaces = configured_workspaces(root);
     let sources = configured_sources(root);
-    let auth_principals = configured_auth_principals(root);
+    let auth_principals = configured_auth_principals(root)
+        .into_iter()
+        .filter(|principal| principal.principal != OWNER_PRINCIPAL)
+        .collect::<Vec<_>>();
     let embedding_api_key_env = optional_string(root, "embedding", "api_key_env");
     let query_api_key_env = optional_string(root, "query", "api_key_env");
     let embedding_service_program = nested_table(root, "embedding", "service")
@@ -1233,12 +1259,17 @@ fn snapshot(
             .map(|name| {
                 let native_configured =
                     native_backend && secure_storage::get(&name).ok().flatten().is_some();
+                let configured = if native_backend {
+                    native_configured
+                } else {
+                    secrets.contains_key(&name) || std::env::var_os(&name).is_some()
+                };
                 SecretState {
-                    configured: native_configured
-                        || secrets.contains_key(&name)
-                        || std::env::var_os(&name).is_some(),
+                    configured,
                     source: if native_configured {
                         "secure-storage"
+                    } else if native_backend {
+                        "unset"
                     } else if secrets.contains_key(&name) {
                         "secret-file"
                     } else if std::env::var_os(&name).is_some() {
@@ -1273,6 +1304,29 @@ fn configured_auth_principals(root: &Table) -> Vec<AuthPrincipalSettings> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn retained_auth_principal_names(root: &Table) -> BTreeSet<String> {
+    let disabled = table(root, "auth")
+        .and_then(|auth| auth.get("disabled_principals"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>();
+    let mut names = disabled.clone();
+    names.insert(OWNER_PRINCIPAL.to_string());
+    names
+}
+
+fn retained_auth_token_names(root: &Table) -> BTreeSet<String> {
+    let retained = retained_auth_principal_names(root);
+    configured_auth_principals(root)
+        .into_iter()
+        .filter(|principal| retained.contains(&principal.principal))
+        .map(|principal| principal.token_env)
+        .collect()
 }
 
 fn configured_sources(root: &Table) -> Vec<SourceSettings> {
@@ -1858,23 +1912,50 @@ fn apply_update(root: &mut Table, update: &SettingsUpdate, secret_path: &Path) {
 }
 
 fn apply_auth_principals(root: &mut Table, principals: &[AuthPrincipalSettings]) {
-    let rendered = principals
+    let retained_names = retained_auth_principal_names(root);
+    let incoming_names = principals
         .iter()
-        .map(|principal| {
-            let mut table = Table::new();
-            table.insert(
-                "principal".into(),
-                Value::String(principal.principal.clone()),
-            );
-            table.insert(
-                "token_env".into(),
-                Value::String(principal.token_env.clone()),
-            );
-            set_table_string_array(&mut table, "scopes", &principal.scopes);
-            set_table_string_array(&mut table, "acl", &principal.acl);
-            Value::Table(table)
+        .map(|principal| principal.principal.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut rendered = root
+        .get("auth")
+        .and_then(Value::as_table)
+        .and_then(|auth| auth.get("tokens"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_table)
+        .filter(|principal| {
+            principal
+                .get("principal")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    retained_names.contains(name)
+                        && (name == OWNER_PRINCIPAL || !incoming_names.contains(name))
+                })
         })
-        .collect();
+        .cloned()
+        .map(Value::Table)
+        .collect::<Vec<_>>();
+    rendered.extend(
+        principals
+            .iter()
+            .filter(|principal| principal.principal != OWNER_PRINCIPAL)
+            .map(|principal| {
+                let mut table = Table::new();
+                table.insert(
+                    "principal".into(),
+                    Value::String(principal.principal.clone()),
+                );
+                table.insert(
+                    "token_env".into(),
+                    Value::String(principal.token_env.clone()),
+                );
+                set_table_string_array(&mut table, "scopes", &principal.scopes);
+                set_table_string_array(&mut table, "acl", &principal.acl);
+                Value::Table(table)
+            }),
+    );
     mutable_table(root, "auth").insert("tokens".into(), Value::Array(rendered));
 }
 
@@ -1889,6 +1970,9 @@ fn validate_auth_principals(principals: &mut [AuthPrincipalSettings]) -> Result<
     for principal in principals {
         principal.principal = principal.principal.trim().to_string();
         principal.token_env = principal.token_env.trim().to_string();
+        if principal.principal == OWNER_PRINCIPAL {
+            return Err("the owner auth principal is managed internally".into());
+        }
         if principal.principal.is_empty()
             || principal.principal.len() > 128
             || !principal.principal.chars().all(|character| {
@@ -2017,6 +2101,26 @@ fn secret_storage_backend(root: &Table) -> &'static str {
         .map_or("file", |_| "native")
 }
 
+fn auth_flag(root: &Table, key: &str) -> bool {
+    table(root, "auth")
+        .and_then(|auth| auth.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn owner_keychain_entry_name(root: &Table) -> Result<Option<String>, String> {
+    if !auth_flag(root, "owner_token_native") {
+        return Ok(None);
+    }
+    let id = table(root, "auth")
+        .and_then(|auth| auth.get("owner_keychain_id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "native owner auth is missing owner_keychain_id".to_string())?;
+    let id = uuid::Uuid::parse_str(id)
+        .map_err(|_| "auth.owner_keychain_id must be a UUID".to_string())?;
+    Ok(Some(format!("{OWNER_TOKEN_ENV}:{}", id.hyphenated())))
+}
+
 fn set_secret_storage_backend(root: &mut Table, backend: &str) -> Result<(), String> {
     if root.get("desktop").is_some_and(|value| !value.is_table()) {
         return Err("settings section `desktop` must be a TOML table".into());
@@ -2077,6 +2181,275 @@ pub fn default_config_path() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from(".config"))
                 .join("cortana/config.toml")
         })
+}
+
+/// Ensure Desktop has a generated owner credential in the OS keychain. Only
+/// credentials marked as generated by Cortana are migrated from the env file;
+/// connector and provider credentials remain under their existing storage
+/// policy.
+pub fn ensure_desktop_owner_auth(config_path: &Path) -> Result<bool, String> {
+    ensure_desktop_owner_auth_with(
+        config_path,
+        secure_storage::get,
+        secure_storage::set,
+        secure_storage::clear,
+    )
+}
+
+fn ensure_desktop_owner_auth_with(
+    config_path: &Path,
+    mut get_secret: impl FnMut(&str) -> Result<Option<String>, String>,
+    mut set_secret: impl FnMut(&str, &str) -> Result<(), String>,
+    mut clear_secret: impl FnMut(&str) -> Result<(), String>,
+) -> Result<bool, String> {
+    reject_symlink(config_path)?;
+    let _config_lock = lock_config_file(config_path)?;
+    let original_config = read_settings_file(config_path, "Cortana settings")?;
+    let mut root = match &original_config {
+        Some(body) => toml::from_str::<Table>(body)
+            .map_err(|error| format!("parse Cortana settings: {error}"))?,
+        None => Table::new(),
+    };
+    let auth = table(&root, "auth");
+    if auth
+        .and_then(|auth| auth.get("allow_unauthenticated_loopback"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(false);
+    }
+    let owner_native = auth
+        .and_then(|auth| auth.get("owner_token_native"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if owner_native {
+        owner_keychain_entry_name(&root)?
+            .ok_or_else(|| "native owner auth is missing owner_keychain_id".to_string())?;
+    }
+    let managed = auth
+        .and_then(|auth| auth.get("owner_token_managed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_file_mode = auth
+        .is_some_and(|auth| auth.get("owner_token_native").and_then(Value::as_bool) == Some(false));
+    let mut owner_rows = root
+        .get("auth")
+        .and_then(Value::as_table)
+        .and_then(|auth| auth.get("tokens"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_table)
+        .filter(|entry| entry.get("principal").and_then(Value::as_str) == Some(OWNER_PRINCIPAL));
+    let existing_owner = owner_rows.next().cloned();
+    if owner_rows.next().is_some() {
+        return Err("auth config has duplicate owner principals".into());
+    }
+    if owner_native {
+        return if existing_owner.is_some() {
+            Ok(false)
+        } else {
+            Err("native owner auth has no owner token principal".into())
+        };
+    }
+    if existing_owner.is_some() && !managed {
+        // A user-provided owner credential stays file-backed until they opt
+        // into its migration. An explicit `false` also lets fixtures and
+        // headless setups avoid native storage.
+        return Ok(false);
+    }
+    if existing_owner.is_none() && explicit_file_mode {
+        return Ok(false);
+    }
+
+    let (token_env, was_generated) = match existing_owner.as_ref() {
+        Some(owner) => {
+            let name = owner
+                .get("token_env")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "generated owner token is missing token_env".to_string())?;
+            validate_env_name(name)?;
+            (name.to_string(), true)
+        }
+        None => (OWNER_TOKEN_ENV.to_string(), true),
+    };
+    let owner_keychain_id = match auth
+        .and_then(|auth| auth.get("owner_keychain_id"))
+        .and_then(Value::as_str)
+    {
+        Some(id) => uuid::Uuid::parse_str(id)
+            .map_err(|_| "auth.owner_keychain_id must be a UUID".to_string())?
+            .hyphenated()
+            .to_string(),
+        None => uuid::Uuid::new_v4().hyphenated().to_string(),
+    };
+    let keychain_name = format!("{OWNER_TOKEN_ENV}:{owner_keychain_id}");
+    let secret_path = secret_path(&root, config_path)?;
+    let file_body = if was_generated {
+        read_settings_file(&secret_path, "secret file")?
+    } else {
+        None
+    };
+    let file_values = match file_body.as_deref() {
+        Some(body) => parse_secret_map(body)?,
+        None => BTreeMap::new(),
+    };
+    let file_token = file_values
+        .get(&token_env)
+        .filter(|value| !value.is_empty());
+    if file_token.is_some() {
+        ensure_private_secret_file(&secret_path)?;
+    }
+    let previous_native = get_secret(&keychain_name)?;
+    let token_value = match file_token.cloned().or_else(|| previous_native.clone()) {
+        Some(value) => value,
+        None => generate_desktop_owner_token()?,
+    };
+    let token = Zeroizing::new(token_value);
+    if root.get("auth").is_some_and(|auth| !auth.is_table()) {
+        return Err("auth settings must be a TOML table".into());
+    }
+    let auth = root
+        .entry("auth")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| "auth settings must be a TOML table".to_string())?;
+    let tokens = auth
+        .entry("tokens")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| "auth tokens must be an array".to_string())?;
+    if existing_owner.is_none() {
+        let mut owner = Table::new();
+        owner.insert("principal".into(), Value::String(OWNER_PRINCIPAL.into()));
+        owner.insert("token_env".into(), Value::String(token_env.clone()));
+        owner.insert(
+            "scopes".into(),
+            Value::Array(
+                ["query", "status", "admin", "memory"]
+                    .into_iter()
+                    .map(|scope| Value::String(scope.into()))
+                    .collect(),
+            ),
+        );
+        owner.insert("acl".into(), Value::Array(Vec::new()));
+        tokens.push(Value::Table(owner));
+    }
+    auth.insert("owner_token_native".into(), Value::Boolean(true));
+    auth.insert("owner_keychain_id".into(), Value::String(owner_keychain_id));
+    auth.insert("owner_token_managed".into(), Value::Boolean(true));
+    if previous_native.as_deref() != Some(token.as_str())
+        && let Err(error) = set_secret(&keychain_name, &token)
+    {
+        restore_owner_keychain(
+            &keychain_name,
+            previous_native.as_deref(),
+            &mut clear_secret,
+            &mut set_secret,
+        );
+        return Err(error);
+    }
+    let rendered = toml::to_string_pretty(&root)
+        .map_err(|error| format!("serialize Cortana settings: {error}"))?;
+    if let Err(error) = atomic_write(config_path, rendered.as_bytes()) {
+        restore_owner_keychain(
+            &keychain_name,
+            previous_native.as_deref(),
+            &mut clear_secret,
+            &mut set_secret,
+        );
+        return Err(error);
+    }
+
+    if let (Some(body), Some(_)) = (file_body.as_deref(), file_token) {
+        let stripped = remove_secret_line(body, &token_env);
+        if stripped != body
+            && let Err(error) = atomic_write(&secret_path, stripped.as_bytes())
+        {
+            let restore_config = restore_config_file(config_path, original_config.as_deref());
+            restore_owner_keychain(
+                &keychain_name,
+                previous_native.as_deref(),
+                &mut clear_secret,
+                &mut set_secret,
+            );
+            return Err(match restore_config {
+                Ok(()) => error,
+                Err(restore_error) => {
+                    format!("{error}; also failed to restore settings: {restore_error}")
+                }
+            });
+        }
+    }
+    Ok(true)
+}
+
+fn restore_owner_keychain(
+    name: &str,
+    previous: Option<&str>,
+    clear_secret: &mut impl FnMut(&str) -> Result<(), String>,
+    set_secret: &mut impl FnMut(&str, &str) -> Result<(), String>,
+) {
+    if let Some(value) = previous {
+        let _ = set_secret(name, value);
+    } else {
+        let _ = clear_secret(name);
+    }
+}
+
+fn restore_config_file(path: &Path, original: Option<&str>) -> Result<(), String> {
+    if let Some(body) = original {
+        atomic_write(path, body.as_bytes())
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("remove new settings file: {error}")),
+        }
+    }
+}
+
+fn remove_secret_line(body: &str, name: &str) -> String {
+    let lines = body
+        .lines()
+        .filter(|line| {
+            line.trim()
+                .split_once('=')
+                .is_none_or(|(candidate, _)| candidate.trim() != name)
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+fn ensure_private_secret_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .map_err(|error| format!("inspect secret file: {error}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "refusing to migrate an owner token from non-private secret file {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn generate_desktop_owner_token() -> Result<String, String> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("generate owner bearer token: {error}"))?;
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    bytes.fill(0);
+    Ok(token)
 }
 
 /// Acquire the per-config lock used by all desktop configuration writers.
@@ -3663,6 +4036,117 @@ mod tests {
     }
 
     #[test]
+    fn settings_save_keeps_internal_owner_and_explicitly_disabled_principals() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let store = SettingsStore {
+            config_path: temp.path().join("config/config.toml"),
+        };
+        store
+            .save(valid_update(temp.path()))
+            .expect("initial settings");
+        let mut root = read_config(&store.config_path).expect("initial config");
+        let auth = root
+            .get_mut("auth")
+            .and_then(Value::as_table_mut)
+            .expect("auth section");
+        auth.insert("owner_token_native".into(), Value::Boolean(true));
+        auth.insert("owner_token_managed".into(), Value::Boolean(true));
+        auth.insert(
+            "owner_keychain_id".into(),
+            Value::String("11111111-1111-4111-8111-111111111111".into()),
+        );
+        auth.insert(
+            "disabled_principals".into(),
+            Value::Array(vec![Value::String("disabled-agent".into())]),
+        );
+        let mut owner = Table::new();
+        owner.insert("principal".into(), Value::String(OWNER_PRINCIPAL.into()));
+        owner.insert("token_env".into(), Value::String(OWNER_TOKEN_ENV.into()));
+        owner.insert(
+            "scopes".into(),
+            Value::Array(vec![Value::String("admin".into())]),
+        );
+        owner.insert("acl".into(), Value::Array(Vec::new()));
+        let mut disabled = Table::new();
+        disabled.insert("principal".into(), Value::String("disabled-agent".into()));
+        disabled.insert(
+            "token_env".into(),
+            Value::String("CORTANA_DISABLED_TOKEN".into()),
+        );
+        disabled.insert(
+            "scopes".into(),
+            Value::Array(vec![Value::String("query".into())]),
+        );
+        disabled.insert("acl".into(), Value::Array(Vec::new()));
+        let tokens = auth
+            .get_mut("tokens")
+            .and_then(Value::as_array_mut)
+            .expect("auth tokens");
+        tokens.push(Value::Table(owner));
+        tokens.push(Value::Table(disabled));
+        atomic_write(
+            &store.config_path,
+            toml::to_string_pretty(&root)
+                .expect("serialize test config")
+                .as_bytes(),
+        )
+        .expect("write test config");
+        let secrets_path = temp.path().join("config/secrets.env");
+        let mut secrets = read_secret_map(&secrets_path).expect("initial secrets");
+        secrets.insert(
+            "CORTANA_DISABLED_TOKEN".into(),
+            "disabled-test-secret".into(),
+        );
+        atomic_write(&secrets_path, render_secrets(&secrets).as_bytes())
+            .expect("write test secrets");
+
+        let mut removal = valid_update(temp.path());
+        removal.auth_principals.clear();
+        removal.secrets.clear();
+        let saved = store.save(removal).expect("remove editable agent");
+        assert!(
+            saved
+                .auth_principals
+                .iter()
+                .all(|principal| principal.principal != OWNER_PRINCIPAL)
+        );
+        assert!(
+            saved
+                .auth_principals
+                .iter()
+                .any(|principal| principal.principal == "disabled-agent")
+        );
+
+        let root = read_config(&store.config_path).expect("saved config");
+        let auth = table(&root, "auth").expect("saved auth");
+        assert_eq!(
+            auth.get("owner_token_native").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            auth.get("owner_keychain_id").and_then(Value::as_str),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(
+            auth.get("disabled_principals")
+                .and_then(Value::as_array)
+                .and_then(|principals| principals.first())
+                .and_then(Value::as_str),
+            Some("disabled-agent")
+        );
+        let principals = configured_auth_principals(&root)
+            .into_iter()
+            .map(|principal| principal.principal)
+            .collect::<BTreeSet<_>>();
+        assert!(principals.contains(OWNER_PRINCIPAL));
+        assert!(principals.contains("disabled-agent"));
+        assert!(!principals.contains("work-agent"));
+        let secrets = fs::read_to_string(secrets_path).expect("saved secrets");
+        assert!(secrets.contains("CORTANA_DISABLED_TOKEN=disabled-test-secret"));
+        assert!(!secrets.contains("CORTANA_WORK_AGENT_TOKEN="));
+    }
+
+    #[test]
     fn retires_secret_file_values_when_references_are_removed() {
         let temp = tempfile::tempdir().expect("temp directory");
         let store = SettingsStore {
@@ -4401,6 +4885,206 @@ mod tests {
         let error = set_secret_storage_backend(&mut root, "native")
             .expect_err("a non-table desktop section must fail, not panic");
         assert!(error.contains("`desktop` must be a TOML table"));
+    }
+
+    #[test]
+    fn desktop_owner_keychain_credentials_are_isolated_per_config_root() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let first = tempfile::tempdir().expect("first install");
+        let second = tempfile::tempdir().expect("second install");
+        let first_config = first.path().join("config.toml");
+        let second_config = second.path().join("config.toml");
+        let fake_keychain = RefCell::new(HashMap::<String, String>::new());
+        let ensure = |path: &Path| {
+            ensure_desktop_owner_auth_with(
+                path,
+                |name| Ok(fake_keychain.borrow().get(name).cloned()),
+                |name, value| {
+                    fake_keychain
+                        .borrow_mut()
+                        .insert(name.to_string(), value.to_string());
+                    Ok(())
+                },
+                |name| {
+                    fake_keychain.borrow_mut().remove(name);
+                    Ok(())
+                },
+            )
+        };
+
+        assert!(ensure(&first_config).expect("provision first install"));
+        assert!(ensure(&second_config).expect("provision second install"));
+        let first_root = read_config(&first_config).expect("first config");
+        let second_root = read_config(&second_config).expect("second config");
+        let first_name = owner_keychain_entry_name(&first_root)
+            .expect("first keychain name")
+            .expect("first owner is native");
+        let second_name = owner_keychain_entry_name(&second_root)
+            .expect("second keychain name")
+            .expect("second owner is native");
+        assert_ne!(first_name, second_name);
+        assert_eq!(fake_keychain.borrow().len(), 2);
+        assert_ne!(
+            fake_keychain.borrow().get(&first_name),
+            fake_keychain.borrow().get(&second_name)
+        );
+    }
+
+    #[test]
+    fn desktop_migrates_only_the_managed_owner_token_from_a_private_file() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config_path = temp.path().join("config/config.toml");
+        let secrets_path = temp.path().join("config/secrets.env");
+        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
+        fs::write(
+            &config_path,
+            r#"
+[runtime]
+env_file = "secrets.env"
+
+[auth]
+owner_token_native = false
+owner_token_managed = true
+
+[[auth.tokens]]
+principal = "owner"
+token_env = "CORTANA_OWNER_TOKEN"
+scopes = ["query", "status", "admin", "memory"]
+acl = []
+"#,
+        )
+        .expect("managed CLI config");
+        fs::write(
+            &secrets_path,
+            "# managed secrets\nCORTANA_OWNER_TOKEN=generated-owner-secret\nCORTANA_CONNECTOR_TOKEN=connector-secret\n",
+        )
+        .expect("secret file");
+        set_owner_only(&secrets_path).expect("private secret file");
+        let fake_keychain = RefCell::new(HashMap::<String, String>::new());
+
+        assert!(
+            ensure_desktop_owner_auth_with(
+                &config_path,
+                |name| Ok(fake_keychain.borrow().get(name).cloned()),
+                |name, value| {
+                    fake_keychain
+                        .borrow_mut()
+                        .insert(name.to_string(), value.to_string());
+                    Ok(())
+                },
+                |name| {
+                    fake_keychain.borrow_mut().remove(name);
+                    Ok(())
+                },
+            )
+            .expect("migrate managed owner")
+        );
+
+        let root = read_config(&config_path).expect("migrated config");
+        let keychain_name = owner_keychain_entry_name(&root)
+            .expect("keychain name")
+            .expect("owner keychain entry");
+        assert_eq!(
+            fake_keychain.borrow().get(&keychain_name),
+            Some(&"generated-owner-secret".to_string())
+        );
+        let secrets = fs::read_to_string(&secrets_path).expect("remaining secrets");
+        assert!(secrets.contains("CORTANA_CONNECTOR_TOKEN=connector-secret"));
+        assert!(!secrets.contains("CORTANA_OWNER_TOKEN="));
+        assert_eq!(fake_keychain.borrow().len(), 1);
+    }
+
+    #[test]
+    fn desktop_does_not_migrate_a_user_managed_owner_token_automatically() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config_path = temp.path().join("config.toml");
+        let secrets_path = temp.path().join("secrets.env");
+        fs::write(
+            &config_path,
+            r#"
+[auth]
+owner_token_native = false
+owner_token_managed = false
+
+[[auth.tokens]]
+principal = "owner"
+token_env = "CORTANA_OWNER_TOKEN"
+scopes = ["query", "admin"]
+acl = []
+"#,
+        )
+        .expect("user config");
+        fs::write(&secrets_path, "CORTANA_OWNER_TOKEN=user-owned-secret\n")
+            .expect("user secret file");
+        let original = fs::read_to_string(&secrets_path).expect("secret text");
+        let fake_keychain = RefCell::new(HashMap::<String, String>::new());
+
+        assert!(
+            !ensure_desktop_owner_auth_with(
+                &config_path,
+                |name| Ok(fake_keychain.borrow().get(name).cloned()),
+                |name, value| {
+                    fake_keychain
+                        .borrow_mut()
+                        .insert(name.to_string(), value.to_string());
+                    Ok(())
+                },
+                |name| {
+                    fake_keychain.borrow_mut().remove(name);
+                    Ok(())
+                },
+            )
+            .expect("preserve user owner config")
+        );
+        assert!(fake_keychain.borrow().is_empty());
+        assert_eq!(
+            fs::read_to_string(&secrets_path).expect("unchanged secrets"),
+            original
+        );
+    }
+
+    #[test]
+    fn desktop_owner_bearer_uses_its_install_keychain_entry_without_file_fallback() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config_path = temp.path().join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[auth]
+owner_token_native = true
+owner_keychain_id = "11111111-1111-4111-8111-111111111111"
+
+[[auth.tokens]]
+principal = "owner"
+token_env = "CORTANA_OWNER_TOKEN"
+scopes = ["query", "admin"]
+acl = []
+"#,
+        )
+        .expect("config");
+        fs::write(
+            temp.path().join("secrets.env"),
+            "CORTANA_OWNER_TOKEN=file-owner-token\n",
+        )
+        .expect("fallback file");
+        let inputs = bearer_inputs(&config_path).expect("bearer inputs");
+        let keychain_name = owner_keychain_entry_name(&read_config(&config_path).expect("config"))
+            .expect("keychain entry")
+            .expect("owner keychain name");
+        assert_eq!(
+            desktop_bearer_from_inputs(inputs.as_ref(), "query", |name| {
+                assert_eq!(name, keychain_name);
+                Ok(Some("keychain-owner-token".into()))
+            })
+            .expect("native owner bearer"),
+            Some("keychain-owner-token".into())
+        );
+        assert!(desktop_bearer_from_inputs(inputs.as_ref(), "query", |_| Ok(None)).is_err());
     }
 
     #[test]

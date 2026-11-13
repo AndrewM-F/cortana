@@ -28,7 +28,8 @@ use uuid::Uuid;
 use crate::{
     answer::{AnswerEngine, AnswerRequest, AnswerResponse, QueryRuntimeStatus},
     auth::{
-        ADMIN_SCOPE, AuthPolicy, MEMORY_SCOPE, Principal, QUERY_SCOPE, STATUS_SCOPE, acl_allows,
+        ADMIN_SCOPE, AuthPolicy, MEMORY_SCOPE, Principal, PrincipalRateLimiter, QUERY_SCOPE,
+        STATUS_SCOPE, acl_allows,
     },
     code_intelligence::{
         CodeSymbolFilters, Language, RelationQuery, decode_relation_cursor, encode_relation_cursor,
@@ -112,15 +113,20 @@ struct AuthRuntime {
     /// credential and principal.
     policy: Arc<AuthPolicy>,
     /// A remote listener must never be left without a bearer policy after a
-    /// reload. Loopback-only services may use local-owner mode.
+    /// reload. Loopback-only services can bypass bearer auth only through the
+    /// explicit unsafe auth opt-out.
     remote_listener: bool,
+    rate_limiter: PrincipalRateLimiter,
 }
 
 impl AuthRuntime {
     fn new(policy: AuthPolicy, remote_listener: bool) -> Self {
+        let rate_limiter = PrincipalRateLimiter::new(policy.rate_limit_config().clone())
+            .expect("AuthPolicy validates the rate-limit config");
         Self {
             policy: Arc::new(policy),
             remote_listener,
+            rate_limiter,
         }
     }
 }
@@ -275,9 +281,13 @@ impl AppState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(
-            !runtime.remote_listener || policy.requires_token(),
-            "remote listeners must retain at least one configured bearer principal"
+            !runtime.remote_listener
+                || (policy.requires_token() && policy.allowed_hosts().next().is_some()),
+            "remote listeners must retain a bearer principal and a non-empty auth.allowed_hosts"
         );
+        runtime
+            .rate_limiter
+            .reconfigure(policy.rate_limit_config().clone())?;
         runtime.policy = Arc::new(policy);
         Ok(())
     }
@@ -288,8 +298,10 @@ impl AppState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(
-            !remote_listener || runtime.policy.requires_token(),
-            "remote listeners must retain at least one configured bearer principal"
+            !remote_listener
+                || (runtime.policy.requires_token()
+                    && runtime.policy.allowed_hosts().next().is_some()),
+            "remote listeners require a bearer principal and a non-empty auth.allowed_hosts"
         );
         runtime.remote_listener = remote_listener;
         Ok(())
@@ -928,6 +940,13 @@ async fn authorize(
     let started = Instant::now();
     let path = request.uri().path();
     let auth = state.auth_snapshot();
+    let authority = match request_authority(&request) {
+        Ok(authority) => authority,
+        Err(status) => return host_error(status),
+    };
+    if !auth.policy.allows_host(&authority, auth.remote_listener) {
+        return host_error(StatusCode::MISDIRECTED_REQUEST);
+    }
     // Liveness is intentionally public so local service managers can probe it.
     // Readiness performs bounded store/provider work and must not be an
     // unauthenticated remote probe; `remote_listener` is carried with the
@@ -967,6 +986,21 @@ async fn authorize(
         );
         return response;
     };
+    if let Some(retry_after) = auth.rate_limiter.check(&principal) {
+        if let Some(action) = code_audit_action(path) {
+            record_audit(
+                &state,
+                &principal,
+                action,
+                None,
+                None,
+                "rate_limited",
+                None,
+                started,
+            );
+        }
+        return rate_limited_error(retry_after);
+    }
     let required_scope = match path {
         "/metrics" | "/v1/audit" | "/v1/auth/reload" => ADMIN_SCOPE,
         path if path.starts_with("/v1/sync/") => ADMIN_SCOPE,
@@ -1044,6 +1078,45 @@ async fn authorize(
         );
         return code_http_error(response.status());
     }
+    response
+}
+
+fn request_authority(request: &Request<axum::body::Body>) -> Result<String, StatusCode> {
+    let mut values = request.headers().get_all(header::HOST).iter();
+    let host = values
+        .next()
+        .map(|value| value.to_str().map(str::to_string))
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let uri_authority = request.uri().authority().map(|value| value.as_str());
+    match (host, uri_authority) {
+        (Some(host), Some(authority)) if !host.eq_ignore_ascii_case(authority) => {
+            Err(StatusCode::MISDIRECTED_REQUEST)
+        }
+        (Some(host), _) => Ok(host),
+        (None, Some(authority)) => Ok(authority.to_string()),
+        (None, None) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn host_error(status: StatusCode) -> Response {
+    ApiError::new(status, "request Host is not allowed".into()).into_response()
+}
+
+fn rate_limited_error(retry_after_seconds: u64) -> Response {
+    let mut response = ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "request rate limit exceeded".into(),
+    )
+    .into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&retry_after_seconds.to_string())
+            .expect("decimal retry delay is a valid header value"),
+    );
     response
 }
 
@@ -1146,6 +1219,7 @@ impl ApiError {
             StatusCode::UNPROCESSABLE_ENTITY => "validation_failed",
             StatusCode::TOO_MANY_REQUESTS => "rate_limited",
             StatusCode::BAD_REQUEST => "invalid_request",
+            StatusCode::MISDIRECTED_REQUEST => "misdirected_request",
             _ if self.status.is_server_error() => "internal_error",
             _ => "invalid_request",
         }
@@ -1340,13 +1414,25 @@ pub async fn serve(
     allow_remote: bool,
 ) -> Result<()> {
     let socket: std::net::SocketAddr = address.parse()?;
-    let authenticated = state.auth_snapshot().policy.requires_token();
+    let policy = state.auth_snapshot().policy;
+    let authenticated = policy.requires_token();
     anyhow::ensure!(
-        socket.ip().is_loopback() || (allow_remote && authenticated),
-        "refusing non-loopback bind without --allow-remote and a bearer token"
+        socket.ip().is_loopback() || allow_remote,
+        "refusing non-loopback bind without --allow-remote"
     );
-    state.set_remote_listener(!socket.ip().is_loopback())?;
-    if !socket.ip().is_loopback() {
+    anyhow::ensure!(
+        !allow_remote || (authenticated && policy.allowed_hosts().next().is_some()),
+        "--allow-remote requires a bearer token and auth.allowed_hosts"
+    );
+    anyhow::ensure!(
+        authenticated
+            || (!allow_remote
+                && socket.ip().is_loopback()
+                && policy.allows_unauthenticated_loopback()),
+        "unauthenticated loopback HTTP is disabled; configure an owner bearer token or explicitly set auth.allow_unauthenticated_loopback = true"
+    );
+    state.set_remote_listener(allow_remote)?;
+    if allow_remote {
         tracing::warn!(%socket, "serving a bearer-authenticated remote endpoint; terminate TLS upstream");
     }
     let listener = tokio::net::TcpListener::bind(address).await?;

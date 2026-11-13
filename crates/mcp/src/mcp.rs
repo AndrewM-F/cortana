@@ -15,7 +15,10 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{AuthPolicy, MEMORY_SCOPE, Principal, QUERY_SCOPE, STATUS_SCOPE, acl_allows},
+    auth::{
+        AuthPolicy, MEMORY_SCOPE, Principal, PrincipalRateLimiter, QUERY_SCOPE, STATUS_SCOPE,
+        acl_allows,
+    },
     code_intelligence::{
         CodeSymbolFilters, Language, RelationQuery, decode_relation_cursor, encode_relation_cursor,
     },
@@ -254,6 +257,7 @@ pub struct BrainServer {
     retrieval_fallbacks: Arc<AtomicU64>,
     memory_defaults: crate::memory::MemoryDefaults,
     retrieval_tuning: RetrievalTuning,
+    rate_limiter: PrincipalRateLimiter,
 }
 
 /// Where the persisted source validations live, so status reports their
@@ -331,9 +335,9 @@ fn policy_stamps(
 }
 
 impl PrincipalSource {
-    fn resolve(&self) -> anyhow::Result<Principal> {
+    fn resolve(&self) -> anyhow::Result<(Principal, Option<crate::config::AuthRateLimitConfig>)> {
         match self {
-            Self::Static(principal) => Ok(principal.clone()),
+            Self::Static(principal) => Ok((principal.clone(), None)),
             Self::Reloadable {
                 config_path,
                 token_env,
@@ -345,9 +349,10 @@ impl PrincipalSource {
                 if let Some(cached) = cache.as_ref()
                     && cached.files == policy_stamps(config_path, cached.env_file.as_deref())
                 {
-                    return cached.policy.authenticate(&cached.token).ok_or_else(|| {
+                    let principal = cached.policy.authenticate(&cached.token).ok_or_else(|| {
                         anyhow::anyhow!("MCP token does not match a configured principal")
-                    });
+                    })?;
+                    return Ok((principal, Some(cached.policy.rate_limit_config().clone())));
                 }
                 // Stamp before reading, so a write that lands during the read
                 // invalidates the entry on the next call.
@@ -365,6 +370,7 @@ impl PrincipalSource {
                 let principal = policy.authenticate(&token).ok_or_else(|| {
                     anyhow::anyhow!("MCP token does not match a configured principal")
                 })?;
+                let rate_limit = policy.rate_limit_config().clone();
                 let files = policy_stamps(config_path, config.runtime.env_file.as_deref());
                 if before_config.is_some() && files.first() == before_config.as_ref() {
                     *cache = Some(CachedPrincipal {
@@ -374,11 +380,28 @@ impl PrincipalSource {
                         token,
                     });
                 }
-                Ok(principal)
+                Ok((principal, Some(rate_limit)))
             }
         }
     }
 }
+
+#[derive(Debug)]
+struct RetryableRateLimit {
+    retry_after_seconds: u64,
+}
+
+impl std::fmt::Display for RetryableRateLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "MCP request rate limit exceeded; retry after {} second(s)",
+            self.retry_after_seconds
+        )
+    }
+}
+
+impl std::error::Error for RetryableRateLimit {}
 
 #[tool_router]
 impl BrainServer {
@@ -396,6 +419,8 @@ impl BrainServer {
             retrieval_fallbacks: Arc::new(AtomicU64::new(0)),
             memory_defaults: crate::memory::MemoryDefaults::default(),
             retrieval_tuning: RetrievalTuning::default(),
+            rate_limiter: PrincipalRateLimiter::new(crate::config::AuthRateLimitConfig::default())
+                .expect("default auth rate-limit config is valid"),
         }
     }
 
@@ -435,7 +460,24 @@ impl BrainServer {
     }
 
     fn resolve_principal(&self) -> anyhow::Result<Principal> {
-        self.principal.resolve()
+        let (principal, rate_limit) = self.principal.resolve()?;
+        if let Some(rate_limit) = rate_limit {
+            self.rate_limiter.reconfigure(rate_limit)?;
+        }
+        if let Some(retry_after_seconds) = self.rate_limiter.check(&principal) {
+            return Err(anyhow::Error::new(RetryableRateLimit {
+                retry_after_seconds,
+            }));
+        }
+        Ok(principal)
+    }
+
+    pub fn with_rate_limit(
+        mut self,
+        config: crate::config::AuthRateLimitConfig,
+    ) -> anyhow::Result<Self> {
+        self.rate_limiter = PrincipalRateLimiter::new(config)?;
+        Ok(self)
     }
 
     /// Run synchronous store work on the blocking pool so a slow query or a
@@ -503,7 +545,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(QUERY_SCOPE) {
@@ -601,7 +643,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(QUERY_SCOPE) {
@@ -1198,7 +1240,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1329,7 +1371,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1431,7 +1473,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -1495,7 +1537,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -1568,7 +1610,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -1621,7 +1663,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -1672,7 +1714,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -1731,7 +1773,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -1804,7 +1846,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -1908,7 +1950,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -2021,7 +2063,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(MEMORY_SCOPE) {
@@ -2106,7 +2148,7 @@ impl BrainServer {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
@@ -2167,7 +2209,7 @@ impl BrainServer {
     async fn provider_capabilities(&self) -> ToolResult {
         let principal = match self.resolve_principal() {
             Ok(principal) => principal,
-            Err(error) => return Err(format!("authorization error: {error}")),
+            Err(error) => return Err(principal_error_message(&error)),
         };
         if !principal.has_scope(STATUS_SCOPE) {
             return Err("authorization error: status scope required".into());
@@ -2192,7 +2234,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(STATUS_SCOPE) {
@@ -2385,7 +2427,7 @@ impl BrainServer {
                     None,
                     started,
                 );
-                return Err(format!("authorization error: {error}"));
+                return Err(principal_error_message(&error));
             }
         };
         if !principal.has_scope(QUERY_SCOPE) {
@@ -2617,6 +2659,21 @@ fn code_error(code: &str, message: &str, retryable: bool) -> String {
     .to_string()
 }
 
+fn principal_error_message(error: &anyhow::Error) -> String {
+    if let Some(error) = error.downcast_ref::<RetryableRateLimit>() {
+        return serde_json::json!({
+            "code": "rate_limited",
+            "message": "MCP request rate limit exceeded",
+            "retryable": true,
+            "retry_after_seconds": error.retry_after_seconds,
+            "contract_version": API_CONTRACT_VERSION,
+            "correlation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string();
+    }
+    format!("authorization error: {error}")
+}
+
 /// How long a recorded audit row may wait in memory while the session is
 /// idle. Agent hosts usually stop MCP servers with a signal rather than by
 /// closing stdin, so rows still buffered at that moment would be lost.
@@ -2656,6 +2713,15 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn principal_error_message_preserves_non_rate_limit_context() {
+        let message = principal_error_message(&anyhow::anyhow!("configured token is unavailable"));
+        assert_eq!(
+            message,
+            "authorization error: configured token is unavailable"
+        );
+    }
 
     /// Tool text whether the call succeeded or not; tests that care which
     /// assert on the `Result` directly.
@@ -2916,6 +2982,73 @@ mod tests {
         assert_eq!(
             store.audit_events(1).expect("audit")[0].principal,
             "mcp-unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn reloadable_mcp_rate_limit_is_retryable_and_tracks_config_changes() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
+        let config_path = directory.path().join("config.toml");
+        let secrets_path = directory.path().join("secrets.env");
+        let mut config = Config {
+            data_dir: directory.path().to_path_buf(),
+            ..Config::default()
+        };
+        config.runtime.env_file = Some(secrets_path.clone());
+        config.auth.tokens = vec![AuthTokenConfig {
+            principal: "rate-limited-agent".into(),
+            token_env: "MCP_TOKEN".into(),
+            scopes: vec![STATUS_SCOPE.into()],
+            acl: vec!["work".into()],
+        }];
+        config.auth.rate_limit.requests_per_minute = 60;
+        config.auth.rate_limit.burst = 1;
+        std::fs::write(
+            &config_path,
+            toml::to_string(&config).expect("serialize config"),
+        )
+        .expect("write config");
+        write_private_fixture(&secrets_path, "MCP_TOKEN=stable-secret\n");
+
+        let server = BrainServer::new(store, embedder)
+            .with_reloadable_principal(&config_path, "MCP_TOKEN")
+            .with_rate_limit(config.auth.rate_limit.clone())
+            .expect("rate limiter");
+        assert!(
+            server
+                .brain_status()
+                .await
+                .text()
+                .contains("configured_sources")
+        );
+
+        let limited = server.brain_status().await;
+        let error = limited.as_ref().expect_err("second call is rate limited");
+        let response: serde_json::Value = serde_json::from_str(error).expect("retry contract");
+        assert_eq!(response["code"], "rate_limited");
+        assert_eq!(response["retryable"], true);
+        assert_eq!(response["retry_after_seconds"], 1);
+        let tool = rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(limited)
+            .expect("MCP result");
+        let rmcp::model::CallToolResponse::Complete(tool) = tool else {
+            panic!("expected complete tool response");
+        };
+        assert_eq!(tool.is_error, Some(true));
+
+        config.auth.rate_limit.burst = 2;
+        std::fs::write(
+            &config_path,
+            toml::to_string(&config).expect("serialize reloaded config"),
+        )
+        .expect("write rate-limit update");
+        assert!(
+            server
+                .brain_status()
+                .await
+                .text()
+                .contains("configured_sources")
         );
     }
 

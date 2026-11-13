@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use axum::{body::Body, http::Request};
+use axum::{
+    body::Body,
+    http::{Request, header},
+};
 use chrono::Utc;
 use cortana::integration::{
     ExternalWorkspaceMapping, IntegrationPrincipal, MappingStatus, PrincipalRole,
@@ -306,6 +309,7 @@ async fn http_exposes_the_versioned_provider_capability_descriptor() {
         .oneshot(
             Request::builder()
                 .uri("/v1/provider/capabilities")
+                .header(header::HOST, "127.0.0.1")
                 .body(Body::empty())
                 .unwrap(),
         )
