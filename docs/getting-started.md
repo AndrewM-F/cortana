@@ -20,7 +20,7 @@ readiness or validation check fails, stop and fix what it reports rather than wo
   service without the desktop app.
 - **From source.** Follow the [contributor setup](../CONTRIBUTING.md).
 
-The source version is v0.74.3. <!-- x-release-please-version --> Installing over an existing
+The source version is v0.74.4. <!-- x-release-please-version --> Installing over an existing
 copy keeps your configuration, index, backups and secrets, and never starts a sync on its own.
 Keep at least one backup location available before you begin.
 

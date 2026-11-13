@@ -8,9 +8,9 @@ release-please opens the release merge request and updates the version below. Ci
 signs, and uploads the desktop packages after the release commit lands on `main`. Desktop updates
 come from the daily and stable feeds at `https://adea.dev/releases/cortana/channels/`.
 
-## Current release: v0.74.3 <!-- x-release-please-version -->
+## Current release: v0.74.4 <!-- x-release-please-version -->
 
-The current source version is `v0.74.3`. <!-- x-release-please-version --> It ships as a macOS
+The current source version is `v0.74.4`. <!-- x-release-please-version --> It ships as a macOS
 arm64 daily build. Check the [daily feed](https://adea.dev/releases/cortana/channels/daily.json)
 for the version actually published. Builds are ad-hoc signed; there is no Developer ID
 notarization yet.
