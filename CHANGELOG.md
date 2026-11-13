@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.75.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.5...v0.75.0) (2026-11-13)
+
+
+### Features
+
+* **core:** opt-in vector cache and 30-day sync journal retention ([190fa4c](https://gitlab.com/adea-ai/ade/cortana/commit/190fa4c345d154b904ec7aefa0958a661eb434a2))
+
+
+### CI
+
+* **release:** move the CircleCI macOS release job to Xcode 26.6.0 ([4823395](https://gitlab.com/adea-ai/ade/cortana/commit/4823395e67089fb736c1a27d8b05ed29d86e5a4a))
+
 ## [0.74.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.4...v0.74.5) (2026-11-13)
 
 
