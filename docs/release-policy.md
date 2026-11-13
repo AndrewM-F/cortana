@@ -14,9 +14,9 @@ configuration; the lane runs the framework's local release mode, so it names no 
   (a GitLab "Tag Push" trigger). `desktop-daily-macos` (CircleCI macOS, Apple silicon) cuts that
   tag's daily, builds the macOS ARM64 installer and update archive with both Rust sidecars
   (ad-hoc signed), signs the daily and stable descriptors with the update key (key id
-  `cortana-desktop-2026b`), adds the App Library add-on and uploads the staged tree to the
-  release feed (`https://adea.dev/releases/cortana/`, channel pointers last), then verifies the
-  feed.
+  `cortana-desktop-2026b`), adds the App Library add-on and uploads the release to the release
+  feed (`https://adea.dev/releases/cortana/`). It verifies the release from the feed before the
+  channel pointers go up, and links every file on the GitLab release.
 - `desktop-daily-linux` adds the Linux x64 build to the same release, on a native x86-64 VM.
   Electrobun's linux-x64 Hutch cannot run under Rosetta, which is why this left the Mac's
   emulated Docker runner.
@@ -27,8 +27,10 @@ configuration; the lane runs the framework's local release mode, so it names no 
 - The jobs form one job group, `desktop-release-lane`, serialized as a unit by the `serial-group`
   on its workflow invocation, so one tag's lane finishes before the next tag's starts. Inside a
   tag, the Linux daily runs after the macOS daily (whatever its outcome), since both rewrite the
-  release's shared files. The R2 token is in the CircleCI context `release-feed`, and the update and add-on keys (`DESKTOP_UPDATE_SIGNING_KEY_B64`,
-  `CORTANA_ADDON_SIGNING_KEY_B64`) are in `cortana-desktop-release`.
+  release's shared files. The R2 token is in the CircleCI context `release-feed`, the update and
+  add-on keys (`DESKTOP_UPDATE_SIGNING_KEY_B64`, `CORTANA_ADDON_SIGNING_KEY_B64`) are in
+  `cortana-desktop-release`, and `release-please` holds `GITLAB_RELEASE_TOKEN`, which links the
+  published files on the GitLab release.
 - Windows x64 has no release runner yet, so a release records it as skipped.
   `release-local.sh desktop` (adea-ai/misc/local-release) runs the same steps by hand and stays
   the fallback (daily and stable only).
