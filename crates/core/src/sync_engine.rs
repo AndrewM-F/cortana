@@ -27,6 +27,15 @@ pub const SYNC_GENERATION_META: &str = "sync.generation";
 /// Minimum peer acknowledgement at the last journal compaction. Imports only
 /// re-run compaction once acknowledgements have advanced past it.
 const SYNC_COMPACTED_THROUGH_META: &str = "sync.compacted_through";
+/// Journal history a store keeps while no sync peer is registered. Older
+/// superseded entries are compacted; every object's latest entry stays, so a
+/// device that pairs later receives the full current state instead of the
+/// history (see [`compact_journal_by_retention`]).
+pub const SYNC_JOURNAL_RETENTION_DAYS: i64 = 30;
+/// Unix time of the last no-peer retention pass. Journaled writes run the
+/// pass at most once per [`SYNC_RETENTION_CHECK_INTERVAL_SECONDS`].
+const SYNC_RETENTION_CHECKED_META: &str = "sync.retention_checked_at";
+const SYNC_RETENTION_CHECK_INTERVAL_SECONDS: i64 = 6 * 60 * 60;
 const DOCUMENT_COLUMNS: &[&str] = &[
     "id",
     "source",
@@ -600,6 +609,96 @@ fn compact_journal_if_acks_advanced(transaction: &Transaction<'_>) -> Result<usi
     compact_journal(transaction, minimum_ack, compacted_through)
 }
 
+fn has_sync_peers(transaction: &Transaction<'_>) -> Result<bool> {
+    Ok(transaction
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_watermarks)")?
+        .query_row([], |row| row.get(0))?)
+}
+
+/// The highest journal ID at or below which every entry is older than the
+/// retention window at `now`, scanning only the entries above `from` (a
+/// previous boundary). The scan stops at the first entry inside the window,
+/// so a clock that stepped back can only keep entries longer; a timestamp
+/// SQLite cannot parse counts as inside the window.
+fn retention_boundary(
+    transaction: &Transaction<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+    from: i64,
+) -> Result<i64> {
+    let cutoff = now - chrono::Duration::days(SYNC_JOURNAL_RETENTION_DAYS);
+    let first_retained: Option<i64> = transaction
+        .prepare_cached(
+            "SELECT journal_id FROM sync_journal
+             WHERE journal_id > ?1
+               AND COALESCE(julianday(changed_at) >= julianday(?2), 1)
+             ORDER BY journal_id LIMIT 1",
+        )?
+        .query_row(params![from, cutoff.to_rfc3339()], |row| row.get(0))
+        .optional()?;
+    Ok(match first_retained {
+        Some(journal_id) => journal_id - 1,
+        None => journal_high_water(transaction)?,
+    }
+    .max(from))
+}
+
+/// With no registered peer there is no ack to compact against, and the
+/// journal used to grow without bound. Keep [`SYNC_JOURNAL_RETENTION_DAYS`]
+/// of history and compact superseded entries older than that, recording the
+/// boundary as the compaction point. Export only ever sends each object's
+/// latest entry, and compaction never removes one, so a peer whose cursor is
+/// below the compaction point (a new peer has none) still receives every
+/// object changed since its cursor in its current state: a snapshot. Once a
+/// peer is registered, ack-based compaction takes over from that point.
+fn compact_journal_by_retention(
+    transaction: &Transaction<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+    full_scan: bool,
+) -> Result<usize> {
+    if has_sync_peers(transaction)? {
+        return Ok(0);
+    }
+    let compacted_through = if full_scan {
+        None
+    } else {
+        sync_meta_i64(transaction, SYNC_COMPACTED_THROUGH_META)?
+    };
+    let from = compacted_through.unwrap_or(0).max(0);
+    let boundary = retention_boundary(transaction, now, from)?;
+    if boundary <= 0 || (compacted_through.is_some() && boundary <= from) {
+        return Ok(0);
+    }
+    compact_journal(transaction, boundary, compacted_through)
+}
+
+/// Run [`compact_journal_by_retention`] from a journaled write, at most once
+/// per check interval: one cached meta read per write otherwise.
+fn compact_journal_by_retention_if_due(transaction: &Transaction<'_>) -> Result<usize> {
+    let now = chrono::Utc::now();
+    let checked_at: Option<i64> = transaction
+        .prepare_cached("SELECT value FROM meta WHERE key=?1")?
+        .query_row(params![SYNC_RETENTION_CHECKED_META], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|value| value.parse().ok());
+    if checked_at.is_some_and(|checked_at| {
+        (now.timestamp() - checked_at).abs() < SYNC_RETENTION_CHECK_INTERVAL_SECONDS
+    }) {
+        return Ok(0);
+    }
+    transaction
+        .prepare_cached(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )?
+        .execute(params![
+            SYNC_RETENTION_CHECKED_META,
+            now.timestamp().to_string()
+        ])?;
+    compact_journal_by_retention(transaction, now, false)
+}
+
 /// Highest journal ID this store has ever issued; compaction never lowers it.
 fn journal_high_water(transaction: &Transaction<'_>) -> Result<i64> {
     Ok(transaction.query_row(
@@ -692,6 +791,7 @@ fn journal_state_in_transaction(
             changed_at
         ],
     )?;
+    compact_journal_by_retention_if_due(transaction)?;
     Ok(true)
 }
 
@@ -1308,14 +1408,23 @@ impl Store {
     }
 
     /// Compact the journal, dropping superseded entries that every peer has
-    /// acknowledged. The latest entry per object always stays: conflict
+    /// acknowledged, or, with no peer registered, those older than the
+    /// retention window. The latest entry per object always stays: conflict
     /// detection and catch-up decisions read it.
     pub fn sync_compact(&self) -> Result<usize> {
+        self.sync_compact_at(chrono::Utc::now())
+    }
+
+    fn sync_compact_at(&self, now: chrono::DateTime<chrono::Utc>) -> Result<usize> {
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
-        let minimum_ack = minimum_peer_ack(&transaction)?;
         // The explicit command rescans the whole journal.
-        let deleted = compact_journal(&transaction, minimum_ack, None)?;
+        let deleted = if has_sync_peers(&transaction)? {
+            let minimum_ack = minimum_peer_ack(&transaction)?;
+            compact_journal(&transaction, minimum_ack, None)?
+        } else {
+            compact_journal_by_retention(&transaction, now, true)?
+        };
         transaction.commit()?;
         Ok(deleted)
     }
@@ -5583,6 +5692,224 @@ mod tests {
             document_content(&store_b, "doc-1").as_deref(),
             Some("version two")
         );
+    }
+
+    /// Backdate every journal entry of `source_id` by `days`.
+    fn backdate_journal(store: &Store, source_id: &str, days: i64) {
+        let connection = store.sync_write_connection().lock().expect("lock");
+        connection
+            .execute(
+                "UPDATE sync_journal SET changed_at=?2 WHERE object_id=?1",
+                params![
+                    crate::store::stable_id("test", source_id),
+                    (Utc::now() - chrono::Duration::days(days)).to_rfc3339()
+                ],
+            )
+            .expect("backdate");
+    }
+
+    /// Make the next journaled write run the retention check.
+    fn retention_check_due(store: &Store) {
+        let connection = store.sync_write_connection().lock().expect("lock");
+        connection
+            .execute(
+                "DELETE FROM meta WHERE key=?1",
+                params![SYNC_RETENTION_CHECKED_META],
+            )
+            .expect("clear retention check");
+    }
+
+    fn journal_revisions(store: &Store, source_id: &str) -> Vec<i64> {
+        let connection = store.sync_write_connection().lock().expect("lock");
+        let mut statement = connection
+            .prepare("SELECT revision FROM sync_journal WHERE object_id=?1 ORDER BY revision")
+            .expect("prepare");
+        statement
+            .query_map(params![crate::store::stable_id("test", source_id)], |row| {
+                row.get(0)
+            })
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<i64>>>()
+            .expect("revisions")
+    }
+
+    fn compaction_point(store: &Store) -> Option<i64> {
+        let mut connection = store.sync_write_connection().lock().expect("lock");
+        let transaction = connection.transaction().expect("transaction");
+        sync_meta_i64(&transaction, SYNC_COMPACTED_THROUGH_META).expect("meta")
+    }
+
+    #[test]
+    fn journal_without_peers_keeps_thirty_days_of_history() {
+        let peers = paired_stores();
+        let store = &peers.store_a;
+        for content in ["one", "two", "three"] {
+            store.upsert(&document("old", content), &[]).unwrap();
+        }
+        store.upsert(&document("recent", "one"), &[]).unwrap();
+        store.upsert(&document("recent", "two"), &[]).unwrap();
+        store.upsert(&document("deleted", "gone"), &[]).unwrap();
+        backdate_journal(store, "old", 45);
+        backdate_journal(store, "deleted", 45);
+        // Inside the window, if only just.
+        backdate_journal(store, "recent", SYNC_JOURNAL_RETENTION_DAYS - 1);
+        assert_eq!(journal_count(store), 6);
+        assert!(
+            store.sync_status().unwrap()["peers"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // The check runs from a journaled write once it is due.
+        retention_check_due(store);
+        store.upsert(&document("fresh", "one"), &[]).unwrap();
+        assert_eq!(
+            journal_revisions(store, "old"),
+            vec![3],
+            "latest entry stays"
+        );
+        assert_eq!(journal_revisions(store, "recent"), vec![1, 2]);
+        assert_eq!(journal_revisions(store, "deleted"), vec![1]);
+        assert_eq!(journal_count(store), 5);
+        let point = compaction_point(store).expect("compaction point recorded");
+        assert_eq!(
+            point,
+            local_high_water(store) - 4,
+            "the boundary is the last entry before the first inside the window"
+        );
+
+        // Within the check interval later writes do not rescan.
+        backdate_journal(store, "recent", 45);
+        store.upsert(&document("fresh", "two"), &[]).unwrap();
+        assert_eq!(journal_revisions(store, "recent"), vec![1, 2]);
+        // The explicit command applies the same window.
+        assert_eq!(store.sync_compact().unwrap(), 1);
+        assert_eq!(journal_revisions(store, "recent"), vec![2]);
+        assert_eq!(journal_revisions(store, "fresh"), vec![1, 2]);
+        // A deleted object keeps its tombstone so a later peer learns of it.
+        store
+            .reconcile(
+                "test",
+                "demo",
+                &["old".into(), "recent".into(), "fresh".into()],
+            )
+            .unwrap();
+        backdate_journal(store, "deleted", 45);
+        assert_eq!(store.sync_compact_at(Utc::now()).unwrap(), 1);
+        assert_eq!(journal_revisions(store, "deleted"), vec![2]);
+    }
+
+    #[test]
+    fn peer_paired_after_retention_compaction_receives_a_snapshot() {
+        let peers = paired_stores();
+        let PeerStores {
+            store_a,
+            store_b,
+            device_a,
+            device_b,
+            recovery,
+            ..
+        } = &peers;
+        for content in ["one", "two", "three"] {
+            store_a.upsert(&document("doc", content), &[]).unwrap();
+        }
+        store_a.upsert(&document("other", "kept"), &[]).unwrap();
+        store_a
+            .upsert(&document("gone", "deleted later"), &[])
+            .unwrap();
+        store_a
+            .reconcile("test", "demo", &["doc".into(), "other".into()])
+            .unwrap();
+        store_a
+            .remember(&memory_input("note", "remembered"))
+            .unwrap();
+        for source_id in ["doc", "other", "gone"] {
+            backdate_journal(store_a, source_id, 60);
+        }
+        {
+            let connection = store_a.sync_write_connection().lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE sync_journal SET changed_at=?1 WHERE object_kind='memory'",
+                    params![(Utc::now() - chrono::Duration::days(60)).to_rfc3339()],
+                )
+                .unwrap();
+        }
+        assert!(store_a.sync_compact().unwrap() >= 3);
+        assert_eq!(journal_revisions(store_a, "doc"), vec![3]);
+        assert_eq!(journal_revisions(store_a, "gone"), vec![2]);
+        let point = compaction_point(store_a).expect("compaction point");
+        assert_eq!(point, local_high_water(store_a));
+
+        // B has no cursor, far below the compaction point: it gets every
+        // object's current state and the tombstone, not the history.
+        let export = store_a.sync_export_bundle(device_b, 500).unwrap();
+        assert_eq!(export.entries.len(), 4);
+        assert!(export.entries.iter().all(|entry| entry.journal_id <= point));
+        let report = exchange(store_a, device_b, recovery, store_b);
+        assert_eq!(report.entries, 4);
+        assert!(!report.needs_resync && !report.quarantined);
+        assert_eq!(document_content(store_b, "doc").as_deref(), Some("three"));
+        assert_eq!(document_content(store_b, "other").as_deref(), Some("kept"));
+        assert_eq!(document_content(store_b, "gone"), None);
+        assert_eq!(
+            store_b.memory_stats().unwrap().active,
+            1,
+            "memories travel in the snapshot too"
+        );
+
+        // Paired, both directions converge as usual from here.
+        exchange(store_b, device_a, recovery, store_a);
+        assert_eq!(
+            acked_watermark(store_a, device_b),
+            local_high_water(store_a)
+        );
+        store_b.upsert(&document("doc", "from b"), &[]).unwrap();
+        exchange(store_b, device_a, recovery, store_a);
+        assert_eq!(document_content(store_a, "doc").as_deref(), Some("from b"));
+        store_a.upsert(&document("other", "from a"), &[]).unwrap();
+        let report = exchange(store_a, device_b, recovery, store_b);
+        assert_eq!(report.applied, 1);
+        assert_eq!(
+            document_content(store_b, "other").as_deref(),
+            Some("from a")
+        );
+        assert_eq!(document_content(store_b, "doc").as_deref(), Some("from b"));
+    }
+
+    #[test]
+    fn retention_never_drops_entries_a_registered_peer_has_not_acknowledged() {
+        let peers = paired_stores();
+        let PeerStores {
+            store_a,
+            store_b,
+            device_a,
+            device_b,
+            recovery,
+            ..
+        } = &peers;
+        store_a.upsert(&document("doc", "one"), &[]).unwrap();
+        exchange(store_a, device_b, recovery, store_b);
+        exchange(store_b, device_a, recovery, store_a);
+        let acked = acked_watermark(store_a, device_b);
+        // Unacknowledged history, all of it far outside the window.
+        store_a.upsert(&document("doc", "two"), &[]).unwrap();
+        store_a.upsert(&document("doc", "three"), &[]).unwrap();
+        backdate_journal(store_a, "doc", 90);
+        retention_check_due(store_a);
+        store_a.upsert(&document("other", "one"), &[]).unwrap();
+        // Only the acknowledged revision superseded since the ack goes.
+        assert_eq!(store_a.sync_compact().unwrap(), 1);
+        assert_eq!(
+            journal_revisions(store_a, "doc"),
+            vec![2, 3],
+            "only the acknowledged, superseded revision went"
+        );
+        assert_eq!(compaction_point(store_a), Some(acked));
+        let report = exchange(store_a, device_b, recovery, store_b);
+        assert_eq!(report.entries, 2);
+        assert_eq!(document_content(store_b, "doc").as_deref(), Some("three"));
     }
 
     #[test]

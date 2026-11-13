@@ -57,6 +57,10 @@ request_concurrency = 4
 # changes. Set either value to 0 to disable reuse without deleting prior cache rows.
 cache_max_entries = 10000
 cache_ttl_seconds = 3600
+# Keep vector search data in memory after the first search (about one byte per dimension per
+# chunk: 27 MB for 64k 384-dimension chunks); released after the idle period.
+vector_cache = false
+vector_cache_idle_seconds = 600
 
 [memory]
 # Native agent memory is explicit-write only; source ingestion never copies documents here.

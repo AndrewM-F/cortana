@@ -8911,3 +8911,260 @@ fn request_reads_skip_documents_with_unreadable_acls() {
     assert!(detail.backlinks.iter().all(|link| link.id != bad_id));
     assert!(detail.surrounding.iter().all(|item| item.id != bad_id));
 }
+
+/// The prefilter fixture: 80 documents over two projects, three sources and
+/// four ACLs, three 24-dimension chunks each, with repeated vectors.
+fn vector_cache_fixture(store: &Store) -> Vec<Vec<f32>> {
+    let vectors = test_vectors(0x5eed, 240, 24);
+    for (index, chunk_vectors) in vectors.chunks(3).enumerate() {
+        let mut document = document(&format!("doc-{index:03}"), "text");
+        document.project = ["alpha", "beta"][index % 2].into();
+        document.source = ["mail", "notes", "wiki"][index % 3].into();
+        document.acl = match index % 4 {
+            0 => Vec::new(),
+            1 => vec!["team-a".into()],
+            2 => vec!["team-b".into()],
+            _ => vec!["team-a".into(), "team-b".into()],
+        };
+        let chunks = chunk_vectors
+            .iter()
+            .enumerate()
+            .map(|(ordinal, vector)| {
+                let vector = if index % 5 == 0 {
+                    vectors[7].clone()
+                } else {
+                    vector.clone()
+                };
+                (format!("chunk {index} {ordinal}"), vector)
+            })
+            .collect::<Vec<_>>();
+        store.upsert(&document, &chunks).expect("upsert");
+    }
+    vectors
+}
+
+/// Every scope, principal and limit the cache must answer like SQLite.
+fn assert_vector_cache_parity(store: &Store, queries: &[Vec<f32>], context: &str) {
+    let principals: [&[String]; 3] = [&["*".into()], &["team-a".into()], &["team-b".into()]];
+    let scopes = [
+        (None, None),
+        (Some("alpha"), None),
+        (None, Some("notes")),
+        (Some("beta"), Some("wiki")),
+        (Some("missing"), None),
+    ];
+    for query in queries {
+        for principal in principals {
+            for (project, source) in scopes {
+                for limit in [1, 5, 20, 400] {
+                    let exact = store
+                        .semantic_ids_exact_scoped(query, project, source, limit, principal)
+                        .expect("exact");
+                    let cached = store
+                        .semantic_ids_scoped(query, project, source, limit, principal)
+                        .expect("cached");
+                    assert_eq!(
+                        cached, exact,
+                        "{context}: {principal:?} {project:?} {source:?} limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_cache_returns_the_uncached_ranking() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let vectors = vector_cache_fixture(&store);
+    {
+        let connection = store.writer();
+        // An unreadable ACL hides its document; an unquantizable vector and
+        // one of another dimension are always rescored.
+        connection
+            .execute(
+                "UPDATE documents SET acl_json='not json' WHERE source_id='doc-004'",
+                [],
+            )
+            .expect("break an ACL");
+        connection
+            .execute(
+                "UPDATE chunk_vectors SET quantized=x'' WHERE chunk_rowid=(SELECT min(chunk_rowid) FROM chunk_vectors)",
+                [],
+            )
+            .expect("unquantizable row");
+        connection
+            .execute(
+                "UPDATE chunk_vectors SET quantized=x'0102' WHERE chunk_rowid=(SELECT max(chunk_rowid) FROM chunk_vectors)",
+                [],
+            )
+            .expect("other dimension row");
+    }
+    let queries = test_vectors(0xfeed, 4, 24)
+        .into_iter()
+        .chain([vectors[7].clone(), vectors[100].clone(), vec![0.0; 24]])
+        .collect::<Vec<_>>();
+    let principals: [&[String]; 2] = [&["*".into()], &["team-a".into()]];
+    let uncached = queries
+        .iter()
+        .flat_map(|query| {
+            principals.iter().map(|principal| {
+                store
+                    .semantic_ids_scoped(query, Some("alpha"), None, 20, principal)
+                    .expect("uncached")
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(!store.vector_cache.is_loaded(), "off by default");
+
+    store
+        .configure_vector_cache(true, std::time::Duration::from_secs(600))
+        .expect("enable");
+    assert_vector_cache_parity(&store, &queries, "cached");
+    assert!(store.vector_cache.is_loaded());
+    assert!(store.vector_cache_resident_bytes() > 240 * 24);
+    let cached = queries
+        .iter()
+        .flat_map(|query| {
+            principals.iter().map(|principal| {
+                store
+                    .semantic_ids_scoped(query, Some("alpha"), None, 20, principal)
+                    .expect("cached")
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cached, uncached);
+
+    store
+        .configure_vector_cache(false, std::time::Duration::from_secs(600))
+        .expect("disable");
+    assert_eq!(
+        store.vector_cache_resident_bytes(),
+        0,
+        "disabling releases it"
+    );
+}
+
+#[test]
+fn vector_cache_follows_writes_from_any_writer() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    store
+        .ensure_fingerprint("old:model:24")
+        .expect("fingerprint");
+    let vectors = vector_cache_fixture(&store);
+    store
+        .configure_vector_cache(true, std::time::Duration::from_secs(600))
+        .expect("enable");
+    let probe = test_vectors(0xabc, 1, 24).remove(0);
+    let queries = [probe.clone(), vectors[7].clone()];
+    assert_vector_cache_parity(&store, &queries, "loaded");
+    let top = |store: &Store| {
+        store
+            .semantic_ids_scoped(&probe, None, None, 1, &["*".into()])
+            .expect("search")
+            .first()
+            .map(|(id, _)| id.clone())
+    };
+
+    // A new chunk equal to the query wins at once.
+    let mut new_document = document("new", "new");
+    new_document.project = "alpha".into();
+    store
+        .upsert(&new_document, &[("probe".into(), probe.clone())])
+        .expect("insert");
+    let inserted = top(&store).expect("a result");
+    assert_vector_cache_parity(&store, &queries, "after insert");
+
+    // Re-embedding it in place moves it away again.
+    store
+        .upsert_preserving_project(&new_document, &[("probe".into(), vectors[1].clone())])
+        .expect("re-embed");
+    assert_ne!(top(&store).as_deref(), Some(inserted.as_str()));
+    assert_vector_cache_parity(&store, &queries, "after re-embed");
+
+    // A write through another connection set, as another process writes.
+    let other = Store::open(&path).expect("open other");
+    new_document.content = "rewritten elsewhere".into();
+    other
+        .upsert(
+            &new_document,
+            &[("rewritten elsewhere".into(), probe.clone())],
+        )
+        .expect("other process insert");
+    assert_eq!(top(&store), Some(inserted.clone()));
+    assert_vector_cache_parity(&store, &queries, "after another writer");
+
+    // Deleting the document drops its chunk.
+    let kept = (0..80)
+        .step_by(2)
+        .map(|index| format!("doc-{index:03}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        other.reconcile("test", "alpha", &kept).expect("reconcile"),
+        1
+    );
+    assert_vector_cache_parity(&store, &queries, "after delete");
+    assert!(
+        store
+            .semantic_ids_scoped(&probe, None, None, 400, &["*".into()])
+            .expect("search")
+            .iter()
+            .all(|(id, _)| id != &inserted)
+    );
+
+    // ACL changes reach the cached visibility.
+    store
+        .backfill_project_acls(&[("alpha".into(), vec!["team-b".into()])])
+        .expect("backfill");
+    assert_vector_cache_parity(&store, &queries, "after an ACL change");
+
+    // A new embedding generation replaces every vector.
+    store
+        .begin_embedding_rebuild("old:model:24", "new:model:24")
+        .expect("begin rebuild");
+    let chunks = store
+        .embedding_rebuild_chunks(None, 10_000)
+        .expect("rebuild chunks");
+    let replacements = test_vectors(0x7777, chunks.len(), 24);
+    store
+        .stage_embedding_rebuild(
+            &chunks
+                .into_iter()
+                .zip(replacements)
+                .map(|((id, _), vector)| (id, vector))
+                .collect::<Vec<_>>(),
+        )
+        .expect("stage");
+    store
+        .commit_embedding_rebuild("old:model:24", "new:model:24")
+        .expect("commit");
+    assert_vector_cache_parity(&store, &queries, "after a rebuild");
+}
+
+#[test]
+fn vector_cache_is_released_after_the_idle_period() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let vectors = vector_cache_fixture(&store);
+    store
+        .configure_vector_cache(true, std::time::Duration::from_millis(50))
+        .expect("enable");
+    store
+        .semantic_ids_scoped(&vectors[0], None, None, 5, &["*".into()])
+        .expect("search");
+    assert!(store.vector_cache.is_loaded());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.vector_cache.is_loaded() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!store.vector_cache.is_loaded(), "released when idle");
+    assert_eq!(store.vector_cache_resident_bytes(), 0);
+    // The next search loads it again.
+    store
+        .semantic_ids_scoped(&vectors[0], None, None, 5, &["*".into()])
+        .expect("search");
+    assert!(store.vector_cache.is_loaded());
+}

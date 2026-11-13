@@ -19,6 +19,7 @@ const MAX_APPLE_NOTES_FOLDER_NAME_CHARS: usize = 128;
 // cannot be represented before the freshness bound is converted at runtime.
 const MAX_VALIDATION_MAX_AGE_HOURS: u64 = (i64::MAX as u64) / 3_600;
 const MAX_SYNC_FRESHNESS_HOURS: u64 = 8_760;
+const MAX_VECTOR_CACHE_IDLE_SECONDS: u64 = 86_400;
 const SUPPORTED_SOURCE_KINDS: &[&str] = &[
     "filesystem",
     "apple-notes",
@@ -173,6 +174,13 @@ pub struct QueryConfig {
     pub cache_max_entries: usize,
     #[serde(default = "default_query_cache_ttl")]
     pub cache_ttl_seconds: u64,
+    /// Keep the vector scan's inputs in memory after the first search
+    /// instead of reading them through SQLite on every search.
+    #[serde(default)]
+    pub vector_cache: bool,
+    /// Release the vector cache after this many seconds without a search.
+    #[serde(default = "default_query_vector_cache_idle")]
+    pub vector_cache_idle_seconds: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -414,6 +422,8 @@ impl Default for QueryConfig {
             request_concurrency: default_query_concurrency(),
             cache_max_entries: default_query_cache_entries(),
             cache_ttl_seconds: default_query_cache_ttl(),
+            vector_cache: false,
+            vector_cache_idle_seconds: default_query_vector_cache_idle(),
         }
     }
 }
@@ -631,6 +641,10 @@ fn validate_source_definitions(config: &Config) -> Result<()> {
     anyhow::ensure!(
         enabled_graph_edges.is_subset(&released_graph_edges),
         "knowledge graph enabled edge kinds must be a subset of released derivations"
+    );
+    anyhow::ensure!(
+        (1..=MAX_VECTOR_CACHE_IDLE_SECONDS).contains(&config.query.vector_cache_idle_seconds),
+        "query vector_cache_idle_seconds must be between 1 and {MAX_VECTOR_CACHE_IDLE_SECONDS}"
     );
     anyhow::ensure!(
         (1..=1_000_000).contains(&config.memory.max_active),
@@ -1028,6 +1042,10 @@ const fn default_query_cache_entries() -> usize {
 
 const fn default_query_cache_ttl() -> u64 {
     3_600
+}
+
+const fn default_query_vector_cache_idle() -> u64 {
+    600
 }
 
 const fn default_memory_max_active() -> usize {

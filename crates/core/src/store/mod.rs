@@ -44,9 +44,11 @@ mod migrations;
 mod search;
 mod stats;
 mod sync_state;
+mod vector_cache;
 
 pub use self::audit::DEFAULT_AUDIT_MAX_EVENTS;
 pub use self::locking::{RecoverAfterPanic, lock_recovering};
+pub use self::vector_cache::DEFAULT_VECTOR_CACHE_IDLE;
 
 use self::audit::record_audit_in_transaction;
 use self::code_index::{
@@ -187,6 +189,8 @@ pub struct Store {
     cache_hits: Arc<cache_hits::HitLedger>,
     /// Audit rows queued in memory and written in batches; see `audit`.
     audit: Arc<audit::AuditLedger>,
+    /// Opt-in in-memory vector scan inputs; see `vector_cache`.
+    vector_cache: Arc<vector_cache::VectorCache>,
 }
 
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
@@ -1036,6 +1040,7 @@ impl Store {
             memory_stats_connection: Arc::new(Mutex::new(memory_stats_connection)),
             probe_connection: Arc::new(Mutex::new(probe_connection)),
             memory_max_active: Arc::new(AtomicUsize::new(memory::DEFAULT_MEMORY_MAX_ACTIVE)),
+            vector_cache: Arc::new(vector_cache::VectorCache::new()),
         })
     }
 
@@ -1078,6 +1083,24 @@ impl Store {
         self.memory_max_active
             .store(max_active, AtomicOrdering::Release);
         Ok(())
+    }
+
+    /// Turn the in-memory vector cache on or off for every clone of this
+    /// store, releasing a loaded cache after `idle` without a vector search.
+    /// Off (the default) keeps nothing resident beyond SQLite's own caches.
+    pub fn configure_vector_cache(&self, enabled: bool, idle: Duration) -> Result<()> {
+        anyhow::ensure!(
+            !idle.is_zero(),
+            "vector cache idle period must be at least one second"
+        );
+        self.vector_cache.configure(enabled, idle);
+        Ok(())
+    }
+
+    /// Bytes the loaded vector cache holds; zero when off or released.
+    #[doc(hidden)]
+    pub fn vector_cache_resident_bytes(&self) -> usize {
+        self.vector_cache.resident_bytes()
     }
 
     pub fn corpus_revision(&self) -> Result<u64> {
@@ -1590,6 +1613,34 @@ fn quantize_embedding(embedding: &[f32]) -> Vec<u8> {
 fn cosine_with_quantized(query: &[f32], query_norm: f32, quantized: &[u8]) -> f32 {
     let (dot, stored_norm) = dot_and_stored_norm(query, quantized, |value| f32::from(value as i8));
     cosine_from_parts(dot, query_norm, stored_norm)
+}
+
+/// The dot product of `query` and an int8 vector, summed exactly as
+/// [`dot_and_stored_norm`] sums it, so with [`quantized_norm`] it gives
+/// [`cosine_with_quantized`]'s score bit for bit.
+#[inline]
+fn quantized_dot(query: &[f32], stored: &[i8]) -> f32 {
+    const LANES: usize = 8;
+    let (query_lanes, query_tail) = query.as_chunks::<LANES>();
+    let (stored_lanes, stored_tail) = stored.as_chunks::<LANES>();
+    let mut dot = [0.0_f32; LANES];
+    for (left, right) in query_lanes.iter().zip(stored_lanes) {
+        for lane in 0..LANES {
+            dot[lane] += left[lane] * f32::from(right[lane]);
+        }
+    }
+    let mut dot_sum =
+        ((dot[0] + dot[1]) + (dot[2] + dot[3])) + ((dot[4] + dot[5]) + (dot[6] + dot[7]));
+    for (left, right) in query_tail.iter().zip(stored_tail) {
+        dot_sum += left * f32::from(*right);
+    }
+    dot_sum
+}
+
+/// The squared norm of an int8 vector as [`dot_and_stored_norm`] sums it;
+/// `zeros` is a zero query of the same length.
+fn quantized_norm(zeros: &[f32], quantized: &[u8]) -> f32 {
+    dot_and_stored_norm(zeros, quantized, |value| f32::from(value as i8)).1
 }
 
 /// Quantize every pending chunk vector (`quantized IS NULL`): chunks

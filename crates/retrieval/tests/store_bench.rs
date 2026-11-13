@@ -222,6 +222,19 @@ fn measure_after<T>(
     );
 }
 
+/// This process's resident set size, where `/proc` reports it.
+fn resident_kib() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
@@ -371,6 +384,86 @@ fn store_and_retrieval_benchmark() {
                 .expect("semantic")
         },
     );
+    // The opt-in in-memory vector cache: load cost, resident memory, the
+    // same scans, and the exact ranking.
+    let resident_before = resident_kib();
+    store
+        .configure_vector_cache(true, Duration::from_secs(600))
+        .expect("enable vector cache");
+    let started = Instant::now();
+    store
+        .semantic_ids_scoped(&queries[0].1, None, None, 80, &owner)
+        .expect("semantic");
+    println!(
+        "BENCH {:<40} total {:>9.1} ms   (cache {:.1} MB; process RSS {} -> {} MB)",
+        "vector cache load (first search)",
+        millis(started.elapsed()),
+        store.vector_cache_resident_bytes() as f64 / 1e6,
+        resident_before.map_or(-1, |kib| (kib / 1024) as i64),
+        resident_kib().map_or(-1, |kib| (kib / 1024) as i64),
+    );
+    measure("vector scan cached (owner, limit 80)", 32, |iteration| {
+        let (_, vector) = &queries[iteration % queries.len()];
+        store
+            .semantic_ids_scoped(vector, None, None, 80, &owner)
+            .expect("semantic")
+    });
+    measure("vector scan cached (team-a, limit 80)", 32, |iteration| {
+        let (_, vector) = &queries[iteration % queries.len()];
+        store
+            .semantic_ids_scoped(vector, None, None, 80, &team_a)
+            .expect("semantic")
+    });
+    measure(
+        "vector scan cached (team-a, project+source)",
+        32,
+        |iteration| {
+            let (_, vector) = &queries[iteration % queries.len()];
+            store
+                .semantic_ids_scoped(vector, Some("beta"), Some("mail"), 80, &team_a)
+                .expect("semantic")
+        },
+    );
+    measure(
+        "vector scan cached (team-a, project filter)",
+        32,
+        |iteration| {
+            let (_, vector) = &queries[iteration % queries.len()];
+            store
+                .semantic_ids_scoped(vector, Some("beta"), None, 80, &team_a)
+                .expect("semantic")
+        },
+    );
+    measure(
+        "hybrid search cached (owner, unfiltered)",
+        32,
+        |iteration| {
+            let (query, vector) = &queries[iteration % queries.len()];
+            retrieval::search(&store, query, vector, None, None, 10).expect("search")
+        },
+    );
+    for (_, vector) in &queries {
+        for (principal, project, source, limit) in [
+            (&owner, None, None, 10),
+            (&owner, None, None, 80),
+            (&team_a, None, None, 80),
+            (&team_a, Some("beta"), None, 160),
+            (&team_a, Some("beta"), Some("mail"), 80),
+        ] {
+            assert_eq!(
+                store
+                    .semantic_ids_scoped(vector, project, source, limit, principal)
+                    .expect("cached"),
+                store
+                    .semantic_ids_exact_scoped(vector, project, source, limit, principal)
+                    .expect("exact"),
+                "cached vector scan differs from the exact scan"
+            );
+        }
+    }
+    store
+        .configure_vector_cache(false, Duration::from_secs(600))
+        .expect("disable vector cache");
     measure("lexical (team-a, limit 80)", 32, |iteration| {
         let (query, _) = &queries[iteration % queries.len()];
         store
