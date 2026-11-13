@@ -1943,3 +1943,50 @@ test('local runtime section opens active secret file path in desktop', async () 
     await screen.findByText('Opened the active secret file in your default application.')
   ).toBeTruthy()
 })
+test('a renamed workspace still opens its own logo picker', async () => {
+  render(() => <App />)
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+  )
+  await openSidebarDestination('Settings')
+  await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy())
+  fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Add workspace' }))
+  const displayName = (await screen.findAllByLabelText('Display name')).at(-1) as HTMLInputElement
+  // A new workspace without sources derives its id from its name, so this
+  // rename changes the id the card was created with.
+  fireEvent.input(displayName, { target: { value: 'Research' } })
+  const picker = screen.getByLabelText('Upload logo file for Research') as HTMLInputElement
+  let pickerClicks = 0
+  picker.addEventListener('click', () => {
+    pickerClicks += 1
+  })
+  fireEvent.click(screen.getByLabelText('Upload logo for Research'))
+  expect(pickerClicks).toBe(1)
+})
+test('discarding settings edits keeps the remembered Knowledge snapshot', async () => {
+  const originalConfirm = window.confirm
+  window.confirm = () => true
+  try {
+    render(() => <App />)
+    await flushDesktopBootstrap()
+    await waitFor(() => expect(state.getDocumentsCalls.length).toBeGreaterThan(0))
+    await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+    await openSidebarDestination('Settings')
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy())
+    fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+    fireEvent.input((await screen.findAllByLabelText('Display name'))[0], {
+      target: { value: 'Unsaved name' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Discard/ }))
+    await waitFor(() =>
+      expect(isActionDisabled(screen.getByRole('button', { name: /Discard/ }))).toBe(true)
+    )
+    await flushDesktopBootstrap()
+    fireEvent.click(screen.getByRole('button', { name: 'Knowledge' }))
+    // A reload that changed nothing keeps the cached list: it paints at once.
+    expect(screen.queryByText('Loading documents…')).toBeNull()
+  } finally {
+    window.confirm = originalConfirm
+  }
+})

@@ -23,8 +23,8 @@ import {
   Trash2,
   Zap,
 } from 'lucide-solid'
-import { createEffect, createMemo, createSignal, onCleanup, For, Index, Show } from 'solid-js'
-import { cn } from '@/lib/utils'
+import { createEffect, createMemo, createSignal, on, onCleanup, For, Index, Show } from 'solid-js'
+import { cn } from '@adea-ai/ui/lib/utils'
 import {
   Dialog,
   DialogContent,
@@ -35,6 +35,7 @@ import {
   DialogTrigger,
 } from '@adea-ai/ui/components/ui/dialog'
 import { WorkspaceLogo } from '../../workspaceLogos'
+import { sourceJobOperationLabel } from '../../sourceJobs'
 import { SourceIcon } from '../sourceIcons'
 import { sourceDisplayName } from '../sourceIconData'
 import {
@@ -72,12 +73,8 @@ import type {
 import { useSettingsConfirm } from './SettingsConfirm'
 import { type SettingsSectionProps } from './settingsSectionProps'
 import { StatusGlyph } from './SettingsWorkflowShared'
-import {
-  applyConfirmed,
-  jobGlyphState,
-  sourceSubtitle,
-  useDesktopForeground,
-} from './SettingsWorkflowUtils'
+import { applyConfirmed, jobGlyphState, sourceSubtitle } from './SettingsWorkflowUtils'
+import { useDesktopForeground } from '../../lib/foreground'
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { PropertyList, PropertyTerm, PropertyValue } from '@adea-ai/ui/components/composites/stat'
 import { FormField, FieldGroup, NumberField } from '@adea-ai/ui/components/ui/field'
@@ -171,15 +168,83 @@ function keepNavigationKeysInFields(event: KeyboardEvent) {
     event.stopPropagation()
   }
 }
-function sourceJobOperationLabel(operation: DesktopSourceJob['operation']): string {
-  return {
-    'connection-check': 'Connection check',
-    validation: 'Budget validation',
-    authorization: 'Authorization',
-    'trial-sync': 'Trial sync',
-    'initial-sync': 'Initial sync',
-  }[operation]
+/** A path field with a native picker beside it. */
+function PathInput(props: {
+  value: string
+  disabled: boolean
+  required?: boolean
+  placeholder: string
+  'aria-label'?: string
+  chooseLabel: string
+  onValue: (value: string) => void
+  onChoose: () => void
+}) {
+  return (
+    <InputGroup>
+      <InputGroupInput
+        value={props.value}
+        disabled={props.disabled}
+        required={props.required}
+        placeholder={props.placeholder}
+        aria-label={props['aria-label']}
+        onInput={(event) => props.onValue(event.target.value)}
+      />
+      <InputGroupAddon align="end">
+        <ActionButton
+          variant="ghost"
+          size="icon-sm"
+          type="button"
+          disabled={props.disabled}
+          aria-label={props.chooseLabel}
+          tooltip={props.chooseLabel}
+          onClick={() => props.onChoose()}
+        >
+          <FolderOpen size={14} aria-hidden="true" />
+        </ActionButton>
+      </InputGroupAddon>
+    </InputGroup>
+  )
 }
+
+type DiscoveryKind = 'github' | 'discord-channels' | 'discord-servers' | 'slack' | 'buzz'
+
+function discoveryKey(kind: DiscoveryKind, sourceName: string) {
+  return `${kind}\u0000${sourceName}`
+}
+
+/** The list with `value` removed when present, appended when not. */
+function toggledMember<T>(list: readonly T[], value: T): T[] {
+  return list.includes(value) ? list.filter((item) => item !== value) : [...list, value]
+}
+
+function DiscoverButton(props: {
+  /** Also the button's accessible name and visible text. */
+  tooltip: string
+  busy: boolean
+  disabled: boolean
+  onDiscover: () => void
+}) {
+  return (
+    <ActionButton
+      tooltip={props.tooltip}
+      class="justify-self-start"
+      variant="secondary"
+      size="sm"
+      type="button"
+      aria-label={props.tooltip}
+      disabled={props.disabled || props.busy}
+      onClick={() => props.onDiscover()}
+    >
+      {props.busy ? (
+        <Spinner size="sm" label={false} />
+      ) : (
+        <RefreshCw size={14} aria-hidden="true" />
+      )}{' '}
+      {props.tooltip}
+    </ActionButton>
+  )
+}
+
 function initialSourceWorkspace(settings: DesktopSettings): string {
   const workspaceIds = new Set(settings.workspaces.map((workspace) => workspace.id))
   if (settings.sources.some((source) => !workspaceIds.has(source.project))) {
@@ -291,9 +356,6 @@ export function SourcesSection(
       }
     >
   >({})
-  const [githubRepositoriesLoading, setGithubRepositoriesLoading] = createSignal<string | null>(
-    null
-  )
   const [discordChannels, setDiscordChannels] = createSignal<
     Record<
       string,
@@ -303,7 +365,6 @@ export function SourcesSection(
       }
     >
   >({})
-  const [discordChannelsLoading, setDiscordChannelsLoading] = createSignal<string | null>(null)
   const [discordServers, setDiscordServers] = createSignal<
     Record<
       string,
@@ -313,7 +374,6 @@ export function SourcesSection(
       }
     >
   >({})
-  const [discordServersLoading, setDiscordServersLoading] = createSignal<string | null>(null)
   const [slackWorkspaces, setSlackWorkspaces] = createSignal<
     Record<
       string,
@@ -323,7 +383,6 @@ export function SourcesSection(
       }
     >
   >({})
-  const [slackWorkspacesLoading, setSlackWorkspacesLoading] = createSignal<string | null>(null)
   const [buzzCommunities, setBuzzCommunities] = createSignal<
     Record<
       string,
@@ -333,7 +392,6 @@ export function SourcesSection(
       }
     >
   >({})
-  const [buzzCommunitiesLoading, setBuzzCommunitiesLoading] = createSignal<string | null>(null)
   const [sourceWorkspace, setSourceWorkspace] = createSignal(
     (() => initialSourceWorkspace(props.settings))()
   )
@@ -360,6 +418,15 @@ export function SourcesSection(
     }
   )
   const workspaceIds = createMemo(() => new Set(workspaceIdList()))
+  // A source can move between workspaces without the workspace list changing,
+  // so the tab badges read one shared count instead of a per-row snapshot.
+  const sourceCountByWorkspace = createMemo(() => {
+    const counts = new Map<string, number>()
+    for (const source of props.settings.sources) {
+      counts.set(source.project, (counts.get(source.project) ?? 0) + 1)
+    }
+    return counts
+  })
   const unassignedSourceCount = createMemo(
     () => props.settings.sources.filter((source) => !workspaceIds().has(source.project)).length
   )
@@ -377,26 +444,30 @@ export function SourcesSection(
       )
   const selectedWorkspace = () =>
     props.settings.workspaces.find(({ id }) => id === sourceWorkspace())
-  const workspaceResetKey = () =>
+  // Memoized so only a change to the selection, its assignment or the
+  // workspace inventory reaches the reset below.
+  const workspaceResetKey = createMemo(() =>
     [
       sourceWorkspace(),
       sourceWorkspaceIsAssigned(),
       unassignedSourceCount(),
-      props.settings.workspaces.map((workspace) => workspace.id).join(' '),
+      workspaceIdList().join(' '),
     ].join(' ')
-  const [previousWorkspaceResetKey, setPreviousWorkspaceResetKey] =
-    createSignal(workspaceResetKey())
-  createEffect(() => {
-    const nextKey = workspaceResetKey()
-    if (nextKey === previousWorkspaceResetKey()) return
-    setPreviousWorkspaceResetKey(nextKey)
-    if (
-      !sourceWorkspaceIsAssigned() &&
-      !(sourceWorkspace() === UNASSIGNED_WORKSPACE && unassignedSourceCount())
-    ) {
-      setSourceWorkspace(initialSourceWorkspace(props.settings))
-    }
-  })
+  )
+  createEffect(
+    on(
+      workspaceResetKey,
+      () => {
+        if (
+          !sourceWorkspaceIsAssigned() &&
+          !(sourceWorkspace() === UNASSIGNED_WORKSPACE && unassignedSourceCount())
+        ) {
+          setSourceWorkspace(initialSourceWorkspace(props.settings))
+        }
+      },
+      { defer: true }
+    )
+  )
 
   // In the full Desktop shell, App owns one poller for the source-job list so
   // SourcePanel, the tray/status bar, and Settings all observe the same
@@ -721,70 +792,76 @@ export function SourcesSection(
       )
     }
   }
-  const discoverGithubRepositories = async (source: SourceSettings) => {
+  // In-flight discoveries, one entry per kind and source, so two discoveries
+  // running side by side cannot clear each other's spinner.
+  const [discoveriesInFlight, setDiscoveriesInFlight] = createSignal<ReadonlySet<string>>(new Set())
+  const discovering = (kind: DiscoveryKind, sourceName: string) =>
+    discoveriesInFlight().has(discoveryKey(kind, sourceName))
+  const discover = async <T extends { truncated: boolean }>(
+    kind: DiscoveryKind,
+    source: SourceSettings,
+    discovery: {
+      /** What is discovered, for the save-first message. */
+      noun: string
+      request: (sourceName: string) => Promise<T>
+      apply: (result: T) => void
+      truncatedNotice: string
+      failure: string
+    }
+  ) => {
     if (!props.canValidate) {
-      setError('Save source changes before discovering repositories.')
+      setError(`Save source changes before discovering ${discovery.noun}.`)
       return
     }
+    const key = discoveryKey(kind, source.name)
     setError('')
-    setGithubRepositoriesLoading(source.name)
+    setDiscoveriesInFlight((current) => new Set(current).add(key))
     try {
-      const result = await listDesktopGithubRepositories(source.name)
-      setGithubRepositories((current) => ({
-        ...current,
-        [source.name]: {
-          items: result.repositories,
-          truncated: result.truncated,
-        },
-      }))
-      if (result.truncated) {
-        setError('Showing the 1,000 most recently updated repositories.')
-      }
+      const result = await discovery.request(source.name)
+      discovery.apply(result)
+      if (result.truncated) setError(discovery.truncatedNotice)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'GitHub repository discovery failed')
+      setError(caught instanceof Error ? caught.message : discovery.failure)
     } finally {
-      setGithubRepositoriesLoading(null)
+      setDiscoveriesInFlight((current) => {
+        const next = new Set(current)
+        next.delete(key)
+        return next
+      })
     }
   }
+  const discoverGithubRepositories = (source: SourceSettings) =>
+    discover('github', source, {
+      noun: 'repositories',
+      request: listDesktopGithubRepositories,
+      apply: (result) =>
+        setGithubRepositories((current) => ({
+          ...current,
+          [source.name]: { items: result.repositories, truncated: result.truncated },
+        })),
+      truncatedNotice: 'Showing the 1,000 most recently updated repositories.',
+      failure: 'GitHub repository discovery failed',
+    })
   const toggleGithubRepository = (index: number, source: SourceSettings, fullName: string) => {
-    const repositories = source.repositories.includes(fullName)
-      ? source.repositories.filter((repository) => repository !== fullName)
-      : [...source.repositories, fullName]
     changeSource(index, {
-      repositories,
+      repositories: toggledMember(source.repositories, fullName),
     })
   }
-  const discoverDiscordChannels = async (source: SourceSettings) => {
-    if (!props.canValidate) {
-      setError('Save source changes before discovering channels.')
-      return
-    }
-    setError('')
-    setDiscordChannelsLoading(source.name)
-    try {
-      const result = await listDesktopDiscordChannels(source.name)
-      setDiscordChannels((current) => ({
-        ...current,
-        [source.name]: {
-          guilds: result.guilds,
-          truncated: result.truncated,
-        },
-      }))
-      if (result.truncated) {
-        setError('Showing the first 100 servers.')
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Discord channel discovery failed')
-    } finally {
-      setDiscordChannelsLoading(null)
-    }
-  }
+  const discoverDiscordChannels = (source: SourceSettings) =>
+    discover('discord-channels', source, {
+      noun: 'channels',
+      request: listDesktopDiscordChannels,
+      apply: (result) =>
+        setDiscordChannels((current) => ({
+          ...current,
+          [source.name]: { guilds: result.guilds, truncated: result.truncated },
+        })),
+      truncatedNotice: 'Showing the first 100 servers.',
+      failure: 'Discord channel discovery failed',
+    })
   const toggleDiscordChannel = (index: number, source: SourceSettings, channelId: string) => {
-    const channels = source.channels.includes(channelId)
-      ? source.channels.filter((channel) => channel !== channelId)
-      : [...source.channels, channelId]
     changeSource(index, {
-      channels,
+      channels: toggledMember(source.channels, channelId),
     })
   }
   const selectAllDiscordTextChannels = (
@@ -807,64 +884,35 @@ export function SourcesSection(
       channels: [...new Set(channels)],
     })
   }
-  const discoverDiscordServers = async (source: SourceSettings) => {
-    if (!props.canValidate) {
-      setError('Save source changes before discovering servers.')
-      return
-    }
-    setError('')
-    setDiscordServersLoading(source.name)
-    try {
-      const result = await listDesktopDiscordServers(source.name)
-      setDiscordServers((current) => ({
-        ...current,
-        [source.name]: {
-          guilds: result.guilds,
-          truncated: result.truncated,
-        },
-      }))
-      if (result.truncated) {
-        setError('Showing the first 100 servers.')
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Discord server discovery failed')
-    } finally {
-      setDiscordServersLoading(null)
-    }
-  }
+  const discoverDiscordServers = (source: SourceSettings) =>
+    discover('discord-servers', source, {
+      noun: 'servers',
+      request: listDesktopDiscordServers,
+      apply: (result) =>
+        setDiscordServers((current) => ({
+          ...current,
+          [source.name]: { guilds: result.guilds, truncated: result.truncated },
+        })),
+      truncatedNotice: 'Showing the first 100 servers.',
+      failure: 'Discord server discovery failed',
+    })
   const toggleDiscordServer = (index: number, source: SourceSettings, guildId: string) => {
-    const servers = source.servers.includes(guildId)
-      ? source.servers.filter((server) => server !== guildId)
-      : [...source.servers, guildId]
     changeSource(index, {
-      servers,
+      servers: toggledMember(source.servers, guildId),
     })
   }
-  const discoverSlackWorkspaces = async (source: SourceSettings) => {
-    if (!props.canValidate) {
-      setError('Save source changes before discovering workspaces.')
-      return
-    }
-    setError('')
-    setSlackWorkspacesLoading(source.name)
-    try {
-      const result = await listDesktopSlackWorkspaces(source.name)
-      setSlackWorkspaces((current) => ({
-        ...current,
-        [source.name]: {
-          teams: result.teams,
-          truncated: result.truncated,
-        },
-      }))
-      if (result.truncated) {
-        setError('Showing the first 100 teams.')
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Slack workspace discovery failed')
-    } finally {
-      setSlackWorkspacesLoading(null)
-    }
-  }
+  const discoverSlackWorkspaces = (source: SourceSettings) =>
+    discover('slack', source, {
+      noun: 'workspaces',
+      request: listDesktopSlackWorkspaces,
+      apply: (result) =>
+        setSlackWorkspaces((current) => ({
+          ...current,
+          [source.name]: { teams: result.teams, truncated: result.truncated },
+        })),
+      truncatedNotice: 'Showing the first 100 teams.',
+      failure: 'Slack workspace discovery failed',
+    })
   const toggleSlackTeam = (index: number, source: SourceSettings, team: SlackWorkspaceSummary) => {
     // A Slack user token is scoped to exactly one workspace, so assigning a
     // team replaces the previous assignment instead of accumulating.
@@ -874,31 +922,18 @@ export function SourcesSection(
       team_names: assigned ? [] : [team.name],
     })
   }
-  const discoverBuzzCommunities = async (source: SourceSettings) => {
-    if (!props.canValidate) {
-      setError('Save source changes before discovering communities.')
-      return
-    }
-    setError('')
-    setBuzzCommunitiesLoading(source.name)
-    try {
-      const result = await listDesktopBuzzCommunities(source.name)
-      setBuzzCommunities((current) => ({
-        ...current,
-        [source.name]: {
-          communities: result.communities,
-          truncated: result.truncated,
-        },
-      }))
-      if (result.truncated) {
-        setError('Showing the first 100 communities.')
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Buzz community discovery failed')
-    } finally {
-      setBuzzCommunitiesLoading(null)
-    }
-  }
+  const discoverBuzzCommunities = (source: SourceSettings) =>
+    discover('buzz', source, {
+      noun: 'communities',
+      request: listDesktopBuzzCommunities,
+      apply: (result) =>
+        setBuzzCommunities((current) => ({
+          ...current,
+          [source.name]: { communities: result.communities, truncated: result.truncated },
+        })),
+      truncatedNotice: 'Showing the first 100 communities.',
+      failure: 'Buzz community discovery failed',
+    })
   const toggleBuzzCommunity = (
     index: number,
     source: SourceSettings,
@@ -910,9 +945,7 @@ export function SourcesSection(
     // workspace, so the chooser is scoped to the selected workspace.
     const assigned = source.communities.includes(community.id)
     changeSource(index, {
-      communities: assigned
-        ? source.communities.filter((id) => id !== community.id)
-        : [...source.communities, community.id],
+      communities: toggledMember(source.communities, community.id),
       community_names: assigned
         ? source.community_names.filter(
             (_, position) => source.communities[position] !== community.id
@@ -1118,20 +1151,15 @@ export function SourcesSection(
             scrollable
           >
             <For each={props.settings.workspaces}>
-              {(workspace) => {
-                const count = props.settings.sources.filter(
-                  (source) => source.project === workspace.id
-                ).length
-                return (
-                  <TabsTrigger value={workspace.id}>
-                    <WorkspaceLogo workspace={workspace} size="small" />
-                    <span>{workspace.name}</span>
-                    <Badge variant="secondary" size="sm">
-                      {count}
-                    </Badge>
-                  </TabsTrigger>
-                )
-              }}
+              {(workspace) => (
+                <TabsTrigger value={workspace.id}>
+                  <WorkspaceLogo workspace={workspace} size="small" />
+                  <span>{workspace.name}</span>
+                  <Badge variant="secondary" size="sm">
+                    {sourceCountByWorkspace().get(workspace.id) ?? 0}
+                  </Badge>
+                </TabsTrigger>
+              )}
             </For>
             {unassignedSourceCount() > 0 && (
               <TabsTrigger value={UNASSIGNED_WORKSPACE}>
@@ -1522,34 +1550,17 @@ export function SourcesSection(
                                       hint="absolute, non-root path"
                                       class="col-span-full"
                                     >
-                                      <InputGroup>
-                                        <InputGroupInput
-                                          value={source().root || ''}
-                                          disabled={sourceLocked() || !source().editable}
-                                          required={source().enabled}
-                                          placeholder="/Users/you/Documents"
-                                          onInput={(event) =>
-                                            changeSource(index, {
-                                              root: event.target.value || null,
-                                            })
-                                          }
-                                        />
-                                        <InputGroupAddon align="end">
-                                          <ActionButton
-                                            variant="ghost"
-                                            size="icon-sm"
-                                            type="button"
-                                            disabled={sourceLocked() || !source().editable}
-                                            aria-label="Choose source directory"
-                                            tooltip="Choose source directory"
-                                            onClick={() =>
-                                              void choosePath(index, 'directory', 'root')
-                                            }
-                                          >
-                                            <FolderOpen size={14} aria-hidden="true" />
-                                          </ActionButton>
-                                        </InputGroupAddon>
-                                      </InputGroup>
+                                      <PathInput
+                                        value={source().root || ''}
+                                        disabled={sourceLocked() || !source().editable}
+                                        required={source().enabled}
+                                        placeholder="/Users/you/Documents"
+                                        onValue={(value) =>
+                                          changeSource(index, { root: value || null })
+                                        }
+                                        chooseLabel="Choose source directory"
+                                        onChoose={() => void choosePath(index, 'directory', 'root')}
+                                      />
                                     </FormField>
                                   )}
                                   {source().kind === 'buzz' && (
@@ -1560,27 +1571,12 @@ export function SourcesSection(
                                       class="col-span-full"
                                     >
                                       <div class="grid gap-4">
-                                        <ActionButton
+                                        <DiscoverButton
                                           tooltip="Discover communities"
-                                          class="justify-self-start"
-                                          variant="secondary"
-                                          size="sm"
-                                          type="button"
-                                          aria-label="Discover communities"
-                                          disabled={
-                                            !props.canValidate ||
-                                            sourceLocked() ||
-                                            buzzCommunitiesLoading() === source().name
-                                          }
-                                          onClick={() => void discoverBuzzCommunities(source())}
-                                        >
-                                          {buzzCommunitiesLoading() === source().name ? (
-                                            <Spinner size="sm" label={false} />
-                                          ) : (
-                                            <RefreshCw size={14} aria-hidden="true" />
-                                          )}{' '}
-                                          Discover communities
-                                        </ActionButton>
+                                          busy={discovering('buzz', source().name)}
+                                          disabled={!props.canValidate || sourceLocked()}
+                                          onDiscover={() => void discoverBuzzCommunities(source())}
+                                        />
                                         {buzzCommunities()[source().name] && (
                                           <div class="grid gap-2">
                                             {buzzCommunities()[source().name].communities.length ===
@@ -1589,8 +1585,10 @@ export function SourcesSection(
                                                 No communities recorded in the identity file.
                                               </small>
                                             ) : (
-                                              buzzCommunities()[source().name].communities.map(
-                                                (community) => (
+                                              <For
+                                                each={buzzCommunities()[source().name].communities}
+                                              >
+                                                {(community) => (
                                                   <Label>
                                                     <Checkbox
                                                       aria-label={`Include ${community.name}`}
@@ -1610,8 +1608,8 @@ export function SourcesSection(
                                                     />
                                                     <span>{community.name}</span>
                                                   </Label>
-                                                )
-                                              )
+                                                )}
+                                              </For>
                                             )}
                                             {buzzCommunities()[source().name].truncated && (
                                               <small>
@@ -1664,71 +1662,43 @@ export function SourcesSection(
                                         hint="created by Cortana; optional with a token path variable"
                                         class="col-span-full"
                                       >
-                                        <InputGroup>
-                                          <InputGroupInput
-                                            value={source().token_path || ''}
-                                            disabled={sourceLocked() || !source().editable}
-                                            required={source().enabled && !source().token_env}
-                                            placeholder="/Users/you/.config/cortana/google-token.json"
-                                            onInput={(event) =>
-                                              changeSource(index, {
-                                                token_path: event.target.value || null,
-                                              })
-                                            }
-                                          />
-                                          <InputGroupAddon align="end">
-                                            <ActionButton
-                                              variant="ghost"
-                                              size="icon-sm"
-                                              type="button"
-                                              disabled={sourceLocked() || !source().editable}
-                                              aria-label="Choose Google token destination"
-                                              tooltip="Choose Google token destination"
-                                              onClick={() =>
-                                                void choosePath(index, 'google-token', 'token_path')
-                                              }
-                                            >
-                                              <FolderOpen size={14} aria-hidden="true" />
-                                            </ActionButton>
-                                          </InputGroupAddon>
-                                        </InputGroup>
+                                        <PathInput
+                                          value={source().token_path || ''}
+                                          disabled={sourceLocked() || !source().editable}
+                                          required={source().enabled && !source().token_env}
+                                          placeholder="/Users/you/.config/cortana/google-token.json"
+                                          onValue={(value) =>
+                                            changeSource(index, { token_path: value || null })
+                                          }
+                                          chooseLabel="Choose Google token destination"
+                                          onChoose={() =>
+                                            void choosePath(index, 'google-token', 'token_path')
+                                          }
+                                        />
                                       </FormField>
                                       <FormField
                                         label="Google Desktop OAuth client JSON"
                                         hint="downloaded from Google Cloud Console; required to authorize"
                                         class="col-span-full"
                                       >
-                                        <InputGroup>
-                                          <InputGroupInput
-                                            value={source().oauth_client_path || ''}
-                                            disabled={sourceLocked() || !source().editable}
-                                            placeholder="/Users/you/Downloads/google-oauth-client.json"
-                                            onInput={(event) =>
-                                              changeSource(index, {
-                                                oauth_client_path: event.target.value || null,
-                                              })
-                                            }
-                                          />
-                                          <InputGroupAddon align="end">
-                                            <ActionButton
-                                              variant="ghost"
-                                              size="icon-sm"
-                                              type="button"
-                                              disabled={sourceLocked() || !source().editable}
-                                              aria-label="Choose Google OAuth client JSON"
-                                              tooltip="Choose Google OAuth client JSON"
-                                              onClick={() =>
-                                                void choosePath(
-                                                  index,
-                                                  'oauth-client',
-                                                  'oauth_client_path'
-                                                )
-                                              }
-                                            >
-                                              <FolderOpen size={14} aria-hidden="true" />
-                                            </ActionButton>
-                                          </InputGroupAddon>
-                                        </InputGroup>
+                                        <PathInput
+                                          value={source().oauth_client_path || ''}
+                                          disabled={sourceLocked() || !source().editable}
+                                          placeholder="/Users/you/Downloads/google-oauth-client.json"
+                                          onValue={(value) =>
+                                            changeSource(index, {
+                                              oauth_client_path: value || null,
+                                            })
+                                          }
+                                          chooseLabel="Choose Google OAuth client JSON"
+                                          onChoose={() =>
+                                            void choosePath(
+                                              index,
+                                              'oauth-client',
+                                              'oauth_client_path'
+                                            )
+                                          }
+                                        />
                                       </FormField>
                                       <FormField
                                         label="Google token path environment variable"
@@ -1817,36 +1787,24 @@ export function SourcesSection(
                                         class="col-span-full"
                                       >
                                         <div class="grid gap-4">
-                                          <ActionButton
+                                          <DiscoverButton
                                             tooltip="Discover repositories"
-                                            class="justify-self-start"
-                                            variant="secondary"
-                                            size="sm"
-                                            type="button"
-                                            disabled={
-                                              !props.canValidate ||
-                                              sourceLocked() ||
-                                              githubRepositoriesLoading() === source().name
-                                            }
-                                            onClick={() =>
+                                            busy={discovering('github', source().name)}
+                                            disabled={!props.canValidate || sourceLocked()}
+                                            onDiscover={() =>
                                               void discoverGithubRepositories(source())
                                             }
-                                          >
-                                            {githubRepositoriesLoading() === source().name ? (
-                                              <Spinner size="sm" label={false} />
-                                            ) : (
-                                              <RefreshCw size={14} aria-hidden="true" />
-                                            )}{' '}
-                                            Discover repositories
-                                          </ActionButton>
+                                          />
                                           {githubRepositories()[source().name] && (
                                             <div class="grid gap-2">
                                               {githubRepositories()[source().name].items.length ===
                                               0 ? (
                                                 <small>No accessible repositories returned.</small>
                                               ) : (
-                                                githubRepositories()[source().name].items.map(
-                                                  (repository) => (
+                                                <For
+                                                  each={githubRepositories()[source().name].items}
+                                                >
+                                                  {(repository) => (
                                                     <Label>
                                                       <Checkbox
                                                         aria-label={`Include ${repository.full_name}`}
@@ -1869,8 +1827,8 @@ export function SourcesSection(
                                                         {repository.private ? ' · private' : ''}
                                                       </span>
                                                     </Label>
-                                                  )
-                                                )
+                                                  )}
+                                                </For>
                                               )}
                                             </div>
                                           )}
@@ -1881,34 +1839,19 @@ export function SourcesSection(
                                         hint="created by Cortana; blank uses an environment token"
                                         class="col-span-full"
                                       >
-                                        <InputGroup>
-                                          <InputGroupInput
-                                            value={source().token_path || ''}
-                                            disabled={sourceLocked() || !source().editable}
-                                            required={source().enabled && !source().token_env}
-                                            placeholder="/Users/you/.config/cortana/github-token.json"
-                                            onInput={(event) =>
-                                              changeSource(index, {
-                                                token_path: event.target.value || null,
-                                              })
-                                            }
-                                          />
-                                          <InputGroupAddon align="end">
-                                            <ActionButton
-                                              variant="ghost"
-                                              size="icon-sm"
-                                              type="button"
-                                              disabled={sourceLocked() || !source().editable}
-                                              aria-label="Choose GitHub token destination"
-                                              tooltip="Choose GitHub token destination"
-                                              onClick={() =>
-                                                void choosePath(index, 'github-token', 'token_path')
-                                              }
-                                            >
-                                              <FolderOpen size={14} aria-hidden="true" />
-                                            </ActionButton>
-                                          </InputGroupAddon>
-                                        </InputGroup>
+                                        <PathInput
+                                          value={source().token_path || ''}
+                                          disabled={sourceLocked() || !source().editable}
+                                          required={source().enabled && !source().token_env}
+                                          placeholder="/Users/you/.config/cortana/github-token.json"
+                                          onValue={(value) =>
+                                            changeSource(index, { token_path: value || null })
+                                          }
+                                          chooseLabel="Choose GitHub token destination"
+                                          onChoose={() =>
+                                            void choosePath(index, 'github-token', 'token_path')
+                                          }
+                                        />
                                       </FormField>
                                     </>
                                   )}
@@ -1924,35 +1867,24 @@ export function SourcesSection(
                                           class="col-span-full"
                                         >
                                           <div class="grid gap-4">
-                                            <ActionButton
+                                            <DiscoverButton
                                               tooltip="Discover servers"
-                                              class="justify-self-start"
-                                              variant="secondary"
-                                              size="sm"
-                                              type="button"
-                                              aria-label="Discover servers"
-                                              disabled={
-                                                !props.canValidate ||
-                                                sourceLocked() ||
-                                                discordServersLoading() === source().name
+                                              busy={discovering('discord-servers', source().name)}
+                                              disabled={!props.canValidate || sourceLocked()}
+                                              onDiscover={() =>
+                                                void discoverDiscordServers(source())
                                               }
-                                              onClick={() => void discoverDiscordServers(source())}
-                                            >
-                                              {discordServersLoading() === source().name ? (
-                                                <Spinner size="sm" label={false} />
-                                              ) : (
-                                                <RefreshCw size={14} aria-hidden="true" />
-                                              )}{' '}
-                                              Discover servers
-                                            </ActionButton>
+                                            />
                                             {discordServers()[source().name] && (
                                               <div class="grid gap-2">
                                                 {discordServers()[source().name].guilds.length ===
                                                 0 ? (
                                                   <small>No accessible servers returned.</small>
                                                 ) : (
-                                                  discordServers()[source().name].guilds.map(
-                                                    (guild) => (
+                                                  <For
+                                                    each={discordServers()[source().name].guilds}
+                                                  >
+                                                    {(guild) => (
                                                       <Label>
                                                         <Checkbox
                                                           aria-label={`Include ${guild.name}`}
@@ -1972,8 +1904,8 @@ export function SourcesSection(
                                                         />
                                                         <span>{guild.name}</span>
                                                       </Label>
-                                                    )
-                                                  )
+                                                    )}
+                                                  </For>
                                                 )}
                                                 {discordServers()[source().name].truncated && (
                                                   <small>
@@ -1994,27 +1926,14 @@ export function SourcesSection(
                                           class="col-span-full"
                                         >
                                           <div class="grid gap-4">
-                                            <ActionButton
+                                            <DiscoverButton
                                               tooltip="Discover channels"
-                                              class="justify-self-start"
-                                              variant="secondary"
-                                              size="sm"
-                                              type="button"
-                                              aria-label="Discover channels"
-                                              disabled={
-                                                !props.canValidate ||
-                                                sourceLocked() ||
-                                                discordChannelsLoading() === source().name
+                                              busy={discovering('discord-channels', source().name)}
+                                              disabled={!props.canValidate || sourceLocked()}
+                                              onDiscover={() =>
+                                                void discoverDiscordChannels(source())
                                               }
-                                              onClick={() => void discoverDiscordChannels(source())}
-                                            >
-                                              {discordChannelsLoading() === source().name ? (
-                                                <Spinner size="sm" label={false} />
-                                              ) : (
-                                                <RefreshCw size={14} aria-hidden="true" />
-                                              )}{' '}
-                                              Discover channels
-                                            </ActionButton>
+                                            />
                                             {discordChannels()[source().name] && (
                                               <div class="grid gap-2">
                                                 <ActionButton
@@ -2044,22 +1963,23 @@ export function SourcesSection(
                                                 0 ? (
                                                   <small>No accessible servers returned.</small>
                                                 ) : (
-                                                  discordChannels()[source().name].guilds.map(
-                                                    (guild) => {
-                                                      const serversAssigned =
-                                                        source().servers.length > 0
-                                                      const assigned =
-                                                        !serversAssigned ||
+                                                  <For
+                                                    each={discordChannels()[source().name].guilds}
+                                                  >
+                                                    {(guild) => {
+                                                      const assigned = () =>
+                                                        source().servers.length === 0 ||
                                                         source().servers.includes(guild.id)
                                                       return (
                                                         <div
                                                           class={cn(
                                                             'discord-guild',
-                                                            !assigned && 'discord-guild-unassigned'
+                                                            !assigned() &&
+                                                              'discord-guild-unassigned'
                                                           )}
                                                         >
                                                           <strong>{guild.name}</strong>
-                                                          {!assigned && (
+                                                          {!assigned() && (
                                                             <small>
                                                               {' '}
                                                               · not assigned to this workspace
@@ -2072,42 +1992,45 @@ export function SourcesSection(
                                                             <small>No channels returned.</small>
                                                           ) : (
                                                             <div class="flex flex-col gap-1">
-                                                              {guild.channels.map((channel) => (
-                                                                <Label
-                                                                  title={
-                                                                    assigned
-                                                                      ? undefined
-                                                                      : 'Assign this server in the server chooser before selecting its channels'
-                                                                  }
-                                                                >
-                                                                  <Checkbox
-                                                                    aria-label={`${channel.name} · ${channel.kind}`}
-                                                                    checked={source().channels.includes(
-                                                                      channel.id
-                                                                    )}
-                                                                    disabled={
-                                                                      sourceLocked() ||
-                                                                      !source().editable
+                                                              <For each={guild.channels}>
+                                                                {(channel) => (
+                                                                  <Label
+                                                                    title={
+                                                                      assigned()
+                                                                        ? undefined
+                                                                        : 'Assign this server in the server chooser before selecting its channels'
                                                                     }
-                                                                    onChange={() =>
-                                                                      toggleDiscordChannel(
-                                                                        index,
-                                                                        source(),
+                                                                  >
+                                                                    <Checkbox
+                                                                      aria-label={`${channel.name} · ${channel.kind}`}
+                                                                      checked={source().channels.includes(
                                                                         channel.id
-                                                                      )
-                                                                    }
-                                                                  />
-                                                                  <span>
-                                                                    {channel.name} · {channel.kind}
-                                                                  </span>
-                                                                </Label>
-                                                              ))}
+                                                                      )}
+                                                                      disabled={
+                                                                        sourceLocked() ||
+                                                                        !source().editable
+                                                                      }
+                                                                      onChange={() =>
+                                                                        toggleDiscordChannel(
+                                                                          index,
+                                                                          source(),
+                                                                          channel.id
+                                                                        )
+                                                                      }
+                                                                    />
+                                                                    <span>
+                                                                      {channel.name} ·{' '}
+                                                                      {channel.kind}
+                                                                    </span>
+                                                                  </Label>
+                                                                )}
+                                                              </For>
                                                             </div>
                                                           )}
                                                         </div>
                                                       )
-                                                    }
-                                                  )
+                                                    }}
+                                                  </For>
                                                 )}
                                                 {discordChannels()[source().name].truncated && (
                                                   <small>
@@ -2244,74 +2167,46 @@ export function SourcesSection(
                                             hint="created through Discord Desktop"
                                             class="col-span-full"
                                           >
-                                            <InputGroup>
-                                              <InputGroupInput
-                                                value={source().token_path || ''}
-                                                disabled={sourceLocked() || !source().editable}
-                                                placeholder="/Users/you/.config/cortana/discord-rpc-token.json"
-                                                onInput={(event) =>
-                                                  changeSource(index, {
-                                                    token_path: event.target.value || null,
-                                                  })
-                                                }
-                                              />
-                                              <InputGroupAddon align="end">
-                                                <ActionButton
-                                                  variant="ghost"
-                                                  size="icon-sm"
-                                                  type="button"
-                                                  disabled={sourceLocked() || !source().editable}
-                                                  aria-label="Choose Discord RPC token destination"
-                                                  tooltip="Choose Discord RPC token destination"
-                                                  onClick={() =>
-                                                    void choosePath(
-                                                      index,
-                                                      'discord-token',
-                                                      'token_path'
-                                                    )
-                                                  }
-                                                >
-                                                  <FolderOpen size={14} aria-hidden="true" />
-                                                </ActionButton>
-                                              </InputGroupAddon>
-                                            </InputGroup>
+                                            <PathInput
+                                              value={source().token_path || ''}
+                                              disabled={sourceLocked() || !source().editable}
+                                              placeholder="/Users/you/.config/cortana/discord-rpc-token.json"
+                                              onValue={(value) =>
+                                                changeSource(index, { token_path: value || null })
+                                              }
+                                              chooseLabel="Choose Discord RPC token destination"
+                                              onChoose={() =>
+                                                void choosePath(
+                                                  index,
+                                                  'discord-token',
+                                                  'token_path'
+                                                )
+                                              }
+                                            />
                                           </FormField>
                                           <FormField
                                             label="Discord RPC client JSON"
                                             hint="client_id and optional client_secret"
                                             class="col-span-full"
                                           >
-                                            <InputGroup>
-                                              <InputGroupInput
-                                                value={source().oauth_client_path || ''}
-                                                disabled={sourceLocked() || !source().editable}
-                                                placeholder="/Users/you/.config/cortana/discord-rpc-client.json"
-                                                onInput={(event) =>
-                                                  changeSource(index, {
-                                                    oauth_client_path: event.target.value || null,
-                                                  })
-                                                }
-                                              />
-                                              <InputGroupAddon align="end">
-                                                <ActionButton
-                                                  variant="ghost"
-                                                  size="icon-sm"
-                                                  type="button"
-                                                  disabled={sourceLocked() || !source().editable}
-                                                  aria-label="Choose Discord RPC client JSON"
-                                                  tooltip="Choose Discord RPC client JSON"
-                                                  onClick={() =>
-                                                    void choosePath(
-                                                      index,
-                                                      'oauth-client',
-                                                      'oauth_client_path'
-                                                    )
-                                                  }
-                                                >
-                                                  <FolderOpen size={14} aria-hidden="true" />
-                                                </ActionButton>
-                                              </InputGroupAddon>
-                                            </InputGroup>
+                                            <PathInput
+                                              value={source().oauth_client_path || ''}
+                                              disabled={sourceLocked() || !source().editable}
+                                              placeholder="/Users/you/.config/cortana/discord-rpc-client.json"
+                                              onValue={(value) =>
+                                                changeSource(index, {
+                                                  oauth_client_path: value || null,
+                                                })
+                                              }
+                                              chooseLabel="Choose Discord RPC client JSON"
+                                              onChoose={() =>
+                                                void choosePath(
+                                                  index,
+                                                  'oauth-client',
+                                                  'oauth_client_path'
+                                                )
+                                              }
+                                            />
                                           </FormField>
                                         </>
                                       )}
@@ -2324,29 +2219,14 @@ export function SourcesSection(
                                             class="col-span-full"
                                           >
                                             <div class="grid gap-4">
-                                              <ActionButton
+                                              <DiscoverButton
                                                 tooltip="Discover workspaces"
-                                                class="justify-self-start"
-                                                variant="secondary"
-                                                size="sm"
-                                                type="button"
-                                                aria-label="Discover workspaces"
-                                                disabled={
-                                                  !props.canValidate ||
-                                                  sourceLocked() ||
-                                                  slackWorkspacesLoading() === source().name
-                                                }
-                                                onClick={() =>
+                                                busy={discovering('slack', source().name)}
+                                                disabled={!props.canValidate || sourceLocked()}
+                                                onDiscover={() =>
                                                   void discoverSlackWorkspaces(source())
                                                 }
-                                              >
-                                                {slackWorkspacesLoading() === source().name ? (
-                                                  <Spinner size="sm" label={false} />
-                                                ) : (
-                                                  <RefreshCw size={14} aria-hidden="true" />
-                                                )}{' '}
-                                                Discover workspaces
-                                              </ActionButton>
+                                              />
                                               {slackWorkspaces()[source().name] && (
                                                 <div class="grid gap-2">
                                                   {slackWorkspaces()[source().name].teams.length ===
@@ -2355,8 +2235,10 @@ export function SourcesSection(
                                                       No accessible workspaces returned.
                                                     </small>
                                                   ) : (
-                                                    slackWorkspaces()[source().name].teams.map(
-                                                      (team) => (
+                                                    <For
+                                                      each={slackWorkspaces()[source().name].teams}
+                                                    >
+                                                      {(team) => (
                                                         <Label>
                                                           <Checkbox
                                                             aria-label={`Include ${team.name}`}
@@ -2372,8 +2254,8 @@ export function SourcesSection(
                                                           />
                                                           <span>{team.name}</span>
                                                         </Label>
-                                                      )
-                                                    )
+                                                      )}
+                                                    </For>
                                                   )}
                                                   {slackWorkspaces()[source().name].truncated && (
                                                     <small>
@@ -2390,74 +2272,42 @@ export function SourcesSection(
                                             hint="created by Cortana; only lists the workspace. SLACK_BOT_TOKEN syncs messages."
                                             class="col-span-full"
                                           >
-                                            <InputGroup>
-                                              <InputGroupInput
-                                                value={source().token_path || ''}
-                                                disabled={sourceLocked() || !source().editable}
-                                                placeholder="/Users/you/.config/cortana/slack-user-token.json"
-                                                onInput={(event) =>
-                                                  changeSource(index, {
-                                                    token_path: event.target.value || null,
-                                                  })
-                                                }
-                                              />
-                                              <InputGroupAddon align="end">
-                                                <ActionButton
-                                                  variant="ghost"
-                                                  size="icon-sm"
-                                                  type="button"
-                                                  disabled={sourceLocked() || !source().editable}
-                                                  aria-label="Choose Slack OAuth token destination"
-                                                  tooltip="Choose Slack OAuth token destination"
-                                                  onClick={() =>
-                                                    void choosePath(
-                                                      index,
-                                                      'slack-token',
-                                                      'token_path'
-                                                    )
-                                                  }
-                                                >
-                                                  <FolderOpen size={14} aria-hidden="true" />
-                                                </ActionButton>
-                                              </InputGroupAddon>
-                                            </InputGroup>
+                                            <PathInput
+                                              value={source().token_path || ''}
+                                              disabled={sourceLocked() || !source().editable}
+                                              placeholder="/Users/you/.config/cortana/slack-user-token.json"
+                                              onValue={(value) =>
+                                                changeSource(index, { token_path: value || null })
+                                              }
+                                              chooseLabel="Choose Slack OAuth token destination"
+                                              onChoose={() =>
+                                                void choosePath(index, 'slack-token', 'token_path')
+                                              }
+                                            />
                                           </FormField>
                                           <FormField
                                             label="Slack OAuth client JSON"
                                             hint="JSON containing the OAuth app client_id; required for browser authorization. Register the loopback redirect URI http://127.0.0.1:47521/callback in the Slack app first"
                                             class="col-span-full"
                                           >
-                                            <InputGroup>
-                                              <InputGroupInput
-                                                value={source().oauth_client_path || ''}
-                                                disabled={sourceLocked() || !source().editable}
-                                                placeholder="/Users/you/.config/cortana/slack-oauth-client.json"
-                                                onInput={(event) =>
-                                                  changeSource(index, {
-                                                    oauth_client_path: event.target.value || null,
-                                                  })
-                                                }
-                                              />
-                                              <InputGroupAddon align="end">
-                                                <ActionButton
-                                                  variant="ghost"
-                                                  size="icon-sm"
-                                                  type="button"
-                                                  disabled={sourceLocked() || !source().editable}
-                                                  aria-label="Choose Slack OAuth client JSON"
-                                                  tooltip="Choose Slack OAuth client JSON"
-                                                  onClick={() =>
-                                                    void choosePath(
-                                                      index,
-                                                      'oauth-client',
-                                                      'oauth_client_path'
-                                                    )
-                                                  }
-                                                >
-                                                  <FolderOpen size={14} aria-hidden="true" />
-                                                </ActionButton>
-                                              </InputGroupAddon>
-                                            </InputGroup>
+                                            <PathInput
+                                              value={source().oauth_client_path || ''}
+                                              disabled={sourceLocked() || !source().editable}
+                                              placeholder="/Users/you/.config/cortana/slack-oauth-client.json"
+                                              onValue={(value) =>
+                                                changeSource(index, {
+                                                  oauth_client_path: value || null,
+                                                })
+                                              }
+                                              chooseLabel="Choose Slack OAuth client JSON"
+                                              onChoose={() =>
+                                                void choosePath(
+                                                  index,
+                                                  'oauth-client',
+                                                  'oauth_client_path'
+                                                )
+                                              }
+                                            />
                                           </FormField>
                                         </>
                                       )}

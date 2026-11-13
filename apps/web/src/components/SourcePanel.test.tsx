@@ -305,7 +305,7 @@ test('document filter exposes a clear action only when text is present', () => {
     })
   ).toBeNull()
 })
-test('SourcePanel source and settings shortcuts open the Sources settings section', () => {
+test('SourcePanel has one shortcut to the Sources settings section', () => {
   let sourcesOpenCalls = 0
   const openSourcesSettings = () => {
     sourcesOpenCalls += 1
@@ -313,15 +313,14 @@ test('SourcePanel source and settings shortcuts open the Sources settings sectio
   render(() => (
     <SourcePanel {...basePanelProps} status={null} onOpenSourcesSettings={openSourcesSettings} />
   ))
-  const add = screen.getByLabelText('Add source')
+  // Adding and configuring a source both happen in Settings, so one control
+  // reaches it.
+  expect(screen.queryByLabelText('Add source')).toBeNull()
   const settings = screen.getByLabelText('Source settings')
-  expect(add.getAttribute('title')).toBeNull()
-  expect(add.getAttribute('aria-label')).toBe('Add source')
   expect(settings.getAttribute('title')).toBeNull()
   expect(settings.getAttribute('aria-label')).toBe('Source settings')
-  fireEvent.click(add)
   fireEvent.click(settings)
-  expect(sourcesOpenCalls).toBe(2)
+  expect(sourcesOpenCalls).toBe(1)
 })
 test('source icons use the exact configured connector kind', () => {
   expect(sourceIconForKind('filesystem')).toBe(Code2)

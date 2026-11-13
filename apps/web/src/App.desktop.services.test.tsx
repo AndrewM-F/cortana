@@ -1871,3 +1871,40 @@ test('services settings disables aggregate actions when the platform backend is 
     serviceReport.supported = originalSupported
   }
 })
+test('a save that restarts services refreshes the shell snapshots once', async () => {
+  const originalSettings = state.settings
+  const originalConfirm = window.confirm
+  window.confirm = () => true
+  state.settings = { ...desktopSettings, restart_required: true }
+  state.serviceRestartCalls = 0
+  try {
+    render(() => <App />)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+    )
+    await openSidebarDestination('Settings')
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { level: 1, name: 'Settings' })).toBeTruthy()
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+    fireEvent.input((await screen.findAllByLabelText('Display name'))[0], {
+      target: { value: 'Alpha' },
+    })
+    await flushDesktopBootstrap()
+    const services = state.getDesktopServicesCalls
+    const statuses = state.statusCalls
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(state.serviceRestartCalls).toBe(1))
+    await waitFor(() =>
+      expect(screen.queryByText('A service restart is still required.')).toBeNull()
+    )
+    await flushDesktopBootstrap()
+    // The save reports onSaved once; the restart that follows only clears its flag.
+    expect(state.getDesktopServicesCalls - services).toBe(1)
+    expect(state.statusCalls - statuses).toBe(1)
+  } finally {
+    window.confirm = originalConfirm
+    state.settings = originalSettings
+    state.serviceRestartCalls = 0
+  }
+})

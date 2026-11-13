@@ -1,15 +1,6 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from '@adea-ai/ui/components/ui/tooltip'
 import { Database, FileText, FolderTree, Search } from 'lucide-solid'
-import {
-  createComputed,
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  Match,
-  Show,
-  Switch,
-} from 'solid-js'
+import { createComputed, createMemo, createSignal, For, Match, Show, Switch } from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
 
 import {
@@ -80,7 +71,6 @@ export default function KnowledgeGraphView(props: {
   const [filter, setFilter] = createSignal('')
   const [kindFilter, setKindFilter] = createSignal<BrainGraphNode['kind'] | 'all'>('all')
   const [selectedNodeId, setSelectedNodeId] = createSignal<string | null>(null)
-  const [pinnedNodeIds, setPinnedNodeIds] = createSignal<Set<string>>(new Set())
   const usingEvidenceFallback = () => props.graph === null
   const graphNodes = createMemo<BrainGraphNode[]>(
     () =>
@@ -129,11 +119,6 @@ export default function KnowledgeGraphView(props: {
     }
     return matches
   })
-  // `nodes()` follows `filteredNodes()` through an effect, so it still holds the
-  // previous list for a tick after a filter edit. The empty states read the
-  // synchronous source instead, otherwise clearing the last character would
-  // briefly swap the graph (and the focused filter field) for "No graph data".
-  const nothingToShow = () => filteredNodes().length === 0
   // Revalidation can reorder nodes even when the set is unchanged; keying the
   // reset on nodes[0] cleared an active selection mid-interaction. Only drop
   // the selection when the selected node actually leaves the filtered set.
@@ -155,10 +140,13 @@ export default function KnowledgeGraphView(props: {
   // every fetch returns fresh node objects. Reconcile by id so an unchanged
   // revalidation keeps row identity; a rebuilt button would drop focus and
   // lose the pending keyboard activation.
+  // A computation, not an effect: the reconciled list follows the filter in the
+  // same update, so the empty states can read it without a one-tick lag.
   const [stableNodes, setStableNodes] = createStore<GraphNodeLike[]>([])
-  createEffect(() => {
+  createComputed(() => {
     setStableNodes(reconcile(filteredNodes(), { key: 'id' }))
   })
+  const nothingToShow = () => filteredNodes().length === 0
   const nodes = createMemo((): GraphNodeLike[] => stableNodes.slice(0, visibleCount()))
   const visibleNodeIds = createMemo(() => new Set(nodes().map((node) => node.id)))
   const visibleEdges = createMemo(() => {
@@ -604,9 +592,6 @@ export default function KnowledgeGraphView(props: {
                           name="Related links"
                           value={String(selectedEdges().length)}
                         />
-                        <Show when={pinnedNodeIds().has(selectedNode().id)}>
-                          <DetailPanelField name="Pinned" value="Yes" />
-                        </Show>
                       </DetailPanelSection>
                       <Show when={selectedEdges().length > 0}>
                         <div class="flex flex-col gap-2">
@@ -643,25 +628,6 @@ export default function KnowledgeGraphView(props: {
                       </Show>
                       <Show when={selectedNode().document_id}>
                         <div class="flex flex-wrap items-center gap-2">
-                          <WorkspaceButton
-                            tooltip={
-                              pinnedNodeIds().has(selectedNode().id)
-                                ? 'Release this node from the pinned graph focus.'
-                                : 'Keep this node in focus while exploring the graph.'
-                            }
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              setPinnedNodeIds((current) => {
-                                const next = new Set(current)
-                                if (next.has(selectedNode().id)) next.delete(selectedNode().id)
-                                else next.add(selectedNode().id)
-                                return next
-                              })
-                            }
-                          >
-                            {pinnedNodeIds().has(selectedNode().id) ? 'Unpin node' : 'Pin node'}
-                          </WorkspaceButton>
                           <WorkspaceButton
                             tooltip="Open document"
                             variant="secondary"

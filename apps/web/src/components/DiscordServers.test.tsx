@@ -337,3 +337,27 @@ test('discord authorize action stays hidden until OAuth paths are saved', async 
     '/Users/you/.config/cortana/discord-rpc-client.json'
   )
 })
+// Compared by identity: a deep diff of detached DOM nodes is not readable.
+function sameNodes(now: HTMLElement[], before: HTMLElement[]) {
+  return now.length === before.length && now.every((node, index) => node === before[index])
+}
+test('discovered checkboxes keep their nodes, and focus, when one is toggled', async () => {
+  const user = userEvent.setup()
+  await renderDiscordSettings()
+  fireEvent.click(screen.getByRole('button', { name: /Discover servers/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Discover channels/ }))
+  await waitFor(() => expect(screen.getByText('release · text')).toBeTruthy())
+  const serverBoxes = screen.getAllByRole('checkbox', { name: /Include / })
+  const channelBoxes = screen.getAllByRole('checkbox', { name: / · (text|announcement)$/ })
+  await user.click(screen.getByRole('checkbox', { name: /Include Engineering/ }))
+  const server = screen.getByRole('checkbox', { name: /Include Engineering/ })
+  // The toggled row and every other row are the same nodes as before.
+  expect(sameNodes(screen.getAllByRole('checkbox', { name: /Include / }), serverBoxes)).toBe(true)
+  expect(
+    sameNodes(screen.getAllByRole('checkbox', { name: / · (text|announcement)$/ }), channelBoxes)
+  ).toBe(true)
+  expect((server as HTMLInputElement).checked).toBe(true)
+  expect(document.activeElement).toBe(server)
+  // Assigning a server is still reflected in the existing channel rows.
+  expect(screen.getByText(/not assigned to this workspace/)).toBeTruthy()
+})

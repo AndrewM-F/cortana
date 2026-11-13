@@ -581,16 +581,6 @@ test('graph supports bounded filtering and explains selected relationships', asy
   ).toBeTruthy()
   fireEvent.click(
     screen.getByRole('button', {
-      name: 'Pin node',
-    })
-  )
-  expect(
-    screen.getByRole('button', {
-      name: 'Unpin node',
-    })
-  ).toBeTruthy()
-  fireEvent.click(
-    screen.getByRole('button', {
       name: 'Expand one-hop relationships',
     })
   )

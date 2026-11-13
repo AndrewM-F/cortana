@@ -70,6 +70,8 @@ export function verifyWebBundleBudget() {
     // chosen theme is not the default.
     // Loading the Workspace answer, reflection and timeline views on demand (they only
     // render once a search returns) measured 520,189 → 511,876 (2026-11-10).
+    // Moving the logo upload/compression code out of the shell's logo store
+    // measured 525,003 → 521,625 (2026-11-13).
     ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 525_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.

@@ -5,7 +5,7 @@ import {
 } from '@adea-ai/ui/components/ui/alert'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
 import { CircleStop, Database, ExternalLink, KeyRound, Search, Settings, X } from 'lucide-solid'
-import { createEffect, createMemo, createSignal, For, Show } from 'solid-js'
+import { createComputed, createMemo, createSignal, For, Show } from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
 
 import { activeJobs, describeSourceJobProgress } from '../sourceJobs'
@@ -69,7 +69,7 @@ export function SourcePanel(props: {
   onDocumentQueryChange: (query: string) => void
   onSelectDocument: (id: string) => void
   onPrefetchDocument?: (id: string) => void
-  onLoadMoreDocuments: () => void
+  onLoadMoreDocuments: () => void | Promise<void>
   onRetryDocuments?: () => void
   onOpenSourcesSettings: () => void
   onOpenSourceSetup?: (source: string, project: string) => void
@@ -111,7 +111,7 @@ export function SourcePanel(props: {
   // unique within the workspace-filtered list, so an unchanged poll keeps
   // every row's identity instead of rebuilding the tree every interval.
   const [sources, setSources] = createStore<OperationalSource[]>([])
-  createEffect(() => {
+  createComputed(() => {
     setSources(
       reconcile(
         operationalSources(props.status).filter((item) => item.project === selectedWorkspaceId()),
@@ -160,6 +160,27 @@ export function SourcePanel(props: {
         ? 'status unavailable'
         : 'loading status…'
 
+  // The status warning with its Retry action, shown over a stale index or in
+  // place of a missing one.
+  const statusAlert = (message: () => string) => (
+    <SharedFeedbackAlert variant="warning" role="status" class="my-2">
+      <SharedFeedbackDescription>{message()}</SharedFeedbackDescription>
+      <Show when={props.onRetryStatus}>
+        <SharedFeedbackAction>
+          <ActionButton
+            tooltip="Retry status"
+            variant="outline"
+            size="xs"
+            type="button"
+            onClick={props.onRetryStatus}
+          >
+            Retry status
+          </ActionButton>
+        </SharedFeedbackAction>
+      </Show>
+    </SharedFeedbackAlert>
+  )
+
   return (
     <Panel data-m7-source-panel="">
       <PanelHeader>
@@ -176,15 +197,6 @@ export function SourcePanel(props: {
               <X aria-hidden="true" />
             </ActionButton>
           </Show>
-          <ActionButton
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Add source"
-            tooltip="Add source"
-            onClick={props.onOpenSourcesSettings}
-          >
-            +
-          </ActionButton>
           <ActionButton
             variant="ghost"
             size="icon-sm"
@@ -264,24 +276,7 @@ export function SourcePanel(props: {
         </div>
       </Show>
       <Show when={props.statusError && props.status}>
-        <SharedFeedbackAlert variant="warning" role="status" class="my-2">
-          <SharedFeedbackDescription>
-            {props.statusError} Showing the last known source index.
-          </SharedFeedbackDescription>
-          <Show when={props.onRetryStatus}>
-            <SharedFeedbackAction>
-              <ActionButton
-                tooltip="Retry status"
-                variant="outline"
-                size="xs"
-                type="button"
-                onClick={props.onRetryStatus}
-              >
-                Retry status
-              </ActionButton>
-            </SharedFeedbackAction>
-          </Show>
-        </SharedFeedbackAlert>
+        {statusAlert(() => `${props.statusError} Showing the last known source index.`)}
       </Show>
       <Show
         when={!statusLoading()}
@@ -299,24 +294,7 @@ export function SourcePanel(props: {
       >
         <Show
           when={!(props.statusError && !props.status)}
-          fallback={
-            <SharedFeedbackAlert variant="warning" role="status" class="my-2">
-              <SharedFeedbackDescription>{props.statusError}</SharedFeedbackDescription>
-              <Show when={props.onRetryStatus}>
-                <SharedFeedbackAction>
-                  <ActionButton
-                    tooltip="Retry status"
-                    variant="outline"
-                    size="xs"
-                    type="button"
-                    onClick={props.onRetryStatus}
-                  >
-                    Retry status
-                  </ActionButton>
-                </SharedFeedbackAction>
-              </Show>
-            </SharedFeedbackAlert>
-          }
+          fallback={statusAlert(() => props.statusError ?? '')}
         >
           <Show
             when={sources.length}
@@ -618,7 +596,7 @@ export function SourcePanel(props: {
             variant="secondary"
             size="sm"
             class="load-more-documents"
-            onClick={props.onLoadMoreDocuments}
+            onClick={() => void props.onLoadMoreDocuments()}
           >
             Load next page
           </ActionButton>

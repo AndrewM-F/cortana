@@ -8,7 +8,19 @@ import {
   AccordionContent,
 } from '@adea-ai/ui/components/ui/accordion'
 import { Pause, Play, RefreshCw, Search, ShieldCheck } from 'lucide-solid'
-import { createComputed, createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
+import {
+  batch,
+  createComputed,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+  untrack,
+} from 'solid-js'
 
 import {
   actOnMemoryCandidate,
@@ -132,6 +144,8 @@ const formatDateTime = (value: string) => {
 
 function CandidateQueue(props: {
   filtered: MemoryCandidate[]
+  /** Changes when the results of a different view replace the queue. */
+  viewKey: number
   selectedId: string
   selectedIds: Set<string>
   loading: boolean
@@ -148,11 +162,18 @@ function CandidateQueue(props: {
   const rows = createMeasuredRows<HTMLDivElement>(setRowHeight)
   const range = () =>
     virtualRange(props.filtered.length, scrollTop(), viewportHeight(), rowHeight())
-  createEffect(() => {
-    if (props.filtered.length !== 0) return
-    setScrollTop(0)
-    if (viewportRef) viewportRef.scrollTop = 0
-  })
+  // A new view (search, filter or scope) starts at the top once its results
+  // replace the previous queue; a refresh of the same view keeps the scroll.
+  createEffect(
+    on(
+      () => props.viewKey,
+      () => {
+        setScrollTop(0)
+        if (viewportRef) viewportRef.scrollTop = 0
+      },
+      { defer: true }
+    )
+  )
   onMount(() => {
     const viewportObserver = new ResizeObserver(([entry]) => {
       if (entry.contentRect.height > 0) setViewportHeight(entry.contentRect.height)
@@ -312,6 +333,7 @@ export function MemoryReview(props: {
   const confirm = useSettingsConfirm()
   const client = () => props.client ?? defaultClient
   const [candidates, setCandidates] = createSignal<MemoryCandidate[]>([])
+  const [viewKey, setViewKey] = createSignal(0)
   const [canonical, setCanonical] = createSignal<AgentMemory[]>([])
   const [derived, setDerived] = createSignal<DerivedMemoryResponse | null>(null)
   const [classification, setClassification] = createSignal<MemoryCandidateClassification | null>(
@@ -369,6 +391,8 @@ export function MemoryReview(props: {
       ])
       if (version !== refreshVersion) return
       setCandidates(nextCandidates)
+      // Only the view effect asks for candidates alone; its results are a new view.
+      if (candidatesOnly) setViewKey((current) => current + 1)
       if (scoped) {
         const [nextCanonical, nextDerived, consolidationState] = scoped
         setCanonical(nextCanonical.slice(0, 100))
@@ -397,13 +421,17 @@ export function MemoryReview(props: {
     query()
     view()
     ++refreshVersion
-    setLoading(true)
-    setError('')
-    setNotice('')
-    setCandidates([])
-    setSelectedId('')
-    setSelectedIds(new Set<string>())
-    setEditing(false)
+    // The visible queue stays until the new results replace it, so typing a
+    // search does not blank the list on every keystroke. Actions wait for the
+    // refresh (they are disabled while loading), and the bulk selection is
+    // cleared because it may name candidates the new view excludes.
+    batch(() => {
+      setLoading(true)
+      setError('')
+      setNotice('')
+      setSelectedIds(new Set<string>())
+      setEditing(false)
+    })
     const timer = window.setTimeout(() => void refresh(true), 200)
     onCleanup(() => {
       ++refreshVersion
@@ -414,11 +442,17 @@ export function MemoryReview(props: {
   createEffect(() => {
     client()
     void props.project
+    // A different client or project is a different memory: drop every layer,
+    // the candidate queue included, instead of showing the previous one.
     loadedScope = null
-    setCanonical([])
-    setDerived(null)
-    setPaused(false)
-    setCanControl(false)
+    batch(() => {
+      setCandidates([])
+      setSelectedId('')
+      setCanonical([])
+      setDerived(null)
+      setPaused(false)
+      setCanControl(false)
+    })
   })
 
   createComputed(() => {
@@ -427,29 +461,44 @@ export function MemoryReview(props: {
   })
 
   const selected = () => candidates().find((candidate) => candidate.id === selectedId())
-
-  createComputed(() => {
+  // Every refresh returns new candidate objects. Keying the selection on its id
+  // and status keeps a refresh of the same candidate from resetting the edit
+  // draft or classifying it again.
+  const selectionKey = createMemo(() => {
     const current = selected()
-    setEditTitle(current?.title ?? '')
-    setEditContent(current?.content ?? '')
-    setClassification(null)
-    if (current?.status !== 'pending') return
-    let active = true
-    client()
-      .classifyCandidate(current.id)
-      .then((result) => {
-        if (active) setClassification(result)
-        return null
-      })
-      .catch(() => {
-        if (active) setClassification(null)
-      })
-    onCleanup(() => {
-      active = false
-    })
+    return current ? `${current.id}\u0000${current.status}` : ''
   })
 
-  const filtered = candidates
+  createComputed(
+    on(selectionKey, () => {
+      const current = untrack(selected)
+      batch(() => {
+        setEditTitle(current?.title ?? '')
+        setEditContent(current?.content ?? '')
+        setClassification(null)
+      })
+    })
+  )
+
+  createEffect(
+    on(selectionKey, () => {
+      const current = untrack(selected)
+      if (current?.status !== 'pending') return
+      let active = true
+      client()
+        .classifyCandidate(current.id)
+        .then((result) => {
+          if (active) setClassification(result)
+          return null
+        })
+        .catch(() => {
+          if (active) setClassification(null)
+        })
+      onCleanup(() => {
+        active = false
+      })
+    })
+  )
 
   async function runAction(
     action: MemoryCandidateAction,
@@ -463,11 +512,15 @@ export function MemoryReview(props: {
     const canonicalWrite = ['approve', 'edit-approve', 'working', 'supersede', 'retry'].includes(
       action
     )
+    const destructive = action === 'reject' || action === 'redact'
+    const subject = `${boundedIds.length} candidate${boundedIds.length === 1 ? '' : 's'}`
     if (
-      canonicalWrite &&
+      (canonicalWrite || destructive) &&
       !(await confirm(
-        `Confirm ${action.replace('-', ' ')} for ${boundedIds.length} candidate${boundedIds.length === 1 ? '' : 's'}? Canonical memory may change only if backend policy approves.`,
-        { destructive: action === 'reject' || action === 'redact' }
+        canonicalWrite
+          ? `Confirm ${action.replace('-', ' ')} for ${subject}? Canonical memory may change only if backend policy approves.`
+          : `Confirm ${action} for ${subject}?`,
+        { destructive }
       ))
     ) {
       return
@@ -510,9 +563,10 @@ export function MemoryReview(props: {
     setBusy(true)
     setError('')
     try {
-      await client().setConsolidationPaused(!paused())
-      setPaused(!paused())
-      setNotice(`Consolidation ${paused() ? 'resumed' : 'paused'}.`)
+      const next = !paused()
+      await client().setConsolidationPaused(next)
+      setPaused(next)
+      setNotice(`Consolidation ${next ? 'paused' : 'resumed'}.`)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Consolidation control failed')
     } finally {
@@ -639,7 +693,8 @@ export function MemoryReview(props: {
 
       <div class="memory-review-layout">
         <CandidateQueue
-          filtered={filtered()}
+          filtered={candidates()}
+          viewKey={viewKey()}
           selectedId={selectedId()}
           selectedIds={selectedIds()}
           loading={loading()}

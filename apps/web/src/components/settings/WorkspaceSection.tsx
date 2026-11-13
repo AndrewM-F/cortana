@@ -8,7 +8,8 @@ import { createSignal, Index, onMount } from 'solid-js'
 
 import { DEFAULT_THEME, themeDisplayName, type ThemeMode } from '../../theme'
 import type { DesktopSettings, WorkspaceSettings } from '../../types'
-import { readWorkspaceLogoFile, writeWorkspaceLogo } from '../../preferences/workspaceLogoStore'
+import { readWorkspaceLogoFile } from '../../preferences/workspaceLogoFile'
+import { writeWorkspaceLogo } from '../../preferences/workspaceLogoStore'
 import { WorkspaceLogo } from '../../workspaceLogos'
 import {
   clearWorkspaceThemePreference,
@@ -78,10 +79,6 @@ export function WorkspaceSection(incoming: {
   }
   const [logoError, setLogoError] = createSignal('')
   const [logoLoading, setLogoLoading] = createSignal<string | null>(null)
-  // The visible control is a standard button (file inputs cannot hold one), so
-  // each card keeps its hidden picker keyed by workspace for that click.
-  const logoInputs = new Map<string, HTMLInputElement | undefined>()
-  const workspaceLogoInput = (workspaceId: string) => logoInputs.get(workspaceId)
   const [workspaceThemes, setWorkspaceThemes] = createSignal(readWorkspaceThemePreferences())
   // Own-property lookup: a workspace id like `constructor` must not find an inherited member.
   const workspaceOverride = (workspaceId: string): ThemeMode | undefined =>
@@ -260,6 +257,10 @@ export function WorkspaceSection(incoming: {
             // object) does not remount the card and drop input focus.
             const workspace = () => entry().workspace
             const index = () => entry().index
+            // The visible control is a standard button (file inputs cannot hold
+            // one), so the card keeps its own hidden picker for that click. A
+            // ref held by the card survives a rename that changes the id.
+            let logoInput: HTMLInputElement | undefined
             return (
               <Card size="sm">
                 <CardHeader>
@@ -281,7 +282,7 @@ export function WorkspaceSection(incoming: {
                             ? 'Saving workspace logo'
                             : 'Upload workspace logo'
                         }
-                        onClick={() => workspaceLogoInput(workspace().id)?.click()}
+                        onClick={() => logoInput?.click()}
                       >
                         {logoLoading() === workspace().id ? (
                           <Spinner size="sm" label="Saving workspace logo" />
@@ -290,7 +291,7 @@ export function WorkspaceSection(incoming: {
                         )}
                       </ActionButton>
                       <Input
-                        ref={(element: HTMLInputElement) => logoInputs.set(workspace().id, element)}
+                        ref={(element: HTMLInputElement) => (logoInput = element)}
                         type="file"
                         accept="image/*"
                         aria-label={`Upload logo file for ${workspace().name}`}

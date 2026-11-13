@@ -26,9 +26,8 @@ type ConfirmSettingsAction = (
 // that seam without exposing the browser-native dialog in production.
 const initialWindowConfirm = window.confirm
 
-const SettingsConfirmContext = createContext<ConfirmSettingsAction>((description) =>
-  window.confirm(description)
-)
+const browserConfirm: ConfirmSettingsAction = (description) => window.confirm(description)
+const SettingsConfirmContext = createContext<ConfirmSettingsAction>(browserConfirm)
 
 // How many extra 50 ms attempts to return focus to a trigger that is still
 // disabled by the action it started (about a second and a half in all).
@@ -50,6 +49,9 @@ const focusStranded = () => {
 }
 
 export function SettingsConfirmProvider(props: { children: JSX.Element }) {
+  // One dialog per tree: Settings brings its own provider for standalone use,
+  // and inside the app it shares the shell's instead of nesting a second one.
+  if (useContext(SettingsConfirmContext) !== browserConfirm) return props.children
   const [pending, setPending] = createSignal<PendingConfirmation | null>(null)
   let pendingRef: PendingConfirmation | null = null
   let restoreTimer: number | undefined
