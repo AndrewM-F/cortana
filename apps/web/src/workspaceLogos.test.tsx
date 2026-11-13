@@ -2,12 +2,12 @@ import { afterEach, expect, test } from 'bun:test'
 import { createSignal } from 'solid-js'
 import { cleanup, render } from 'solid-testing-library'
 import { WorkspaceLogo } from './workspaceLogos'
+import { readWorkspaceLogoFile } from './preferences/workspaceLogoFile'
 import {
   isWorkspaceLogoDataUrl,
   readWorkspaceLogo,
   writeWorkspaceLogo,
 } from './preferences/workspaceLogoStore'
-import { readWorkspaceLogoFile } from './preferences/workspaceLogoFile'
 afterEach(() => {
   cleanup()
   try {

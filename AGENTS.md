@@ -67,8 +67,8 @@ bun run desktop:electrobun:test
 
 Root Cargo defaults include the runtime and four member crates; the desktop bridge
 (`apps/desktop/core`) is its own workspace with its own desktop commands. The JS runner defaults to at most four
-parallel groups, bounded by CPU availability and group count;
-`CORTANA_TEST_MAX_PARALLEL=1` helps diagnose flaky runs. The `test:unit` runner
+parallel groups, bounded by CPU availability, the CI CPU quota in `ADEA_CI_CPUS`
+when set, and group count; `CORTANA_TEST_MAX_PARALLEL=1` helps diagnose flaky runs. The `test:unit` runner
 also validates the Cargo lockfile, runs Rust evaluation and builds the production
 web app alongside JavaScript, non-integration Python and release-version checks. Use the relevant
 lane rather than treating the web-only `typecheck` as full repository validation.

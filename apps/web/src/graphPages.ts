@@ -39,37 +39,53 @@ function mergeGraphEdgeSupport(
   }
 }
 
+type GraphPageIndex = { nodeIds: Set<string>; edgeIndexes: Map<string, number> }
+
+// The identity index of each merged page, so appending the next page only
+// walks that page instead of re-keying every node and edge loaded so far.
+const pageIndexes = new WeakMap<BrainGraphPage, GraphPageIndex>()
+
+function mergedPageIndex(page: BrainGraphPage): GraphPageIndex {
+  const known = pageIndexes.get(page)
+  if (known) return known
+  const edgeIndexes = new Map<string, number>()
+  page.edges.forEach((edge, index) => edgeIndexes.set(graphEdgeIdentity(edge), index))
+  return { nodeIds: new Set(page.nodes.map((node) => node.id)), edgeIndexes }
+}
+
+/**
+ * Append one page to an already merged graph page. The result takes over the
+ * merged page's index; appending to the same merged page again rebuilds it.
+ */
+export function appendGraphPage(merged: BrainGraphPage, page: BrainGraphPage): BrainGraphPage {
+  const index = mergedPageIndex(merged)
+  pageIndexes.delete(merged)
+  const nodes = merged.nodes.slice()
+  const edges = merged.edges.slice()
+  for (const node of page.nodes) {
+    if (!index.nodeIds.has(node.id)) {
+      index.nodeIds.add(node.id)
+      nodes.push(node)
+    }
+  }
+  for (const edge of page.edges) {
+    const edgeId = graphEdgeIdentity(edge)
+    const existingIndex = index.edgeIndexes.get(edgeId)
+    if (existingIndex === undefined) {
+      index.edgeIndexes.set(edgeId, edges.length)
+      edges.push(edge)
+    } else {
+      edges[existingIndex] = mergeGraphEdgeSupport(edges[existingIndex]!, edge)
+    }
+  }
+  const result = { ...merged, nodes, edges, next_cursor: page.next_cursor ?? null }
+  pageIndexes.set(result, index)
+  return result
+}
+
 export function mergeGraphPages(pages: readonly BrainGraphPage[]): BrainGraphPage {
   const first = pages[0]
   if (!first) return { nodes: [], edges: [], next_cursor: null }
-
-  const nodes: BrainGraphPage['nodes'] = []
-  const nodeIds = new Set<string>()
-  const edges: BrainGraphPage['edges'] = []
-  const edgeIndexes = new Map<string, number>()
-  for (const page of pages) {
-    for (const node of page.nodes) {
-      if (!nodeIds.has(node.id)) {
-        nodeIds.add(node.id)
-        nodes.push(node)
-      }
-    }
-    for (const edge of page.edges) {
-      const edgeId = graphEdgeIdentity(edge)
-      const existingIndex = edgeIndexes.get(edgeId)
-      if (existingIndex === undefined) {
-        edgeIndexes.set(edgeId, edges.length)
-        edges.push(edge)
-      } else {
-        edges[existingIndex] = mergeGraphEdgeSupport(edges[existingIndex]!, edge)
-      }
-    }
-  }
-
-  return {
-    ...first,
-    nodes,
-    edges,
-    next_cursor: pages.at(-1)?.next_cursor ?? null,
-  }
+  // Start from an empty page so duplicates inside the first page merge too.
+  return pages.reduce(appendGraphPage, { ...first, nodes: [], edges: [] })
 }

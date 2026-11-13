@@ -11,7 +11,9 @@ import { replayBufferedOutput, runUnitLane, signalTree } from './unit-lane-runne
 // Prefer nextest's process-per-test runner when it is installed: each eval
 // case is an independent `cortana` CLI invocation, so they parallelize safely.
 // CI installs it when `rust_nextest` is enabled in .github/code-foundry.yml.
-const hasNextest = spawnSync('cargo', ['nextest', '--version'], { stdio: 'ignore' }).status === 0
+// Probed only when the eval lane runs (CI skips it, see UNIT_LANE_SKIP).
+const hasNextest = () =>
+  spawnSync('cargo', ['nextest', '--version'], { stdio: 'ignore' }).status === 0
 
 const lanes = [
   ['js', ['bun', 'scripts/run-js-tests.mjs']],
@@ -31,9 +33,10 @@ const lanes = [
   ['release', ['uv', 'run', 'python', 'scripts/check-release-consistency.py']],
   [
     'eval',
-    hasNextest
-      ? ['cargo', 'nextest', 'run', '--test', 'evaluation', '--no-capture']
-      : ['cargo', 'test', '--test', 'evaluation', '--', '--nocapture'],
+    () =>
+      hasNextest()
+        ? ['cargo', 'nextest', 'run', '--test', 'evaluation', '--no-capture']
+        : ['cargo', 'test', '--test', 'evaluation', '--', '--nocapture'],
   ],
   ['web', ['bun', 'run', '--cwd', 'apps/web', 'build']],
 ]
@@ -70,7 +73,8 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 
 const results = await Promise.all(
-  selected.map(([name, [command, ...args]]) => {
+  selected.map(([name, lane]) => {
+    const [command, ...args] = typeof lane === 'function' ? lane() : lane
     console.log(`[unit-lane] ${name}: ${command} ${args.join(' ')}`)
     return runUnitLane({
       name,

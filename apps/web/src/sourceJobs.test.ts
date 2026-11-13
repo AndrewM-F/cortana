@@ -1,8 +1,27 @@
 import { act } from './test/act'
-import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, renderHook, waitFor } from 'solid-testing-library'
+import { afterEach, beforeEach, expect, jest, mock, test } from 'bun:test'
+import { cleanup, fireEvent, renderHook } from 'solid-testing-library'
 import type { DesktopSourceJob } from './types'
-afterEach(cleanup)
+
+// The hook polls on a one-second interval. Fake timers advance that cadence
+// deterministically instead of sleeping through it; setImmediate stays real,
+// so settle() drains the poll's promise chain after each advance.
+beforeEach(() => {
+  jest.useFakeTimers()
+})
+afterEach(() => {
+  cleanup()
+  jest.useRealTimers()
+})
+function settle(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+async function advance(ms: number): Promise<void> {
+  await act(async () => {
+    jest.advanceTimersByTime(ms)
+    await settle()
+  })
+}
 function jobOf(
   id: string,
   status: DesktopSourceJob['status'],
@@ -339,12 +358,13 @@ test('a terminal poll arriving during cancellation prevents rollback', async () 
     result.remember({ ...running, acl: [...running.acl] })
     rollback = result.remember({ ...running, status: 'cancelling' })
   })
-  await waitFor(() => expect(state.statusCalls).toContain(running.id), { timeout: 2_000 })
+  await advance(1_000)
+  expect(state.statusCalls).toContain(running.id)
   await act(async () => {
     resolvePoll(completed)
-    await Promise.resolve()
+    await settle()
   })
-  await waitFor(() => expect(result.jobs[0]?.status).toBe('succeeded'))
+  expect(result.jobs[0]?.status).toBe('succeeded')
   act(rollback)
   expect(result.jobs[0]?.status).toBe('succeeded')
 })
@@ -360,9 +380,7 @@ test('the hook polls only active ids and keeps the latest snapshot', async () =>
     result.remember(jobOf('job-2', 'succeeded'))
   })
   expect(result.jobs).toHaveLength(2)
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  })
+  await advance(1200)
   expect(state.statusCalls).toContain('job-1')
   expect(state.statusCalls).not.toContain('job-2')
 
@@ -372,21 +390,50 @@ test('the hook polls only active ids and keeps the latest snapshot', async () =>
     status: 'cancelling',
     summary: 'cancelling now',
   })
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  })
+  await advance(1200)
   expect(result.jobs[0]?.status).toBe('cancelling')
   expect(result.jobs[0]?.summary).toBe('cancelling now')
   expect(result.jobs).toHaveLength(2)
+})
+test('the hook runs no poll timer until a job is active and stops it after', async () => {
+  const live = new Set<number>()
+  const originalSet = window.setInterval
+  const originalClear = window.clearInterval
+  window.setInterval = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+    const id = originalSet(handler, timeout, ...args)
+    if (timeout === 1000) live.add(id)
+    return id
+  }) as typeof window.setInterval
+  window.clearInterval = ((id?: number) => {
+    if (id !== undefined) live.delete(id)
+    originalClear(id)
+  }) as typeof window.clearInterval
+  try {
+    const running = jobOf('timer-job', 'running')
+    const { result } = renderHook(() => useSourceJobs())
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(live.size).toBe(0)
+    act(() => result.remember(running))
+    expect(live.size).toBe(1)
+    // Another update to the same active job keeps the one timer.
+    act(() => result.remember({ ...running, summary: 'still running' }))
+    expect(live.size).toBe(1)
+    act(() => result.remember(jobOf('timer-job', 'succeeded')))
+    expect(live.size).toBe(0)
+    cleanup()
+  } finally {
+    window.setInterval = originalSet
+    window.clearInterval = originalClear
+  }
 })
 test('the hook pauses renderer polling in the background and recovers on focus', async () => {
   const running = jobOf('background-job', 'running')
   state.polled.set(running.id, running)
   const { result } = renderHook(() => useSourceJobs())
   act(() => result.remember(running))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1_100))
-  })
+  await advance(1_100)
   expect(state.statusCalls).toContain(running.id)
   state.statusCalls = []
   act(() => {
@@ -395,14 +442,10 @@ test('the hook pauses renderer polling in the background and recovers on focus',
     // visibility event must not resume background polling on its own.
     fireEvent(document, new Event('visibilitychange'))
   })
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1_100))
-  })
+  await advance(1_100)
   expect(state.statusCalls).toEqual([])
   act(() => fireEvent(window, new Event('focus')))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1_100))
-  })
+  await advance(1_100)
   expect(state.statusCalls).toContain(running.id)
   expect(result.jobs[0]?.id).toBe(running.id)
   cleanup()
@@ -419,27 +462,21 @@ test('an in-flight poll cannot update the renderer after the window backgrounds'
   })
   const { result } = renderHook(() => useSourceJobs())
   act(() => result.remember(running))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1_100))
-  })
+  await advance(1_100)
   expect(state.statusCalls).toEqual(['background-race'])
   act(() => {
     fireEvent(window, new Event('blur'))
     fireEvent(document, new Event('visibilitychange'))
   })
   resolvePending?.(completed)
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  })
+  await advance(20)
   expect(result.jobs[0]?.status).toBe('running')
   cleanup()
 })
 test('the hook recovers native source-job snapshots on mount', async () => {
   state.recovered = [jobOf('recovered-running', 'running'), jobOf('recovered-done', 'succeeded')]
   const { result } = renderHook(() => useSourceJobs())
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  })
+  await advance(20)
   expect(result.jobs.map((job) => job.id)).toEqual(['recovered-running', 'recovered-done'])
   cleanup()
 })
@@ -452,9 +489,7 @@ test('the hook lets recovery refresh a job remembered during mount', async () =>
   ]
   const { result } = renderHook(() => useSourceJobs())
   act(() => result.remember(jobOf('remembered-done', 'running')))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  })
+  await advance(20)
   expect(result.jobs[0]?.status).toBe('succeeded')
   expect(result.jobs[0]?.summary).toBe('recovered completion')
   cleanup()
@@ -468,16 +503,12 @@ test('the hook drops an id on a missing-job error and retains snapshots on trans
 
   // A transient status failure keeps the last snapshot.
   state.polled.set('job-1', new Error('backend offline'))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  })
+  await advance(1200)
   expect(result.jobs.map((job) => job.id)).toEqual(['job-1'])
 
   // The native missing-job error drops the id entirely.
   state.polled.set('job-1', new Error('source job was not found'))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  })
+  await advance(1200)
   expect(result.jobs).toEqual([])
   // After the drop there are no active ids left, so polling stops.
   expect(state.statusCalls).toEqual(['job-1', 'job-1'])
@@ -489,9 +520,7 @@ test('polling failure for an active source job surfaces a transient snapshot err
     result.remember(running)
   })
   state.polled.set('job-1', new Error('source job status transport failed'))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  })
+  await advance(1200)
   expect(result.error()).toBe('source job status transport failed')
   expect(result.jobs.map((job) => job.id)).toEqual(['job-1'])
   state.polled.set(
@@ -502,9 +531,7 @@ test('polling failure for an active source job surfaces a transient snapshot err
       exit_code: 0,
     })
   )
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  })
+  await advance(1200)
   expect(result.error()).toBe('')
   expect(result.jobs[0]?.status).toBe('succeeded')
 })
@@ -513,9 +540,7 @@ test('source job status errors expose a recovery action', async () => {
   state.polled.set('job-1', new Error('source job status transport failed'))
   const { result } = renderHook(() => useSourceJobs())
   act(() => result.remember(running))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1_200))
-  })
+  await advance(1_200)
   expect(result.error()).toBe('source job status transport failed')
   // The retry performs the next native recovery read, which applies the
   // completed snapshot and clears the transient transport error.
@@ -526,9 +551,7 @@ test('source job status errors expose a recovery action', async () => {
     }),
   ]
   act(() => result.retry())
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 40))
-  })
+  await advance(40)
   expect(result.error()).toBe('')
   expect(result.jobs[0]?.status).toBe('succeeded')
   cleanup()
@@ -536,20 +559,14 @@ test('source job status errors expose a recovery action', async () => {
 test('source job history recovery failures stay visible and retryable', async () => {
   state.recoveryError = new Error('source job history transport failed')
   const { result } = renderHook(() => useSourceJobs())
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 40))
-  })
+  await advance(40)
   expect(result.error()).toBe('source job history transport failed')
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1_100))
-  })
+  await advance(1_100)
   expect(result.error()).toBe('source job history transport failed')
   state.recoveryError = null
   state.recovered = [jobOf('recovered-after-retry', 'succeeded')]
   act(() => result.retry())
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 40))
-  })
+  await advance(40)
   expect(result.error()).toBe('')
   expect(result.jobs[0]?.id).toBe('recovered-after-retry')
   cleanup()
@@ -562,13 +579,9 @@ test('the hook does not overlap source status polls while one batch is pending',
   })
   const { result } = renderHook(() => useSourceJobs())
   act(() => result.remember(running))
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 2200))
-  })
+  await advance(2200)
   expect(state.statusCalls).toEqual(['job-1'])
   resolvePending?.(running)
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  })
+  await advance(20)
   cleanup()
 })

@@ -56,6 +56,8 @@ impl RecoverAfterPanic for Pending {
 pub(super) struct HitLedger {
     pending: Mutex<Pending>,
     writer: Arc<Mutex<Connection>>,
+    /// Set while a flush queued by a hit is pending or running.
+    flushing: AtomicBool,
 }
 
 impl HitLedger {
@@ -63,10 +65,11 @@ impl HitLedger {
         Self {
             pending: Mutex::new(Pending::new()),
             writer,
+            flushing: AtomicBool::new(false),
         }
     }
 
-    pub(super) fn record_embedding(&self, fingerprint: &str, content_hash: &str) {
+    pub(super) fn record_embedding(self: &Arc<Self>, fingerprint: &str, content_hash: &str) {
         let due = {
             let mut pending = lock_recovering(&self.pending, "cache hit ledger");
             let entry = pending
@@ -82,7 +85,7 @@ impl HitLedger {
         }
     }
 
-    pub(super) fn record_query(&self, cache_key: &str) {
+    pub(super) fn record_query(self: &Arc<Self>, cache_key: &str) {
         let due = {
             let mut pending = lock_recovering(&self.pending, "cache hit ledger");
             let entry = pending.queries.entry(cache_key.to_string()).or_default();
@@ -113,12 +116,19 @@ impl HitLedger {
     }
 
     /// Flush on the hit path without waiting: when the writer is busy, the
-    /// hits stay pending for the next attempt.
-    fn flush_if_idle(&self) {
-        let Ok(connection) = self.writer.try_lock() else {
+    /// hits stay pending for the next attempt. The write runs off the async
+    /// worker that recorded the hit; one flush is in flight at a time.
+    fn flush_if_idle(self: &Arc<Self>) {
+        if self.flushing.swap(true, AtomicOrdering::AcqRel) {
             return;
-        };
-        let _ = self.flush_with(&connection);
+        }
+        let ledger = Arc::clone(self);
+        super::locking::off_async_worker(move || {
+            if let Ok(connection) = ledger.writer.try_lock() {
+                let _ = ledger.flush_with(&connection);
+            }
+            ledger.flushing.store(false, AtomicOrdering::Release);
+        });
     }
 
     /// Write pending hits through the caller's writer connection.

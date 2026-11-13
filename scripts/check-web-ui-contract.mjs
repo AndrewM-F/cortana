@@ -140,10 +140,26 @@ function relativeSourcePath(sourceRoot, file) {
   return normalizePathSeparators(relative(sourceRoot, file))
 }
 
+// Newline offsets of the last source asked about; lookups cluster by file.
+let lineSource
+let newlineOffsets = []
+
+/** The 1-based line of `offset`: one more than the newlines before it. */
 function lineAt(source, offset) {
-  let line = 1
-  for (let index = 0; index < offset; index += 1) if (source[index] === '\n') line += 1
-  return line
+  if (source !== lineSource) {
+    lineSource = source
+    newlineOffsets = []
+    for (let index = source.indexOf('\n'); index !== -1; index = source.indexOf('\n', index + 1))
+      newlineOffsets.push(index)
+  }
+  let low = 0
+  let high = newlineOffsets.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (newlineOffsets[middle] < offset) low = middle + 1
+    else high = middle
+  }
+  return low + 1
 }
 
 function resolveModule(file, specifier, scripts) {
@@ -396,10 +412,9 @@ function babelClassAttributeNames(element) {
 }
 
 /** Collects custom class names applied to @adea-ai/ui components and local adapters of them. */
-export function collectSharedClasses(root = defaultRoot) {
+export function collectSharedClasses(root = defaultRoot, parsed = undefined) {
   const sourceRoot = resolve(root, sourceRootPath)
-  const files = filesBelow(sourceRoot)
-  const data = sourceData(files)
+  const data = parsed ?? sourceData(filesBelow(sourceRoot))
   const result = []
   for (const [file, item] of data) {
     if (!item.syntax) continue
@@ -499,7 +514,7 @@ function fieldSetFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for field names: ${error.message}`
@@ -623,7 +638,7 @@ function actionButtonFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for action help: ${error.message}`
@@ -1093,7 +1108,7 @@ function jsxColorFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for JSX colours: ${error.message}`
@@ -1186,7 +1201,7 @@ function bareSharedButtonFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for bare Button imports: ${error.message}`
@@ -1267,7 +1282,7 @@ function rawControlFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for raw controls: ${error.message}`
@@ -1395,7 +1410,7 @@ function imperativeDomFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for DOM usage: ${error.message}`
@@ -1508,7 +1523,7 @@ function jsxSpreadFailures(sourceRoot, data) {
   for (const [file, item] of data) {
     let ast
     try {
-      ast = parseContractSource(file, item.source)
+      ast = item.syntax ?? parseContractSource(file, item.source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be checked for JSX spreads: ${error.message}`
@@ -2361,14 +2376,18 @@ function matchesGlob(pattern, path) {
   )
 }
 
-function uiSuppressionFailures(sourceRoot, files, requiredRules) {
+function uiSuppressionFailures(sourceRoot, files, requiredRules, data) {
   const protectedNames = new Set(requiredRules.flatMap((rule) => [rule, rule.split('/').at(-1)]))
   const failures = []
   for (const file of files) {
-    const source = readFileSync(file, 'utf8')
+    // Source files were parsed once already; reuse their comments instead of parsing again.
+    const parsed = data.get(file)
+    const source = parsed?.source ?? readFileSync(file, 'utf8')
     let comments
     try {
-      comments = contractComments(file, source)
+      comments = parsed?.syntax
+        ? parsed.syntax.comments.map((comment) => ({ text: comment.value, offset: comment.start }))
+        : contractComments(file, source)
     } catch (error) {
       failures.push(
         `${relativeSourcePath(sourceRoot, file)} cannot be scanned for lint suppressions: ${error.message}`
@@ -2431,7 +2450,7 @@ function installedUiRules(root) {
   return [...names]
 }
 
-function lintConfigFailures(root) {
+function lintConfigFailures(root, data) {
   const path = resolve(root, '.oxlintrc.json')
   if (!existsSync(path)) return ['.oxlintrc.json is missing']
   let config
@@ -2603,7 +2622,8 @@ function lintConfigFailures(root) {
     ...uiSuppressionFailures(
       resolve(root, sourceRootPath),
       filesBelow(resolve(root, sourceRootPath), true),
-      requiredRules
+      requiredRules,
+      data
     )
   )
   for (const nested of [
@@ -2646,12 +2666,12 @@ export function collectWebUiContractFailures(root = defaultRoot) {
   failures.push(...actionButtonFailures(sourceRoot, data))
   failures.push(...fieldSetFailures(sourceRoot, data))
   failures.push(...cssFailures(root, sourceRoot, files))
-  failures.push(...sharedCssFailures(root, sourceRoot, files, collectSharedClasses(root)))
+  failures.push(...sharedCssFailures(root, sourceRoot, files, collectSharedClasses(root, data)))
   failures.push(...sharedControlClassFailures(sourceRoot, data))
   failures.push(...sharedReexportFailures(sourceRoot, data))
   failures.push(...jsxColorFailures(sourceRoot, data))
   failures.push(...sharedSlotFailures(root))
-  failures.push(...lintConfigFailures(root))
+  failures.push(...lintConfigFailures(root, data))
   failures.push(...labelControlFailures(root, data))
   return failures
 }

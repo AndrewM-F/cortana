@@ -1,7 +1,8 @@
+//! Reading and compressing a chosen logo file. Only the Workspaces settings
+//! upload uses it, so it loads with Settings instead of the startup chunk.
+
 import { isWorkspaceLogoDataUrl, MAX_LOGO_BYTES } from './workspaceLogoStore'
 
-// Reading and compressing an uploaded logo only happens in Settings, so it lives
-// apart from the store the shell reads at startup.
 const MAX_LOGO_DIMENSION = 1024
 const COMPRESSION_QUALITIES = [0.82, 0.7, 0.58, 0.46, 0.34, 0.22, 0.1] as const
 const PASSTHROUGH_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])

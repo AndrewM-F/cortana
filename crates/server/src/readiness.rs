@@ -605,7 +605,7 @@ fn source_validation_check(config: &Config, allow_sync_service: bool) -> Readine
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use tempfile::tempdir;
 
@@ -630,31 +630,17 @@ mod tests {
         }
     }
 
+    /// Fails each probe with the next queued transient provider error, then
+    /// returns a vector once the queue is empty.
     struct EventuallyReadyEmbedder {
-        remaining_failures: AtomicUsize,
-        client: reqwest::Client,
-        unavailable_url: String,
+        failures: Mutex<Vec<reqwest::Error>>,
     }
 
     #[async_trait::async_trait]
     impl Embedder for EventuallyReadyEmbedder {
-        // try_update (the fetch_update rename) needs Rust 1.98, above the
-        // workspace MSRV of 1.88, so keep the deprecated spelling until then.
-        #[allow(deprecated)]
         async fn embed(&self, _input: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-            if self
-                .remaining_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                    value.checked_sub(1)
-                })
-                .is_ok()
-            {
-                let error = self
-                    .client
-                    .get(&self.unavailable_url)
-                    .send()
-                    .await
-                    .expect_err("the probe endpoint should be unavailable");
+            let failure = self.failures.lock().expect("failure queue").pop();
+            if let Some(error) = failure {
                 return Err(error.into());
             }
             Ok(vec![vec![0.25]])
@@ -665,7 +651,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    // The delayed-probe tests run on tokio's paused clock: the 16 s probe and
+    // the 10 s/20 s budgets elapse in virtual time, in the same order, without
+    // sleeping in real time.
+    #[tokio::test(start_paused = true)]
     async fn embedding_check_passes_when_probe_finishes_after_15s_within_budget() {
         let embedder = DelayedProbeEmbedder {
             delay: Duration::from_secs(16),
@@ -677,7 +666,7 @@ mod tests {
         assert_eq!(check.name, "embedding-provider");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn embedding_check_fails_when_probe_exceeds_embedded_timeout() {
         let embedder = DelayedProbeEmbedder {
             delay: Duration::from_secs(16),
@@ -693,13 +682,25 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
         let unavailable_url = format!("http://{}/", listener.local_addr().expect("test address"));
         drop(listener);
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(100))
+            .build()
+            .expect("test client");
+        // Collect two real connection failures on the live clock, then pause
+        // it so the one-second retry backoff advances in virtual time.
+        let mut failures = Vec::new();
+        for _ in 0..2 {
+            failures.push(
+                client
+                    .get(&unavailable_url)
+                    .send()
+                    .await
+                    .expect_err("the probe endpoint should be unavailable"),
+            );
+        }
+        tokio::time::pause();
         let embedder = EventuallyReadyEmbedder {
-            remaining_failures: AtomicUsize::new(2),
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_millis(100))
-                .build()
-                .expect("test client"),
-            unavailable_url,
+            failures: Mutex::new(failures),
         };
 
         let check = embedding_check(&embedder, Duration::from_secs(3)).await;

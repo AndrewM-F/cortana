@@ -34,4 +34,6 @@ libc.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
+# Paused-clock tests (`start_paused`, `time::pause`) advance timers in virtual time.
+tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true

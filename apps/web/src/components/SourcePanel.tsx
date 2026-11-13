@@ -5,7 +5,16 @@ import {
 } from '@adea-ai/ui/components/ui/alert'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
 import { CircleStop, Database, ExternalLink, KeyRound, Search, Settings, X } from 'lucide-solid'
-import { createComputed, createMemo, createSignal, For, Show } from 'solid-js'
+import {
+  createComputed,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  lazy,
+  Show,
+  Suspense,
+} from 'solid-js'
 import { createStore, reconcile } from 'solid-js/store'
 
 import { activeJobs, describeSourceJobProgress } from '../sourceJobs'
@@ -31,7 +40,6 @@ import {
   BreadcrumbSeparator,
 } from '@adea-ai/ui/components/ui/breadcrumb'
 import { Text } from '@adea-ai/ui/components/ui/typography'
-import { Progress } from '@adea-ai/ui/components/ui/progress'
 import { Skeleton } from '@adea-ai/ui/components/ui/skeleton'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { StatusChip, type StatusTone } from '@adea-ai/ui/components/ui/status-chip'
@@ -44,6 +52,11 @@ import type {
   WorkspaceSettings,
 } from '../types'
 import { VirtualDocumentList } from './VirtualDocumentList'
+
+// The bar only shows while a further page loads, so it (and the number
+// formatting it carries) stays out of the startup chunk.
+const loadProgress = () => import('@adea-ai/ui/components/ui/progress')
+const Progress = lazy(() => loadProgress().then((module) => ({ default: module.Progress })))
 
 const EMPTY_JOBS: DesktopSourceJob[] = []
 // A source row's expanded content is one child row of counts and health.
@@ -84,6 +97,10 @@ export function SourcePanel(props: {
   jobs?: DesktopSourceJob[]
 }) {
   const compact = createMediaQuery(DEFAULT_NARROW_QUERY)
+  // Warm the progress bar's chunk once another page can be loaded.
+  createEffect(() => {
+    if (props.hasMoreDocuments) void loadProgress()
+  })
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set())
   const sourceJobError = () => props.sourceJobError ?? ''
   const sourceToggleBusy = () => props.sourceToggleBusy ?? null
@@ -566,16 +583,17 @@ export function SourcePanel(props: {
             </SharedFeedbackAlert>
           }
         >
-          <Show
-            when={props.documents.length}
-            fallback={
-              <div class="px-2.5 py-2">
-                <Text as="p" variant="micro" tone="muted">
-                  {props.documentsLoading ? 'Loading documents…' : 'No documents match this scope.'}
-                </Text>
-              </div>
-            }
-          >
+          <Show when={!props.documents.length}>
+            <div class="px-2.5 py-2">
+              <Text as="p" variant="micro" tone="muted">
+                {props.documentsLoading ? 'Loading documents…' : 'No documents match this scope.'}
+              </Text>
+            </div>
+          </Show>
+          {/* Hidden, not unmounted, while a scope has no rows: a workspace switch
+              empties the list until its first page arrives, and remounting it
+              rebuilt the scroller and every pooled row. */}
+          <div class="contents" hidden={!props.documents.length}>
             <VirtualDocumentList
               documents={props.documents}
               selectedDocument={props.selectedDocument}
@@ -585,10 +603,17 @@ export function SourcePanel(props: {
               onPrefetch={props.onPrefetchDocument}
               onLoadMore={props.onLoadMoreDocuments}
             />
-          </Show>
+          </div>
         </Show>
         <Show when={props.documentsLoading && props.documents.length > 0}>
-          <Progress value={undefined} indeterminate hideValue aria-label="Loading more documents" />
+          <Suspense>
+            <Progress
+              value={undefined}
+              indeterminate
+              hideValue
+              aria-label="Loading more documents"
+            />
+          </Suspense>
         </Show>
         <Show when={props.hasMoreDocuments && !props.documentsLoading}>
           <ActionButton

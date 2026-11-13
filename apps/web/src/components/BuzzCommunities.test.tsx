@@ -70,7 +70,10 @@ beforeEach(() => {
   state.savedUpdates = []
   state.saved = null
 })
-mock.module('../api/api', () => ({
+// Settings reaches the desktop through both API modules; one double serves them.
+const realSettingsApi = await import('../api/settingsApi')
+const apiDouble = {
+  ...realSettingsApi,
   ...realApi,
   ...settingsApiMock(state),
   listDesktopBuzzCommunities: (source: string) => {
@@ -78,7 +81,9 @@ mock.module('../api/api', () => ({
     if (state.communitiesError) return Promise.reject(state.communitiesError)
     return Promise.resolve(state.communitiesResult)
   },
-}))
+}
+mock.module('../api/api', () => apiDouble)
+mock.module('../api/settingsApi', () => apiDouble)
 const { SettingsView } = await import('./SettingsView')
 async function renderBuzzSettings() {
   const [ds, setDs] = createSignal(state.settings)

@@ -1,6 +1,6 @@
 import { isActionDisabled } from './test/actionState'
 import { act } from './test/act'
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
 import { desktopSettings } from './test/fixtures'
 import type { DesktopServiceReport } from './types'
@@ -362,6 +362,29 @@ test('services settings refuses recurring sync while settings changes are unsave
     expect(state.serviceSyncInstallCalls).toBe(0)
   } finally {
     window.confirm = originalConfirm
+  }
+})
+test('service health is read only where it shows: a fresh snapshot is reused, a stale one re-read', async () => {
+  render(() => <App />)
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+  )
+  await waitFor(() => expect(state.getDesktopServicesCalls).toBe(1))
+  openSystemStatus()
+  await findSystemAction({ name: 'Open service health' })
+  expect(state.getDesktopServicesCalls).toBe(1)
+  fireEvent.click(screen.getByRole('button', { name: 'System status' }))
+  const later = Date.now() + 16_000
+  const clock = spyOn(Date, 'now').mockReturnValue(later)
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    expect(state.getDesktopServicesCalls).toBe(1)
+    openSystemStatus()
+    await waitFor(() => expect(state.getDesktopServicesCalls).toBe(2))
+  } finally {
+    clock.mockRestore()
   }
 })
 test('services settings reuses the shell service snapshot without a duplicate poll', async () => {

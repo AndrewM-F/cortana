@@ -25,6 +25,13 @@ from .model import Document
 MAX_SLACK_THREAD_MESSAGES = 10_000
 MAX_SLACK_THREAD_PAGES = 1_000
 MAX_SLACK_HISTORY_PAGES = 10_000
+# Failures where the request may never have reached Slack, or the reply was
+# lost; these reads are safe to repeat. Configuration errors are not retried.
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 
 def fetch_slack(
@@ -139,6 +146,7 @@ def _slack_thread_messages(
         if rate_limit is None:
             rate_limit = _SlackRateLimit()
         thread = []
+        first_by_ts: dict[str, dict[str, Any]] = {}
         cursor = ""
         seen_cursors: set[str] = set()
         for _ in range(MAX_SLACK_THREAD_PAGES):
@@ -149,7 +157,17 @@ def _slack_thread_messages(
                 client, "/conversations.replies", params=params, rate_limit=rate_limit
             )
             payload = _slack_payload(replies)
-            thread.extend(_slack_messages(payload, strict=strict))
+            for message in _slack_messages(payload, strict=strict):
+                # The replies API can return the thread parent again at the top
+                # of a later page. An identical repeat is the same message and
+                # would otherwise appear once per page in the document; a
+                # differing copy is kept so the conflict checks below see it.
+                key = message.get("ts")
+                if isinstance(key, str):
+                    if first_by_ts.get(key) == message:
+                        continue
+                    first_by_ts.setdefault(key, message)
+                thread.append(message)
             if len(thread) > MAX_SLACK_THREAD_MESSAGES:
                 raise RuntimeError("Slack thread exceeds the message limit")
             cursor = _slack_next_cursor(payload, seen_cursors)
@@ -387,6 +405,11 @@ def _fetch_slack_cached(
                 ),
             )
             cache.commit()
+        # Every configured channel refreshed; drop channels removed from the
+        # source config so their threads stop accumulating in the cache. The
+        # cache directory is per source, so no other source owns these rows.
+        _prune_unconfigured_channels(cache, ("slack_threads", "slack_channels"), channel_ids)
+        cache.commit()
 
         rows = cache.execute(
             "SELECT channel_id,parent_ts,body FROM slack_threads ORDER BY CAST(parent_ts AS REAL)"
@@ -423,6 +446,23 @@ def _fetch_slack_cached(
         cache.commit()
     finally:
         cache.close()
+
+
+def _prune_unconfigured_channels(
+    cache: sqlite3.Connection, tables: tuple[str, ...], channel_ids: list[str]
+) -> None:
+    """Delete cached rows of channels that are no longer configured.
+
+    Callers run this only after every configured channel refreshed, inside
+    the same transaction as that refresh.
+    """
+    configured = sorted(set(channel_ids))
+    placeholders = ",".join("?" * len(configured))
+    for table in tables:
+        cache.execute(
+            f"DELETE FROM {table} WHERE channel_id NOT IN ({placeholders})",
+            configured,
+        )
 
 
 def _remember_slack_timestamp(cache: sqlite3.Connection, value: object) -> None:
@@ -570,6 +610,7 @@ def _fetch_discord_cached(
                     dt.datetime.now(dt.UTC).isoformat(),
                 ),
             )
+        _prune_unconfigured_channels(cache, ("discord_messages", "channels"), channel_ids)
         # A later channel may reveal an ID collision or malformed page; no
         # earlier channel update should survive a failed full snapshot.
         cache.commit()
@@ -688,14 +729,16 @@ class _DiscordRpc:
         return value
 
 
-def _read_exact(connection: socket.socket, length: int) -> bytes:
+def _read_exact(connection: socket.socket, length: int) -> bytearray:
     body = bytearray()
     while len(body) < length:
         chunk = connection.recv(length - len(body))
         if not chunk:
             raise RuntimeError("Discord RPC connection closed unexpectedly")
         body.extend(chunk)
-    return bytes(body)
+    # Callers decode or unpack the buffer directly; ``bytes(body)`` copied
+    # every frame (up to 4 MiB) once more.
+    return body
 
 
 def _discord_socket_paths() -> list[str]:
@@ -970,7 +1013,15 @@ def _get_with_backoff(
         rate_limit = _SlackRateLimit()
     for attempt in range(max_attempts):
         rate_limit.wait_before_request()
-        response = client.get(url, params=params)
+        try:
+            response = client.get(url, params=params)
+        except _TRANSIENT_TRANSPORT_ERRORS:
+            # A dropped connection or timeout on one page used to abort the
+            # whole channel walk (and roll back every cached page before it).
+            if attempt + 1 == max_attempts:
+                raise
+            time.sleep(min(float(2**attempt), 30.0))
+            continue
         server_delay = None
         if response.status_code == 429:
             server_delay = _server_retry_after(response)

@@ -1041,16 +1041,27 @@ fn forget_memory_blocking(
     request: MemoryForgetRequest,
 ) -> Result<Json<MemoryForgetResponse>, ApiError> {
     let started = Instant::now();
+    let visible_acl = principal.visible_acl();
+    let owner = principal.is_owner();
     // No pre-read: an ID outside the caller's ACL answers exactly like an
     // unknown one (404), so the response never confirms that it exists.
-    let outcome = state.store.forget_memory_scoped(
-        &request.id,
-        &principal.visible_acl(),
-        principal.is_owner(),
-    );
+    let outcome = state
+        .store
+        .forget_memory_scoped(&request.id, &visible_acl, owner);
     let (audit_outcome, result) = match outcome {
-        Ok(true) => ("succeeded", Ok(())),
-        Ok(false) => ("not_found", Err(memory_not_found())),
+        Ok(true) => ("succeeded", Ok(false)),
+        // Nothing changed. A retraction this caller could have made is an
+        // idempotent repeat (a retried request whose first reply was lost);
+        // anything else stays indistinguishable from an unknown ID.
+        Ok(false) => match state.store.memory(&request.id) {
+            Ok(Some(memory))
+                if crate::memory::already_forgotten_by(&memory, &visible_acl, owner) =>
+            {
+                ("already_forgotten", Ok(true))
+            }
+            Ok(_) => ("not_found", Err(memory_not_found())),
+            Err(error) => ("failed", Err(internal_error(error).into())),
+        },
         Err(error) if is_forget_denied(&error) => ("forbidden", Err(memory_not_found())),
         Err(error) => ("failed", Err(internal_error(error).into())),
     };
@@ -1064,10 +1075,11 @@ fn forget_memory_blocking(
         result.is_ok().then_some(1),
         started,
     );
-    result?;
+    let already_forgotten = result?;
     Ok(Json(MemoryForgetResponse {
         id: request.id,
         forgotten: true,
+        already_forgotten,
     }))
 }
 
@@ -1166,7 +1178,7 @@ pub(super) struct BoundedJsonArray {
     pub(super) truncated: bool,
 }
 
-/// Serializes each item once and keeps the longest prefix whose JSON array
+/// Serializes items once, in order, and keeps the longest prefix whose JSON array
 /// fits `max_bytes` (always at least one item, so a page can make progress).
 pub(super) fn bounded_json_array<T: Serialize>(
     items: &[T],
@@ -1176,15 +1188,17 @@ pub(super) fn bounded_json_array<T: Serialize>(
     body.push(b'[');
     let mut count = 0;
     for item in items {
-        let encoded = serde_json::to_vec(item)?;
-        let separator = usize::from(count > 0);
-        if count > 0 && body.len() + separator + encoded.len() + 1 > max_bytes {
-            break;
-        }
+        // Encode straight into the body and roll back an item that does not
+        // fit, instead of allocating a buffer per item.
+        let mark = body.len();
         if count > 0 {
             body.push(b',');
         }
-        body.extend_from_slice(&encoded);
+        serde_json::to_writer(&mut body, item)?;
+        if count > 0 && body.len() + 1 > max_bytes {
+            body.truncate(mark);
+            break;
+        }
         count += 1;
     }
     body.push(b']');

@@ -43,9 +43,10 @@ desktop-core-test:
     - mise install --yes rust
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
+  # Clippy needs no runtime, so a lint failure stops the job before the root `cortana` build.
   script:
     - cargo fmt --manifest-path apps/desktop/core/Cargo.toml --check
+    - cargo clippy --manifest-path apps/desktop/core/Cargo.toml --locked --all-targets -- -D warnings
     - cargo build --locked --bin cortana
     - export CORTANA_TEST_RUNTIME="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug/cortana"
-    - cargo clippy --manifest-path apps/desktop/core/Cargo.toml --locked --all-targets -- -D warnings
     - cargo test --manifest-path apps/desktop/core/Cargo.toml --locked

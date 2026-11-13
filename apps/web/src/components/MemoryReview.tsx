@@ -31,9 +31,10 @@ import {
   listMemoryCandidates,
   setMemoryConsolidationPaused,
   type MemoryCandidateAction,
-} from '../api/api'
+} from '../api/memoryApi'
 import type {
   AgentMemory,
+  CanonicalMemoryPage,
   DerivedMemoryResponse,
   MemoryCandidate,
   MemoryCandidateActionResult,
@@ -82,7 +83,7 @@ export type MemoryReviewClient = {
   listCandidates: (project?: string, query?: string, status?: string) => Promise<MemoryCandidate[]>
   classifyCandidate: (id: string) => Promise<MemoryCandidateClassification>
   listDerived: (project?: string) => Promise<DerivedMemoryResponse>
-  listCanonical: (project?: string) => Promise<AgentMemory[]>
+  listCanonical: (project?: string) => Promise<CanonicalMemoryPage>
   act: (
     id: string,
     action: MemoryCandidateAction,
@@ -325,16 +326,22 @@ const DEFAULT_POLICY: MemoryReviewPolicy = {
   schedule: 'manual',
 }
 
+/** Quiet period before a scope, query or view change re-fetches the queue. */
+const REFRESH_DEBOUNCE_MS = 200
+
 export function MemoryReview(props: {
   project?: string
   maxActive?: number
   client?: MemoryReviewClient
+  /** Refresh debounce; defaults to REFRESH_DEBOUNCE_MS. Tests shorten it. */
+  refreshDelayMs?: number
 }) {
   const confirm = useSettingsConfirm()
   const client = () => props.client ?? defaultClient
   const [candidates, setCandidates] = createSignal<MemoryCandidate[]>([])
   const [viewKey, setViewKey] = createSignal(0)
   const [canonical, setCanonical] = createSignal<AgentMemory[]>([])
+  const [canonicalTruncated, setCanonicalTruncated] = createSignal(false)
   const [derived, setDerived] = createSignal<DerivedMemoryResponse | null>(null)
   const [classification, setClassification] = createSignal<MemoryCandidateClassification | null>(
     null
@@ -395,7 +402,8 @@ export function MemoryReview(props: {
       if (candidatesOnly) setViewKey((current) => current + 1)
       if (scoped) {
         const [nextCanonical, nextDerived, consolidationState] = scoped
-        setCanonical(nextCanonical.slice(0, 100))
+        setCanonical(nextCanonical.memories.slice(0, 100))
+        setCanonicalTruncated(nextCanonical.truncated)
         setDerived(nextDerived)
         setPaused(consolidationState.paused)
         setCanControl(consolidationState.canControl)
@@ -432,7 +440,10 @@ export function MemoryReview(props: {
       setSelectedIds(new Set<string>())
       setEditing(false)
     })
-    const timer = window.setTimeout(() => void refresh(true), 200)
+    const timer = window.setTimeout(
+      () => void refresh(true),
+      props.refreshDelayMs ?? REFRESH_DEBOUNCE_MS
+    )
     onCleanup(() => {
       ++refreshVersion
       window.clearTimeout(timer)
@@ -449,6 +460,7 @@ export function MemoryReview(props: {
       setCandidates([])
       setSelectedId('')
       setCanonical([])
+      setCanonicalTruncated(false)
       setDerived(null)
       setPaused(false)
       setCanControl(false)
@@ -718,7 +730,11 @@ export function MemoryReview(props: {
         />
       </div>
 
-      <MemoryLayers canonical={canonical()} derived={derived()} />
+      <MemoryLayers
+        canonical={canonical()}
+        canonicalTruncated={canonicalTruncated()}
+        derived={derived()}
+      />
     </section>
   )
 }
@@ -1008,7 +1024,11 @@ function CandidateActions(props: {
   )
 }
 
-function MemoryLayers(props: { canonical: AgentMemory[]; derived: DerivedMemoryResponse | null }) {
+function MemoryLayers(props: {
+  canonical: AgentMemory[]
+  canonicalTruncated: boolean
+  derived: DerivedMemoryResponse | null
+}) {
   return (
     <div class="memory-layer-grid">
       <Card size="sm" class="min-w-0" role="region" aria-labelledby="canonical-memory-title">
@@ -1020,6 +1040,11 @@ function MemoryLayers(props: { canonical: AgentMemory[]; derived: DerivedMemoryR
           <Text variant="caption" tone="muted" as="p">
             Durable records eligible for recall and evidence-backed answers.
           </Text>
+          <Show when={props.canonicalTruncated}>
+            <Text variant="caption" tone="muted" as="p" role="status">
+              Partial list: the export reached its size limit. Choose a project to see the rest.
+            </Text>
+          </Show>
         </CardHeader>
         <CardContent>
           <ScrollArea class="max-h-65" tabIndex={-1}>

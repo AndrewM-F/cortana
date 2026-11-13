@@ -280,10 +280,18 @@ test('knowledge splitters keep their keyboard sizing and persist panel widths', 
     expect(screen.queryByRole('separator', { name: 'Resize context panel' })).toBeNull()
     expect(sourceSplitter.getAttribute('aria-orientation')).toBe('vertical')
     const before = Number(sourceSplitter.getAttribute('aria-valuenow'))
+    sourceSplitter.focus()
+    fireEvent.keyDown(sourceSplitter, { key: 'ArrowRight' })
     fireEvent.keyDown(sourceSplitter, { key: 'ArrowRight' })
     await waitFor(() =>
       expect(Number(sourceSplitter.getAttribute('aria-valuenow'))).toBeGreaterThan(before)
     )
+    // Each step resizes the pane; the widths are saved once the gesture ends.
+    expect(JSON.parse(window.localStorage.getItem('cortana.pane-widths') ?? '{}')).toEqual({
+      source: 270,
+      context: 350,
+    })
+    fireEvent.keyUp(sourceSplitter, { key: 'ArrowRight' })
     const widths = JSON.parse(window.localStorage.getItem('cortana.pane-widths') ?? '{}') as {
       source: number
       context: number
@@ -308,10 +316,12 @@ test('wide knowledge layout exposes an accessible context splitter', async () =>
     const before = Number(contextSplitter.getAttribute('aria-valuenow'))
     // aria-valuenow is the pane's width, and the handle sits on its left edge:
     // moving the handle left widens the pane.
+    contextSplitter.focus()
     fireEvent.keyDown(contextSplitter, { key: 'ArrowLeft' })
     await waitFor(() =>
       expect(Number(contextSplitter.getAttribute('aria-valuenow'))).toBeGreaterThan(before)
     )
+    fireEvent.keyUp(contextSplitter, { key: 'ArrowLeft' })
     const widths = JSON.parse(window.localStorage.getItem('cortana.pane-widths') ?? '{}') as {
       context: number
     }
@@ -1267,6 +1277,113 @@ test('returning to a document scope restores the cached page while revalidating'
       })
     ).toBeTruthy()
   )
+})
+
+test('switching to a remembered workspace keeps the document rows mounted', async () => {
+  const personalPage: BrainDocumentPage = { ...firstDocumentsPage, next_cursor: null }
+  state.documents = (project) =>
+    Promise.resolve(project === 'work' ? secondDocumentsPage : personalPage)
+  render(() => <App />)
+  await waitFor(() =>
+    expect(screen.getByRole('option', { name: /How do releases work/ })).toBeTruthy()
+  )
+  await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+  await chooseWorkspace('work')
+  await waitFor(() => expect(screen.getByRole('option', { name: /Slack: #releases/ })).toBeTruthy())
+  await chooseWorkspace('personal')
+  await waitFor(() =>
+    expect(screen.getByRole('option', { name: /How do releases work/ })).toBeTruthy()
+  )
+  await waitFor(() => expect(state.documentsCalls.at(-1)?.project).toBe('personal'))
+  const row = screen.getByRole('option', { name: /How do releases work/ })
+
+  // Both scopes are remembered now. The switch paints the remembered list
+  // straight away, rebinding the mounted row instead of emptying the list and
+  // rebuilding every row from the same snapshot.
+  const revalidation = deferred<BrainDocumentPage>()
+  state.documents = () => revalidation.promise
+  await chooseWorkspace('work')
+  const rebound = screen.getByRole('option', { name: /Slack: #releases/ })
+  expect(rebound).toBe(row)
+  expect(screen.queryByText('Loading documents…')).toBeNull()
+  revalidation.resolve(secondDocumentsPage)
+  await flushAppBootstrap()
+  expect(screen.getByRole('option', { name: /Slack: #releases/ })).toBe(row)
+})
+
+test('loading the next page appends only documents that are not already listed', async () => {
+  const [first, second] = firstDocumentsPage.documents
+  state.documents = (_project, _source, _query, cursor) =>
+    Promise.resolve(
+      cursor
+        ? { documents: [second, ...secondDocumentsPage.documents], next_cursor: null }
+        : firstDocumentsPage
+    )
+  render(() => <App />)
+  await waitFor(() => expect(screen.getByText('2 loaded')).toBeTruthy())
+  await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: 'Load next page' }))
+  await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
+  expect(
+    screen.getAllByRole('option').map((option) => option.id.replace('document-option-', ''))
+  ).toEqual([first.id, second.id, secondDocumentsPage.documents[0].id])
+})
+
+test('revalidating a remembered scope keeps the pages loaded beyond the first', async () => {
+  const emptyPage: BrainDocumentPage = { documents: [], next_cursor: null }
+  state.documents = (_project, _source, query, cursor) =>
+    Promise.resolve(query ? emptyPage : cursor ? secondDocumentsPage : firstDocumentsPage)
+  render(() => <App />)
+  await waitFor(() => expect(screen.getByText('2 loaded')).toBeTruthy())
+  await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: 'Load next page' }))
+  await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
+
+  const filter = screen.getByRole('textbox', { name: 'Filter documents' })
+  fireEvent.input(filter, { target: { value: 'zzzz' } })
+  await waitFor(() => expect(screen.getByText('0 loaded')).toBeTruthy())
+  fireEvent.input(filter, { target: { value: '' } })
+  await waitFor(() => expect(state.documentsCalls.at(-1)?.query).toBeUndefined())
+  await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+  await flushAppBootstrap()
+  // The unchanged first page revalidates the remembered window in place.
+  expect(screen.getByText('3 loaded')).toBeTruthy()
+  expect(screen.getByRole('option', { name: /Slack: #releases/ })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Load next page' })).toBeNull()
+})
+
+test('revalidating a remembered scope updates a changed summary on its mounted row', async () => {
+  const emptyPage: BrainDocumentPage = { documents: [], next_cursor: null }
+  // Copies: the list store merges revalidated summaries into the ones it holds.
+  const [changed, unchanged] = firstDocumentsPage.documents.map((item) => ({ ...item }))
+  const originalTitle = changed.title
+  let revalidated = false
+  state.documents = (_project, _source, query) =>
+    Promise.resolve(
+      query
+        ? emptyPage
+        : revalidated
+          ? {
+              ...firstDocumentsPage,
+              documents: [{ ...changed, title: 'Renamed' }, { ...unchanged }],
+            }
+          : { ...firstDocumentsPage, documents: [changed, unchanged] }
+    )
+  render(() => <App />)
+  const changedRow = await screen.findByRole('option', { name: /How do releases work/ })
+  const unchangedRow = screen.getByRole('option', { name: new RegExp(unchanged.title) })
+  await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
+
+  const filter = screen.getByRole('textbox', { name: 'Filter documents' })
+  fireEvent.input(filter, { target: { value: 'zzzz' } })
+  await waitFor(() => expect(screen.getByText('0 loaded')).toBeTruthy())
+  revalidated = true
+  fireEvent.input(filter, { target: { value: '' } })
+  await waitFor(() => expect(screen.getByRole('option', { name: /Renamed/ })).toBeTruthy())
+  // Same ids in the same order take the patch path; the changed title still lands.
+  expect(screen.getByRole('option', { name: /Renamed/ }).id).toBe(changedRow.id)
+  expect(screen.getByRole('option', { name: new RegExp(unchanged.title) }).id).toBe(unchangedRow.id)
+  expect(document.getElementById(changedRow.id)?.textContent).not.toContain(originalTitle)
 })
 
 test('system actions live in the header while the status bar contains readouts', async () => {

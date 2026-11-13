@@ -1,11 +1,15 @@
 import { VirtualWindow } from '@adea-ai/ui/components/layout/virtual-window'
 import { FileText } from 'lucide-solid'
 import {
+  type Accessor,
+  type Setter,
   createComputed,
   createEffect,
   createMemo,
+  createRoot,
   createSignal,
   For,
+  getOwner,
   on,
   onCleanup,
   onMount,
@@ -18,6 +22,9 @@ import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { ScrollArea } from '@adea-ai/ui/components/ui/scroll-area'
 
 const DEFAULT_ROW_HEIGHT = 28
+
+type RowBinding = { document: BrainDocumentSummary; index: Accessor<number> }
+type PooledRow = { node: HTMLButtonElement; bind: Setter<RowBinding>; dispose: () => void }
 
 export function VirtualDocumentList(props: {
   documents: BrainDocumentSummary[]
@@ -38,12 +45,26 @@ export function VirtualDocumentList(props: {
   let prefetchTimer: number | null = null
   const [scrollTop, setScrollTop] = createSignal(0)
   const [viewportHeight, setViewportHeight] = createSignal(240)
-  const selectedIndex = createMemo(() =>
-    Math.max(
-      0,
-      props.documents.findIndex((document) => document.id === props.selectedDocument)
-    )
-  )
+  // The panel keeps the list mounted while a scope has no rows; the next
+  // scope's rows start from the top, as a freshly mounted list did.
+  createComputed(() => {
+    if (props.documents.length > 0) return
+    pendingScrollTop = 0
+    setScrollTop(0)
+    if (viewportRef) viewportRef.scrollTop = 0
+  })
+  // A page append or a revalidation keeps the selected row where it was, so
+  // check the last index before scanning the whole list again.
+  let selectedHint = -1
+  const selectedIndex = createMemo(() => {
+    const id = props.selectedDocument
+    const documents = props.documents
+    if (!id) return 0
+    if (documents[selectedHint]?.id !== id) {
+      selectedHint = documents.findIndex((document) => document.id === id)
+    }
+    return Math.max(0, selectedHint)
+  })
   const [keyboardFocused, setKeyboardFocused] = createSignal(false)
   const [activeIndex, setActiveIndex] = createSignal(0)
 
@@ -144,6 +165,71 @@ export function VirtualDocumentList(props: {
     event.preventDefault()
   }
 
+  // Rows are pooled. The list stays keyed by document, so a scroll step only
+  // removes the rows that left the window and inserts the ones that entered,
+  // but a row that leaves is kept and rebound to the next document that
+  // enters instead of being disposed while a new row, tooltip and icon are
+  // built. Each pooled row sits in a fresh wrapper per document so the list
+  // diff never sees a row move and leaves the rows that stay in place alone.
+  const owner = getOwner()
+  const idleRows: PooledRow[] = []
+  let unmounted = false
+  onCleanup(() => {
+    unmounted = true
+    for (const row of idleRows.splice(0)) row.dispose()
+  })
+  const buildRow = (binding: RowBinding) =>
+    createRoot((dispose) => {
+      const [row, bind] = createSignal(binding)
+      const document = () => row().document
+      const index = () => row().index()
+      const id = () => document().id
+      let node!: HTMLButtonElement
+      void (
+        <ListRow
+          as="button"
+          type="button"
+          ref={(el: HTMLButtonElement) => (node = el)}
+          id={`document-option-${id()}`}
+          role="option"
+          tabIndex={-1}
+          aria-selected={props.selectedDocument === id()}
+          selected={keyboardFocused() ? activeIndex() === index() : props.selectedDocument === id()}
+          aria-current={props.selectedDocument === id() ? 'true' : undefined}
+          dense
+          leading={<FileText aria-hidden="true" />}
+          trailing={<span class="max-w-16 truncate text-xs">{document().source}</span>}
+          class="w-full text-left"
+          onMouseEnter={() => {
+            setActiveIndex(index())
+            scheduleHoverPrefetch(id())
+          }}
+          onFocus={() => setActiveIndex(index())}
+          onClick={() => props.onSelect(id())}
+          tooltip={`Open ${document().title} from ${document().source}`}
+          data-m7-document-row=""
+        >
+          {document().title}
+        </ListRow>
+      )
+      return { node, bind, dispose }
+    }, owner)
+  function acquireRow(document: BrainDocumentSummary, index: Accessor<number>) {
+    const binding = { document, index }
+    let row = idleRows.shift()
+    if (row) row.bind(binding)
+    else row = buildRow(binding)
+    const pooled = row
+    rows.register(pooled.node)
+    onCleanup(() => {
+      rows.unregister(pooled.node)
+      // A row whose tooltip is open is not reused: the tip would follow it.
+      if (unmounted || pooled.node.hasAttribute('data-expanded')) pooled.dispose()
+      else idleRows.push(pooled)
+    })
+    return pooled.node
+  }
+
   return (
     <ScrollArea
       ref={(el) => (viewportRef = el)}
@@ -193,48 +279,9 @@ export function VirtualDocumentList(props: {
     >
       <VirtualWindow totalSize={range().totalHeight} offset={range().offsetTop}>
         <For each={props.documents.slice(range().start, range().end)}>
-          {(document, offset) => {
-            const index = () => range().start + offset()
-            let rowRef: HTMLButtonElement | undefined
-            onCleanup(() => {
-              if (!rowRef) return
-              rows.unregister(rowRef)
-            })
-            return (
-              <ListRow
-                as="button"
-                type="button"
-                ref={(el: HTMLButtonElement) => {
-                  rowRef = el
-                  rows.register(el)
-                }}
-                id={`document-option-${document.id}`}
-                role="option"
-                tabIndex={-1}
-                aria-selected={props.selectedDocument === document.id}
-                selected={
-                  keyboardFocused()
-                    ? activeIndex() === index()
-                    : props.selectedDocument === document.id
-                }
-                aria-current={props.selectedDocument === document.id ? 'true' : undefined}
-                dense
-                leading={<FileText aria-hidden="true" />}
-                trailing={<span class="max-w-16 truncate text-xs">{document.source}</span>}
-                class="w-full text-left"
-                onMouseEnter={() => {
-                  setActiveIndex(index())
-                  scheduleHoverPrefetch(document.id)
-                }}
-                onFocus={() => setActiveIndex(index())}
-                onClick={() => props.onSelect(document.id)}
-                tooltip={`Open ${document.title} from ${document.source}`}
-                data-m7-document-row=""
-              >
-                {document.title}
-              </ListRow>
-            )
-          }}
+          {(document, offset) => (
+            <div class="contents">{acquireRow(document, () => range().start + offset())}</div>
+          )}
         </For>
       </VirtualWindow>
     </ScrollArea>

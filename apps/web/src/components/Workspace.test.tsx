@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { createSignal } from 'solid-js'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
 import { act } from '../test/act'
-import { Workspace } from './Workspace'
+import { Workspace, type WorkspaceTab } from './Workspace'
 import { safeSourceLink } from '../sourceLinks'
 import { answerResponse, canonicalDocument } from '../test/fixtures'
 import type { AnswerResponse, BrainDocument } from '../types'
@@ -159,8 +159,34 @@ test('an explicit graph tab survives mounting with preloaded answer and document
   ))
 
   expect(tabChanges).toEqual([])
-  expect(document.querySelector('[role="tablist"]')).toBeNull()
+  // The strip stays mounted behind the graph, hidden.
+  expect(screen.queryByRole('tablist')).toBeNull()
+  expect(document.querySelector('[role="tablist"]')?.closest('[hidden]')).toBeTruthy()
   await waitFor(() => expect(screen.getByRole('heading', { name: 'Graph' })).toBeTruthy())
+  expect(tabChanges).toEqual([])
+})
+
+test('leaving the graph shows the strip it kept, on the tab chosen before', async () => {
+  const [tab, setTab] = createSignal<WorkspaceTab>('document')
+  const tabChanges: string[] = []
+  render(() => (
+    <Workspace
+      {...props}
+      tab={tab()}
+      document={canonicalDocument}
+      onTabChange={(next) => {
+        tabChanges.push(next)
+        setTab(next)
+      }}
+    />
+  ))
+  const strip = screen.getByRole('tablist')
+  setTab('graph')
+  expect(screen.queryByRole('tablist')).toBeNull()
+  setTab('document')
+  expect(screen.getByRole('tablist')).toBe(strip)
+  expect(screen.getByRole('tab', { name: /Document/ }).getAttribute('aria-selected')).toBe('true')
+  expect(tabChanges).toEqual([])
 })
 test('new answer and document data select their respective views after mount', async () => {
   const answerChanges: string[] = []

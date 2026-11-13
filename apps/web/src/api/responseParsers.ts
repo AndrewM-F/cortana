@@ -6,20 +6,15 @@
 //! boundary instead of crashing the render tree with `undefined` reads.
 
 import type {
-  AgentMemory,
   AnswerResponse,
-  CandidatePage,
   ContextBundle,
   BrainDocument,
   BrainDocumentPage,
   BrainDocumentSummary,
   BrainStatus,
-  DerivedMemoryResponse,
   DesktopInstallJob,
   DesktopVaultExport,
   AuditEvent,
-  MemoryCandidateActionResult,
-  MemoryCandidateClassification,
   DesktopReadiness,
   DesktopSchedule,
   DesktopServiceReport,
@@ -65,14 +60,6 @@ export function parseBrainStatus(value: unknown): BrainStatus {
   requireLiteral(query, 'mode', ['extractive', 'synthesized'], 'Status')
   requireNumber(memory, 'active', 'Status')
   return value as BrainStatus
-}
-
-export function parseCandidatePage(value: unknown): CandidatePage {
-  const record = assertRecord(value, 'Memory candidates')
-  const candidates = assertArray(record['candidates'], 'Memory candidates', 'candidates')
-  for (const candidate of candidates) assertRecord(candidate, 'Memory candidates entry')
-  requireBoolean(record, 'truncated', 'Memory candidates')
-  return value as CandidatePage
 }
 
 export function parseBrainDocumentPage(value: unknown): BrainDocumentPage {
@@ -143,67 +130,6 @@ export function parseReflectResponse(value: unknown): ReflectResponse {
   )
   assertArray(record['claims'], 'Reflection', 'claims')
   return value as ReflectResponse
-}
-
-export function parseMemoryCandidateClassification(value: unknown): MemoryCandidateClassification {
-  const record = assertRecord(value, 'Candidate classification')
-  requireString(record, 'candidate_id', 'Candidate classification')
-  requireString(record, 'classification', 'Candidate classification')
-  requireNumber(record, 'confidence', 'Candidate classification')
-  assertArray(record['supporting_memory_ids'], 'Candidate classification', 'supporting_memory_ids')
-  requireString(record, 'explanation', 'Candidate classification')
-  return value as MemoryCandidateClassification
-}
-
-export function parseMemoryCandidateActionResult(value: unknown): MemoryCandidateActionResult {
-  const record = assertRecord(value, 'Candidate action')
-  requireString(record, 'status', 'Candidate action')
-  const decision = record['decision']
-  if (decision !== null && decision !== undefined) {
-    const decisionRecord = assertRecord(decision, 'Candidate action decision')
-    requireString(decisionRecord, 'decision', 'Candidate action')
-    requireString(decisionRecord, 'classification', 'Candidate action')
-  }
-  return value as MemoryCandidateActionResult
-}
-
-export function parseDerivedMemoryResponse(value: unknown): DerivedMemoryResponse {
-  const record = assertRecord(value, 'Derived memory')
-  requireString(record, 'contract_version', 'Derived memory')
-  requireNumber(record, 'memory_revision', 'Derived memory')
-  const representations = assertArray(
-    record['representations'],
-    'Derived memory',
-    'representations'
-  )
-  for (const entry of representations) {
-    const representation = assertRecord(entry, 'Derived representation')
-    requireString(representation, 'id', 'Derived representation')
-    requireNumber(representation, 'confidence', 'Derived representation')
-  }
-  return value as DerivedMemoryResponse
-}
-
-export function parseAgentMemories(value: unknown): AgentMemory[] {
-  const memories = assertArray(value, 'Memories', 'items')
-  for (const entry of memories) {
-    const record = assertRecord(entry, 'Memory entry')
-    requireString(record, 'id', 'Memory entry')
-    requireString(record, 'project', 'Memory entry')
-    requireString(record, 'content', 'Memory entry')
-  }
-  return value as AgentMemory[]
-}
-
-export function parseConsolidationState(value: unknown): {
-  paused: boolean
-  canControl: boolean
-} {
-  const record = assertRecord(value, 'Consolidation state')
-  return {
-    paused: requireBoolean(record, 'paused', 'Consolidation state'),
-    canControl: requireBoolean(record, 'can_control', 'Consolidation state'),
-  }
 }
 
 export function parseDesktopSettings(value: unknown): DesktopSettings {

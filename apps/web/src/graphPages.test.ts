@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mergeGraphPages } from './graphPages'
+import { appendGraphPage, mergeGraphPages } from './graphPages'
 import type { BrainGraphPage } from './types'
 
 const page = (
@@ -138,4 +138,36 @@ test('preserves enabled edge-kind metadata from the first page, including an emp
 
   const empty = mergeGraphPages([{ ...page([]), derivation: graphDerivation([]) }])
   expect(empty.derivation?.enabled_edge_kinds).toEqual([])
+})
+
+const containsEdge = (target: string, record: string): BrainGraphPage['edges'][number] => ({
+  source: 'workspace:personal',
+  target,
+  kind: 'contains',
+  origin: 'explicit',
+  support: { record_ids: [record], invalidation_keys: [] },
+})
+const documentNode = (id: string): BrainGraphPage['nodes'][number] =>
+  ({ id, kind: 'document', label: id }) as BrainGraphPage['nodes'][number]
+
+test('appending pages one at a time matches merging every page at once', () => {
+  const edge = containsEdge
+  const node = documentNode
+  const pages: BrainGraphPage[] = [
+    { nodes: [node('a'), node('b')], edges: [edge('a', 'r1'), edge('b', 'r2')], next_cursor: 'p2' },
+    { nodes: [node('b'), node('c')], edges: [edge('b', 'r3'), edge('c', 'r4')], next_cursor: 'p3' },
+    { nodes: [node('c'), node('d')], edges: [edge('a', 'r5'), edge('d', 'r6')], next_cursor: null },
+  ]
+  let appended = mergeGraphPages([pages[0]!])
+  const firstMerge = appended
+  appended = appendGraphPage(appended, pages[1]!)
+  appended = appendGraphPage(appended, pages[2]!)
+  expect(appended).toEqual(mergeGraphPages(pages))
+  expect(appended.nodes.map((item) => item.id)).toEqual(['a', 'b', 'c', 'd'])
+  expect(appended.edges[0]?.support?.record_ids).toEqual(['r1', 'r5'])
+  expect(appended.next_cursor).toBeNull()
+  // The earlier merged page is left as it was, and appending to it again
+  // rebuilds its index instead of reusing the one the later page took over.
+  expect(firstMerge.nodes.map((item) => item.id)).toEqual(['a', 'b'])
+  expect(appendGraphPage(firstMerge, pages[2]!)).toEqual(mergeGraphPages([pages[0]!, pages[2]!]))
 })

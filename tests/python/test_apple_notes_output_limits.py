@@ -169,6 +169,26 @@ def test_exporter_descendants_are_cleaned_after_every_outcome(
     monkeypatch.setattr(apple_notes.subprocess, "Popen", record_popen)
     monkeypatch.setattr(apple_notes.socket, "socketpair", record_socketpair)
 
+    class ExportClock:
+        """The real time module, with monotonic() shifted forward on demand.
+
+        The timeout and cleanup-stall outcomes need the 5 s export deadline to
+        pass. Shifting the exporter's clock past it just before release makes
+        the deadline expire on the next wake-up instead of after 5 real
+        seconds; every later deadline is measured on the same shifted clock.
+        """
+
+        offset = 0.0
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return time.monotonic() + self.offset
+
+    export_clock = ExportClock()
+    monkeypatch.setattr(apple_notes, "time", export_clock)
+
     eof_observed = False
 
     def fifo_reached_eof(timeout: float) -> bool:
@@ -236,6 +256,11 @@ def test_exporter_descendants_are_cleaned_after_every_outcome(
 
         if mode == "cleanup-stall":
             monkeypatch.setattr(apple_notes, "SUPERVISOR_CLEANUP_TIMEOUT", 0.2)
+        if mode in {"timeout", "cleanup-stall"}:
+            # The exporter exits on release and its supervisor reports the exit
+            # code, which wakes the export loop to find the deadline passed
+            # while the descendant still holds the output pipes.
+            export_clock.offset = 3600.0
         release.touch()
         if mode == "timeout":
             runner.join(timeout=7)

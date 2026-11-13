@@ -250,8 +250,10 @@ def test_google_gmail_full_mode_rejects_cached_detail_id_mismatch(tmp_path: Path
 
 
 def test_google_gmail_bounded_mode_skips_cached_detail_id_mismatch(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Detail retries back off between attempts; the backoff itself is not under test.
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
     token = tmp_path / "token.json"
     write_token(token, '{"token":"access"}')
     cache = tmp_path / "cache"
@@ -476,6 +478,50 @@ def test_google_gmail_reuses_private_message_cache(tmp_path: Path) -> None:
     assert detail_requests == 1
     assert (cache / "gmail.sqlite3").stat().st_mode & 0o777 == 0o600
     assert cache.stat().st_mode & 0o777 == 0o700
+
+
+def test_google_gmail_converts_each_cached_message_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}, {"id": "m2"}]}, request=request)
+        message_id = request.url.path.rsplit("/", 1)[1]
+        return response(
+            {
+                "id": message_id,
+                "threadId": "t1",
+                "historyId": "7",
+                "internalDate": "1700000000000",
+                "payload": {
+                    "headers": [{"name": "Subject", "value": f"Cached {message_id}"}],
+                    "mimeType": "text/plain",
+                    "body": {"data": base64.urlsafe_b64encode(b"Body").decode()},
+                },
+            },
+            request=request,
+        )
+
+    conversions: list[str] = []
+    convert = google._gmail_document
+
+    def counting(message: dict[str, Any], project: str) -> Document:
+        conversions.append(str(message.get("id")))
+        return convert(message, project)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    # A filtered source re-lists every run, so cached messages take the
+    # listing path rather than the history delta.
+    first = list(fetch_gmail(token, "work", "in:inbox", client=client, cache_dir=cache))
+    monkeypatch.setattr(google, "_gmail_document", counting)
+    second = list(fetch_gmail(token, "work", "in:inbox", client=client, cache_dir=cache))
+
+    assert first == second
+    assert conversions == ["m1", "m2"]
 
 
 def test_google_gmail_applies_history_delta_to_persisted_snapshot(tmp_path: Path) -> None:
@@ -1200,8 +1246,10 @@ def test_gmail_history_bad_detail_keeps_cache_and_cursor_and_retries(tmp_path: P
 
 
 def test_gmail_recovers_malformed_cached_body_without_deleting_it_before_refetch(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Detail retries back off between attempts; the backoff itself is not under test.
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
     token = tmp_path / "token.json"
     write_token(token, '{"token":"access"}')
     cache = tmp_path / "cache"
@@ -1308,7 +1356,11 @@ def test_gmail_invalid_cached_body_rolls_back_other_history_changes() -> None:
     assert db.execute("SELECT history_id FROM sync_state").fetchone() == ("",)
 
 
-def test_gmail_bad_cache_recovery_preserves_scope_across_account_switch(tmp_path: Path) -> None:
+def test_gmail_bad_cache_recovery_preserves_scope_across_account_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Detail retries back off between attempts; the backoff itself is not under test.
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
     token = tmp_path / "token.json"
     write_token(token, '{"token":"account-a"}')
     cache = tmp_path / "cache"
@@ -1843,3 +1895,50 @@ def test_gmail_bounded_filtered_run_preserves_unfiltered_cursor(tmp_path: Path) 
         doc.source_id for doc in fetch_gmail(token, "work", client=client, cache_dir=cache)
     ] == ["one"]
     assert history_calls == ["100"]
+
+
+@pytest.mark.parametrize("max_documents", [None, 3])
+def test_google_gmail_skips_a_message_repeated_by_a_shifted_page(
+    tmp_path: Path, max_documents: int | None
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    details: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            if request.url.params.get("pageToken") == "page-2":
+                # New mail pushed m2 onto the next page as well.
+                return response({"messages": [{"id": "m2"}, {"id": "m3"}]}, request=request)
+            return response(
+                {"messages": [{"id": "m1"}, {"id": "m2"}], "nextPageToken": "page-2"},
+                request=request,
+            )
+        message_id = request.url.path.rsplit("/", 1)[-1]
+        details.append(message_id)
+        return response(
+            {
+                "id": message_id,
+                "historyId": "10",
+                "payload": {
+                    "headers": [{"name": "Subject", "value": message_id}],
+                    "mimeType": "text/plain",
+                    "body": {"data": base64.urlsafe_b64encode(message_id.encode()).decode()},
+                },
+            },
+            request=request,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        documents = list(
+            fetch_gmail(
+                token,
+                "work",
+                client=client,
+                cache_dir=tmp_path / "cache",
+                max_documents=max_documents,
+            )
+        )
+
+    assert [document.source_id for document in documents] == ["m1", "m2", "m3"]
+    assert sorted(details) == ["m1", "m2", "m3"]

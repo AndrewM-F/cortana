@@ -5,8 +5,11 @@ export function createMeasuredRows<Row extends HTMLElement>(onHeight: (height: n
   const rows = new Set<Row>()
   let observer: ResizeObserver | undefined
   let measureQueued = false
+  let measured = false
   const report = (height: number | undefined) => {
-    if (height && height > 0) onHeight(height)
+    if (!height || height <= 0) return
+    measured = true
+    onHeight(height)
   }
   // A synchronous read forces layout, so it runs at most once per microtask
   // however many rows register in the same render pass.
@@ -41,7 +44,10 @@ export function createMeasuredRows<Row extends HTMLElement>(onHeight: (height: n
       rows.add(row)
       observer?.observe(row)
       // Refs can run before the row is attached or its attributes are applied.
-      queueMeasure()
+      // Only the first height needs this synchronous read: after it the
+      // observer reports each new row's size from its own layout pass, and a
+      // read per added row forced an extra layout every time the window grew.
+      if (!measured) queueMeasure()
     },
     unregister(row: Row) {
       rows.delete(row)

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import base64
 import json
+import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -99,6 +103,102 @@ def test_google_session_does_not_retry_permanent_403(
 
     assert attempts == 1
     assert delays == []
+
+
+def test_google_session_honors_bounded_retry_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    hints = ["2", "3600"]
+    attempts = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if hints:
+            return httpx.Response(429, headers={"retry-after": hints.pop(0)}, request=request)
+        return response({"ok": True}, request=request)
+
+    monkeypatch.setattr(google.time, "sleep", delays.append)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session, pytest.raises(httpx.HTTPStatusError):
+        session.request("GET", "https://example.test/retry")
+
+    # The first hint is waited out; a hint beyond the budget ends the retries.
+    assert attempts == 2
+    assert delays == [2.0]
+
+
+def test_google_session_stream_retries_transient_failures_before_yielding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    outcomes: list[Any] = [
+        httpx.ReadTimeout("slow headers"),
+        403,
+        503,
+    ]
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        outcome = outcomes.pop(0) if outcomes else 200
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome == 403:
+            return response(
+                {"error": {"errors": [{"reason": "userRateLimitExceeded"}]}},
+                status=403,
+                request=request,
+            )
+        return httpx.Response(outcome, text="body", request=request)
+
+    monkeypatch.setattr(google.time, "sleep", delays.append)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session:
+        with session.stream("GET", "https://example.test/file") as streamed:
+            assert streamed.read() == b"body"
+        with pytest.raises(httpx.HTTPStatusError):
+            outcomes.extend([500, 500, 500, 500])
+            with session.stream("GET", "https://example.test/file"):
+                pytest.fail("a failed stream must not be yielded")
+
+    assert delays == [0.25, 0.5, 1.0, 0.25, 0.5, 1.0]
+
+
+def test_google_drive_download_survives_one_throttled_response(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    downloads = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal downloads
+        if request.url.path == "/drive/v3/files":
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "doc1",
+                            "name": "Notes",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-07-29T12:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        downloads += 1
+        if downloads == 1:
+            return httpx.Response(429, headers={"retry-after": "0"}, request=request)
+        return httpx.Response(200, text="Throttled once", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        documents = list(fetch_drive(token, "work", client=client))
+
+    assert downloads == 2
+    assert [document.content for document in documents] == ["Throttled once"]
 
 
 def _status_then_ok(
@@ -408,6 +508,35 @@ def test_google_session_keeps_unknown_refresh_error_generic(tmp_path: Path) -> N
     assert "private" not in str(error.value)
 
 
+def test_html_text_keeps_non_ascii_characters() -> None:
+    assert _plain_text("<p>caf\u00e9 \u4e2d\u6587 \u2014 na\u00efve</p>", "text/html") == (
+        "caf\u00e9 \u4e2d\u6587 \u2014 na\u00efve"
+    )
+    encoded = base64.urlsafe_b64encode("<p>Gr\u00fc\u00dfe</p>".encode()).decode().rstrip("=")
+    message = _gmail_document(
+        {"id": "m-html", "payload": {"mimeType": "text/html", "body": {"data": encoded}}},
+        "work",
+    )
+    assert message.content.endswith("Gr\u00fc\u00dfe")
+
+
+def test_html_text_strips_raw_text_and_tags_like_the_reference_patterns() -> None:
+    value = (
+        "a<SCRIPT type=x>1</script>b<style>c</STYLE>d<script>never closed "
+        "<p>e</p><style unclosed <b>f</b> <<x>g< h"
+    )
+    expected = re.sub(r"<(script|style).*?</\1>", " ", value, flags=re.I | re.S)
+    expected = re.sub(r"<[^>]+>", " ", expected)
+    assert _plain_text(value, "text/html") == expected.strip()
+
+
+def test_html_text_is_linear_for_unterminated_tags() -> None:
+    started = time.perf_counter()
+    _plain_text("<style x " * 30_000 + "<a " * 80_000, "text/html")
+    # The backtracking patterns took tens of seconds on this input.
+    assert time.perf_counter() - started < 2.0
+
+
 def test_google_helpers_normalize_html_dates_and_snippets() -> None:
     assert _plain_text("<style>x{}</style><p>Hello &amp; world</p>", "text/html") == "Hello & world"
     assert _timestamp("Tue, 29 Jul 2026 12:00:00 +0000").year == 2026
@@ -653,6 +782,31 @@ def test_google_cache_keeps_stable_account_across_access_token_rotation(
     assert delta_calls == (1 if kind == "calendar" else 0)
 
 
+@pytest.mark.parametrize("max_documents", [None, 50])
+def test_google_listings_refuse_a_repeated_page_token(
+    tmp_path: Path, max_documents: int | None
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    listings = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal listings
+        listings += 1
+        assert listings < 10, "the loop must stop on the repeated token"
+        if request.url.path == "/drive/v3/files":
+            next_token = "b" if request.url.params.get("pageToken") == "a" else "a"
+            return response({"files": [], "nextPageToken": next_token}, request=request)
+        return response({"items": [], "nextPageToken": "same"}, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="Drive listing repeated a page token"):
+            list(fetch_drive(token, "work", client=client, max_documents=max_documents))
+        listings = 0
+        with pytest.raises(RuntimeError, match="Calendar listing repeated a page token"):
+            list(fetch_calendar(token, "work", client=client, max_documents=max_documents))
+
+
 @pytest.mark.parametrize(
     "payload", [{"expires_in": 3600}, {"access_token": "new", "expires_in": "soon"}]
 )
@@ -671,3 +825,98 @@ def test_google_session_rejects_malformed_refresh_response(
         pytest.raises(RuntimeError, match="Google OAuth provider returned an invalid"),
     ):
         session.request("GET", "https://api.test/data")
+
+
+def test_google_session_retries_transient_refresh_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, json.dumps({"refresh_token": "refresh", "client_id": "client"}))
+    delays: list[float] = []
+    monkeypatch.setattr(google.time, "sleep", delays.append)
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("slow token endpoint", request=request)
+        if attempts == 2:
+            return httpx.Response(503, json={}, request=request)
+        return response({"access_token": "fresh"}, request=request)
+
+    with GoogleSession(token, httpx.Client(transport=httpx.MockTransport(handler))) as session:
+        assert session._access_token() == "fresh"
+
+    assert attempts == 3
+    assert delays == [0.25, 0.5]
+    assert json.loads(token.read_text())["token"] == "fresh"
+
+
+def test_google_session_does_not_retry_rejected_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, json.dumps({"refresh_token": "refresh", "client_id": "client"}))
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return response({"error": "invalid_grant"}, status=400, request=request)
+
+    with (
+        GoogleSession(token, httpx.Client(transport=httpx.MockTransport(handler))) as session,
+        pytest.raises(RuntimeError, match="invalid_grant"),
+    ):
+        session._access_token()
+
+    assert attempts == 1
+
+
+def test_google_session_retries_the_request_replayed_after_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    _refreshable_token(token)
+    delays: list[float] = []
+    monkeypatch.setattr(google.time, "sleep", delays.append)
+    statuses = [401, 503, 200]
+    seen: list[tuple[int, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            return response({"access_token": "fresh"}, request=request)
+        status = statuses[len(seen)]
+        seen.append((status, request.headers["authorization"]))
+        return response({"ok": status == 200}, status, request)
+
+    with GoogleSession(token, httpx.Client(transport=httpx.MockTransport(handler))) as session:
+        assert session.request("GET", "https://api.test/data").json() == {"ok": True}
+
+    assert seen == [(401, "Bearer stale"), (503, "Bearer fresh"), (200, "Bearer fresh")]
+    assert delays == [0.25]
+
+
+def test_google_session_refreshes_only_once_per_request(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    _refreshable_token(token)
+    refreshes = 0
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal refreshes, calls
+        if request.url.path == "/token":
+            refreshes += 1
+            return response({"access_token": f"fresh-{refreshes}"}, request=request)
+        calls += 1
+        return response({}, 401, request)
+
+    with (
+        GoogleSession(token, httpx.Client(transport=httpx.MockTransport(handler))) as session,
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        session.request("GET", "https://api.test/data")
+
+    assert (refreshes, calls) == (1, 2)

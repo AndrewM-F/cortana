@@ -56,27 +56,29 @@ import {
 } from './settings/SettingsWorkflowUtils'
 import { useDesktopForeground } from '../lib/foreground'
 import {
-  cancelDesktopInstaller,
   getDesktopInstaller,
   getDesktopInfo,
-  listDesktopProviderModels,
-  getDesktopSchedule,
   getDesktopServices,
   getDesktopSettings,
+  isDesktopApp,
+  saveDesktopSettings,
+  scanDesktopReadiness,
+  runDesktopServicesActionAll,
+} from '../api/api'
+import {
+  cancelDesktopInstaller,
+  listDesktopProviderModels,
+  getDesktopSchedule,
   installDesktopServices,
   installDesktopSyncService,
   migrateDesktopEmbeddingGeneration,
-  isDesktopApp,
-  saveDesktopSettings,
   saveDesktopSchedule,
-  scanDesktopReadiness,
   setDesktopAutostart,
   startDesktopInstaller,
   runDesktopServiceAction,
-  runDesktopServicesActionAll,
   backupDesktopDatabase,
   restoreDesktopDatabase,
-} from '../api/api'
+} from '../api/settingsApi'
 import { buildSetupSteps } from '../setup'
 import { type ProviderModelKind } from '../types'
 import type {
@@ -111,6 +113,7 @@ import {
 import { Separator } from '@adea-ai/ui/components/ui/separator'
 import { EmptyState } from '@adea-ai/ui/components/ui/empty'
 import { Switch } from '@adea-ai/ui/components/ui/switch'
+import { pollIntervals } from '../pollIntervals'
 const AdvancedSettingsSection = lazy(() =>
   import('./settings/AdvancedSettingsSection').then((module) => ({
     default: module.AdvancedSettingsSection,
@@ -1909,7 +1912,7 @@ function ReadinessSection(incoming: {
             setError(caught instanceof Error ? caught.message : 'Installer status failed')
           }
         })
-    }, 700)
+    }, pollIntervals.standaloneInstallerMs)
     return onCleanup(() => {
       window.clearTimeout(timer)
     })

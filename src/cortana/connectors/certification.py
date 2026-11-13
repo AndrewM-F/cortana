@@ -169,7 +169,8 @@ def validate_run(manifest: ConnectorManifest, run: ConnectorRun) -> ValidatedRun
         if (
             not document.source
             or _runner_blank_identity(document.source_id)
-            or not document.content.strip()
+            or not document.content
+            or document.content.isspace()
         ):
             raise RuntimeError("connector emitted an incomplete Document")
         # The runner normalizes every emitted source to its configured source
@@ -180,9 +181,9 @@ def validate_run(manifest: ConnectorManifest, run: ConnectorRun) -> ValidatedRun
         line = document.as_json().encode()
         if len(line) > MAX_LINE_BYTES:
             raise RuntimeError("connector JSONL row exceeds the line budget")
+        folded = line.lower()  # once, not once per credential marker
         if any(
-            key in line.lower()
-            for key in (b"authorization: bearer", b"refresh_token", b"client_secret")
+            key in folded for key in (b"authorization: bearer", b"refresh_token", b"client_secret")
         ):
             raise RuntimeError("connector output contains credential-shaped data")
         if any(marker in line for marker in (b'"file:///', b'"/Users/', b'"/home/')):
@@ -431,6 +432,9 @@ def adapter_fixture_documents(source: str) -> tuple[tuple[Document, ...], Mappin
                     oauth,
                     cache_dir=cache,
                     rpc_factory=factory,
+                    # The synthetic first-attempt failure proves the retry;
+                    # waiting a real second before it proves nothing more.
+                    retry_delay_seconds=0,
                 )
             )
             narrowed = tuple(

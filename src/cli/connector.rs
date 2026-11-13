@@ -569,7 +569,15 @@ pub(super) async fn run_connector_to_spool(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     if !status_success {
-        let message = std::fs::read_to_string(&diagnostics).unwrap_or_default();
+        // Only the first 16,384 characters are reported; never load an
+        // arbitrarily large diagnostics file to find them.
+        let message = std::fs::File::open(&diagnostics)
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::Read::take(file, 64 * 1024), &mut bytes)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })
+            .unwrap_or_default();
         let _ = std::fs::remove_file(&spool);
         let _ = std::fs::remove_file(&diagnostics);
         anyhow::bail!(

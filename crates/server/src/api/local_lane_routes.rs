@@ -197,30 +197,10 @@ async fn build_lane_bundle(
     scope: &LaneScope,
     embedding_budget: Duration,
 ) -> anyhow::Result<ContextBundle> {
-    let (evidence, mode, warning) = if scope.include_evidence {
-        let retrieval = retrieval::retrieve_scoped_within(
-            &state.store,
-            &state.embedder,
-            &scope.query,
-            Some(&scope.project),
-            None,
-            LANE_EVIDENCE_LIMIT,
-            &scope.acl,
-            state.retrieval_tuning,
-            embedding_budget,
-        )
-        .await?;
-        (
-            retrieval.evidence,
-            retrieval.mode.as_str().to_string(),
-            retrieval.warning,
-        )
-    } else {
-        (Vec::new(), "memory-only".to_string(), None)
-    };
-    // Recall and revision reads are synchronous SQLite work: keep them off
-    // the request worker.
-    let (memories, memory_revision, corpus_revision) = {
+    // Recall and revision reads are synchronous SQLite work that does not
+    // depend on retrieval: run them on the blocking pool while retrieval
+    // embeds the query.
+    let memory_work = {
         let store = state.store.clone();
         let include_memory = scope.include_memory;
         let query = scope.query.clone();
@@ -243,8 +223,32 @@ async fn build_lane_bundle(
                 .transpose()?;
             Ok((memories, memory_revision, store.corpus_revision()?))
         })
-        .await?
     };
+    let evidence_work = async {
+        if !scope.include_evidence {
+            return Ok((Vec::new(), "memory-only".to_string(), None));
+        }
+        let retrieval = retrieval::retrieve_scoped_within(
+            &state.store,
+            &state.embedder,
+            &scope.query,
+            Some(&scope.project),
+            None,
+            LANE_EVIDENCE_LIMIT,
+            &scope.acl,
+            state.retrieval_tuning,
+            embedding_budget,
+        )
+        .await?;
+        anyhow::Ok((
+            retrieval.evidence,
+            retrieval.mode.as_str().to_string(),
+            retrieval.warning,
+        ))
+    };
+    let (evidence, memory) = tokio::join!(evidence_work, memory_work);
+    let (evidence, mode, warning) = evidence?;
+    let (memories, memory_revision, corpus_revision) = memory?;
     Ok(context_bundle::build_with_retrieval_and_memory(
         &scope.query,
         &evidence,

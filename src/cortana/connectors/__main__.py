@@ -1,23 +1,58 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import itertools
 import os
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-
-import httpx
+from typing import Any, cast
 
 from cortana import __version__
 
-from .apple_notes import fetch as fetch_apple_notes
-from .buzz import fetch as fetch_buzz
-from .certification import BUILTIN_MANIFESTS, certify_builtin
-from .chat import fetch_discord, fetch_slack
-from .github import fetch as fetch_github
-from .google import fetch_calendar, fetch_drive, fetch_gmail, validate_token_path
 from .model import Document, emit
+
+# Connector modules are imported only when their command runs. A run needs one
+# connector, and importing every module (and httpx for local-only connectors)
+# costs more process startup than the local connectors' own work on small
+# sources. Each name stays a module attribute (PEP 562) so it can be replaced.
+_LAZY: dict[str, tuple[str, str]] = {
+    "fetch_apple_notes": (".apple_notes", "fetch"),
+    "fetch_buzz": (".buzz", "fetch"),
+    "BUILTIN_MANIFESTS": (".certification", "BUILTIN_MANIFESTS"),
+    "certify_builtin": (".certification", "certify_builtin"),
+    "fetch_discord": (".chat", "fetch_discord"),
+    "fetch_slack": (".chat", "fetch_slack"),
+    "fetch_github": (".github", "fetch"),
+    "fetch_calendar": (".google", "fetch_calendar"),
+    "fetch_drive": (".google", "fetch_drive"),
+    "fetch_gmail": (".google", "fetch_gmail"),
+    "validate_token_path": (".google", "validate_token_path"),
+}
+# Kept in step with ``certification.BUILTIN_MANIFESTS`` by a test, so that
+# building the parser does not import the certification harness.
+CERTIFIABLE_CONNECTORS = ("discord", "external-reference", "slack")
+
+
+def __getattr__(name: str) -> Any:
+    try:
+        module_name, attribute = _LAZY[name]
+    except KeyError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    value = getattr(importlib.import_module(module_name, __package__), attribute)
+    globals()[name] = value
+    return value
+
+
+def _connector(name: str) -> Any:
+    # Module globals first (a loaded or replaced value), then the lazy import.
+    value = globals().get(name)
+    return __getattr__(name) if value is None else value
+
+
+def _fetcher(name: str) -> Callable[..., Iterable[Document]]:
+    return cast(Callable[..., Iterable[Document]], _connector(name))
 
 
 def parser() -> argparse.ArgumentParser:
@@ -42,7 +77,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="connector", required=False)
 
     certify = commands.add_parser("certify")
-    certify.add_argument("connector_id", choices=sorted(BUILTIN_MANIFESTS))
+    certify.add_argument("connector_id", choices=CERTIFIABLE_CONNECTORS)
 
     apple_notes = commands.add_parser("apple-notes")
     apple_notes.add_argument(
@@ -114,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.connector == "google-drive" and arguments.max_content_chars <= 0:
         raise RuntimeError("--max-content-chars must be greater than zero")
     if arguments.connector == "certify":
-        report = certify_builtin(arguments.connector_id)
+        report = _connector("certify_builtin")(arguments.connector_id)
         print(report.as_json())
         return 0 if report.approved else 1
     documents = _documents(arguments)
@@ -127,16 +162,16 @@ def main(argv: list[str] | None = None) -> int:
 
 def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
     if arguments.connector == "apple-notes":
-        return fetch_apple_notes(
+        return _fetcher("fetch_apple_notes")(
             arguments.project,
             max_documents=arguments.max_documents,
             folders=arguments.folders,
             exclude_folders=arguments.exclude_folders,
         )
     if arguments.connector == "buzz":
-        return fetch_buzz(arguments.root, arguments.project, arguments.max_documents)
+        return _fetcher("fetch_buzz")(arguments.root, arguments.project, arguments.max_documents)
     if arguments.connector == "slack":
-        return fetch_slack(
+        return _fetcher("fetch_slack")(
             arguments.channels,
             arguments.project,
             token_env=arguments.token_env,
@@ -144,7 +179,7 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             cache_dir=None if arguments.no_cache else arguments.cache_dir,
         )
     if arguments.connector == "discord":
-        return fetch_discord(
+        return _fetcher("fetch_discord")(
             arguments.channels,
             arguments.project,
             arguments.token,
@@ -153,16 +188,17 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             max_documents=arguments.max_documents,
         )
     if arguments.connector == "github":
-        return fetch_github(
+        return _fetcher("fetch_github")(
             arguments.repositories,
             arguments.project,
             token_env=arguments.token_env,
             token_path=arguments.token,
             max_documents=arguments.max_documents,
+            cache_dir=None if arguments.no_cache else arguments.cache_dir,
         )
     token_path = _token_path(arguments)
     if arguments.connector == "google-drive":
-        return fetch_drive(
+        return _fetcher("fetch_drive")(
             token_path,
             arguments.project,
             arguments.query,
@@ -171,7 +207,7 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             max_documents=arguments.max_documents,
         )
     if arguments.connector == "gmail":
-        return fetch_gmail(
+        return _fetcher("fetch_gmail")(
             token_path,
             arguments.project,
             arguments.query,
@@ -180,7 +216,7 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             max_documents=arguments.max_documents,
         )
     if arguments.connector == "google-calendar":
-        return fetch_calendar(
+        return _fetcher("fetch_calendar")(
             token_path,
             arguments.project,
             arguments.query,
@@ -201,7 +237,18 @@ def _token_path(arguments: argparse.Namespace) -> Path:
     path = arguments.token or os.environ.get(arguments.token_env)
     if not path:
         raise RuntimeError(f"--token or {arguments.token_env} is required")
-    return validate_token_path(Path(path))
+    return Path(_connector("validate_token_path")(Path(path)))
+
+
+class _NoHttpError(Exception):
+    """Stands in for ``httpx.HTTPError`` when no connector imported httpx."""
+
+
+def _http_error() -> type[Exception]:
+    # Evaluated only while an exception propagates. A connector that raised an
+    # httpx error necessarily imported httpx first.
+    httpx = sys.modules.get("httpx")
+    return httpx.HTTPError if httpx is not None else _NoHttpError
 
 
 def entrypoint() -> int:
@@ -209,7 +256,7 @@ def entrypoint() -> int:
         return main()
     # ValueError covers JSONDecodeError; malformed provider or supervisor
     # payloads must surface as a connector error, not a traceback.
-    except (OSError, RuntimeError, ValueError, KeyError, httpx.HTTPError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError, _http_error()) as error:
         print(f"connector error: {error}", file=sys.stderr)
         return 1
 

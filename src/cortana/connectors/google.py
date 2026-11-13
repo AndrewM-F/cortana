@@ -3,8 +3,6 @@ from __future__ import annotations
 import base64
 import binascii
 import datetime as dt
-import email
-import email.policy
 import email.utils
 import hashlib
 import html
@@ -16,12 +14,10 @@ import sys
 import tempfile
 import threading
 import time
-import xml.etree.ElementTree as ET
-import zipfile
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO, Any, SupportsIndex
 from urllib.parse import quote
@@ -89,6 +85,7 @@ DOCX_NO_TEXT_MARKER = (
 DRIVE_NO_TEXT_MARKER = (
     "[Cortana Drive item has no supported text content; open the original Drive item.]"
 )
+_DRIVE_UNAVAILABLE_MARKERS = (PDF_NO_TEXT_MARKER, DOCX_NO_TEXT_MARKER, DRIVE_NO_TEXT_MARKER)
 MAX_DRIVE_ZIP_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 # A normal-sized PDF can still contain more text than the bounded extraction
 # payload. Once that bound is reached, stop asking pypdf to parse later pages;
@@ -143,6 +140,14 @@ DRIVE_CONTENT_CONCURRENCY = 4
 # open until its entire connector deadline. The timeout is applied only to PDF
 # text extraction; the downloaded bytes remain bounded separately.
 DRIVE_PDF_EXTRACTION_SECONDS = 30.0
+_HTML_RAW_TEXT_OPEN = re.compile(r"<(script|style)", re.IGNORECASE | re.ASCII)
+_HTML_RAW_TEXT_CLOSE = {
+    "script": re.compile(r"</script>", re.IGNORECASE | re.ASCII),
+    "style": re.compile(r"</style>", re.IGNORECASE | re.ASCII),
+}
+_HTML_TAG = re.compile(r"<[^>]+>")
+_BLANK_LINE_RUN = re.compile(r"\n{3,}")
+_GMAIL_BASE64URL = re.compile(r"[A-Za-z0-9_-]*={0,2}")
 
 
 class _DrivePdfExtractionTimeout(RuntimeError):
@@ -210,7 +215,10 @@ class _BoundedTextAccumulator:
                 self._full_parts.append(value)
                 self._full_chars += len(value)
                 return
-            combined = "".join(self._full_parts) + value
+            # One join builds the overflowing text; joining the retained
+            # parts first and then adding ``value`` copied it twice.
+            self._full_parts.append(value)
+            combined = "".join(self._full_parts)
             self._head = combined[: self._head_limit]
             self._append_tail(combined[-self._tail_limit :])
             self._full_parts.clear()
@@ -236,14 +244,23 @@ class _BoundedTextAccumulator:
                 self._tail[0] = first[excess:]
                 self._tail_chars -= excess
 
-    def finish(self) -> _DriveContent:
+    @property
+    def truncated(self) -> bool:
+        return self._overflowed
+
+    def text(self) -> str:
+        """The retained text as a plain ``str``.
+
+        Callers that post-process the text use this and build one
+        ``_DriveContent`` at the end: every ``_DriveContent(...)`` and
+        ``str(content)`` is a full copy of the body.
+        """
         if not self._overflowed:
-            return _DriveContent("".join(self._full_parts), self.total_chars)
-        return _DriveContent(
-            self._head + "".join(self._tail),
-            self.total_chars,
-            truncated=True,
-        )
+            return "".join(self._full_parts)
+        return self._head + "".join(self._tail)
+
+    def finish(self) -> _DriveContent:
+        return _DriveContent(self.text(), self.total_chars, self._overflowed)
 
 
 def validate_token_path(path: Path) -> Path:
@@ -311,49 +328,89 @@ class GoogleSession:
         headers = dict(kwargs.pop("headers", {}))
         headers["Authorization"] = f"Bearer {token}"
         retryable = method.upper() in {"GET", "HEAD"}
-        response: httpx.Response | None = None
-        for attempt in range(GOOGLE_REQUEST_RETRIES + 1):
+        attempt = 0
+        refreshed = False
+        # One loop covers the token refresh too, so the request replayed with
+        # the refreshed token keeps the same transient-failure retries (and a
+        # throttled replay no longer fails the whole source). The refresh is
+        # attempted once and does not consume a retry.
+        while True:
             try:
                 response = self.client.request(method, url, headers=headers, **kwargs)
             except httpx.TimeoutException:
                 if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
                     raise
                 time.sleep(_google_backoff_seconds(attempt))
+                attempt += 1
                 continue
-            if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
-                break
-            transient = response.status_code in GOOGLE_RETRY_STATUSES or (
-                response.status_code == 403 and _google_403_should_retry(response)
-            )
-            if not transient:
-                break
-            delay = _google_retry_delay(response, attempt)
+            if (
+                response.status_code == 401
+                and not refreshed
+                and self.credentials.get("refresh_token")
+            ):
+                headers["Authorization"] = f"Bearer {self._refresh_rejected_token(token)}"
+                refreshed = True
+                continue
+            delay = _google_retry_delay_for(response, retryable, attempt)
             if delay is None:
-                break
+                response.raise_for_status()
+                return response
             time.sleep(delay)
-        if response is None:  # pragma: no cover - the retry loop either returns or raises.
-            raise RuntimeError("Google request returned no response")
-        if response.status_code == 401 and self.credentials.get("refresh_token"):
-            headers["Authorization"] = f"Bearer {self._refresh_rejected_token(token)}"
-            response = self.client.request(method, url, headers=headers, **kwargs)
-        response.raise_for_status()
-        return response
+            attempt += 1
 
     @contextmanager
     def stream(self, method: str, url: str, **kwargs: Any) -> Iterator[httpx.Response]:
-        """Open an authenticated streaming response, refreshing once on 401."""
+        """Open an authenticated streaming response.
+
+        Retries the same transient failures as ``request`` (timeouts while
+        opening, 408/429/5xx and rate-limit 403s) before any byte is handed to
+        the caller, and refreshes the token once on 401. Without this a single
+        throttled Drive download failed the whole strict snapshot.
+        """
         token = self._access_token()
         headers = dict(kwargs.pop("headers", {}))
         headers["Authorization"] = f"Bearer {token}"
-        with self.client.stream(method, url, headers=headers, **kwargs) as response:
-            if response.status_code != 401 or not self.credentials.get("refresh_token"):
-                response.raise_for_status()
-                yield response
-                return
-        headers["Authorization"] = f"Bearer {self._refresh_rejected_token(token)}"
-        with self.client.stream(method, url, headers=headers, **kwargs) as response:
-            response.raise_for_status()
-            yield response
+        retryable = method.upper() in {"GET", "HEAD"}
+        attempt = 0
+        refreshed = False
+        while True:
+            opened = ExitStack()
+            try:
+                response = opened.enter_context(
+                    self.client.stream(method, url, headers=headers, **kwargs)
+                )
+            except httpx.TimeoutException:
+                opened.close()
+                if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
+                    raise
+                time.sleep(_google_backoff_seconds(attempt))
+                attempt += 1
+                continue
+            refresh = False
+            delay: float | None = None
+            with opened:
+                if (
+                    response.status_code == 401
+                    and not refreshed
+                    and self.credentials.get("refresh_token")
+                ):
+                    refresh = True
+                else:
+                    if response.status_code == 403:
+                        # The rate-limit reason is in the (small) error body.
+                        response.read()
+                    delay = _google_retry_delay_for(response, retryable, attempt)
+                    if delay is None:
+                        response.raise_for_status()
+                        yield response
+                        return
+            if refresh:
+                headers["Authorization"] = f"Bearer {self._refresh_rejected_token(token)}"
+                refreshed = True
+                continue
+            assert delay is not None
+            time.sleep(delay)
+            attempt += 1
 
     def _stored_token(self) -> str:
         return str(self.credentials.get("token") or self.credentials.get("access_token") or "")
@@ -409,10 +466,7 @@ class GoogleSession:
         }
         if self.credentials.get("client_secret"):
             data["client_secret"] = self.credentials["client_secret"]
-        response = self.client.post(
-            token_uri,
-            data=data,
-        )
+        response = self._post_refresh(token_uri, data)
         if response.is_error:
             code = _google_oauth_error_code(response)
             if code == "invalid_grant":
@@ -449,9 +503,53 @@ class GoogleSession:
         finally:
             Path(temporary).unlink(missing_ok=True)
 
+    def _post_refresh(self, token_uri: str, data: dict[str, Any]) -> httpx.Response:
+        """POST the refresh grant, retrying timeouts and transient statuses.
+
+        Replaying a refresh-token grant is safe: Google does not rotate the
+        refresh token, so a duplicate exchange only mints another access
+        token. Without this one throttled or timed-out token request failed
+        the whole source. OAuth errors (400/401) are returned unretried so the
+        caller reports them.
+        """
+        attempt = 0
+        while True:
+            try:
+                response = self.client.post(token_uri, data=data)
+            except httpx.TimeoutException:
+                if attempt >= GOOGLE_REQUEST_RETRIES:
+                    raise
+                time.sleep(_google_backoff_seconds(attempt))
+                attempt += 1
+                continue
+            delay = _google_retry_delay_for(response, True, attempt)
+            if delay is None:
+                return response
+            time.sleep(delay)
+            attempt += 1
+
 
 def _google_backoff_seconds(attempt: int) -> float:
     return GOOGLE_RETRY_BASE_SECONDS * float(2**attempt)
+
+
+def _google_retry_delay_for(
+    response: httpx.Response, retryable: bool, attempt: int
+) -> float | None:
+    """Seconds to wait before retrying ``response``, or None to stop.
+
+    Shared by ``GoogleSession.request`` and ``GoogleSession.stream``: only
+    idempotent methods are retried, only for transient statuses and
+    rate-limit 403s, and only within the retry budget.
+    """
+    if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
+        return None
+    transient = response.status_code in GOOGLE_RETRY_STATUSES or (
+        response.status_code == 403 and _google_403_should_retry(response)
+    )
+    if not transient:
+        return None
+    return _google_retry_delay(response, attempt)
 
 
 def _google_retry_delay(response: httpx.Response, attempt: int) -> float | None:
@@ -575,6 +673,8 @@ def fetch_drive(
                         _drive_reset_cache(cache, drive_scope, commit=False)
                 drive_start_page_token = _drive_start_page_token(session)
             page_token: str | None = None
+            seen_page_tokens: set[str] = set()
+            listed_ids: set[str] = set()
             pending_writes = 0
             emitted = 0
             while True:
@@ -606,13 +706,19 @@ def fetch_drive(
                     break
                 if strict and payload.get("incompleteSearch"):
                     raise RuntimeError("Drive listing is incomplete; refusing partial snapshot")
-                items = _google_records(payload.get("files"), "Drive file", strict=strict)
+                items = _first_listings(
+                    _google_records(payload.get("files"), "Drive file", strict=strict),
+                    listed_ids,
+                    "Drive file",
+                )
+                listed_ids.update(str(item["id"]) for item in items)
                 # Download and emit one bounded batch at a time. A Drive page can
                 # contain 1000 metadata records; retaining all response bodies
                 # until the page completes caused multi-gigabyte RSS spikes.
                 for batch_start in range(0, len(items), DRIVE_BATCH_SIZE):
                     batch_items = items[batch_start : batch_start + DRIVE_BATCH_SIZE]
                     bodies: dict[str, str] = {}
+                    cached_items: dict[str, str] = {}
                     missing_items: list[dict[str, Any]] = []
                     downloaded_ids: set[str] = set()
                     stale_ids: set[str] = set()
@@ -626,11 +732,11 @@ def fetch_drive(
                         modified_time = _drive_modified_time(item, file_id, strict)
                         if modified_time is None:
                             continue
-                        body = _cached_drive_content(cache, file_id, modified_time)
-                        if body is None:
+                        cached = _cached_drive_version(cache, file_id, modified_time)
+                        if cached is None:
                             missing_items.append(item)
                         else:
-                            bodies[file_id] = body
+                            bodies[file_id], cached_items[file_id] = cached
                     if missing_items:
                         with ThreadPoolExecutor(
                             max_workers=min(DRIVE_CONTENT_CONCURRENCY, len(missing_items)),
@@ -684,18 +790,24 @@ def fetch_drive(
                                     "VALUES(?,?,?,?,?,?)",
                                     _drive_cache_values(file_id, modified_time, body, item),
                                 )
+                                pending_writes += 1
                             else:
-                                cache.execute(
-                                    "UPDATE files SET item=? WHERE id=?",
-                                    (_drive_item_json(item), file_id),
-                                )
-                            pending_writes += 1
+                                # Rewriting an unchanged row still dirties its
+                                # pages under a FULL-sync rollback journal.
+                                item_json = _drive_item_json(item)
+                                if item_json != cached_items.get(file_id):
+                                    cache.execute(
+                                        "UPDATE files SET item=? WHERE id=?",
+                                        (item_json, file_id),
+                                    )
+                                    pending_writes += 1
                         if cache is not None:
                             cache.execute("INSERT OR IGNORE INTO seen(id) VALUES(?)", (file_id,))
                             if pending_writes >= 100 and not staged_rebind:
                                 cache.commit()
                                 pending_writes = 0
-                        if not body.strip() and not strict:
+                        # Same test as ``not body.strip()`` without copying the body.
+                        if (not body or body.isspace()) and not strict:
                             # Bounded trials skip empty bodies; a strict run
                             # keeps the item's metadata with an explicit
                             # no-text marker (_drive_document adds it) instead
@@ -726,7 +838,9 @@ def fetch_drive(
                 if raw_next_page_token is None:
                     break
                 if isinstance(raw_next_page_token, str) and raw_next_page_token:
-                    page_token = raw_next_page_token
+                    page_token = _fresh_page_token(
+                        raw_next_page_token, seen_page_tokens, "Drive listing"
+                    )
                     continue
                 if strict:
                     raise RuntimeError(
@@ -813,6 +927,8 @@ def fetch_gmail(
                         )
                         cache.commit()
             page_token: str | None = None
+            seen_page_tokens: set[str] = set()
+            listed_ids: set[str] = set()
             pending_writes = 0
             emitted = 0
             limit_reached = False
@@ -844,13 +960,20 @@ def fetch_gmail(
                     )
                     break
                 messages: dict[str, dict[str, Any]] = {}
-                cached_documents: dict[str, Document] = {}
+                # Cached messages are converted once to prove they are still
+                # valid; keep that Document (and the history id) for emission
+                # instead of converting the message a second time, and drop
+                # the larger raw message right away.
+                validated: dict[str, tuple[int | None, Document]] = {}
                 missing_ids: list[str] = []
-                references = _google_records(
-                    listing.get("messages"), "Gmail message", strict=strict
+                references = _first_listings(
+                    _google_records(listing.get("messages"), "Gmail message", strict=strict),
+                    listed_ids,
+                    "Gmail message",
                 )
                 if max_documents is not None:
                     references = references[: max_documents - emitted]
+                listed_ids.update(str(reference["id"]) for reference in references)
                 for reference in references:
                     message_id = reference["id"]
                     message = _cached_gmail_message(cache, message_id)
@@ -863,13 +986,16 @@ def fetch_gmail(
                         missing_ids.append(message_id)
                     else:
                         try:
-                            cached_documents[message_id] = _gmail_document(message, project)
+                            cached_document = _gmail_document(message, project)
                         except (AttributeError, TypeError, ValueError, KeyError):
                             # Keep the old cached bytes until a replacement has
                             # been fetched and validated successfully.
                             missing_ids.append(message_id)
                         else:
-                            messages[message_id] = message
+                            validated[message_id] = (
+                                _gmail_message_history_id(message),
+                                cached_document,
+                            )
                 if missing_ids:
                     with ThreadPoolExecutor(
                         max_workers=min(GMAIL_DETAIL_CONCURRENCY, len(missing_ids)),
@@ -944,19 +1070,26 @@ def fetch_gmail(
                 missing_set = set(missing_ids)
                 for reference in references:
                     message_id = reference["id"]
-                    message = messages.get(message_id)
-                    if message is None:
-                        continue
-                    message_history_id = _gmail_message_history_id(message)
+                    prepared = validated.get(message_id)
+                    message = None
+                    if prepared is None:
+                        message = messages.get(message_id)
+                        if message is None:
+                            continue
+                        message_history_id = _gmail_message_history_id(message)
+                    else:
+                        message_history_id = prepared[0]
                     if message_history_id is None:
                         history_id_missing = True
                     else:
                         history_ids.append(message_history_id)
                     try:
-                        document = cached_documents.pop(message_id, None) or _gmail_document(
-                            message, project
-                        )
-                        if message_id in missing_set and cache is not None:
+                        if message is None:
+                            assert prepared is not None
+                            document = prepared[1]
+                        else:
+                            document = _gmail_document(message, project)
+                        if message is not None and message_id in missing_set and cache is not None:
                             cache.execute(
                                 "INSERT OR REPLACE INTO messages(id,body) VALUES(?,?)",
                                 (message_id, json.dumps(message, separators=(",", ":"))),
@@ -977,14 +1110,16 @@ def fetch_gmail(
                             raise RuntimeError(
                                 f"Gmail message conversion failed: id={message_id}"
                             ) from error
-                        _warn_skipped_record("Gmail message", message.get("id"), error)
+                        _warn_skipped_record("Gmail message", message_id, error)
                 if limit_reached:
                     break
                 raw_next_page_token = listing.get("nextPageToken")
                 if raw_next_page_token is None:
                     break
                 if isinstance(raw_next_page_token, str) and raw_next_page_token:
-                    page_token = raw_next_page_token
+                    page_token = _fresh_page_token(
+                        raw_next_page_token, seen_page_tokens, "Gmail listing"
+                    )
                     continue
                 if strict:
                     raise RuntimeError(
@@ -1136,6 +1271,7 @@ def _fetch_gmail_history_delta(
     changed: set[str] = set()
     deleted: set[str] = set()
     next_page_token: str | None = None
+    seen_page_tokens: set[str] = set()
     latest_history_id: str | None = None
     while True:
         params: dict[str, Any] = {
@@ -1171,7 +1307,9 @@ def _fetch_gmail_history_delta(
         if raw_next_page_token is None:
             break
         if isinstance(raw_next_page_token, str) and raw_next_page_token.strip():
-            next_page_token = raw_next_page_token.strip()
+            next_page_token = _fresh_page_token(
+                raw_next_page_token.strip(), seen_page_tokens, "Gmail history"
+            )
             continue
         raise RuntimeError("Gmail history has invalid nextPageToken; refusing partial snapshot")
     if latest_history_id is None:
@@ -1446,6 +1584,7 @@ def _apply_calendar_pages(
     sync_token: str | None,
 ) -> str | None:
     page_token: str | None = None
+    seen_page_tokens: set[str] = set()
     next_sync_token: str | None = None
     # Page tokens belong to a fixed query. Keep the cutoff stable while
     # fetching every page, including when the clock advances mid-listing.
@@ -1502,7 +1641,7 @@ def _apply_calendar_pages(
                 next_sync_token = raw_sync_token.strip()
             break
         if isinstance(raw_next_page_token, str) and raw_next_page_token:
-            page_token = raw_next_page_token
+            page_token = _fresh_page_token(raw_next_page_token, seen_page_tokens, "Calendar events")
             continue
         raise RuntimeError("Calendar events have invalid nextPageToken; refusing partial snapshot")
     return next_sync_token
@@ -1526,6 +1665,7 @@ def _fetch_calendar_cached(
             _bind_calendar_cache(cache, scope)
             calendar_records: list[dict[str, Any]] = []
             page_token: str | None = None
+            seen_page_tokens: set[str] = set()
             while True:
                 params = {"pageToken": page_token} if page_token else {}
                 response = session.request(
@@ -1545,7 +1685,9 @@ def _fetch_calendar_cached(
                 if raw_next_page_token is None:
                     break
                 if isinstance(raw_next_page_token, str) and raw_next_page_token:
-                    page_token = raw_next_page_token
+                    page_token = _fresh_page_token(
+                        raw_next_page_token, seen_page_tokens, "Calendar listing"
+                    )
                     continue
                 raise RuntimeError(
                     "Calendar listing has invalid nextPageToken; refusing partial snapshot"
@@ -1777,7 +1919,7 @@ def _drive_document(
     file_id = str(item.get("id") or "").strip()
     if not file_id:
         raise RuntimeError("Drive cached file has no id")
-    if not body.strip():
+    if not body or body.isspace():
         body = _DriveContent(DRIVE_NO_TEXT_MARKER, None, True)
     try:
         updated_at = _timestamp(item.get("modifiedTime"))
@@ -1794,24 +1936,32 @@ def _drive_document(
         project=project,
         metadata={
             "mime_type": item.get("mimeType"),
-            "owners": [
-                owner.get("displayName")
-                for owner in item.get("owners", [])
-                if isinstance(owner, dict) and owner.get("displayName")
-            ],
+            "owners": _drive_owner_names(item),
             "content_stale": content_stale,
             "content_truncated": content_truncated or bool(getattr(body, "truncated", False)),
-            "content_unavailable": any(
-                marker in str(body)
-                for marker in (
-                    PDF_NO_TEXT_MARKER,
-                    DOCX_NO_TEXT_MARKER,
-                    DRIVE_NO_TEXT_MARKER,
-                )
-            ),
+            "content_unavailable": _drive_content_unavailable(body),
             "content_original_chars": getattr(body, "original_chars", len(body)),
         },
     )
+
+
+def _drive_owner_names(item: dict[str, Any]) -> list[Any]:
+    # ``owners`` is metadata only. A null or non-list value used to raise
+    # TypeError while building the Document and abort the whole snapshot.
+    owners = item.get("owners")
+    if not isinstance(owners, list):
+        return []
+    return [
+        owner.get("displayName")
+        for owner in owners
+        if isinstance(owner, dict) and owner.get("displayName")
+    ]
+
+
+def _drive_content_unavailable(body: str) -> bool:
+    # ``in`` searches a ``_DriveContent`` directly; ``str(body)`` made a full
+    # copy of the body for each of the three markers.
+    return any(marker in body for marker in _DRIVE_UNAVAILABLE_MARKERS)
 
 
 def _iter_cached_drive_documents(
@@ -1842,6 +1992,7 @@ def _fetch_drive_changes_delta(
     changed: dict[str, dict[str, Any]] = {}
     removed: set[str] = set()
     next_page_token: str | None = page_token
+    seen_page_tokens: set[str] = set()
     new_start_page_token: str | None = None
     while next_page_token is not None:
         try:
@@ -1914,26 +2065,27 @@ def _fetch_drive_changes_delta(
             new_start_page_token = raw_new_start_page_token.strip()
             next_page_token = None
         elif isinstance(raw_next_page_token, str) and raw_next_page_token.strip():
-            next_page_token = raw_next_page_token.strip()
+            next_page_token = _fresh_page_token(
+                raw_next_page_token.strip(), seen_page_tokens, "Drive changes listing"
+            )
         else:
             raise RuntimeError("Drive changes listing has invalid nextPageToken")
 
     updates: dict[str, tuple[dict[str, Any], str]] = {}
     content_deferred = False
     if changed:
+        changed_ids = sorted(changed)
+        changed_items = [changed[file_id] for file_id in changed_ids]
         with ThreadPoolExecutor(
             max_workers=min(DRIVE_CONTENT_CONCURRENCY, len(changed)),
             thread_name_prefix="cortana-drive-changes",
         ) as pool:
             fetched = pool.map(
                 lambda item: _safe_drive_content(session, item),
-                [changed[file_id] for file_id in sorted(changed)],
+                changed_items,
             )
             for file_id, item, (body, error_name) in zip(
-                sorted(changed),
-                [changed[file_id] for file_id in sorted(changed)],
-                fetched,
-                strict=True,
+                changed_ids, changed_items, fetched, strict=True
             ):
                 if error_name is not None:
                     stale = _cached_drive_content(cache, file_id)
@@ -2010,6 +2162,19 @@ def _cached_drive_content(
     return None if row is None else _cached_drive_body(row[0], row[1], row[2])
 
 
+def _cached_drive_version(
+    cache: sqlite3.Connection | None, file_id: str, modified_time: str
+) -> tuple[_DriveContent, str] | None:
+    """Return the cached body for this file version and its stored item JSON."""
+    if cache is None:
+        return None
+    row = cache.execute(
+        "SELECT body,original_chars,truncated,item FROM files WHERE id=? AND modified_time=?",
+        (file_id, modified_time),
+    ).fetchone()
+    return None if row is None else (_cached_drive_body(row[0], row[1], row[2]), str(row[3]))
+
+
 def _cached_drive_body(body: Any, original_chars: Any, truncated: Any) -> _DriveContent:
     text = str(body)
     stored_chars = int(original_chars or 0)
@@ -2048,6 +2213,7 @@ def _fetch_calendar_uncached(
     with GoogleSession(token_path, client) as session:
         calendar_records: list[dict[str, Any]] = []
         calendar_page_token: str | None = None
+        seen_page_tokens: set[str] = set()
         while True:
             calendar_params: dict[str, Any] = {}
             if calendar_page_token:
@@ -2075,7 +2241,9 @@ def _fetch_calendar_uncached(
             if raw_next_page_token is None:
                 break
             if isinstance(raw_next_page_token, str) and raw_next_page_token:
-                calendar_page_token = raw_next_page_token
+                calendar_page_token = _fresh_page_token(
+                    raw_next_page_token, seen_page_tokens, "Calendar listing"
+                )
                 continue
             if strict:
                 raise RuntimeError(
@@ -2094,6 +2262,7 @@ def _fetch_calendar_uncached(
             encoded_calendar_id = quote(calendar_id, safe="")
             recurring_series: dict[str, dict[str, Any]] = {}
             page_token: str | None = None
+            seen_event_page_tokens: set[str] = set()
             cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=365 * 5)).isoformat()
             while True:
                 params: dict[str, Any] = {
@@ -2152,7 +2321,9 @@ def _fetch_calendar_uncached(
                 if raw_next_page_token is None:
                     break
                 if isinstance(raw_next_page_token, str) and raw_next_page_token:
-                    page_token = raw_next_page_token
+                    page_token = _fresh_page_token(
+                        raw_next_page_token, seen_event_page_tokens, "Calendar events"
+                    )
                     continue
                 if strict:
                     raise RuntimeError(
@@ -2352,6 +2523,8 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
                 # empty or unsupported document. Do not replace indexed text.
                 raise
     if mime_type == DOCX_MIME_TYPE:
+        import zipfile  # Word-only; see _extract_docx_text.
+
         try:
             with tempfile.NamedTemporaryFile(prefix="cortana-drive-", suffix=".docx") as output:
                 total_bytes = 0
@@ -2386,11 +2559,10 @@ def _stream_drive_text(
     with session.stream("GET", url, params=params) as response:
         for chunk in response.iter_text():
             accumulator.append(chunk)
-    result = accumulator.finish()
     if mime_type is None:
-        return result
-    cleaned = _plain_text(str(result), mime_type)
-    return _DriveContent(cleaned, result.original_chars, result.truncated)
+        return accumulator.finish()
+    cleaned = _plain_text(accumulator.text(), mime_type)
+    return _DriveContent(cleaned, accumulator.total_chars, accumulator.truncated)
 
 
 def _safe_drive_content(session: GoogleSession, item: dict[str, Any]) -> tuple[str, str | None]:
@@ -2425,16 +2597,16 @@ def _extract_pdf_text(reader: Any, *, deadline: float | None = None) -> _DriveCo
                 # unknown, and avoid turning one text-heavy PDF into a
                 # source-wide timeout.
                 available = max(0, MAX_DRIVE_STREAM_CHARS - len(PDF_EARLY_STOP_MARKER))
-                prefix = str(accumulator.finish())[:available]
+                prefix = accumulator.text()[:available]
                 return _DriveContent(
                     f"{prefix}{PDF_EARLY_STOP_MARKER}"[:MAX_DRIVE_STREAM_CHARS],
                     None,
                     truncated=True,
                 )
-        result = accumulator.finish()
-        if not str(result).strip():
+        text = accumulator.text().strip()
+        if not text:
             return _DriveContent(PDF_NO_TEXT_MARKER, None, truncated=True)
-        return _DriveContent(str(result).strip(), result.original_chars, result.truncated)
+        return _DriveContent(text, accumulator.total_chars, accumulator.truncated)
 
     sample_limit = MAX_DRIVE_STREAM_CHARS - len(PDF_SAMPLE_MARKER)
     head_limit = sample_limit // 2
@@ -2483,6 +2655,10 @@ def _extract_pdf_text(reader: Any, *, deadline: float | None = None) -> _DriveCo
 
 def _extract_docx_text(source: str | Path | IO[bytes]) -> _DriveContent:
     """Extract bounded Word text from a path or open handle without trusting ZIP sizes."""
+    # Imported here: only Word documents need them, and they add ~6 ms to
+    # every connector process start (Calendar and Gmail never use them).
+    import xml.etree.ElementTree as ET
+    import zipfile
 
     with zipfile.ZipFile(source) as archive:
         members = archive.infolist()
@@ -2512,10 +2688,10 @@ def _extract_docx_text(source: str | Path | IO[bytes]) -> _DriveContent:
                     accumulator.append("\n\n")
                 element.clear()
 
-        result = accumulator.finish()
-        if not str(result).strip():
+        text = accumulator.text().strip()
+        if not text:
             return _DriveContent(DOCX_NO_TEXT_MARKER, None, truncated=True)
-        return _DriveContent(str(result).strip(), result.original_chars, result.truncated)
+        return _DriveContent(text, accumulator.total_chars, accumulator.truncated)
 
 
 def _bounded_content(value: str, max_chars: int) -> tuple[str, bool]:
@@ -2607,7 +2783,7 @@ def _gmail_parts(payload: dict[str, Any]) -> str:
     encoded = body_value.get("data") if isinstance(body_value, dict) else None
     if encoded is None or encoded == "":
         return ""
-    if not isinstance(encoded, str) or re.fullmatch(r"[A-Za-z0-9_-]*={0,2}", encoded) is None:
+    if not isinstance(encoded, str) or _GMAIL_BASE64URL.fullmatch(encoded) is None:
         raise ValueError("invalid Gmail body base64 payload")
     try:
         decoded = base64.b64decode(
@@ -2621,14 +2797,65 @@ def _gmail_parts(payload: dict[str, Any]) -> str:
 
 def _plain_text(value: str, mime_type: str) -> str:
     if mime_type == "text/html":
-        parsed = email.message_from_string(
-            f"Content-Type: text/html; charset=utf-8\n\n{value}", policy=email.policy.default
-        )
-        value = parsed.get_content()
-        value = re.sub(r"<(script|style).*?</\1>", " ", value, flags=re.I | re.S)
-        value = re.sub(r"<[^>]+>", " ", value)
+        # ``value`` is already decoded text. Re-parsing it as a MIME body
+        # re-encoded every non-ASCII character (``é`` became U+FFFD and CJK
+        # became literal ``\\u4e2d`` escapes) and changed nothing else.
+        value = _drop_html_raw_text(value)
+        value = _drop_html_tags(value)
         value = html.unescape(value)
-    return re.sub(r"\n{3,}", "\n\n", value).strip()
+    # ``re.sub`` with no match returns the same string, but it still scans the
+    # whole body; a substring test is a much faster scan for the common case.
+    if "\n\n\n" in value:
+        value = _BLANK_LINE_RUN.sub("\n\n", value)
+    return value.strip()
+
+
+def _drop_html_raw_text(value: str) -> str:
+    """Replace each ``<script…</script>`` / ``<style…</style>`` span with a space.
+
+    Same matches as ``re.sub(r"<(script|style).*?</\\1>", " ", value, re.I | re.S)``
+    with ASCII case folding, in linear time: that regex rescans to the end of
+    the text for every unclosed opening tag, so an untrusted body full of
+    ``<style`` took seconds per 100 KB. Once a closing tag is missing after one
+    opening tag, it is missing after every later one.
+    """
+    if "<" not in value:
+        return value
+    parts: list[str] = []
+    position = 0
+    search = 0
+    unclosed: set[str] = set()
+    while (opening := _HTML_RAW_TEXT_OPEN.search(value, search)) is not None:
+        name = opening.group(1).lower()
+        closing = (
+            None if name in unclosed else _HTML_RAW_TEXT_CLOSE[name].search(value, opening.end())
+        )
+        if closing is None:
+            unclosed.add(name)
+            search = opening.start() + 1
+            continue
+        parts.append(value[position : opening.start()])
+        parts.append(" ")
+        position = search = closing.end()
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
+
+
+def _drop_html_tags(value: str) -> str:
+    """``re.sub(r"<[^>]+>", " ", value)`` without its quadratic worst case.
+
+    No match can end after the last ``>``, and before it every ``<`` finds a
+    ``>`` without backtracking. Applying the pattern to that prefix gives the
+    same result while an unterminated ``<`` run no longer rescans the tail.
+    """
+    end = value.rfind(">")
+    if end < 0:
+        return value
+    if end == len(value) - 1:
+        return _HTML_TAG.sub(" ", value)
+    return _HTML_TAG.sub(" ", value[: end + 1]) + value[end + 1 :]
 
 
 def _timestamp(value: object) -> dt.datetime:
@@ -2699,6 +2926,45 @@ def _google_records(value: object, kind: str, strict: bool = False) -> list[dict
         record["id"] = record_id
         records.append(record)
     return records
+
+
+def _first_listings(
+    records: list[dict[str, Any]], listed: set[str], kind: str
+) -> list[dict[str, Any]]:
+    """Drop records whose id this run already listed (or repeats on this page).
+
+    Google list page tokens are not a snapshot: an item that moves while the
+    listing is paged (a new Gmail message, a Drive file whose position
+    shifts) can be returned again on a later page. Emitting it twice made the
+    host reject the whole run as a duplicate source identity. Keeping the
+    first copy is safe: a repeat is the same immutable Gmail message, and a
+    Drive file changed mid-listing is replayed by the next changes delta,
+    whose start token is taken before the listing. Callers add the ids they
+    actually process to ``listed``.
+    """
+    fresh: list[dict[str, Any]] = []
+    page: set[str] = set()
+    for record in records:
+        record_id = str(record["id"])
+        if record_id in listed or record_id in page:
+            print(f"{kind} listing repeated id={record_id}; skipping duplicate", file=sys.stderr)
+            continue
+        page.add(record_id)
+        fresh.append(record)
+    return fresh
+
+
+def _fresh_page_token(token: str, seen: set[str], kind: str) -> str:
+    """Refuse a page token the listing already returned.
+
+    These loops follow ``nextPageToken`` until it is absent. A provider that
+    hands back an earlier token would otherwise repeat the same pages (and
+    spend quota) until the connector deadline killed the run.
+    """
+    if token in seen:
+        raise RuntimeError(f"{kind} repeated a page token; refusing partial snapshot")
+    seen.add(token)
+    return token
 
 
 def _warn_skipped_record(kind: str, record_id: object, reason: object) -> None:

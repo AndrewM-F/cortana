@@ -716,6 +716,64 @@ def test_google_drive_reuses_content_until_modified(tmp_path: Path) -> None:
     assert (cache / "drive.sqlite3").stat().st_mode & 0o777 == 0o600
 
 
+def test_google_drive_full_listing_refreshes_only_changed_cached_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    name = "Roadmap"
+    content_requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal content_requests
+        if request.url.path == "/drive/v3/files":
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "doc1",
+                            "name": name,
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-07-29T12:00:00Z",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        content_requests += 1
+        return httpx.Response(200, text="Download once", request=request)
+
+    def stored_item() -> dict[str, Any]:
+        with sqlite3.connect(cache / "drive.sqlite3") as connection:
+            row = connection.execute("SELECT item FROM files WHERE id='doc1'").fetchone()
+        return dict(json.loads(row[0]))
+
+    statements: list[str] = []
+    original_connect = sqlite3.connect
+
+    def tracing_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = original_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    query = "name contains 'Road'"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        list(fetch_drive(token, "work", query, client=client, cache_dir=cache))
+        monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+        unchanged = list(fetch_drive(token, "work", query, client=client, cache_dir=cache))
+        assert not [statement for statement in statements if statement.startswith("UPDATE")]
+        name = "Roadmap v2"
+        renamed = list(fetch_drive(token, "work", query, client=client, cache_dir=cache))
+        assert [statement for statement in statements if statement.startswith("UPDATE")]
+        monkeypatch.undo()
+
+    assert content_requests == 1
+    assert [document.title for document in unchanged] == ["Roadmap"]
+    assert [document.title for document in renamed] == ["Roadmap v2"]
+    assert stored_item()["name"] == "Roadmap v2"
+
+
 def test_google_drive_applies_changes_delta_to_persisted_snapshot(tmp_path: Path) -> None:
     token = tmp_path / "token.json"
     write_token(token, '{"token":"access","refresh_token":"refresh","client_id":"client"}')
@@ -940,8 +998,10 @@ def test_google_drive_invalidates_cursor_when_account_scope_changes(tmp_path: Pa
 
 
 def test_google_drive_failed_delta_preserves_cache_and_holds_cursor(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Content requests retry the 503 with backoff; the backoff itself is not under test.
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
     token = tmp_path / "token.json"
     write_token(token, '{"token":"access","refresh_token":"refresh","client_id":"client"}')
     cache = tmp_path / "cache"
@@ -1964,3 +2024,73 @@ def test_drive_valid_removed_and_trashed_changes_still_reconcile(tmp_path: Path)
     with sqlite3.connect(cache / "drive.sqlite3") as db:
         assert db.execute("SELECT id FROM files").fetchall() == [("three",)]
         assert db.execute("SELECT page_token FROM sync_state").fetchone() == ("200",)
+
+
+@pytest.mark.parametrize("owners", [None, "ada", {"displayName": "Ada"}])
+def test_google_drive_tolerates_malformed_owner_metadata(tmp_path: Path, owners: object) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files":
+            return response(
+                {
+                    "files": [
+                        {
+                            "id": "doc1",
+                            "name": "Notes",
+                            "mimeType": "text/plain",
+                            "modifiedTime": "2026-07-29T12:00:00Z",
+                            "owners": owners,
+                        }
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, text="Body", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        documents = list(fetch_drive(token, "work", client=client))
+
+    assert [document.metadata["owners"] for document in documents] == [[]]
+
+
+def test_google_drive_skips_a_file_repeated_by_a_shifted_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    monkeypatch.setattr(google, "_safe_drive_content", lambda _session, item: (item["name"], None))
+
+    def item(file_id: str) -> dict[str, str]:
+        return {
+            "id": file_id,
+            "name": f"Document {file_id}",
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-07-29T12:00:00Z",
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/changes/startPageToken":
+            return response({"startPageToken": "100"}, request=request)
+        if request.url.path == "/drive/v3/files":
+            if request.url.params.get("pageToken") == "page-2":
+                # A file modified mid-listing moved and is listed again.
+                return response({"files": [item("b"), item("c")]}, request=request)
+            return response(
+                {"files": [item("a"), item("b"), item("a")], "nextPageToken": "page-2"},
+                request=request,
+            )
+        raise AssertionError(f"unexpected Drive request: {request.url}")
+
+    cache = tmp_path / "cache"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        documents = list(fetch_drive(token, "work", client=client, cache_dir=cache))
+
+    assert [document.source_id for document in documents] == ["a", "b", "c"]
+    with sqlite3.connect(cache / "drive.sqlite3") as connection:
+        assert connection.execute("SELECT id FROM files ORDER BY id").fetchall() == [
+            ("a",),
+            ("b",),
+            ("c",),
+        ]

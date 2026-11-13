@@ -21,20 +21,17 @@ pub(crate) async fn ingest(store: &Store, embedder: &dyn Embedder, input: &str) 
         cancellation: &cancellation,
         progress: None,
     };
+    let mut reader = reader;
     let mut documents = Vec::with_capacity(64);
     let started = Instant::now();
     let mut document_count = 0usize;
     let mut content_bytes = 0u64;
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut line = Vec::new();
+    while read_bounded_line(&mut reader, &mut line, MAX_JSONL_LINE_BYTES)? {
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        anyhow::ensure!(
-            line.len() <= MAX_JSONL_LINE_BYTES,
-            "direct ingest JSONL line exceeds the {MAX_JSONL_LINE_BYTES} byte safety limit"
-        );
-        let document: Document = serde_json::from_str(&line).context("invalid Document JSONL")?;
+        let document: Document = serde_json::from_slice(&line).context("invalid Document JSONL")?;
         document_count = document_count.saturating_add(1);
         anyhow::ensure!(
             document_count <= DIRECT_INGEST_MAX_DOCUMENTS,
@@ -430,4 +427,28 @@ async fn wait_for_cancellation(cancellation: &Cancellation) {
     while !cancellation.is_requested() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Read one line into `line` without its terminator, refusing a line longer
+/// than `maximum` bytes before buffering more than that. Returns `false` at
+/// the end of input.
+fn read_bounded_line(reader: &mut dyn BufRead, line: &mut Vec<u8>, maximum: usize) -> Result<bool> {
+    line.clear();
+    let read = reader
+        .take(u64::try_from(maximum).unwrap_or(u64::MAX).saturating_add(1))
+        .read_until(b'\n', line)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    anyhow::ensure!(
+        line.len() <= maximum,
+        "direct ingest JSONL line exceeds the {maximum} byte safety limit"
+    );
+    Ok(true)
 }

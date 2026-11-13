@@ -49,6 +49,7 @@ const hadBootstrap = Reflect.has(globalThis, bootstrapKey)
 const previousBootstrap = Reflect.get(globalThis, bootstrapKey)
 Reflect.set(globalThis, bootstrapKey, () => {})
 const { getGraph, isDesktopApp, openDesktopUrl } = await import('./api')
+const { listCanonicalMemories } = await import('./memoryApi')
 
 afterEach(() => {
   calls.length = 0
@@ -173,4 +174,25 @@ test('web links open through the framework browser service and other schemes thr
   await expect(openDesktopUrl('https://example.com/doc')).rejects.toThrow(
     'The system browser did not open the link'
   )
+})
+
+test('canonical memories carry the bridge truncation flag and accept an older bare array', async () => {
+  const memory = {
+    id: 'memory-1',
+    kind: 'preference',
+    project: 'work',
+    title: 'Release preference',
+    content: 'Prefer concise release notes.',
+    confidence: 0.9,
+    importance: 0.8,
+    updated_at: '2026-08-25T00:00:00Z',
+  }
+  reply = { ok: true, value: { memories: [memory], truncated: true } }
+  expect(await listCanonicalMemories('work')).toEqual({ memories: [memory], truncated: true })
+  expect(calls.at(-1)).toEqual([
+    'brain_memory_export',
+    { request: { project: 'work', limit: 100 } },
+  ])
+  reply = { ok: true, value: [memory] }
+  expect(await listCanonicalMemories()).toEqual({ memories: [memory], truncated: false })
 })

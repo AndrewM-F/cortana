@@ -209,35 +209,45 @@ export function Workspace(props: {
   const availableTabs = () =>
     tabs.filter(({ id }) => id === 'document' || hasResults() || props.loading)
 
+  // Graph is not a strip tab. The strip stays mounted behind the graph,
+  // showing the last tab, so returning from the graph does not rebuild it.
+  const stripTab = createMemo<WorkspaceTab>(
+    (previous) => (props.tab === 'graph' ? previous : props.tab),
+    'document'
+  )
+
   return (
     <div class="workspace m7-knowledge-workspace" data-m7-knowledge-workspace="">
-      <Show when={props.tab !== 'graph'}>
-        <Tabs
-          class="h-topbar shrink-0 justify-end"
-          value={props.tab}
-          onChange={(value) => props.onTabChange(value as WorkspaceTab)}
-        >
-          <TabsList appearance="underline" fill aria-label="Result views">
-            <For each={availableTabs()}>
-              {({ id, label, icon }) => (
-                <Tooltip>
-                  <TooltipTrigger as={TabsTrigger} value={id}>
-                    <Dynamic component={icon} size={16} />
-                    {label}
-                    <Show when={id === 'document' && props.document}>
-                      <Badge variant="secondary">1</Badge>
-                    </Show>
-                    <Show when={id === 'sources' && props.evidence.length > 0}>
-                      <Badge variant="secondary">{props.evidence.length}</Badge>
-                    </Show>
-                  </TooltipTrigger>
-                  <TooltipContent>{`Show ${label.toLowerCase()} for this search`}</TooltipContent>
-                </Tooltip>
-              )}
-            </For>
-          </TabsList>
-        </Tabs>
-      </Show>
+      <Tabs
+        class="h-topbar shrink-0 justify-end"
+        hidden={props.tab === 'graph'}
+        value={stripTab()}
+        onChange={(value) => {
+          // The hidden strip may revert to a listed tab while the graph is
+          // open; that must not navigate away from the graph.
+          if (props.tab !== 'graph') props.onTabChange(value as WorkspaceTab)
+        }}
+      >
+        <TabsList appearance="underline" fill aria-label="Result views">
+          <For each={availableTabs()}>
+            {({ id, label, icon }) => (
+              <Tooltip>
+                <TooltipTrigger as={TabsTrigger} value={id}>
+                  <Dynamic component={icon} size={16} />
+                  {label}
+                  <Show when={id === 'document' && props.document}>
+                    <Badge variant="secondary">1</Badge>
+                  </Show>
+                  <Show when={id === 'sources' && props.evidence.length > 0}>
+                    <Badge variant="secondary">{props.evidence.length}</Badge>
+                  </Show>
+                </TooltipTrigger>
+                <TooltipContent>{`Show ${label.toLowerCase()} for this search`}</TooltipContent>
+              </Tooltip>
+            )}
+          </For>
+        </TabsList>
+      </Tabs>
       <Show
         when={
           props.error &&

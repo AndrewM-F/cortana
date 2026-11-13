@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, screen } from 'solid-testing-library'
+import type { JSX } from 'solid-js'
+import { cleanup, fireEvent, render, screen } from 'solid-testing-library'
 
 import { ApplicationShell, ShellProvider } from './ApplicationShell'
 
 afterEach(cleanup)
 
-function renderShell() {
+function renderShell(systemActions: () => JSX.Element = () => <span>System</span>) {
   return render(() => (
     <ShellProvider sidebarOpen={() => true} onSidebarOpenChange={() => {}}>
       <ApplicationShell
@@ -30,7 +31,7 @@ function renderShell() {
           onOpenCommands: () => {},
           hasSidebar: true,
           location: 'Knowledge',
-          systemActions: () => <span>System</span>,
+          systemActions,
         }}
         navigation={{ view: 'knowledge', onNavigate: () => {}, onOpenGraph: () => {} }}
         workspaces={[]}
@@ -82,4 +83,16 @@ test('the header keeps its controls in the order the bar draws them', () => {
   // It is not in the shared centre slot, which the bar moves to a second row
   // on a narrow bar while the DOM keeps it before the trailing group.
   expect(document.querySelector('[data-slot="shell-top-bar-search"]')).toBeNull()
+})
+
+test('the system status actions are built only when their popover opens', async () => {
+  let builds = 0
+  renderShell(() => {
+    builds += 1
+    return <span>System</span>
+  })
+  expect(builds).toBe(0)
+  fireEvent.click(screen.getByRole('button', { name: 'System status' }))
+  expect(await screen.findByText('System')).toBeTruthy()
+  expect(builds).toBe(1)
 })

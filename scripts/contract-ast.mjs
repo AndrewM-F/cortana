@@ -16,25 +16,26 @@ export function parseContractSource(path, source) {
   })
 }
 
+/** Node keys that hold positions or comments, never child syntax. */
+const skippedKeys = new Set([
+  'loc',
+  'tokens',
+  'comments',
+  'errors',
+  'leadingComments',
+  'trailingComments',
+  'innerComments',
+])
+
 export function visitContractAst(node, visit, parent = null) {
   if (!node || typeof node !== 'object' || typeof node.type !== 'string') return
   visit(node, parent)
-  for (const [key, value] of Object.entries(node)) {
-    if (
-      [
-        'loc',
-        'tokens',
-        'comments',
-        'errors',
-        'leadingComments',
-        'trailingComments',
-        'innerComments',
-      ].includes(key)
-    )
-      continue
+  for (const key of Object.keys(node)) {
+    if (skippedKeys.has(key)) continue
+    const value = node[key]
     if (Array.isArray(value)) {
       for (const child of value) visitContractAst(child, visit, node)
-    } else visitContractAst(value, visit, node)
+    } else if (value && typeof value === 'object') visitContractAst(value, visit, node)
   }
 }
 
@@ -128,19 +129,9 @@ function patternBindings(node) {
 }
 
 function visitChildren(node, callback) {
-  for (const [key, value] of Object.entries(node)) {
-    if (
-      [
-        'loc',
-        'tokens',
-        'comments',
-        'errors',
-        'leadingComments',
-        'trailingComments',
-        'innerComments',
-      ].includes(key)
-    )
-      continue
+  for (const key of Object.keys(node)) {
+    if (skippedKeys.has(key)) continue
+    const value = node[key]
     if (Array.isArray(value)) for (const child of value) callback(child)
     else callback(value)
   }

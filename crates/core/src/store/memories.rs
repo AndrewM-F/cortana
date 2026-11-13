@@ -160,12 +160,7 @@ impl Store {
         {
             return Ok(existing.id.clone());
         }
-        let active_count: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM memories
-             WHERE status='active' AND (valid_until IS NULL OR julianday(valid_until)>julianday(?1))",
-            [now.as_str()],
-            |row| row.get(0),
-        )?;
+        let at_limit = active_memories_at_least(transaction, &now, max_active)?;
         let replaces_active = existing.as_ref().is_some_and(|memory| {
             memory.status == "active"
                 && memory::valid_until_is_active(memory.valid_until.as_deref(), &now)
@@ -217,7 +212,7 @@ impl Store {
                     memory::valid_until_is_active(valid_until.as_deref(), &now)
                 });
         anyhow::ensure!(
-            replaces_active || supersedes_active || active_count < max_active as i64,
+            replaces_active || supersedes_active || !at_limit,
             "active memory limit reached ({max_active}); retract or supersede an existing memory before adding another"
         );
         if let Some(previous_id) = input.supersedes_id.as_deref() {
@@ -404,7 +399,9 @@ impl Store {
         if normalized_scope.as_deref() == Some("owner-global") && !owner {
             bail!("owner-global memory scope requires owner authorization");
         }
-        let connection = self.reader();
+        let reader = self.reader();
+        // Ranking pages and the rows they resolve read one snapshot.
+        let connection = reader.unchecked_transaction()?;
         let candidate_limit = i64::try_from(result_limit * 4).unwrap_or(i64::MAX);
         let now = memory::now();
         let principal_acl_json = serde_json::to_string(principal_acl)?;
@@ -414,14 +411,31 @@ impl Store {
             if index > 0 && results.len() >= result_limit {
                 break;
             }
-            let mut statement = connection.prepare_cached(
+            // Rank the FTS matches alone and resolve memories in rank order.
+            // Filtering and loading every match before `ORDER BY bm25` read
+            // the full row (content, provenance) of each match only to keep
+            // the first few: 9.7 ms at 20k memories.
+            //
+            // The first read of the ranking is bounded: with a LIMIT, SQLite
+            // keeps only the best rows of the bm25 sort instead of sorting
+            // every match (a common term matches most memories; 20k
+            // memories, 3-term OR: 13 -> 9 ms). When filtered rows or a tie
+            // at the cut need more, the rest is read in one unbounded pass;
+            // fixed-size pages would rescore every match per page.
+            let mut ranked = connection.prepare_cached(
+                "SELECT rowid,bm25(memories_fts) FROM memories_fts
+                 WHERE memories_fts MATCH ?1 ORDER BY 2,1 LIMIT ?2 OFFSET ?3",
+            )?;
+            // The previous query's filters, applied to one ranked row; ?10
+            // carries its bm25 score into column 22.
+            let mut resolve = connection.prepare_cached(
                 "SELECT m.id,m.kind,m.content_type,m.retention_tier,m.scope,m.project,m.title,
                         m.content,m.source,m.source_id,m.dedupe_key,m.confidence,m.importance,
                         m.status,m.acl_json,m.provenance_json,m.observed_at,m.valid_from,
-                        m.valid_until,m.supersedes_id,m.created_at,m.updated_at,bm25(memories_fts)
+                        m.valid_until,m.supersedes_id,m.created_at,m.updated_at,?10
                  FROM memories_fts
                  JOIN memories m ON m.id=memories_fts.memory_id
-                 WHERE memories_fts MATCH ?1 AND m.status='active'
+                 WHERE memories_fts.rowid=?1 AND m.status='active'
                    AND (?2 IS NULL OR m.project=?2)
                    AND (?3 IS NULL OR m.kind=?3)
                    AND (?4 IS NULL OR m.content_type=?4)
@@ -450,25 +464,64 @@ impl Store {
                            )
                          )
                      )
-                   )
-                 ORDER BY bm25(memories_fts),m.importance DESC,m.confidence DESC,m.updated_at DESC
-                 LIMIT ?10",
+                   )",
             )?;
-            let rows = statement.query_map(
-                params![
-                    query_variant,
-                    project,
-                    normalized_kind.as_deref(),
-                    normalized_content_type.as_deref(),
-                    normalized_retention_tier.as_deref(),
-                    normalized_scope.as_deref(),
-                    owner,
-                    now,
-                    principal_acl_json,
-                    candidate_limit
-                ],
-                memory_from_row,
-            )?;
+            let take = usize::try_from(candidate_limit).unwrap_or(usize::MAX);
+            let first_page = candidate_limit.saturating_mul(4).max(64);
+            let mut candidates = Vec::<MemorySearchResult>::new();
+            let (mut page, mut offset) = (first_page, 0_i64);
+            'pages: loop {
+                let mut ranked_rows = ranked.query(params![&query_variant, page, offset])?;
+                let mut page_rows = 0_i64;
+                while let Some(ranked_row) = ranked_rows.next()? {
+                    page_rows += 1;
+                    let rowid: i64 = ranked_row.get(0)?;
+                    let score: f64 = ranked_row.get(1)?;
+                    // Past the limit, keep only rows tied with the last one taken:
+                    // their order depends on the tie-breakers sorted below.
+                    if candidates.len() >= take
+                        && candidates
+                            .last()
+                            .is_some_and(|last| last.lexical_score.total_cmp(&score).is_ne())
+                    {
+                        break 'pages;
+                    }
+                    if let Some(memory) = resolve
+                        .query_row(
+                            params![
+                                rowid,
+                                project,
+                                normalized_kind.as_deref(),
+                                normalized_content_type.as_deref(),
+                                normalized_retention_tier.as_deref(),
+                                normalized_scope.as_deref(),
+                                owner,
+                                now,
+                                principal_acl_json,
+                                score
+                            ],
+                            memory_from_row,
+                        )
+                        .optional()?
+                    {
+                        candidates.push(memory);
+                    }
+                }
+                if page < 0 || page_rows < page {
+                    break;
+                }
+                (page, offset) = (-1, first_page);
+            }
+            // The previous ORDER BY, applied to the bm25 prefix.
+            candidates.sort_by(|left, right| {
+                left.lexical_score
+                    .total_cmp(&right.lexical_score)
+                    .then_with(|| right.memory.importance.total_cmp(&left.memory.importance))
+                    .then_with(|| right.memory.confidence.total_cmp(&left.memory.confidence))
+                    .then_with(|| right.memory.updated_at.cmp(&left.memory.updated_at))
+            });
+            candidates.truncate(take);
+            let rows = candidates.into_iter().map(Ok::<_, rusqlite::Error>);
             for row in rows {
                 let mut memory = row?;
                 if acl_allows(&memory.memory.acl, principal_acl)
@@ -649,42 +702,39 @@ impl Store {
     pub fn memory_stats_scoped(&self, principal_acl: &[String]) -> Result<MemoryStats> {
         let connection = lock_recovering(&self.memory_stats_connection, "store memory stats");
         let now = memory::now();
-        let principal_acl_json = serde_json::to_string(principal_acl)?;
-        let (active, expired, retracted, superseded): (i64, i64, i64, i64) = connection
-            .query_row(
-                "SELECT
-                   COALESCE(SUM(CASE WHEN status='active'
-                     AND (valid_until IS NULL OR julianday(valid_until)>julianday(?1)) THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN status='active'
-                     AND valid_until IS NOT NULL AND julianday(valid_until)<=julianday(?1) THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN status='retracted' THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN status='superseded' THEN 1 ELSE 0 END),0)
-                 FROM memories
-                 WHERE scope<>'owner-global'
-                   AND json_valid(acl_json)
-                   AND json_type(acl_json)='array'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM json_each(acl_json) AS memory_acl
-                     WHERE memory_acl.type<>'text'
-                   )
-                   AND (
-                     json_array_length(acl_json)=0
-                     OR EXISTS (
-                       SELECT 1 FROM json_each(?2) AS principal_acl
-                       WHERE principal_acl.type='text'
-                         AND (
-                           principal_acl.value='*'
-                           OR EXISTS (
-                             SELECT 1 FROM json_each(acl_json) AS memory_acl
-                             WHERE memory_acl.type='text'
-                               AND memory_acl.value=principal_acl.value
-                           )
-                         )
-                     )
-                   )",
-                params![now, principal_acl_json],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+        // Group the lifecycle counts by distinct ACL and decide each ACL
+        // once in Rust, like every other ACL check. Evaluating the ACL with
+        // nested `json_each` scans for every memory took 16 ms at 20k
+        // memories. An ACL that does not parse as a string array stays
+        // hidden, as it did in SQL.
+        let mut statement = connection.prepare_cached(
+            "SELECT acl_json,
+                    COALESCE(SUM(CASE WHEN status='active'
+                      AND (valid_until IS NULL OR julianday(valid_until)>julianday(?1)) THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN status='active'
+                      AND valid_until IS NOT NULL AND julianday(valid_until)<=julianday(?1) THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN status='retracted' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN status='superseded' THEN 1 ELSE 0 END),0)
+             FROM memories
+             WHERE scope<>'owner-global'
+             GROUP BY acl_json",
+        )?;
+        let mut rows = statement.query([now.as_str()])?;
+        let (mut active, mut expired, mut retracted, mut superseded) = (0_i64, 0_i64, 0_i64, 0_i64);
+        while let Some(row) = rows.next()? {
+            let visible = row
+                .get_ref(0)?
+                .as_str()
+                .ok()
+                .and_then(|acl_json| serde_json::from_str::<Vec<String>>(acl_json).ok())
+                .is_some_and(|acl| acl_allows(&acl, principal_acl));
+            if visible {
+                active += row.get::<_, i64>(1)?;
+                expired += row.get::<_, i64>(2)?;
+                retracted += row.get::<_, i64>(3)?;
+                superseded += row.get::<_, i64>(4)?;
+            }
+        }
         Ok(MemoryStats {
             active,
             expired,
@@ -795,7 +845,7 @@ impl Store {
         let limit = limit.clamp(1, memory::MAX_MEMORY_EXPORT_LIMIT);
         let connection = self.reader();
         let principal_acl_json = serde_json::to_string(principal_acl)?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT id,kind,content_type,retention_tier,scope,project,title,content,
                     source,source_id,dedupe_key,confidence,importance,status,acl_json,
                     provenance_json,observed_at,valid_from,valid_until,supersedes_id,
@@ -951,6 +1001,39 @@ fn memory_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRec
         created_at: row.get(20)?,
         updated_at: row.get(21)?,
     })
+}
+
+/// Whether at least `ceiling` memories are active (status `active` and not
+/// past `valid_until`) at `now`.
+///
+/// Every remember and consolidation checks the active-memory ceiling. An
+/// exact count evaluates `julianday(valid_until)` on every active row, so
+/// each write cost O(active memories): 4.9 ms per remember at 20k memories.
+/// The status index alone bounds the count from above, and only a store
+/// within reach of the ceiling pays for the exact count, which stops at the
+/// ceiling.
+pub(super) fn active_memories_at_least(
+    connection: &Connection,
+    now: &str,
+    ceiling: usize,
+) -> Result<bool> {
+    let ceiling = i64::try_from(ceiling).unwrap_or(i64::MAX);
+    let status_active: i64 = connection
+        .prepare_cached("SELECT COUNT(*) FROM memories WHERE status='active'")?
+        .query_row([], |row| row.get(0))?;
+    if status_active < ceiling {
+        return Ok(false);
+    }
+    let active: i64 = connection
+        .prepare_cached(
+            "SELECT COUNT(*) FROM (
+               SELECT 1 FROM memories
+               WHERE status='active'
+                 AND (valid_until IS NULL OR julianday(valid_until)>julianday(?1))
+               LIMIT ?2)",
+        )?
+        .query_row(params![now, ceiling], |row| row.get(0))?;
+    Ok(active >= ceiling)
 }
 
 /// Remove one memory's FTS row. `memories_fts` rows are stored under their

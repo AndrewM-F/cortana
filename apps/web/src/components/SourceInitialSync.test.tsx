@@ -13,6 +13,12 @@ import type {
   SourceSettings,
 } from '../types'
 import { INITIAL_SYNC_BUDGETS } from '../types'
+import { pollIntervals } from '../pollIntervals'
+
+// Settings' standalone source-job poll runs for real here; a short cadence lets each poll land
+// within milliseconds instead of the production 700 ms.
+pollIntervals.standaloneSourceJobMs = 25
+pollIntervals.standaloneInstallerMs = 25
 
 // SettingsView owns several asynchronous native-status effects. Let the
 // final microtask settle before unmounting so a promise from one test cannot
@@ -166,7 +172,10 @@ beforeEach(() => {
   state.serviceActionResponse = null
   state.serviceRefreshReports = []
 })
-mock.module('../api/api', () => ({
+// Settings reaches the desktop through both API modules; one double serves them.
+const realSettingsApi = await import('../api/settingsApi')
+const apiDouble = {
+  ...realSettingsApi,
   ...realApi,
   isDesktopApp: true,
   getDesktopSettings: () =>
@@ -267,7 +276,9 @@ mock.module('../api/api', () => ({
     if (state.cancelError) return Promise.reject(state.cancelError)
     return state.cancelDeferred?.promise ?? Promise.resolve(jobFor('small', 'cancelled'))
   },
-}))
+}
+mock.module('../api/api', () => apiDouble)
+mock.module('../api/settingsApi', () => apiDouble)
 const { SettingsView } = await import('./SettingsView')
 function oldServicesReport(): DesktopServiceReport {
   return {
@@ -490,7 +501,8 @@ test('standalone source polling pauses while Settings is backgrounded', async ()
       })
     )
     await waitFor(() => expect(state.connectionCheckCalls).toHaveLength(1))
-    await new Promise((resolve) => setTimeout(resolve, 800))
+    // Several poll intervals pass while hidden without a single poll.
+    await new Promise((resolve) => setTimeout(resolve, pollIntervals.standaloneSourceJobMs * 8))
     expect(state.pollCount).toBe(0)
     act(() => setVisibility('visible'))
     await waitFor(() => expect(state.pollCount).toBeGreaterThan(0), {

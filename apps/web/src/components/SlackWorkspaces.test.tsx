@@ -71,7 +71,10 @@ beforeEach(() => {
   state.savedUpdates = []
   state.saved = null
 })
-mock.module('../api/api', () => ({
+// Settings reaches the desktop through both API modules; one double serves them.
+const realSettingsApi = await import('../api/settingsApi')
+const apiDouble = {
+  ...realSettingsApi,
   ...realApi,
   ...settingsApiMock(state),
   listDesktopSlackWorkspaces: (source: string) => {
@@ -83,7 +86,9 @@ mock.module('../api/api', () => ({
     state.authorizationCalls.push(source)
     return Promise.reject(new Error('authorization job cannot start in tests'))
   },
-}))
+}
+mock.module('../api/api', () => apiDouble)
+mock.module('../api/settingsApi', () => apiDouble)
 const { SettingsView } = await import('./SettingsView')
 async function renderSlackSettings() {
   render(() => (
