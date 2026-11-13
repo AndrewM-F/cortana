@@ -180,63 +180,79 @@ pub async fn retrieve_sources_scoped_with_status(
             },
         });
     }
-    let (query_embedding, mut warning) =
+    let (query_embedding, warning) =
         query_embedding(embedder, query, INTERACTIVE_EMBEDDING_TIMEOUT).await;
     let result_limit = limit.min(MAX_RESULT_LIMIT);
-    let mut fused = HashMap::<String, (Evidence, f32)>::new();
-    let mut diagnostics = RetrievalDiagnostics {
-        contract_version: RETRIEVAL_RANKING_VERSION,
-        ..RetrievalDiagnostics::default()
-    };
-    for source in unique_sources {
-        let rows = match rank_with_tuning(
-            store,
-            query,
-            query_embedding.as_deref(),
-            project,
-            Some(source),
-            result_limit,
-            principal_acl,
-            RetrievalTuning::default(),
-        ) {
-            Ok(rows) => rows,
-            Err(error) if query_embedding.is_some() => {
-                tracing::warn!(%error, "semantic source retrieval failed; using lexical retrieval");
-                warning = Some("semantic retrieval unavailable; using lexical retrieval");
-                rank_with_tuning(
-                    store,
-                    query,
-                    None,
-                    project,
-                    Some(source),
-                    result_limit,
-                    principal_acl,
-                    RetrievalTuning::default(),
-                )?
-            }
-            Err(error) => return Err(error),
+    let unique_sources = unique_sources
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let store = store.clone();
+    let query = query.to_owned();
+    let project = project.map(str::to_owned);
+    let principal_acl = principal_acl.to_vec();
+    let (fused, mut diagnostics, warning) = run_blocking(move || {
+        let mut warning = warning;
+        let mut fused = HashMap::<String, (Evidence, f32)>::new();
+        let mut diagnostics = RetrievalDiagnostics {
+            contract_version: RETRIEVAL_RANKING_VERSION,
+            ..RetrievalDiagnostics::default()
         };
-        diagnostics.candidate_limit = diagnostics.candidate_limit.max(rows.1.candidate_limit);
-        diagnostics.semantic_candidates += rows.1.semantic_candidates;
-        diagnostics.lexical_candidates += rows.1.lexical_candidates;
-        let evidence = promote_exact_code_symbols(
-            store,
-            query,
-            project,
-            Some(source),
-            principal_acl,
-            result_limit,
-            rows.0,
-        )?;
-        for (rank, evidence) in evidence.into_iter().enumerate() {
-            let key = evidence_dedupe_key(&evidence);
-            let reciprocal_rank = 1.0 / (60.0 + rank as f32 + 1.0);
-            fused
-                .entry(key)
-                .and_modify(|(_, score)| *score += reciprocal_rank)
-                .or_insert((evidence, reciprocal_rank));
+        for source in &unique_sources {
+            let rows = match rank_with_tuning(
+                &store,
+                &query,
+                query_embedding.as_deref(),
+                project.as_deref(),
+                Some(source),
+                result_limit,
+                &principal_acl,
+                RetrievalTuning::default(),
+            ) {
+                Ok(rows) => rows,
+                Err(error) if query_embedding.is_some() => {
+                    tracing::warn!(
+                        %error,
+                        "semantic source retrieval failed; using lexical retrieval"
+                    );
+                    warning = Some("semantic retrieval unavailable; using lexical retrieval");
+                    rank_with_tuning(
+                        &store,
+                        &query,
+                        None,
+                        project.as_deref(),
+                        Some(source),
+                        result_limit,
+                        &principal_acl,
+                        RetrievalTuning::default(),
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
+            diagnostics.candidate_limit = diagnostics.candidate_limit.max(rows.1.candidate_limit);
+            diagnostics.semantic_candidates += rows.1.semantic_candidates;
+            diagnostics.lexical_candidates += rows.1.lexical_candidates;
+            let evidence = promote_exact_code_symbols(
+                &store,
+                &query,
+                project.as_deref(),
+                Some(source),
+                &principal_acl,
+                result_limit,
+                rows.0,
+            )?;
+            for (rank, evidence) in evidence.into_iter().enumerate() {
+                let key = evidence_dedupe_key(&evidence);
+                let reciprocal_rank = 1.0 / (60.0 + rank as f32 + 1.0);
+                fused
+                    .entry(key)
+                    .and_modify(|(_, score)| *score += reciprocal_rank)
+                    .or_insert((evidence, reciprocal_rank));
+            }
         }
-    }
+        Ok((fused, diagnostics, warning))
+    })
+    .await?;
     let mut rows = fused
         .into_values()
         .map(|(mut evidence, fused_score)| {
@@ -337,45 +353,55 @@ async fn retrieve_with_timeout_status(
     tuning: RetrievalTuning,
 ) -> Result<RetrievalOutcome> {
     validate_query(query)?;
-    let (query_embedding, mut warning) = query_embedding(embedder, query, embedding_timeout).await;
+    let (query_embedding, warning) = query_embedding(embedder, query, embedding_timeout).await;
     let tuning = tuning.bounded();
-    let (evidence, diagnostics) = match rank_with_tuning(
-        store,
-        query,
-        query_embedding.as_deref(),
-        project,
-        source,
-        limit.min(MAX_RESULT_LIMIT),
-        principal_acl,
-        tuning,
-    ) {
-        Ok(result) => result,
-        Err(error) if query_embedding.is_some() => {
-            tracing::warn!(%error, "semantic retrieval failed; using lexical retrieval");
-            warning = Some("semantic retrieval unavailable; using lexical retrieval");
-            let (evidence, diagnostics) = rank_with_tuning(
-                store,
-                query,
-                None,
-                project,
-                source,
-                limit.min(MAX_RESULT_LIMIT),
-                principal_acl,
-                tuning,
-            )?;
-            (evidence, diagnostics)
-        }
-        Err(error) => return Err(error),
-    };
-    let evidence = promote_exact_code_symbols(
-        store,
-        query,
-        project,
-        source,
-        principal_acl,
-        limit.min(MAX_RESULT_LIMIT),
-        evidence,
-    )?;
+    let limit = limit.min(MAX_RESULT_LIMIT);
+    let store = store.clone();
+    let query = query.to_owned();
+    let project = project.map(str::to_owned);
+    let source = source.map(str::to_owned);
+    let principal_acl = principal_acl.to_vec();
+    let (evidence, diagnostics, warning) = run_blocking(move || {
+        let mut warning = warning;
+        let (evidence, diagnostics) = match rank_with_tuning(
+            &store,
+            &query,
+            query_embedding.as_deref(),
+            project.as_deref(),
+            source.as_deref(),
+            limit,
+            &principal_acl,
+            tuning,
+        ) {
+            Ok(result) => result,
+            Err(error) if query_embedding.is_some() => {
+                tracing::warn!(%error, "semantic retrieval failed; using lexical retrieval");
+                warning = Some("semantic retrieval unavailable; using lexical retrieval");
+                rank_with_tuning(
+                    &store,
+                    &query,
+                    None,
+                    project.as_deref(),
+                    source.as_deref(),
+                    limit,
+                    &principal_acl,
+                    tuning,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
+        let evidence = promote_exact_code_symbols(
+            &store,
+            &query,
+            project.as_deref(),
+            source.as_deref(),
+            &principal_acl,
+            limit,
+            evidence,
+        )?;
+        Ok((evidence, diagnostics, warning))
+    })
+    .await?;
     let mode = if warning.is_some() {
         RetrievalMode::LexicalFallback
     } else {
@@ -387,6 +413,23 @@ async fn retrieve_with_timeout_status(
         warning: warning.map(str::to_string),
         diagnostics,
     })
+}
+
+/// Run synchronous store work on Tokio's blocking pool. Ranking performs
+/// full-scope SQLite scans that take tens of milliseconds on a large corpus;
+/// on an async worker they stall every other request scheduled there and keep
+/// callers' deadline timers from firing. A panic in the closure is resumed
+/// on the caller so failures look the same as before.
+async fn run_blocking<T, F>(work: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(anyhow::anyhow!("retrieval task was cancelled: {error}")),
+    }
 }
 
 fn promote_exact_code_symbols(

@@ -281,14 +281,6 @@ pub struct PortableImport {
     pub settings: PortableSettings,
 }
 
-pub fn load() -> Result<SettingsSnapshot, String> {
-    SettingsStore::default().load()
-}
-
-pub fn save(update: SettingsUpdate) -> Result<SettingsSnapshot, String> {
-    SettingsStore::default().save(update)
-}
-
 /// Load the settings snapshot from an explicit config file. Shells that are
 /// handed a config location (and tests) use this instead of the environment.
 pub fn load_at(config_path: &Path) -> Result<SettingsSnapshot, String> {
@@ -296,6 +288,25 @@ pub fn load_at(config_path: &Path) -> Result<SettingsSnapshot, String> {
         config_path: config_path.to_path_buf(),
     }
     .load()
+}
+
+/// The settings snapshot at `config_path` without secret states: `secrets`
+/// is empty, so neither the secret file nor the OS credential store is read.
+/// For internal callers that need configuration values only; a native-backend
+/// snapshot otherwise costs one credential-store lookup per referenced secret.
+pub fn load_without_secret_states_at(config_path: &Path) -> Result<SettingsSnapshot, String> {
+    let existed = config_path.exists();
+    let root = read_config(config_path)?;
+    let secret_path = secret_path(&root, config_path)?;
+    let needs_setup = !existed || configured_sources(&root).is_empty();
+    Ok(snapshot(
+        &root,
+        config_path,
+        &secret_path,
+        &BTreeMap::new(),
+        needs_setup,
+        false,
+    ))
 }
 
 /// Validate and persist a settings update to an explicit config file.
@@ -404,14 +415,6 @@ pub fn connector_command_configured_at(config_path: &Path) -> bool {
     }
 }
 
-pub fn export_portable(path: &Path) -> Result<PortableExport, String> {
-    export_portable_at(&default_config_path(), path)
-}
-
-pub fn import_portable(path: &Path) -> Result<PortableImport, String> {
-    import_portable_at(&default_config_path(), path)
-}
-
 /// Move managed secret values into the OS credential store. The renderer
 /// must pass the user's explicit approval.
 pub fn migrate_secrets_to_secure_storage(
@@ -430,15 +433,67 @@ pub fn migrate_secrets_to_secure_storage(
 /// The source named `name` in the config at `config_path`.
 pub fn configured_source(config_path: &Path, name: &str) -> Result<SourceSettings, String> {
     validate_source_name(name)?;
-    load_at(config_path)?
-        .sources
+    configured_sources(&read_config(config_path)?)
         .into_iter()
         .find(|source| source.name == name)
         .ok_or_else(|| format!("configured source `{name}` was not found"))
 }
 
-pub fn bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
-    bearer_for_scope_at(&default_config_path(), scope)
+/// The bearer the desktop sends to a runtime route that needs `scope`. A
+/// principal holding both `admin` and `scope` is preferred (the desktop is the
+/// owner-local control plane, so a narrow agent's ACL must not stand in for
+/// the whole corpus), then any principal holding `scope`. Each candidate's
+/// value comes from native secure storage when that backend is configured,
+/// then the secret file, then the process environment. The config and secret
+/// file are read once, and the credential store is asked only about
+/// candidates, in order, until one has a value. `None` when no auth principal
+/// is configured.
+pub fn desktop_bearer_at(config_path: &Path, scope: &str) -> Result<Option<String>, String> {
+    if !matches!(scope, "query" | "status" | "admin" | "memory") {
+        return Err("unsupported desktop bearer scope".into());
+    }
+    let root = read_config(config_path)?;
+    let principals = configured_auth_principals(&root);
+    if principals.is_empty() {
+        return Ok(None);
+    }
+    let native = secret_storage_backend(&root) == "native";
+    let secrets = read_secret_map(&secret_path(&root, config_path)?)?;
+    let has = |principal: &AuthPrincipalSettings, wanted: &str| {
+        principal.scopes.iter().any(|value| value == wanted)
+    };
+    let owners = principals
+        .iter()
+        .filter(|principal| scope != "admin" && has(principal, "admin") && has(principal, scope));
+    let holders = principals.iter().filter(|principal| has(principal, scope));
+    let mut storage_error = None;
+    let mut tried = BTreeSet::new();
+    for principal in owners.chain(holders) {
+        let name = principal.token_env.as_str();
+        if !tried.insert(name) || validate_env_name(name).is_err() {
+            continue;
+        }
+        if native {
+            match secure_storage::get(name) {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => {}
+                Err(error) => {
+                    storage_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(value) = secrets
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(Some(value));
+        }
+    }
+    Err(storage_error.unwrap_or_else(|| {
+        format!("no configured desktop auth principal provides the `{scope}` scope")
+    }))
 }
 
 /// The value stored for environment variable `name` by the config at
@@ -459,39 +514,6 @@ pub fn secret_value_for_env(config_path: &Path, name: &str) -> Result<Option<Str
         .cloned()
         .or_else(|| std::env::var(name).ok())
         .filter(|value| !value.is_empty()))
-}
-
-fn bearer_for_scope_at(config_path: &Path, scope: &str) -> Result<Option<String>, String> {
-    if !matches!(scope, "query" | "status" | "admin" | "memory") {
-        return Err("unsupported desktop bearer scope".into());
-    }
-    let root = read_config(config_path)?;
-    let principals = configured_auth_principals(&root);
-    if principals.is_empty() {
-        return Ok(None);
-    }
-    let secret_path = secret_path(&root, config_path)?;
-    let secrets = read_secret_map(&secret_path)?;
-    for principal in principals
-        .iter()
-        .filter(|principal| principal.scopes.iter().any(|value| value == scope))
-    {
-        if let Some(value) = secrets
-            .get(&principal.token_env)
-            .cloned()
-            .or_else(|| std::env::var(&principal.token_env).ok())
-            .filter(|value| !value.is_empty())
-        {
-            return Ok(Some(value));
-        }
-    }
-    Err(format!(
-        "no configured desktop auth principal provides the `{scope}` scope"
-    ))
-}
-
-pub fn desktop_audit_events(limit: usize) -> Result<Vec<serde_json::Value>, String> {
-    desktop_audit_events_at(&default_config_path(), limit)
 }
 
 pub fn desktop_audit_events_at(
@@ -553,14 +575,6 @@ struct SettingsStore {
     config_path: PathBuf,
 }
 
-impl Default for SettingsStore {
-    fn default() -> Self {
-        Self {
-            config_path: default_config_path(),
-        }
-    }
-}
-
 impl SettingsStore {
     fn load(&self) -> Result<SettingsSnapshot, String> {
         let existed = self.config_path.exists();
@@ -574,6 +588,7 @@ impl SettingsStore {
             &secret_path,
             &secrets,
             needs_setup,
+            true,
         ))
     }
 
@@ -1004,6 +1019,7 @@ fn snapshot(
     secret_path: &Path,
     secrets: &BTreeMap<String, String>,
     needs_setup: bool,
+    secret_states: bool,
 ) -> SettingsSnapshot {
     let workspaces = configured_workspaces(root);
     let sources = configured_sources(root);
@@ -1031,6 +1047,9 @@ fn snapshot(
             .iter()
             .map(|principal| principal.token_env.clone()),
     );
+    if !secret_states {
+        secret_names.clear();
+    }
 
     SettingsSnapshot {
         config_path: config_path.display().to_string(),
@@ -2638,6 +2657,12 @@ pub fn append_audit_event(config_path: &Path, event: &serde_json::Value) -> Resu
     let mut counts = counts
         .lock()
         .map_err(|_| "desktop audit retention lock poisoned".to_string())?;
+    // Count the lines already present before appending, so the cached count
+    // does not include the new event twice on first use.
+    let existing = match counts.get(&path) {
+        Some(count) => *count,
+        None => count_audit_lines(&path)?,
+    };
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -2653,17 +2678,15 @@ pub fn append_audit_event(config_path: &Path, event: &serde_json::Value) -> Resu
         .map_err(|error| format!("sync desktop audit log: {error}"))?;
     drop(file);
 
-    let count = if let Some(count) = counts.get_mut(&path) {
-        count
-    } else {
-        let count = count_audit_lines(&path)?;
-        counts.insert(path.clone(), count);
-        counts.get_mut(&path).expect("inserted desktop audit count")
-    };
+    let count = counts.entry(path.clone()).or_insert(existing);
     *count = count.saturating_add(1);
     if *count > max_events {
-        trim_audit_log(&path, max_events)?;
-        *count = max_events;
+        // Trim below the cap so the next trim (a full read, rewrite and sync
+        // of the log) comes after `max_events / 10` more appends instead of
+        // on every append once the log is full.
+        let retained = max_events - max_events / 10;
+        trim_audit_log(&path, retained)?;
+        *count = retained;
     }
     set_owner_only(&path)
 }
@@ -3400,10 +3423,10 @@ mod tests {
         assert!(secret_body.contains("CORTANA_QUERY_API_KEY=not-returned"));
         assert!(secret_body.contains("CORTANA_WORK_AGENT_TOKEN=private-bearer"));
         assert_eq!(
-            bearer_for_scope_at(&store.config_path, "query").expect("query bearer"),
+            desktop_bearer_at(&store.config_path, "query").expect("query bearer"),
             Some("private-bearer".into())
         );
-        assert!(bearer_for_scope_at(&store.config_path, "admin").is_err());
+        assert!(desktop_bearer_at(&store.config_path, "admin").is_err());
         let audit = desktop_audit_events_at(&store.config_path, 10).expect("desktop audit");
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0]["event"], "settings.updated");
@@ -4171,5 +4194,112 @@ mod tests {
         let error = set_secret_storage_backend(&mut root, "native")
             .expect_err("a non-table desktop section must fail, not panic");
         assert!(error.contains("`desktop` must be a TOML table"));
+    }
+
+    #[test]
+    fn desktop_bearer_prefers_owner_principals_and_reads_each_file_once() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config.toml");
+        assert_eq!(desktop_bearer_at(&config_path, "query"), Ok(None));
+        fs::write(
+            &config_path,
+            r#"
+[[auth.tokens]]
+principal = "status-admin"
+token_env = "CORTANA_BEARER_TEST_STATUS_ADMIN"
+scopes = ["admin", "status"]
+
+[[auth.tokens]]
+principal = "agent"
+token_env = "CORTANA_BEARER_TEST_AGENT"
+scopes = ["query"]
+
+[[auth.tokens]]
+principal = "owner-without-value"
+token_env = "CORTANA_BEARER_TEST_MISSING"
+scopes = ["admin", "query"]
+
+[[auth.tokens]]
+principal = "owner"
+token_env = "CORTANA_BEARER_TEST_OWNER"
+scopes = ["admin", "query"]
+
+[[auth.tokens]]
+principal = "status"
+token_env = "CORTANA_BEARER_TEST_STATUS"
+scopes = ["status"]
+"#,
+        )
+        .expect("config");
+        fs::write(
+            temp.path().join("secrets.env"),
+            "CORTANA_BEARER_TEST_STATUS_ADMIN=status-admin-token\nCORTANA_BEARER_TEST_AGENT=agent-token\nCORTANA_BEARER_TEST_OWNER=owner-token\nCORTANA_BEARER_TEST_STATUS=status-token\n",
+        )
+        .expect("secrets");
+        assert_eq!(
+            desktop_bearer_at(&config_path, "query"),
+            Ok(Some("owner-token".into())),
+            "an admin principal that also holds the scope wins over a narrow agent, \
+             and an admin principal without the scope is never preferred"
+        );
+        assert_eq!(
+            desktop_bearer_at(&config_path, "admin"),
+            Ok(Some("status-admin-token".into())),
+            "the admin scope takes the first admin principal with a value"
+        );
+        assert_eq!(
+            desktop_bearer_at(&config_path, "status"),
+            Ok(Some("status-admin-token".into()))
+        );
+        assert!(desktop_bearer_at(&config_path, "memory").is_err());
+        assert!(desktop_bearer_at(&config_path, "write").is_err());
+    }
+
+    #[test]
+    fn configuration_reads_skip_secret_states() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let store = SettingsStore {
+            config_path: temp.path().join("config/config.toml"),
+        };
+        let saved = store
+            .save(valid_update(temp.path()))
+            .expect("save settings");
+        assert!(!saved.secrets.is_empty());
+        let view = load_without_secret_states_at(&store.config_path).expect("configuration");
+        assert!(view.secrets.is_empty());
+        assert_eq!(view.sources.len(), saved.sources.len());
+        assert_eq!(view.runtime.data_dir, saved.runtime.data_dir);
+        assert_eq!(view.embedding.provider, saved.embedding.provider);
+        assert!(!view.restart_required);
+        assert!(configured_source(&store.config_path, "absent").is_err());
+    }
+
+    #[test]
+    fn desktop_audit_retention_trims_with_headroom() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
+        fs::write(&config_path, "[auth]\naudit_max_events = 20\n").expect("audit config");
+        let log = temp.path().join("config/desktop-audit.jsonl");
+        let append = |id: usize| {
+            append_audit_event(
+                &config_path,
+                &serde_json::json!({ "id": id, "event": "test", "secret_values_recorded": false }),
+            )
+            .expect("append audit event");
+        };
+        let lines = || fs::read_to_string(&log).expect("audit log").lines().count();
+        for id in 0..20 {
+            append(id);
+        }
+        assert_eq!(lines(), 20);
+        append(20);
+        assert_eq!(lines(), 18, "a trim keeps the newest 90%");
+        append(21);
+        append(22);
+        assert_eq!(lines(), 20, "no trim until the cap is exceeded again");
+        let events = desktop_audit_events_at(&config_path, 100).expect("read audit events");
+        assert_eq!(events[0]["id"], 22);
+        assert_eq!(events[19]["id"], 3);
     }
 }

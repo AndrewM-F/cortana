@@ -337,7 +337,7 @@ fn row_fingerprint_in_transaction(
 ) -> Result<Option<String>> {
     let (columns, table) = columns_for_kind(kind)?;
     let sql = format!("SELECT {} FROM {table} WHERE id = ?1", columns.join(", "));
-    let mut statement = transaction.prepare(&sql)?;
+    let mut statement = transaction.prepare_cached(&sql)?;
     let mut rows = statement.query(params![object_id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -1751,7 +1751,7 @@ fn object_payload(
 ) -> Result<Option<Value>> {
     let (columns, table) = columns_for_kind(kind)?;
     let sql = format!("SELECT {} FROM {table} WHERE id=?1", columns.join(", "));
-    let mut statement = transaction.prepare(&sql)?;
+    let mut statement = transaction.prepare_cached(&sql)?;
     let mut rows = statement.query(params![object_id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);

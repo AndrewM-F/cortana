@@ -1314,6 +1314,32 @@ test('keeps the chosen answer tab through document revalidation and reopens a ca
   )
 })
 
+test('returning to Knowledge from another view keeps the open document without a reload', async () => {
+  let reads = 0
+  state.getDocument = (id) => {
+    reads += 1
+    return Promise.resolve({ ...canonicalDocument, id })
+  }
+  render(() => <App />)
+  fireEvent.click(await screen.findByRole('option', { name: /Deployment playbook/ }))
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  )
+  const listReads = state.documentsCalls.length
+  await openSidebarDestination('Index')
+  await screen.findByRole('heading', { name: 'Index', level: 1 })
+  expect(screen.queryByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeNull()
+  fireEvent.click(
+    within(screen.getByRole('navigation', { name: 'Cortana navigation' })).getByRole('button', {
+      name: 'Knowledge',
+    })
+  )
+  // The kept view shows the same document at once; only the list revalidates.
+  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  await waitFor(() => expect(state.documentsCalls.length).toBe(listReads + 1))
+  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  expect(reads).toBe(1)
+})
 test('keeps a newer tab choice when an uncached document finishes loading', async () => {
   const pending = deferred<BrainDocument>()
   state.answer = () => Promise.resolve(answerResponse)

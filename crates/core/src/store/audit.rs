@@ -17,12 +17,19 @@ impl Store {
             return Ok(false);
         }
         let connection = self.connection.lock().expect("store lock poisoned");
-        let Some(_) = optional_write(&connection, || {
-            connection.execute(
-                "INSERT INTO audit_events(
-                   timestamp,principal,action,project,source,outcome,result_count,latency_ms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![
+        // One transaction, so a request's audit row costs one commit (one WAL
+        // sync) instead of two, and the retention trim is a range delete on
+        // the AUTOINCREMENT key rather than an OFFSET walk over every
+        // retained row.
+        let recorded = optional_write(&connection, || {
+            let transaction = connection.unchecked_transaction()?;
+            transaction
+                .prepare_cached(
+                    "INSERT INTO audit_events(
+                       timestamp,principal,action,project,source,outcome,result_count,latency_ms)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                )?
+                .execute(params![
                     Utc::now().to_rfc3339(),
                     principal,
                     action,
@@ -31,21 +38,11 @@ impl Store {
                     outcome,
                     result_count.map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
                     i64::try_from(latency_ms).unwrap_or(i64::MAX),
-                ],
-            )
-        })?
-        else {
-            return Ok(false);
-        };
-        optional_write(&connection, || {
-            connection.execute(
-                "DELETE FROM audit_events WHERE id IN (
-                   SELECT id FROM audit_events ORDER BY id DESC LIMIT -1 OFFSET ?1
-                 )",
-                [i64::try_from(max_events).unwrap_or(i64::MAX)],
-            )
+                ])?;
+            trim_audit_events(&transaction, max_events)?;
+            transaction.commit()
         })?;
-        Ok(true)
+        Ok(recorded.is_some())
     }
 
     pub fn audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
@@ -130,11 +127,18 @@ pub(super) fn record_audit_in_transaction(
     {
         return false;
     }
-    let _ = transaction.execute(
-        "DELETE FROM audit_events WHERE id IN (
-           SELECT id FROM audit_events ORDER BY id DESC LIMIT -1 OFFSET ?1
-         )",
-        [i64::try_from(max_events).unwrap_or(i64::MAX)],
-    );
+    let _ = trim_audit_events(transaction, max_events);
     true
+}
+
+/// Keep the newest `max_events` audit rows. Audit ids come from an
+/// AUTOINCREMENT key and rows leave only through this trim, so the retained
+/// window is a contiguous id range and the trim is an indexed range delete.
+fn trim_audit_events(transaction: &Transaction<'_>, max_events: usize) -> rusqlite::Result<usize> {
+    transaction
+        .prepare_cached(
+            "DELETE FROM audit_events
+             WHERE id<=(SELECT MAX(id) FROM audit_events)-?1",
+        )?
+        .execute([i64::try_from(max_events).unwrap_or(i64::MAX)])
 }

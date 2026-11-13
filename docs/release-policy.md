@@ -8,8 +8,7 @@ each release tag, with the app-framework's `adea-desktop-release` and Cortana's 
 (`.circleci/config.yml` workflow `desktop-release`, `scripts/desktop-release-hooks.sh`). GitLab's
 runners only test merge requests; the jobs are thin wrappers around those scripts, so the lane can
 move to another CI as is. `apps/desktop-electrobun/release-config.json` is the release
-configuration. Its `releaseWorkflows` still names the GitHub workflows, which have not run since
-GitHub Actions was turned off on the mirror (October 31); the local release mode does not use them.
+configuration; the lane runs the framework's local release mode, so it names no GitHub workflows.
 
 - A Release Please tag `v<source version>` on main starts CircleCI's `desktop-release` workflow
   (a GitLab "Tag Push" trigger). `desktop-daily-macos` (CircleCI macOS, Apple silicon) cuts that

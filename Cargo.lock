@@ -450,7 +450,6 @@ name = "cortana-core"
 version = "0.74.2" # x-release-please-version
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "base64",
  "chacha20poly1305",
@@ -458,7 +457,6 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "fs2",
- "futures-util",
  "getrandom 0.4.3",
  "hkdf",
  "ignore",
@@ -485,7 +483,6 @@ version = "0.74.2" # x-release-please-version
 dependencies = [
  "anyhow",
  "chrono",
- "cortana-core",
  "cortana-retrieval",
  "rmcp",
  "serde",
@@ -553,7 +550,6 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

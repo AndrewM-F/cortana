@@ -98,7 +98,7 @@ pub async fn install(
     };
     let activity = Activity::begin(config_path, target, "install");
     let schedule = schedule::load(config_path).map_err(|error| activity.fail(error))?;
-    let provider = settings::load_at(config_path)
+    let provider = settings::load_without_secret_states_at(config_path)
         .map_err(|error| activity.fail(error))?
         .embedding
         .provider;
@@ -157,7 +157,7 @@ pub async fn action_all(
     // A cloud embedding provider deliberately omits the local embedding
     // service. Do not send a whole-app action to that absent task: doing so
     // would make an otherwise healthy server report a failed aggregate action.
-    let local_embedding = settings::load_at(config_path)
+    let local_embedding = settings::load_without_secret_states_at(config_path)
         .map_err(|error| activity.fail(error))?
         .embedding
         .provider

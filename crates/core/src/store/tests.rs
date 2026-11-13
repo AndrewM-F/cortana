@@ -6937,3 +6937,131 @@ fn policy_supersession_cannot_cancel_an_unrelated_candidate_job() {
         .expect("second job status");
     assert_eq!(second_status, "paused");
 }
+
+#[test]
+fn encoded_cosine_matches_decoded_cosine_bit_for_bit() {
+    let query = [0.25_f32, -1.5, 3.0, 0.125, 7.75];
+    let query_norm = embedding_norm(&query);
+    for stored in [
+        vec![1.0_f32, 2.0, -3.0, 0.5, 0.0],
+        vec![-0.333, 0.1, 9.0, -2.5, 1e-7],
+        vec![0.0; 5],
+    ] {
+        let encoded = encode_embedding(&stored);
+        assert_eq!(
+            cosine_with_encoded(&query, query_norm, &encoded)
+                .expect("valid blob")
+                .to_bits(),
+            cosine(&query, &stored).to_bits()
+        );
+    }
+    assert_eq!(
+        cosine_with_encoded(&query, query_norm, &encode_embedding(&[1.0, 2.0])).expect("valid"),
+        0.0,
+        "dimension mismatch scores zero like the decoded path"
+    );
+    assert!(cosine_with_encoded(&query, query_norm, &[0, 0, 0]).is_err());
+}
+
+#[test]
+fn semantic_candidates_are_acl_scoped_ranked_and_bounded() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut restricted = document("restricted", "restricted");
+    restricted.acl = vec!["finance".into()];
+    store
+        .upsert(&restricted, &[("restricted".into(), vec![1.0, 0.0])])
+        .expect("insert restricted");
+    for (source_id, embedding) in [("near", vec![0.9, 0.1]), ("far", vec![0.0, 1.0])] {
+        store
+            .upsert(
+                &document(source_id, source_id),
+                &[(source_id.into(), embedding)],
+            )
+            .expect("insert public");
+    }
+    let source_ids = |candidates: Vec<(String, f32)>| {
+        let ids = candidates.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let by_id = store
+            .chunks_by_ids(&ids)
+            .expect("chunks")
+            .into_iter()
+            .map(|chunk| (chunk.id, chunk.source_id))
+            .collect::<HashMap<_, _>>();
+        ids.iter().map(|id| by_id[id].clone()).collect::<Vec<_>>()
+    };
+
+    let engineering = store
+        .semantic_ids_scoped(&[1.0, 0.0], None, None, 5, &["engineering".into()])
+        .expect("engineering candidates");
+    assert_eq!(source_ids(engineering), ["near", "far"]);
+
+    let finance = store
+        .semantic_ids_scoped(&[1.0, 0.0], None, None, 2, &["finance".into()])
+        .expect("finance candidates");
+    assert_eq!(source_ids(finance), ["restricted", "near"]);
+
+    assert!(
+        store
+            .semantic_ids_scoped(&[1.0, 0.0], None, None, 0, &["*".into()])
+            .expect("empty limit")
+            .is_empty()
+    );
+}
+
+#[test]
+fn graph_links_resolve_every_reference_form_in_both_directions() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let with = |source_id: &str, uri: Option<&str>, links: &[&str]| {
+        let mut value = document(source_id, source_id);
+        value.uri = uri.map(str::to_string);
+        value.metadata = serde_json::json!({ "links": links });
+        value
+    };
+    let target_by_id = with("by-id", None, &[]);
+    let target_id = stable_id("test", "by-id");
+    let documents = [
+        with(
+            "hub",
+            Some("https://example.test/hub"),
+            &[&target_id, "by-source-id", "https://example.test/by-uri"],
+        ),
+        target_by_id,
+        with("by-source-id", None, &[]),
+        with("by-uri", Some("https://example.test/by-uri"), &[]),
+        with("inbound", None, &["https://example.test/hub"]),
+    ];
+    for value in &documents {
+        store.upsert(value, &[]).expect("insert document");
+    }
+    let mut other_project = with("other-project", None, &["hub"]);
+    other_project.project = "elsewhere".into();
+    store
+        .upsert(&other_project, &[])
+        .expect("insert other project");
+
+    let hub = stable_id("test", "hub");
+    let links = store
+        .graph_document_links_scoped(std::slice::from_ref(&hub), &["*".into()], 100)
+        .expect("graph links");
+    let mut pairs = links
+        .iter()
+        .map(|link| {
+            (
+                link.source.source_id.as_str(),
+                link.target.source_id.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    pairs.sort_unstable();
+    assert_eq!(
+        pairs,
+        [
+            ("hub", "by-id"),
+            ("hub", "by-source-id"),
+            ("hub", "by-uri"),
+            ("inbound", "hub"),
+        ]
+    );
+}

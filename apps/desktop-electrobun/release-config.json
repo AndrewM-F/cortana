@@ -7,10 +7,6 @@
     "kind": "source-manifest",
     "path": "apps/web/package.json"
   },
-  "releaseWorkflows": {
-    "control": ".github/workflows/desktop-release-control.yml",
-    "assets": ".github/workflows/desktop-release-assets.yml"
-  },
   "releaseFeed": {
     "base": "https://adea.dev/releases/",
     "app": "cortana"

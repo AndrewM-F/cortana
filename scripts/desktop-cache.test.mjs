@@ -83,9 +83,6 @@ test('desktop cache regression coverage is included in desktop change detection'
     workflow.indexOf('changed=false')
   )
   assert.match(detector, /scripts\/desktop-cache\.test\.mjs/)
-  for (const caller of ['control', 'assets', 'finalize']) {
-    assert.ok(detector.includes(`.github/workflows/desktop-release-${caller}.yml`), caller)
-  }
   assert.match(detector, /scripts\/release-workflow\.test\.mjs/)
 })
 

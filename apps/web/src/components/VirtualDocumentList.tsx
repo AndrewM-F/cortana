@@ -64,7 +64,15 @@ export function VirtualDocumentList(props: {
   )
 
   onMount(() => {
-    const observer = new ResizeObserver(([entry]) => setViewportHeight(entry.contentRect.height))
+    const observer = new ResizeObserver(([entry]) => {
+      const height = entry?.contentRect.height ?? 0
+      // A hidden view reports 0: keep the last window so the mounted rows
+      // survive, and restore the scroll offset the browser dropped once the
+      // list is shown again.
+      if (height <= 0) return
+      setViewportHeight(height)
+      if (viewportRef && viewportRef.scrollTop !== scrollTop()) viewportRef.scrollTop = scrollTop()
+    })
     observer.observe(viewportRef!)
     onCleanup(() => {
       observer.disconnect()

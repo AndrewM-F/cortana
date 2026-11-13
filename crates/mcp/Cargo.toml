@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-cortana-core.workspace = true
 cortana-retrieval.workspace = true
 anyhow.workspace = true
 rmcp.workspace = true

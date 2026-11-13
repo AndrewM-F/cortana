@@ -2,7 +2,11 @@
 //! listens on the fixed loopback [`BACKEND_ORIGIN`]; every request is bounded
 //! and validated here before it leaves the desktop shell.
 
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use reqwest::{Client, Method, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -22,11 +26,14 @@ const STATUS_WARMUP_MESSAGE: &str = "Cortana is warming up; live status will be 
 #[derive(Debug, Clone)]
 pub struct BackendClient {
     http: Client,
+    /// The Cortana config whose auth principals supply the bearer tokens.
+    config_path: Arc<Path>,
 }
 
 impl BackendClient {
-    pub fn new() -> Result<Self, reqwest::Error> {
+    pub fn new(config_path: impl Into<PathBuf>) -> Result<Self, reqwest::Error> {
         Ok(Self {
+            config_path: Arc::from(config_path.into()),
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(65))
@@ -56,8 +63,15 @@ impl BackendClient {
         body: Option<Value>,
     ) -> Result<Value, String> {
         let scope = required_scope_for_path(url.path());
+        // The lookup reads the config, the secret file and possibly the OS
+        // credential store, so it runs on the blocking pool.
+        let config_path = Arc::clone(&self.config_path);
+        let token =
+            tokio::task::spawn_blocking(move || settings::desktop_bearer_at(&config_path, scope))
+                .await
+                .map_err(|error| format!("resolve Cortana runtime credential: {error}"))??;
         let mut request = self.http.request(method, url);
-        if let Some(token) = desktop_bearer_for_scope(scope)? {
+        if let Some(token) = token {
             request = request.bearer_auth(token);
         }
         if let Some(body) = body {
@@ -351,39 +365,6 @@ fn required_scope_for_path(path: &str) -> &'static str {
     }
 }
 
-/// Desktop is the owner-local control plane. If a named auth principal carries
-/// both `admin` and the requested scope, prefer it for loopback requests so the
-/// UI does not accidentally render a narrow agent's ACL as the whole corpus.
-/// Fall back to the requested scope when no shared-scope owner credential is
-/// configured.
-fn desktop_bearer_for_scope(scope: &str) -> Result<Option<String>, String> {
-    if scope != "admin"
-        && let Ok(snapshot) = settings::load()
-    {
-        for principal in snapshot
-            .auth_principals
-            .iter()
-            .filter(|principal| principal_supports_owner_scope(principal, scope))
-        {
-            if let Ok(Some(token)) = settings::secret_value_for_env(
-                &settings::default_config_path(),
-                &principal.token_env,
-            ) {
-                return Ok(Some(token));
-            }
-        }
-    }
-    settings::bearer_for_scope(scope)
-}
-
-fn principal_supports_owner_scope(
-    principal: &settings::AuthPrincipalSettings,
-    scope: &str,
-) -> bool {
-    principal.scopes.iter().any(|value| value == "admin")
-        && principal.scopes.iter().any(|value| value == scope)
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetrievalRequest {
@@ -652,31 +633,6 @@ mod tests {
             .expect("uuid candidate id");
         assert!(validate_memory_candidate_id("../audit").is_err());
         assert!(validate_memory_candidate_id("candidate/id").is_err());
-    }
-
-    fn principal(scopes: &[&str]) -> settings::AuthPrincipalSettings {
-        settings::AuthPrincipalSettings {
-            principal: "owner".into(),
-            token_env: "OWNER_TOKEN".into(),
-            scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
-            acl: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn owner_preference_requires_the_requested_scope_too() {
-        assert!(!principal_supports_owner_scope(
-            &principal(&["admin"]),
-            "query"
-        ));
-        assert!(principal_supports_owner_scope(
-            &principal(&["admin", "query"]),
-            "query"
-        ));
-        assert!(!principal_supports_owner_scope(
-            &principal(&["admin", "status"]),
-            "query"
-        ));
     }
 
     #[test]

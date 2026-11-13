@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
 import { demoStatus } from './demo/demo'
 import { desktopSettings } from './test/fixtures'
+import { activeView } from './test/activeView'
 import {
   App,
   continueConfirmation,
@@ -520,7 +521,7 @@ test('source actions stay visible while the settings form has unsaved changes', 
     }
     // Making the form dirty used to remove every per-source action, leaving an
     // empty row with no hint that anything was missing.
-    fireEvent.click(await screen.findByLabelText('Enable work-code'))
+    fireEvent.click(await activeView().findByLabelText('Enable work-code'))
     await waitFor(() =>
       expect(
         isActionDisabled(screen.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement)
@@ -656,7 +657,7 @@ test('source settings use workspace tabs without repeating assigned workspace co
         name: 'Sources',
       })
     )
-    expect(await screen.findByText('Files & code')).toBeTruthy()
+    expect(await activeView().findByText('Files & code')).toBeTruthy()
     expect(screen.getByText('Enabled')).toBeTruthy()
     expect(screen.queryByLabelText('Workspace for work-code')).toBeNull()
     expect(screen.queryByText('Disabled')).toBeNull()
@@ -1657,7 +1658,7 @@ test('a failed source cancellation returns the operation to running so it can be
     const card = running.closest('.source-validation-job') as HTMLElement
     const cancel = within(card).getByRole('button', { name: 'Cancel', exact: true })
     fireEvent.click(cancel)
-    expect(await screen.findByText('Cancellation unavailable')).toBeTruthy()
+    expect(await activeView().findByText('Cancellation unavailable')).toBeTruthy()
     await waitFor(() => expect(isActionDisabled(cancel)).toBe(false))
     expect(screen.getByText(/Connection check · running/)).toBeTruthy()
     state.sourceCancelError = null
@@ -1690,7 +1691,7 @@ test('a failed cancellation in the Inbox keeps the source job retryable', async 
       name: 'Cancel work work-code connection-check',
     })
     fireEvent.click(cancel)
-    expect(await screen.findByText('Cancellation unavailable')).toBeTruthy()
+    expect(await activeView().findByText('Cancellation unavailable')).toBeTruthy()
     await waitFor(() => expect(isActionDisabled(cancel)).toBe(false))
     state.sourceCancelError = null
     fireEvent.click(cancel)

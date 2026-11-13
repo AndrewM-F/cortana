@@ -55,6 +55,7 @@ afterEach(() => {
   window.localStorage.removeItem('cortana.device-theme.v1')
   window.localStorage.removeItem('cortana.appearance')
   state.getDocumentsCalls = []
+  state.recoveredSourceJobs = []
   state.getGraphCalls = 0
   state.graphResult = null
   state.saveSettingsCalls = 0
@@ -188,6 +189,7 @@ export const buildImportedSettings = (dataDir: string): DesktopPortableSettings 
 export const state = {
   settings: desktopSettings as DesktopSettings,
   sourceJob: null as DesktopSourceJob | null,
+  recoveredSourceJobs: [] as DesktopSourceJob[],
   sourceCancelError: null as Error | null,
   authorizationCalls: [] as string[],
   connectionCheckCalls: [] as string[],
@@ -460,7 +462,7 @@ const apiMock = {
     state.openSecretFileCalls += 1
     return Promise.resolve()
   },
-  getDesktopSourceJobs: () => Promise.resolve([]),
+  getDesktopSourceJobs: () => Promise.resolve(state.recoveredSourceJobs),
   installDesktopServices: () => {
     state.serviceInstallCalls += 1
     return Promise.resolve(installedServiceReport)

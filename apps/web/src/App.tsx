@@ -575,6 +575,7 @@ function CortanaApplication() {
   let statusRequestId = 0
   let statusRefresh: (() => void) | null = null
   let documentPageLoading = false
+  let lastDocumentListScope: string | null = null
   const applyDesktopSettings = (next: DesktopSettings) => {
     // Invalidate the one-shot bootstrap read when Settings completes a
     // reload/save. Otherwise a slower initial request can restore an older
@@ -705,11 +706,13 @@ function CortanaApplication() {
           // Status is independent from an in-flight query. If a user submits
           // a search before the first health request finishes, the status
           // response must not hide the query's loading state.
+          // The first poll ends the boot state even when a newer status read
+          // (for example the refresh after a recovered source job completes)
+          // superseded its result; otherwise the spinner never clears.
           if (
             isInitialRequest &&
             !disposed &&
             !nextController.signal.aborted &&
-            statusRequestId === requestId &&
             searchRequestId === 0
           ) {
             setLoading(false)
@@ -756,6 +759,7 @@ function CortanaApplication() {
       setDocumentCursor(null)
       setDocumentsError('')
       setActiveDocument(null)
+      lastDocumentListScope = null
       // Keep the Knowledge pane honest during the one transient state where
       // Desktop settings have not arrived yet. Once setup is known to be
       // required there is no document request to wait for and the empty state
@@ -764,15 +768,18 @@ function CortanaApplication() {
       return
     }
     setDocumentsError('')
-    setActiveDocument(null)
+    // Only a new scope invalidates the open document. Returning from another
+    // view (or a settings snapshot with the same scope) keeps it open.
+    if (scope !== lastDocumentListScope) setActiveDocument(null)
+    lastDocumentListScope = scope
     const cached = documentListCache.get(scope)
     if (cached) {
       // Restore the remembered snapshot for this scope instantly; the request
-      // below still revalidates it against the index.
+      // below still revalidates it against the index without a loading state.
       setDocuments(cached.documents)
       setDocumentCursor(cached.cursor)
     }
-    setDocumentsLoading(true)
+    setDocumentsLoading(!cached)
     documentPageLoading = true
     const controller = new AbortController()
     documentListAbort = controller
@@ -800,6 +807,18 @@ function CortanaApplication() {
         }
         setDocuments(page.documents)
         setDocumentCursor(page.next_cursor)
+        // The open document survives a revalidation; refresh it when the index
+        // reports a newer revision than the one on screen.
+        const open = activeDocument()
+        const openSummary = open && page.documents.find((item) => item.id === open.id)
+        if (open && openSummary && openSummary.updated_at !== open.updated_at) {
+          void fetchDocumentDetail(open.id)
+            .then((latest) => {
+              if (activeDocument()?.id === latest.id) setActiveDocument(latest)
+              return null
+            })
+            .catch(() => {})
+        }
         return null
       })
       .catch((caught: unknown) => {
@@ -1737,10 +1756,14 @@ function CortanaApplication() {
       }
     }
   }
-  function fetchDocumentDetail(id: string, signal?: AbortSignal): Promise<BrainDocument> {
+  // Detail reads are shared between hover prefetch, selection and revalidation,
+  // so no single caller's AbortSignal may cancel them: an aborted shared request
+  // would reject every later caller that joined it. Callers drop stale results
+  // by request id instead, and the finished read still warms the cache.
+  function fetchDocumentDetail(id: string): Promise<BrainDocument> {
     const inflight = documentDetailRequests.get(id)
     if (inflight) return inflight
-    const request = getDocument(id, signal)
+    const request = getDocument(id)
       .then((doc) => {
         documentDetailCache.set(id, doc)
         return doc
@@ -1771,7 +1794,9 @@ function CortanaApplication() {
       setLeftOpen(false)
       void fetchDocumentDetail(id)
         .then((latest) => {
-          if (documentSelectRequestId === requestId) setActiveDocument(latest)
+          // An unchanged revision keeps the rendered document as it is.
+          if (documentSelectRequestId === requestId && latest.updated_at !== cached.updated_at)
+            setActiveDocument(latest)
           return null
         })
         .catch(() => {})
@@ -1779,7 +1804,7 @@ function CortanaApplication() {
     }
     setDocumentLoading(true)
     try {
-      const next = await fetchDocumentDetail(id, controller.signal)
+      const next = await fetchDocumentDetail(id)
       if (documentSelectRequestId !== requestId) return
       setActiveDocument(next)
       setLeftOpen(false)
@@ -2148,6 +2173,18 @@ function CortanaApplication() {
     scopeSources(effectiveWorkspace(), '')
   })
 
+  const knowledgeMounted = createMemo<boolean>(
+    (mounted) => mounted || view() === 'knowledge',
+    false
+  )
+  createEffect(() => {
+    // The hidden Knowledge view stays mounted; its narrow-window drawers must
+    // not stay open over the view that replaced it.
+    if (view() === 'knowledge') return
+    setLeftOpen(false)
+    setRightOpen(false)
+  })
+
   // The Graph rail is a full-screen alternative to the document workspace:
   // while it is active the source and context panels collapse so the graph
   // spans the whole width between the rail and the status bar.
@@ -2460,15 +2497,25 @@ function CortanaApplication() {
                 }}
               />
             </Suspense>
-          ) : view() === 'knowledge' ? (
-            <div ref={setPaneGroupElement} class="m7-workspace-split relative flex">
+          ) : null}
+          {/* Knowledge mounts on its first visit, then stays mounted (hidden) while
+              other views show: returning restores the open document, scroll and
+              panes instantly instead of rebuilding the list and both panels. */}
+          <Show when={knowledgeMounted()}>
+            <div
+              ref={setPaneGroupElement}
+              class="m7-workspace-split relative flex"
+              hidden={view() !== 'knowledge'}
+            >
               <PixelPane
                 id="m7-sources-sidebar"
                 role="region"
                 aria-label="Sources and documents"
                 width={paneWidths().source}
               >
-                <Show when={!graphFullScreen()}>
+                {/* Hidden, not unmounted: the graph's full-screen mode keeps the panels'
+                    state and avoids rebuilding them when the graph closes. */}
+                <div class="contents" hidden={graphFullScreen()}>
                   <PanelBoundary
                     side="start"
                     breakpoint={800}
@@ -2537,7 +2584,7 @@ function CortanaApplication() {
                       jobs={sourceJobs.jobs}
                     />
                   </PanelBoundary>
-                </Show>
+                </div>
               </PixelPane>
               <PixelPane role="region" aria-label="Knowledge workspace">
                 <Workspace
@@ -2580,7 +2627,9 @@ function CortanaApplication() {
                 />
               </PixelPane>
               <PixelPane role="region" aria-label="Agent context" width={paneWidths().context}>
-                <Show when={!graphFullScreen()}>
+                {/* Hidden, not unmounted: the graph's full-screen mode keeps the panels'
+                    state and avoids rebuilding them when the graph closes. */}
+                <div class="contents" hidden={graphFullScreen()}>
                   <PanelBoundary
                     side="end"
                     breakpoint={1281}
@@ -2606,7 +2655,7 @@ function CortanaApplication() {
                       onClose={() => setRightOpen(false)}
                     />
                   </PanelBoundary>
-                </Show>
+                </div>
               </PixelPane>
               <Show when={sourcePaneActive()}>
                 <PixelResizeHandle
@@ -2630,7 +2679,8 @@ function CortanaApplication() {
                 />
               </Show>
             </div>
-          ) : view() === 'inbox' ? (
+          </Show>
+          {view() === 'inbox' ? (
             <Suspense
               fallback={
                 <div class="utility-view" aria-busy="true">
@@ -2649,7 +2699,7 @@ function CortanaApplication() {
                 onCancelSourceJob={cancelSourceJob}
               />
             </Suspense>
-          ) : (
+          ) : view() !== 'knowledge' && view() !== 'settings' ? (
             <Suspense
               fallback={
                 <div class="utility-view" aria-busy="true">
@@ -2676,7 +2726,7 @@ function CortanaApplication() {
                 onOpenSettings={() => openSettingsAt(view() === 'index' ? 'sources' : 'services')}
               />
             </Suspense>
-          )}
+          ) : null}
           <Show when={aboutDialogMounted()}>
             <Suspense>
               <AboutDialog

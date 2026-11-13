@@ -888,7 +888,8 @@ mod tests {
         BridgeContext {
             desktop_version: "9.8.7".into(),
             config_path: directory.path().join("cortana/config.toml"),
-            backend: BackendClient::new().expect("runtime client"),
+            backend: BackendClient::new(directory.path().join("cortana/config.toml"))
+                .expect("runtime client"),
             cli: CortanaCli::new(directory.path().join("cortana")),
             autostart: Autostart::new(
                 "cortana-desktop-bridge-test",

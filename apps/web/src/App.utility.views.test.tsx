@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
 import { demoEvidence, demoStatus } from './demo/demo'
 import { answerResponse } from './test/fixtures'
+import { activeView } from './test/activeView'
 import type { DesktopSourceJob } from './types'
 import {
   ActivityInbox,
@@ -327,9 +328,9 @@ test('Conversations shows the session state and offers search focus', async () =
     ).toBeTruthy()
   )
   fireEvent.click(railButton('Conversations'))
-  await waitFor(() => expect(screen.getByText('4 cited passages')).toBeTruthy())
-  expect(screen.getByText(/Merge short-lived changes into main/)).toBeTruthy()
-  expect(screen.getByText('How do releases work?')).toBeTruthy()
+  await waitFor(() => expect(activeView().getByText('4 cited passages')).toBeTruthy())
+  expect(activeView().getByText(/Merge short-lived changes into main/)).toBeTruthy()
+  expect(activeView().getByText('How do releases work?')).toBeTruthy()
 })
 test('Conversations separates the unreachable-brain error from the offline hint', () => {
   render(() => (

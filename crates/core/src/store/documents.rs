@@ -718,31 +718,53 @@ impl Store {
             "WITH page_documents(id) AS (
                SELECT value FROM json_each(?1) WHERE type='text'
              ), candidate_links(source_id,target_id) AS (
+               -- One indexed branch per way a link can name a document. A
+               -- single join with OR-ed match conditions makes SQLite scan
+               -- every document in the project for each page document, and
+               -- CROSS JOIN pins the page-first order the indexes need.
                SELECT source.id,target.id
                FROM page_documents page
-               JOIN document_links link ON link.document_id=page.id
-               JOIN documents source ON source.id=link.document_id
-               JOIN documents target
-                 ON target.project=source.project
-                AND target.id<>source.id
-                AND (target.id=link.target
-                     OR (target.source=source.source AND target.source_id=link.target)
-                     OR target.uri=link.target)
+               CROSS JOIN documents source ON source.id=page.id
+               CROSS JOIN document_links link ON link.document_id=source.id
+               CROSS JOIN documents target ON target.id=link.target
+               WHERE target.project=source.project AND target.id<>source.id
                UNION
                SELECT source.id,target.id
                FROM page_documents page
-               JOIN documents target ON target.id=page.id
-               JOIN document_links link
-                 ON link.target=target.id
-                 OR link.target=target.source_id
-                 OR (target.uri IS NOT NULL AND link.target=target.uri)
-               JOIN documents source
-                 ON source.id=link.document_id
-                AND source.project=target.project
-                AND source.id<>target.id
-                AND (link.target=target.id
-                     OR (source.source=target.source AND link.target=target.source_id)
-                     OR link.target=target.uri)
+               CROSS JOIN documents source ON source.id=page.id
+               CROSS JOIN document_links link ON link.document_id=source.id
+               CROSS JOIN documents target
+                 ON target.source=source.source AND target.source_id=link.target
+               WHERE target.project=source.project AND target.id<>source.id
+               UNION
+               SELECT source.id,target.id
+               FROM page_documents page
+               CROSS JOIN documents source ON source.id=page.id
+               CROSS JOIN document_links link ON link.document_id=source.id
+               CROSS JOIN documents target ON target.uri=link.target
+               WHERE target.project=source.project AND target.id<>source.id
+               UNION
+               SELECT source.id,target.id
+               FROM page_documents page
+               CROSS JOIN documents target ON target.id=page.id
+               CROSS JOIN document_links link ON link.target=target.id
+               CROSS JOIN documents source ON source.id=link.document_id
+               WHERE source.project=target.project AND source.id<>target.id
+               UNION
+               SELECT source.id,target.id
+               FROM page_documents page
+               CROSS JOIN documents target ON target.id=page.id
+               CROSS JOIN document_links link ON link.target=target.source_id
+               CROSS JOIN documents source ON source.id=link.document_id
+               WHERE source.source=target.source
+                 AND source.project=target.project AND source.id<>target.id
+               UNION
+               SELECT source.id,target.id
+               FROM page_documents page
+               CROSS JOIN documents target ON target.id=page.id
+               CROSS JOIN document_links link ON link.target=target.uri
+               CROSS JOIN documents source ON source.id=link.document_id
+               WHERE source.project=target.project AND source.id<>target.id
              )
              SELECT source.id,source.source,source.source_id,source.title,source.uri,
                     source.updated_at,source.project,source.acl_json,source.content_hash,
