@@ -1781,17 +1781,23 @@ function CortanaApplication() {
     void fetchDocumentDetail(id).catch(() => {})
   }
   async function chooseDocument(id: string) {
-    setWorkspaceTab('document')
     const requestId = ++documentSelectRequestId
     const controller = new AbortController()
     documentSelectAbort?.abort()
     documentSelectAbort = controller
-    setDocumentsError('')
     const cached = documentDetailCache.get(id)
+    // One render for the click: the tab, the cleared error and either the cached
+    // document or the loading flag land together.
+    batch(() => {
+      setWorkspaceTab('document')
+      setDocumentsError('')
+      setDocumentLoading(!cached)
+      if (cached) {
+        setActiveDocument(cached)
+        setLeftOpen(false)
+      }
+    })
     if (cached) {
-      setDocumentLoading(false)
-      setActiveDocument(cached)
-      setLeftOpen(false)
       void fetchDocumentDetail(id)
         .then((latest) => {
           // An unchanged revision keeps the rendered document as it is.
@@ -1802,12 +1808,14 @@ function CortanaApplication() {
         .catch(() => {})
       return
     }
-    setDocumentLoading(true)
     try {
       const next = await fetchDocumentDetail(id)
       if (documentSelectRequestId !== requestId) return
-      setActiveDocument(next)
-      setLeftOpen(false)
+      batch(() => {
+        setActiveDocument(next)
+        setLeftOpen(false)
+        setDocumentLoading(false)
+      })
     } catch (caught) {
       if (documentSelectRequestId !== requestId || controller.signal.aborted || isAbort(caught))
         return

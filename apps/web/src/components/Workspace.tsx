@@ -23,10 +23,12 @@ import {
   AccordionTrigger,
 } from '@adea-ai/ui/components/ui/accordion'
 import { Dynamic } from 'solid-js/web'
+import { cn } from '@/lib/utils'
 import { AppIcon } from './AppIcon'
 
-import { writeClipboardText } from '../clipboard'
-import { createLatestAsync } from '../latestAsync'
+import { createLatestAction } from '@adea-ai/ui/lib/async-action'
+import { writeClipboardText } from '@adea-ai/ui/lib/clipboard'
+import { createExternalLinkOpener } from '@adea-ai/ui/lib/external-link'
 import { isDesktopApp, openDesktopUrl } from '../api/api'
 import { isFavoriteDocument, toggleFavoriteDocument } from '../preferences/favoriteDocuments'
 import { safeSourceLink } from '../sourceLinks'
@@ -99,17 +101,19 @@ function ResultsLoading() {
   )
 }
 
-async function openSourceLink(href: string): Promise<boolean> {
-  if (!isDesktopApp) return false
-  if (!safeSourceLink(href, { allowLocalFile: true })) return false
-  try {
-    await openDesktopUrl(href)
-    return true
-  } catch {
-    // Desktop URL policy is enforced natively. Never fall back to a renderer
-    // window, which could bypass the configured-root check for file links.
-    return false
-  }
+async function openSourceLink(href: string): Promise<void> {
+  if (!safeSourceLink(href, { allowLocalFile: true })) throw new Error('unsafe source link')
+  // Desktop URL policy is enforced natively. A failure is reported, never retried
+  // in a renderer window, which could bypass the configured-root check for file links.
+  await openDesktopUrl(href)
+}
+
+/** Opens source links through the desktop shell; the browser follows the anchor itself. */
+function createSourceLinkOpener() {
+  return createExternalLinkOpener({
+    open: () => (isDesktopApp ? openSourceLink : undefined),
+    failure: 'Cortana could not open the original source.',
+  })
 }
 
 export function Workspace(props: {
@@ -168,6 +172,11 @@ export function Workspace(props: {
       props.onTabChange('sources')
     }
   }
+
+  const [graphVisited, setGraphVisited] = createSignal(false)
+  createComputed(() => {
+    if (props.tab === 'graph') setGraphVisited(true)
+  })
 
   // A refreshed object for the same document updates its contents without stealing the active tab.
   const activeDocumentId = createMemo(() => props.document?.id)
@@ -255,20 +264,12 @@ export function Workspace(props: {
           </AlertDescription>
         </Alert>
       </Show>
-      <Switch>
-        <Match when={props.documentLoading && props.tab === 'document'}>
-          <EmptyState
-            class="self-stretch"
-            title="Opening document"
-            detail="Loading the canonical indexed content…"
-            announceAs="status"
-            busy
-          />
-        </Match>
-        <Match when={props.tab === 'document' && props.document}>
-          <BrainDocumentView document={props.document!} onSelectDocument={props.onSelectDocument} />
-        </Match>
-        <Match when={props.tab === 'graph'}>
+      {/* The graph view is built once, on its first visit, and then only hidden,
+          so returning to the graph does not rebuild every node, control and
+          tooltip. It loads no data while hidden: graph fetches are gated on
+          the graph tab being active. */}
+      <Show when={graphVisited()}>
+        <div class={props.tab === 'graph' ? 'contents' : undefined} hidden={props.tab !== 'graph'}>
           <Suspense
             fallback={
               <EmptyState
@@ -306,7 +307,30 @@ export function Workspace(props: {
               onGraphMinConfidenceChange={props.onGraphMinConfidenceChange}
             />
           </Suspense>
+        </div>
+      </Show>
+      <Switch>
+        {/* An open document stays mounted while the next one loads and then
+            updates in place, instead of being torn down for a placeholder and
+            rebuilt. The placeholder only shows when nothing is open yet. */}
+        <Match when={props.tab === 'document' && props.document}>
+          <BrainDocumentView
+            document={props.document!}
+            busy={props.documentLoading}
+            onSelectDocument={props.onSelectDocument}
+          />
         </Match>
+        <Match when={props.documentLoading && props.tab === 'document'}>
+          <EmptyState
+            class="self-stretch"
+            title="Opening document"
+            detail="Loading the canonical indexed content…"
+            announceAs="status"
+            busy
+          />
+        </Match>
+        {/* Rendered by the kept-alive graph pane above. */}
+        <Match when={props.tab === 'graph'}>{null}</Match>
         <Match when={props.error}>
           <EmptyState
             class="self-stretch"
@@ -380,18 +404,20 @@ function SourceLinkError() {
 
 function BrainDocumentView(props: {
   document: BrainDocument
+  /** The next document is loading; this one is about to be replaced. */
+  busy?: boolean
   onSelectDocument: (id: string) => void
 }) {
   const [favorite, setFavorite] = createSignal(isFavoriteDocument(props.document.id))
-  const [sourceOpenError, setSourceOpenError] = createSignal(false)
+  const sourceOpener = createSourceLinkOpener()
   const [copyStatus, setCopyStatus] = createSignal('')
-  const latestCopy = createLatestAsync()
+  const latestCopy = createLatestAction()
 
   createComputed(() => {
     const id = props.document.id
     latestCopy.invalidate()
     setFavorite(isFavoriteDocument(id))
-    setSourceOpenError(false)
+    sourceOpener.reset()
     setCopyStatus('')
   })
 
@@ -399,17 +425,18 @@ function BrainDocumentView(props: {
   const sourceHref = () =>
     props.document.uri ? safeSourceLink(props.document.uri, { allowLocalFile: isDesktopApp }) : null
   const copyDocumentValue = async (value: string, success: string) => {
-    const isCurrent = latestCopy.start()
     setCopyStatus('')
-    try {
-      await writeClipboardText(value)
-      if (isCurrent()) setCopyStatus(success)
-    } catch {
-      if (isCurrent()) setCopyStatus('Copy failed. Select the text and copy it.')
-    }
+    const outcome = await latestCopy.run(() => writeClipboardText(value))
+    if (outcome.status === 'done') setCopyStatus(success)
+    else if (outcome.status === 'failed') setCopyStatus('Copy failed. Select the text and copy it.')
   }
   return (
-    <article class="document canonical-document">
+    <article
+      class={cn('document canonical-document transition-opacity delay-150', {
+        'opacity-60': props.busy,
+      })}
+      aria-busy={props.busy || undefined}
+    >
       <DocumentPathBar
         segments={['Brain', props.document.project, props.document.source]}
         title={props.document.title}
@@ -435,22 +462,13 @@ function BrainDocumentView(props: {
             target={isDesktopApp ? undefined : '_blank'}
             rel={isDesktopApp ? undefined : 'noreferrer'}
             aria-label="Open original source"
-            onClick={(event: MouseEvent & { currentTarget: HTMLAnchorElement }) => {
-              if (!isDesktopApp) return
-              const uri = sourceHref()!
-              event.preventDefault()
-              setSourceOpenError(false)
-              void openSourceLink(uri).then((opened) => {
-                if (!opened) setSourceOpenError(true)
-                return null
-              })
-            }}
+            onClick={(event: MouseEvent) => sourceOpener.onClick(sourceHref()!)(event)}
           >
             <Link2 aria-hidden="true" />
           </ActionButton>
         </Show>
       </DocumentPathBar>
-      <Show when={sourceOpenError()}>
+      <Show when={sourceOpener.error()}>
         <SourceLinkError />
       </Show>
       <div class="document-grid">
@@ -645,12 +663,12 @@ function DocumentView(props: {
   onSelect: (index: number) => void
 }) {
   const [favorite, setFavorite] = createSignal(isFavoriteDocument(props.active.chunk_id))
-  const [sourceOpenError, setSourceOpenError] = createSignal(false)
+  const sourceOpener = createSourceLinkOpener()
 
   createComputed(() => {
     const id = props.active.chunk_id
     setFavorite(isFavoriteDocument(id))
-    setSourceOpenError(false)
+    sourceOpener.reset()
   })
 
   const sourceHref = () =>
@@ -680,15 +698,7 @@ function DocumentView(props: {
             target={isDesktopApp ? undefined : '_blank'}
             rel={isDesktopApp ? undefined : 'noreferrer'}
             aria-label="Open original source"
-            onClick={(event: MouseEvent & { currentTarget: HTMLAnchorElement }) => {
-              if (!isDesktopApp) return
-              event.preventDefault()
-              setSourceOpenError(false)
-              void openSourceLink(sourceHref()!).then((opened) => {
-                if (!opened) setSourceOpenError(true)
-                return null
-              })
-            }}
+            onClick={(event: MouseEvent) => sourceOpener.onClick(sourceHref()!)(event)}
           >
             <Link2 aria-hidden="true" />
           </ActionButton>
@@ -763,7 +773,7 @@ function DocumentView(props: {
           </Text>
         </aside>
       </div>
-      <Show when={sourceOpenError()}>
+      <Show when={sourceOpener.error()}>
         <SourceLinkError />
       </Show>
     </article>

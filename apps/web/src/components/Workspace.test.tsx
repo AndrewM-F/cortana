@@ -8,6 +8,9 @@ import { safeSourceLink } from '../sourceLinks'
 import { answerResponse, canonicalDocument } from '../test/fixtures'
 import type { AnswerResponse, BrainDocument } from '../types'
 afterEach(cleanup)
+/** Let every pending copy settle before asserting that nothing was shown. */
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
 test('document copy feedback follows the latest request and selected document', async () => {
   const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
   const requests: { resolve(): void; reject(error: Error): void }[] = []
@@ -23,12 +26,14 @@ test('document copy feedback follows the latest request and selected document', 
     fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
     fireEvent.click(screen.getByRole('button', { name: 'Copy citation' }))
     await act(() => requests[1]!.resolve())
-    expect(screen.getByText('Citation copied.')).toBeTruthy()
+    await waitFor(() => expect(screen.getByText('Citation copied.')).toBeTruthy())
     await act(() => requests[0]!.reject(new Error('old failure')))
+    await settle()
     expect(screen.getByText('Citation copied.')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
     setSelected({ ...canonicalDocument, id: 'other-document', title: 'Other document' })
     await act(() => requests[2]!.resolve())
+    await settle()
     expect(screen.queryByText('Canonical content copied.')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
     setSelected({
@@ -38,6 +43,7 @@ test('document copy feedback follows the latest request and selected document', 
       content: 'Updated content',
     })
     await act(() => requests[3]!.resolve())
+    await settle()
     expect(screen.queryByText('Canonical content copied.')).toBeNull()
   } finally {
     if (original) Object.defineProperty(navigator, 'clipboard', original)

@@ -193,10 +193,11 @@ test('Context copy feedback is cleared when the context changes', async () => {
     fireEvent.click(button)
     setContext('second context')
     await act(() => requests[0]!.resolve())
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
     expect(screen.queryByText('Context copied')).toBeNull()
     fireEvent.click(button)
     await act(() => requests[1]!.resolve())
-    expect(screen.getByText('Context copied')).toBeTruthy()
+    await waitFor(() => expect(screen.getByText('Context copied')).toBeTruthy())
     setContext('third context')
     expect(screen.queryByText('Context copied')).toBeNull()
   } finally {

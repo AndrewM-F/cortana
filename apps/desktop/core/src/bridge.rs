@@ -24,6 +24,7 @@
 //! The bridge exits when stdin closes, so it never outlives its host.
 
 use std::{
+    collections::HashMap,
     io::{self, BufRead, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -31,7 +32,7 @@ use std::{
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::AbortHandle};
 
 use crate::{
     autostart::Autostart,
@@ -142,6 +143,56 @@ pub struct BridgeContext {
     pub installer: Installer,
     /// Background source validation, authorization and sync jobs.
     pub source_jobs: SourceJobs,
+}
+
+/// `{"cancel": id}`: the host gave up on call `id` (it timed out or was
+/// aborted) and has already settled it, so the call is stopped and gets no reply.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cancel {
+    cancel: u64,
+}
+
+/// Calls being served, by request id, so a cancel can stop one. Each entry
+/// carries the generation of the call that registered it, so a finished call
+/// never removes a newer call that reused its id.
+#[derive(Default)]
+struct InFlight {
+    calls: Mutex<HashMap<u64, (u64, AbortHandle)>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl InFlight {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (u64, AbortHandle)>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cancel(&self, id: u64) {
+        if let Some((_, handle)) = self.lock().remove(&id) {
+            handle.abort();
+        }
+    }
+}
+
+/// Removes its call from [`InFlight`] when the call finishes or is aborted.
+struct Registration {
+    in_flight: Arc<InFlight>,
+    id: u64,
+    generation: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut calls = self.in_flight.lock();
+        if calls
+            .get(&self.id)
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
+            calls.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,6 +557,12 @@ pub async fn dispatch(
             let workspace = connector_workspace.as_deref();
             to_value(readiness::reconcile_connectors(cli, config_path, workspace, installer).await?)
         }
+        // A call that only ends when it is cancelled, for the cancellation tests.
+        #[cfg(test)]
+        "test_wait_forever" => {
+            std::future::pending::<()>().await;
+            Ok(Value::Null)
+        }
         _ => {
             let context = Arc::clone(&context);
             tokio::task::spawn_blocking(move || dispatch_blocking(&context, &command, args))
@@ -740,6 +797,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
     let writer = Arc::new(Mutex::new(writer));
     let write_error: Arc<Mutex<Option<io::Error>>> = Arc::default();
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let in_flight = Arc::new(InFlight::default());
     loop {
         if let Some(error) = take(&write_error) {
             return Err(error);
@@ -762,6 +820,11 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        if let Ok(Cancel { cancel }) = serde_json::from_slice::<Cancel>(line) {
+            // Unknown or finished ids are ignored: the call already replied.
+            in_flight.cancel(cancel);
+            continue;
+        }
         let request = match parse_request(line) {
             Ok(request) => request,
             Err(reply) => {
@@ -777,7 +840,25 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
             Arc::clone(&writer),
             Arc::clone(&write_error),
         );
-        runtime.spawn(async move {
+        let (id, generation) = (
+            request.id,
+            in_flight
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let registration = Registration {
+            in_flight: Arc::clone(&in_flight),
+            id,
+            generation,
+        };
+        // Hold the map while spawning, so the call cannot finish and
+        // unregister before it is registered.
+        let mut calls = in_flight.lock();
+        let task = runtime.spawn(async move {
+            // Dropped when the call ends, including when a cancel aborts it
+            // (the slot is released the same way).
+            let _registration = registration;
+            let _slot = slot;
             let reply = respond(context, request).await;
             if let Err(error) = write_reply(&writer, &reply) {
                 write_error
@@ -785,8 +866,9 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get_or_insert(error);
             }
-            drop(slot);
         });
+        calls.insert(id, (generation, task.abort_handle()));
+        drop(calls);
     }
     // Holding every slot means every spawned request has replied.
     let _drained = runtime
@@ -926,6 +1008,45 @@ mod tests {
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).expect("reply is JSON"))
             .collect()
+    }
+
+    #[test]
+    fn a_cancelled_call_stops_without_a_reply_and_others_still_answer() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let started = std::time::Instant::now();
+        // Without the cancel, serve would wait forever for call 1 to reply.
+        let replies = run(
+            &context(&directory),
+            b"{\"id\":1,\"command\":\"test_wait_forever\"}\n\
+              {\"cancel\":1}\n\
+              {\"id\":2,\"command\":\"desktop_info\",\"args\":{}}\n",
+        );
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["id"], 2);
+        assert_eq!(replies[0]["ok"], true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_cancel_for_an_unknown_call_is_ignored() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(
+            &context(&directory),
+            b"{\"cancel\":99}\n\
+              {\"id\":3,\"command\":\"desktop_info\",\"args\":{}}\n",
+        );
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["id"], 3);
+        assert_eq!(replies[0]["ok"], true);
+    }
+
+    #[test]
+    fn a_malformed_cancel_is_rejected_like_any_bad_request() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let replies = run(&context(&directory), b"{\"cancel\":\"1\"}\n");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["ok"], false);
+        assert!(replies[0]["id"].is_null());
     }
 
     #[test]
