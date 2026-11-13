@@ -76,25 +76,25 @@ fn cached_stats_count(store: &Store) -> usize {
 fn track_sqlite_text_lengths(store: &Store) -> Arc<Mutex<Vec<String>>> {
     let values = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&values);
-    store
-        .read_connection
-        .lock()
-        .expect("read connection")
-        .create_scalar_function(
-            "length",
-            1,
-            FunctionFlags::SQLITE_DETERMINISTIC,
-            move |context| {
-                let value = context.get::<String>(0)?;
-                observed
-                    .lock()
-                    .expect("length observations")
-                    .push(value.clone());
-                let text = value.split('\0').next().unwrap_or_default();
-                Ok(i64::try_from(text.chars().count()).unwrap_or(i64::MAX))
-            },
-        )
-        .expect("instrument SQLite length");
+    for reader in store.readers.hold_all() {
+        let observed = Arc::clone(&observed);
+        reader
+            .create_scalar_function(
+                "length",
+                1,
+                FunctionFlags::SQLITE_DETERMINISTIC,
+                move |context| {
+                    let value = context.get::<String>(0)?;
+                    observed
+                        .lock()
+                        .expect("length observations")
+                        .push(value.clone());
+                    let text = value.split('\0').next().unwrap_or_default();
+                    Ok(i64::try_from(text.chars().count()).unwrap_or(i64::MAX))
+                },
+            )
+            .expect("instrument SQLite length");
+    }
     values
 }
 
@@ -2147,7 +2147,7 @@ fn empty_chunk_upsert_preserves_unchanged_derived_state_and_clears_changed_state
 fn stats_do_not_wait_for_shared_document_read_connection() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
-    let read_connection = store.read_connection.lock().expect("read connection");
+    let read_connection = store.readers.hold_all();
     let worker_store = store.clone();
     let (started_sender, started_receiver) = std::sync::mpsc::channel();
     let (result_sender, result_receiver) = std::sync::mpsc::channel();
@@ -2175,7 +2175,7 @@ fn stats_do_not_wait_for_shared_document_read_connection() {
 fn memory_stats_do_not_wait_for_shared_document_read_connection() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
-    let read_connection = store.read_connection.lock().expect("read connection");
+    let read_connection = store.readers.hold_all();
     let worker_store = store.clone();
     let (started_sender, started_receiver) = std::sync::mpsc::channel();
     let (result_sender, result_receiver) = std::sync::mpsc::channel();
@@ -2241,7 +2241,7 @@ fn document_browser_does_not_wait_for_memory_stats_connection() {
 fn status_source_stats_use_covering_chunk_index() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
-    let connection = store.read_connection.lock().expect("read connection");
+    let connection = store.reader();
 
     for (name, query, parameters) in [
         ("owner", SOURCE_STATS_QUERY, None),
@@ -3869,7 +3869,7 @@ fn stats_uses_a_read_connection_when_the_primary_connection_is_busy() {
 fn probe_uses_a_dedicated_connection_when_the_shared_read_connection_is_busy() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
-    let _read_connection_guard = store.read_connection.lock().expect("read connection lock");
+    let _read_connection_guard = store.readers.hold_all();
 
     store
         .probe()
@@ -7064,4 +7064,144 @@ fn graph_links_resolve_every_reference_form_in_both_directions() {
             ("inbound", "hub"),
         ]
     );
+}
+
+#[test]
+fn writer_uses_wal_with_normal_sync_and_falls_back_to_full_without_wal() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let writer = store.writer();
+    let journal: String = writer
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal mode");
+    let synchronous: i64 = writer
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .expect("synchronous");
+    assert_eq!(journal, "wal");
+    assert_eq!(synchronous, 1, "NORMAL under WAL");
+    drop(writer);
+
+    // An in-memory database cannot use WAL, so NORMAL would be unsafe there.
+    let memory = Connection::open_in_memory().expect("in-memory database");
+    configure_durability(&memory).expect("configure durability");
+    let synchronous: i64 = memory
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .expect("synchronous");
+    assert_eq!(synchronous, 2, "FULL without WAL");
+}
+
+#[test]
+fn a_panic_holding_the_writer_rolls_back_and_the_store_keeps_working() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let panicking = store.clone();
+    let outcome = std::thread::spawn(move || {
+        let writer = panicking.writer();
+        writer
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO meta(key,value) VALUES('half-written','yes');",
+            )
+            .expect("open a write transaction");
+        panic!("simulated handler panic while holding the writer");
+    })
+    .join();
+    assert!(outcome.is_err(), "the thread panicked");
+    assert!(store.connection.is_poisoned());
+
+    // The next caller recovers instead of panicking, and the transaction the
+    // panic left open is rolled back rather than committed.
+    store
+        .upsert(&document("after-panic", "still writable"), &[])
+        .expect("write after recovery");
+    assert!(
+        !store.connection.is_poisoned(),
+        "recovery clears the poison"
+    );
+    let leftover: Option<String> = store
+        .reader()
+        .query_row(
+            "SELECT value FROM meta WHERE key='half-written'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("read meta");
+    assert_eq!(leftover, None);
+    assert!(
+        store
+            .document_scoped(&stable_id("test", "after-panic"), &["*".into()], 1_000)
+            .expect("read after recovery")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_panic_holding_a_reader_does_not_take_reads_down() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store
+        .upsert(&document("readable", "content"), &[])
+        .expect("insert document");
+    for _ in 0..store.readers.len() {
+        let panicking = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _reader = panicking.reader();
+            panic!("simulated panic while holding a reader");
+        })
+        .join();
+    }
+    for _ in 0..store.readers.len() * 2 {
+        assert!(
+            store
+                .document_scoped(&stable_id("test", "readable"), &["*".into()], 1_000)
+                .expect("read after reader panics")
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn reads_do_not_wait_for_the_writer_and_see_its_commits() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store
+        .upsert(&document("committed", "visible"), &[])
+        .expect("insert document");
+    assert!((2..=4).contains(&store.readers.len()));
+
+    // Hold the writer mid-transaction, as a long sync batch does. Reads must
+    // still complete, from the last committed snapshot.
+    let writer = store.writer();
+    writer
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE documents SET title='uncommitted' WHERE source_id='committed';",
+        )
+        .expect("open a write transaction");
+    let reading = store.clone();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let detail = reading
+            .document_scoped(&stable_id("test", "committed"), &["*".into()], 1_000)
+            .expect("read while the writer is busy")
+            .expect("document");
+        let _ = sent.send(detail.summary.title);
+    });
+    let title = received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a read finished while the writer was held");
+    assert_eq!(title, "committed");
+    writer.execute_batch("COMMIT").expect("commit");
+    drop(writer);
+    let detail = store
+        .document_scoped(&stable_id("test", "committed"), &["*".into()], 1_000)
+        .expect("read after commit")
+        .expect("document");
+    assert_eq!(detail.summary.title, "uncommitted");
+
+    // Two readers can be held at once.
+    let first = store.reader();
+    let second = store.reader();
+    assert!(!std::ptr::eq(&*first, &*second));
 }

@@ -10,7 +10,7 @@ impl Store {
         budget_seconds: u64,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         transaction.execute(
             "INSERT INTO sync_runs(
@@ -54,7 +54,7 @@ impl Store {
         bytes: Option<u64>,
         deleted: Option<usize>,
     ) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let changed = connection.execute(
             "UPDATE sync_runs
              SET status=?2,completed_at=?3,documents=?4,bytes=?5,deleted=?6,
@@ -79,7 +79,7 @@ impl Store {
     /// metadata-only: it never changes indexed documents and is safe to
     /// expose through status, MCP, and the Desktop control plane.
     pub fn update_sync_progress(&self, id: &str, documents: usize, bytes: u64) -> Result<()> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let changed = connection.execute(
             "UPDATE sync_runs
              SET progress_documents=?2,progress_bytes=?3,progress_updated_at=?4
@@ -105,7 +105,7 @@ impl Store {
     /// chunk, or index data, and it does not delete run history or alter the
     /// per-source retention bound. Returns the number of recovered runs.
     pub fn recover_interrupted_syncs(&self) -> Result<usize> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let changed = connection.execute(
             "UPDATE sync_runs
              SET status=?1,completed_at=?2,progress_updated_at=?2
@@ -116,6 +116,7 @@ impl Store {
     }
 
     /// Write-side connection for the sync engine, which owns its transactions.
+    #[cfg(test)]
     pub(crate) fn sync_write_connection(&self) -> &std::sync::Mutex<Connection> {
         &self.connection
     }

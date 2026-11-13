@@ -28,7 +28,7 @@ impl Store {
         // place without allocating a `Vec<f32>`, and allocate a row's id only
         // when it enters the top-`limit` heap.
         let query_norm = embedding_norm(query_embedding);
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let mut statement = connection.prepare_cached(
             "SELECT c.id,c.embedding_blob,c.embedding_json,d.acl_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
@@ -132,7 +132,7 @@ impl Store {
              FROM chunks c JOIN documents d ON d.id=c.document_id
              WHERE c.id IN ({placeholders})"
         );
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(ids), row_to_chunk)?;
         rows.filter_map(|row| match row {
@@ -168,7 +168,7 @@ impl Store {
                AND n.ordinal BETWEEN seed.ordinal-{radius} AND seed.ordinal+{radius}
              ORDER BY seed.id,n.ordinal"
         );
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(ids), |row| {
             Ok((
@@ -219,7 +219,7 @@ impl Store {
         limit: usize,
         principal_acl: &[String],
     ) -> Result<Vec<String>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let terms = lexical_query_terms(query);
         if terms.is_empty() {
             return Ok(Vec::new());

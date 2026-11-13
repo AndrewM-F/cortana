@@ -77,7 +77,7 @@ impl Store {
         if self.meta_get("migrations.maintenance_gate")?.is_none() {
             bail!("maintenance gate is not held");
         }
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         connection.execute(
             "DELETE FROM meta WHERE key = 'migrations.maintenance_gate'",
             [],

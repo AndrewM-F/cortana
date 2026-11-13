@@ -42,7 +42,7 @@ impl Store {
         );
         self.expire_memory_candidates()?;
         let now = memory::now();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         if let Some(dedupe_key) = input.dedupe_key.as_deref()
             && let Some(existing) = transaction
@@ -219,7 +219,7 @@ impl Store {
             format!("%{escaped}%")
         });
         let acl_json = serde_json::to_string(principal_acl)?;
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let mut statement = connection.prepare(
             "SELECT c.id,c.observation_kind,c.content_type,c.retention_tier,c.scope,c.created_by,c.project,c.title,c.content,
                     c.source,c.source_id,c.dedupe_key,c.confidence,c.importance,c.sensitivity,c.status,c.acl_json,
@@ -401,7 +401,7 @@ impl Store {
         if normalized_scope.as_deref() == Some("owner-global") && !owner {
             bail!("owner-global candidate scope requires owner authorization");
         }
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let acl_json = serde_json::to_string(principal_acl)?;
         let mut statement = connection.prepare(
             "SELECT id,observation_kind,content_type,retention_tier,scope,created_by,project,title,content,
@@ -458,7 +458,7 @@ impl Store {
     }
 
     pub fn memory_candidate(&self, id: &str) -> Result<Option<ObservationCandidate>> {
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         connection
             .query_row(
                 "SELECT id,observation_kind,content_type,retention_tier,scope,created_by,project,title,content,
@@ -628,7 +628,7 @@ impl Store {
         let supporting_memory_ids_json =
             serde_json::to_string(&classification.supporting_memory_ids)?;
         let policy_identity = policy.identity()?;
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let paused: bool = transaction.query_row(
             "SELECT paused FROM memory_consolidation_control WHERE singleton=1",
@@ -1167,7 +1167,7 @@ impl Store {
         policy.validate()?;
         let policy_identity = policy.identity()?;
         let candidate_jobs = {
-            let connection = self.read_connection.lock().expect("store lock poisoned");
+            let connection = self.reader();
             let mut statement = connection.prepare(
                 "SELECT candidate_id,decision FROM memory_consolidation_jobs
                  WHERE policy_version=?1 AND status IN ('queued','retry','running')
@@ -1217,7 +1217,7 @@ impl Store {
     /// Pause queued consolidation jobs without affecting explicit memory or
     /// source retrieval. The state is persisted so a restart remains safe.
     pub fn pause_memory_consolidation(&self) -> Result<usize> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         transaction.execute(
             "UPDATE memory_consolidation_control SET paused=1,updated_at=?1 WHERE singleton=1",
@@ -1243,7 +1243,7 @@ impl Store {
     }
 
     pub fn memory_consolidation_paused(&self) -> Result<bool> {
-        let connection = self.read_connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         connection
             .query_row(
                 "SELECT paused FROM memory_consolidation_control WHERE singleton=1",
@@ -1256,7 +1256,7 @@ impl Store {
     /// Resume explicitly paused consolidation jobs. They return to the
     /// persistent queue and remain subject to their original policy version.
     pub fn resume_memory_consolidation(&self) -> Result<usize> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         transaction.execute(
             "UPDATE memory_consolidation_control SET paused=0,updated_at=?1 WHERE singleton=1",
@@ -1363,7 +1363,7 @@ impl Store {
             expires_at: candidate.expires_at.clone(),
         })?;
         let now = memory::now();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
             "UPDATE memory_candidates SET title=?2,content=?3,updated_at=?4
@@ -1413,7 +1413,7 @@ impl Store {
             "owner-global candidate scope requires owner authorization"
         );
         let now = memory::now();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
             "UPDATE memory_candidates SET retention_tier='working',updated_at=?2 WHERE id=?1 AND status='pending'",
@@ -1439,7 +1439,7 @@ impl Store {
         principal_acl: &[String],
         owner: bool,
     ) -> Result<bool> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let paused: bool = transaction.query_row(
             "SELECT paused FROM memory_consolidation_control WHERE singleton=1",
@@ -1503,7 +1503,7 @@ impl Store {
         redact: bool,
     ) -> Result<bool> {
         let now = memory::now();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let authorization: Option<(String, String, String)> = transaction
             .query_row(
@@ -1542,7 +1542,7 @@ impl Store {
 
     fn expire_memory_candidates(&self) -> Result<usize> {
         let now = memory::now();
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         transaction.execute(
             "UPDATE memory_consolidation_jobs

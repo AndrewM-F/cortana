@@ -284,10 +284,9 @@ impl ProposalLedger {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(ledger) = crate::addon::read_json_optional::<Self>(path)? else {
             return Ok(Self::new());
-        }
-        let ledger: Self = crate::addon::read_json(path)?;
+        };
         anyhow::ensure!(
             ledger.contract_version == MEMORY_PROPOSAL_CONTRACT_VERSION,
             "incompatible memory proposal ledger"

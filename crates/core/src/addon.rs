@@ -21,7 +21,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{SecondsFormat, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -40,6 +40,15 @@ pub const ADDON_ENTRY_ID: &str = "adea.addon.cortana";
 pub const ADDON_DATA_LOCATION: &str = "addons/cortana";
 
 const INSTALL_RECORD: &str = "install.json";
+/// The signed manifest the installing host places beside `install.json`.
+const SIGNED_MANIFEST: &str = "manifest.json";
+/// The largest state file Cortana reads (install record, signed manifest,
+/// lane bindings, proposal ledger).
+const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// The release signing key this build trusts, compiled in from
+/// `packaging/app-library/signing-key.json`.
+const RELEASE_SIGNING_KEY_CONFIG: &str =
+    include_str!("../../../packaging/app-library/signing-key.json");
 const STATE_DIR: &str = "state";
 const STORE_DIR: &str = "store";
 
@@ -220,7 +229,7 @@ impl AddonSigningKeyConfig {
             .decode(self.public_key.as_bytes())
             .ok()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .filter(|bytes| VerifyingKey::from_bytes(bytes).is_ok())
+            .filter(|bytes| VerifyingKey::from_bytes(bytes).is_ok_and(|key| !key.is_weak()))
             .ok_or(AddonError::UntrustedKey)?;
         Ok(TrustedAddonKey {
             key_id: self.key_id.clone(),
@@ -276,13 +285,25 @@ pub fn verify_signed_manifest(
         .and_then(|bytes| Signature::from_slice(&bytes).ok())
         .ok_or(AddonError::SignatureInvalid)?;
     let digest = signed.manifest.digest();
+    // `verify_strict` also rejects small-order keys and non-canonical
+    // signature encodings, so one manifest has exactly one valid signature.
     verifying
-        .verify(digest.as_bytes(), &signature)
+        .verify_strict(digest.as_bytes(), &signature)
         .map_err(|_| AddonError::SignatureInvalid)?;
     Ok(VerifiedAddonManifest {
         manifest: signed.manifest.clone(),
         digest,
     })
+}
+
+/// The release signing keys this build trusts: the published key in
+/// `packaging/app-library/signing-key.json`. An unpublished key trusts nothing.
+pub fn release_trusted_keys() -> Vec<TrustedAddonKey> {
+    serde_json::from_str::<AddonSigningKeyConfig>(RELEASE_SIGNING_KEY_CONFIG)
+        .ok()
+        .and_then(|config| config.trusted_key().ok())
+        .into_iter()
+        .collect()
 }
 
 /// SHA-256 of a release artifact in the form `artifact_digest` carries:
@@ -292,6 +313,27 @@ pub fn artifact_digest(artifact: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// [`artifact_digest`] of a file, streamed so a large binary is never held in
+/// memory.
+pub fn artifact_file_digest(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// DER prefix of an Ed25519 PKCS#8 v1 private key; the 32-byte seed follows.
@@ -425,12 +467,18 @@ impl AddonHost {
         self.addon_root().join(INSTALL_RECORD)
     }
 
+    pub fn signed_manifest_path(&self) -> PathBuf {
+        self.addon_root().join(SIGNED_MANIFEST)
+    }
+
     pub fn record(&self) -> std::result::Result<Option<AddonInstallRecord>, AddonError> {
-        let path = self.record_path();
-        if !path.exists() {
-            return Ok(None);
-        }
-        let record: AddonInstallRecord = read_json(&path).map_err(|_| AddonError::Corrupt)?;
+        // Read directly and treat "not found" as not installed, instead of
+        // checking existence first: the record can change between the two.
+        let record: AddonInstallRecord = match read_json_optional(&self.record_path()) {
+            Ok(None) => return Ok(None),
+            Ok(Some(record)) => record,
+            Err(_) => return Err(AddonError::Corrupt),
+        };
         if record.contract_version != ADDON_CONTRACT_VERSION || record.entry_id != ADDON_ENTRY_ID {
             return Err(AddonError::Corrupt);
         }
@@ -514,6 +562,34 @@ impl AddonHost {
         Ok(record)
     }
 
+    /// Verify the installed release before serving it: the signed manifest
+    /// beside the install record must carry a valid signature from a trusted
+    /// release key, name exactly the bytes of `executable` (the running
+    /// binary), and be the manifest the install record was approved for. The
+    /// installing host checks the same before it launches Cortana; this keeps
+    /// a swapped binary, manifest or record from being served if anything
+    /// else starts `serve --addon-root`.
+    pub fn verify_installed_release(
+        &self,
+        trusted_keys: &[TrustedAddonKey],
+        executable: &Path,
+    ) -> std::result::Result<VerifiedAddonManifest, AddonError> {
+        let record = self.record()?.ok_or(AddonError::NotInstalled)?;
+        let signed: SignedAddonManifest = read_json_optional(&self.signed_manifest_path())
+            .map_err(|_| AddonError::Corrupt)?
+            .ok_or(AddonError::ManifestInvalid)?;
+        let verified = verify_signed_manifest(&signed, trusted_keys)?;
+        if record.manifest_digest != verified.digest() || record.version != signed.manifest.version
+        {
+            return Err(AddonError::IntegrityFailure);
+        }
+        let digest = artifact_file_digest(executable).map_err(|_| AddonError::IntegrityFailure)?;
+        if digest != verified.manifest().artifact_digest {
+            return Err(AddonError::IntegrityFailure);
+        }
+        Ok(verified)
+    }
+
     pub fn deactivate(&self) -> std::result::Result<AddonInstallRecord, AddonError> {
         let mut record = self.record()?.ok_or(AddonError::NotInstalled)?;
         self.set_activation(&mut record, AddonActivation::Disabled)?;
@@ -589,7 +665,18 @@ fn now() -> String {
 }
 
 pub(crate) fn create_owner_only_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    // Create the directory owner-only from the start (no window where it is
+    // group- or world-readable), then also tighten one that already existed.
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -619,12 +706,26 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     Ok(())
 }
 
-pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() > 16 * 1024 * 1024 {
+/// Read a JSON state file, or `None` when it does not exist. The size cap is
+/// enforced while reading, so an oversized file is never loaded whole, and
+/// the file is opened once, so there is no check-then-read window.
+pub(crate) fn read_json_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    use std::io::Read as _;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", path.display()));
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
         bail!("state file exceeds 16 MiB");
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 #[cfg(test)]
@@ -886,5 +987,122 @@ mod tests {
         assert!(!host.availability().serves_requests());
         let report = host.uninstall().unwrap();
         assert!(report.residue.is_empty());
+    }
+
+    #[test]
+    fn installed_release_is_verified_against_its_record_and_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let host = AddonHost::new(root.path());
+        let binary = root.path().join("cortana");
+        fs::write(&binary, b"release binary bytes").unwrap();
+        let release = signed(AddonManifest::current(
+            "1.2.3",
+            &artifact_file_digest(&binary).unwrap(),
+        ));
+        assert_eq!(
+            host.verify_installed_release(&trusted(), &binary),
+            Err(AddonError::NotInstalled)
+        );
+        let verified = verify_signed_manifest(&release, &trusted()).unwrap();
+        host.install(&verified, &verified.manifest().requested_permissions)
+            .unwrap();
+        assert_eq!(
+            host.verify_installed_release(&trusted(), &binary),
+            Err(AddonError::ManifestInvalid),
+            "no signed manifest beside the record"
+        );
+        write_json_atomic(&host.signed_manifest_path(), &release).unwrap();
+        assert_eq!(
+            host.verify_installed_release(&trusted(), &binary)
+                .unwrap()
+                .digest(),
+            verified.digest()
+        );
+        assert_eq!(
+            host.verify_installed_release(&[], &binary),
+            Err(AddonError::UntrustedKey)
+        );
+
+        // A different binary than the one the manifest names.
+        let swapped = root.path().join("swapped");
+        fs::write(&swapped, b"other bytes").unwrap();
+        assert_eq!(
+            host.verify_installed_release(&trusted(), &swapped),
+            Err(AddonError::IntegrityFailure)
+        );
+
+        // A validly signed manifest that is not the one the owner approved.
+        let other = signed(AddonManifest::current(
+            "1.2.4",
+            &artifact_file_digest(&binary).unwrap(),
+        ));
+        write_json_atomic(&host.signed_manifest_path(), &other).unwrap();
+        assert_eq!(
+            host.verify_installed_release(&trusted(), &binary),
+            Err(AddonError::IntegrityFailure)
+        );
+
+        // A tampered manifest fails on its signature.
+        let mut tampered = release;
+        tampered.manifest.requested_permissions.pop();
+        write_json_atomic(&host.signed_manifest_path(), &tampered).unwrap();
+        assert_eq!(
+            host.verify_installed_release(&trusted(), &binary),
+            Err(AddonError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn release_trusted_keys_come_from_the_published_config() {
+        let keys = release_trusted_keys();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key_id, "cortana-addon-2026");
+    }
+
+    #[test]
+    fn small_order_keys_never_verify() {
+        // The identity point as a "public key" with the signature (R=identity,
+        // s=0) satisfies the lax Ed25519 equation for every message.
+        // `verify_strict` rejects such weak keys.
+        let mut identity = [0_u8; 32];
+        identity[0] = 1;
+        let weak = vec![TrustedAddonKey {
+            key_id: "release-2026b".into(),
+            public_key: identity,
+        }];
+        let mut forged = signed(manifest());
+        let mut signature = [0_u8; 64];
+        signature[0] = 1;
+        forged.signature = BASE64.encode(signature);
+        assert_eq!(
+            verify_signed_manifest(&forged, &weak),
+            Err(AddonError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn state_reads_are_bounded_and_missing_files_are_none() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing.json");
+        assert!(
+            read_json_optional::<serde_json::Value>(&missing)
+                .unwrap()
+                .is_none()
+        );
+        let large = root.path().join("large.json");
+        let file = fs::File::create(&large).unwrap();
+        file.set_len(MAX_STATE_FILE_BYTES + 1).unwrap();
+        assert!(read_json_optional::<serde_json::Value>(&large).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_directories_are_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("a/b");
+        create_owner_only_dir(&nested).unwrap();
+        let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

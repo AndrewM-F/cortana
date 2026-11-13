@@ -35,7 +35,7 @@ impl Store {
     fn upsert_generic(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let previous: Option<(String, bool, bool, Option<String>)> = connection
             .query_row(
                 "SELECT content_hash,length(content)>0,
@@ -100,7 +100,7 @@ impl Store {
     ) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing_project: Option<String> = transaction
             .query_row("SELECT project FROM documents WHERE id=?1", [&id], |row| {
@@ -271,7 +271,7 @@ impl Store {
         embedding: &[f32],
     ) -> Result<()> {
         anyhow::ensure!(!embedding.is_empty(), "evaluation embedding is empty");
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         for document in documents {
             let id = stable_id(&document.source, &document.source_id);
@@ -328,7 +328,7 @@ impl Store {
     ) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let previous: Option<(String, bool, Option<String>, Option<String>)> = connection
             .query_row(
                 "SELECT d.content_hash,length(d.content)>0,
@@ -414,7 +414,7 @@ impl Store {
     pub fn needs_update(&self, document: &Document) -> Result<bool> {
         let id = stable_id(&document.source, &document.source_id);
         let hash = document_hash(document)?;
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let previous: Option<(String, bool, Option<String>)> = connection
             .query_row(
                 "SELECT content_hash,length(content)>0,
@@ -441,7 +441,7 @@ impl Store {
             return Ok(true);
         }
         let id = stable_id(&document.source, &document.source_id);
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let policy: Option<String> = connection
             .query_row(
                 "SELECT c.policy_version FROM chunks c
@@ -455,7 +455,7 @@ impl Store {
 
     pub fn refresh_timestamp(&self, document: &Document) -> Result<()> {
         let id = stable_id(&document.source, &document.source_id);
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let updated_at = document.updated_at.to_rfc3339();
         let changed = transaction.execute(
@@ -475,7 +475,7 @@ impl Store {
         project: &str,
         seen_source_ids: &[String],
     ) -> Result<usize> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS reconcile_seen(
@@ -528,10 +528,7 @@ impl Store {
         limit: usize,
         principal_acl: &[String],
     ) -> Result<DocumentPage> {
-        let mut connection = self
-            .read_connection
-            .lock()
-            .expect("store read lock poisoned");
+        let mut connection = self.reader();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         // Select only candidate metadata first. Body and chunk summaries are
         // expensive on large corpora, so compute them only after ACL filtering
@@ -666,7 +663,7 @@ impl Store {
         id: &str,
         principal_acl: &[String],
     ) -> Result<Option<DocumentSummary>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let record = connection
             .query_row(
                 "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,
@@ -711,7 +708,7 @@ impl Store {
         if document_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let document_ids_json = serde_json::to_string(document_ids)?;
         let scan_limit = limit.clamp(1, 400).saturating_mul(4);
         let mut statement = connection.prepare(
@@ -850,7 +847,7 @@ impl Store {
         if document_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let document_ids_json = serde_json::to_string(document_ids)?;
         let mut statement = connection.prepare(
             "WITH page_documents(id) AS (
@@ -929,7 +926,9 @@ impl Store {
         principal_acl: &[String],
         max_content_bytes: usize,
     ) -> Result<Option<DocumentDetail>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let reader = self.reader();
+        // The record, its backlinks and its neighbours come from one snapshot.
+        let connection = reader.unchecked_transaction()?;
         let record = connection
             .query_row(
                 "SELECT d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json,
@@ -1044,7 +1043,7 @@ impl Store {
         project: Option<&str>,
         principal_acl: &[String],
     ) -> Result<Option<Document>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.reader();
         let mut statement = connection.prepare(
             "SELECT source,source_id,title,uri,updated_at,project,acl_json,metadata_json,content
              FROM documents WHERE source_id=?1 AND (?2 IS NULL OR project=?2)
@@ -1099,7 +1098,7 @@ impl Store {
         project: Option<&str>,
         source: Option<&str>,
     ) -> Result<Vec<StoredChunk>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
                     c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,
@@ -1113,7 +1112,7 @@ impl Store {
     }
 
     pub fn public_acl_summary(&self) -> Result<Vec<PublicAclSummary>> {
-        let connection = self.connection.lock().expect("store lock poisoned");
+        let connection = self.writer();
         let mut statement = connection.prepare(
             "SELECT project,COUNT(*) FROM documents
              WHERE acl_json='[]' GROUP BY project ORDER BY project",
@@ -1130,7 +1129,7 @@ impl Store {
     }
 
     pub fn backfill_project_acls(&self, mappings: &[(String, Vec<String>)]) -> Result<usize> {
-        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let mut changed = 0_usize;
         for (project, labels) in mappings {
