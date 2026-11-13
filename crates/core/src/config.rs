@@ -1082,9 +1082,12 @@ fn default_ingestion_request_concurrency() -> usize {
 }
 
 fn default_connector_command() -> Vec<String> {
+    // The `ingestion` extra installs pypdf; without it Drive PDFs fail full runs.
     vec![
         "uv".into(),
         "run".into(),
+        "--extra".into(),
+        "ingestion".into(),
         "python".into(),
         "-m".into(),
         "cortana.connectors".into(),

@@ -7,84 +7,72 @@
       "id": "auth",
       "path": "crates/core/src/auth.rs",
       "symbol": "AuthPolicy",
-      "expected_line": 68,
       "expected_fragment": "pub struct AuthPolicy"
     },
     {
       "id": "store",
       "path": "crates/core/src/store/code_index.rs",
       "symbol": "code_relations",
-      "expected_line": 113,
       "expected_fragment": "pub fn code_relations"
     },
     {
       "id": "mcp",
       "path": "crates/mcp/src/mcp.rs",
       "symbol": "search_code",
-      "expected_line": 625,
       "expected_fragment": "async fn search_code"
     },
     {
       "id": "chunks",
       "path": "crates/core/src/chunking.rs",
       "symbol": "chunk_document",
-      "expected_line": 85,
       "expected_fragment": "pub fn chunk_document"
     },
     {
       "id": "connectors",
       "path": "crates/core/src/connectors.rs",
       "symbol": "filesystem_documents",
-      "expected_line": 106,
       "expected_fragment": "pub fn filesystem_documents"
     },
     {
       "id": "embed",
       "path": "crates/retrieval/src/embed.rs",
       "symbol": "DeterministicEmbedder",
-      "expected_line": 604,
       "expected_fragment": "pub struct DeterministicEmbedder"
     },
     {
       "id": "context",
       "path": "crates/core/src/context.rs",
       "symbol": "ContextBundle",
-      "expected_line": 17,
       "expected_fragment": "pub struct ContextBundle"
     },
     {
       "id": "retrieval",
       "path": "crates/retrieval/src/retrieval.rs",
       "symbol": "retrieve_scoped_with_status",
-      "expected_line": 109,
       "expected_fragment": "pub async fn retrieve_scoped_with_status"
     },
     {
       "id": "parser",
       "path": "crates/core/src/code_intelligence.rs",
       "symbol": "parse_document",
-      "expected_line": 590,
       "expected_fragment": "pub fn parse_document"
     },
     {
       "id": "certify",
       "path": "src/cortana/connectors/certification.py",
       "symbol": "certify_builtin",
-      "expected_line": 684,
       "expected_fragment": "def certify_builtin"
     },
     {
       "id": "retry",
       "path": "src/cortana/connectors/chat.py",
       "symbol": "_get_with_backoff",
-      "expected_line": 1029,
       "expected_fragment": "def _get_with_backoff"
     },
     {
       "id": "api",
       "path": "crates/server/src/api/code.rs",
       "symbol": "code_symbols",
-      "expected_line": 3,
       "expected_fragment": "async fn code_symbols"
     }
   ],

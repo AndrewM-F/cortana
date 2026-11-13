@@ -207,7 +207,9 @@ def _token_path(arguments: argparse.Namespace) -> Path:
 def entrypoint() -> int:
     try:
         return main()
-    except (OSError, RuntimeError, httpx.HTTPError) as error:
+    # ValueError covers JSONDecodeError; malformed provider or supervisor
+    # payloads must surface as a connector error, not a traceback.
+    except (OSError, RuntimeError, ValueError, KeyError, httpx.HTTPError) as error:
         print(f"connector error: {error}", file=sys.stderr)
         return 1
 

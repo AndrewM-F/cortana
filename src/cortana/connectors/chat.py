@@ -6,7 +6,6 @@ import math
 import os
 import socket
 import sqlite3
-import stat
 import struct
 import sys
 import tempfile
@@ -19,7 +18,7 @@ from typing import Any, cast
 
 import httpx
 
-from . import _cache_dir
+from . import _cache_dir, _token_path
 from .http import json_payload, retry_after_seconds
 from .model import Document
 
@@ -51,13 +50,7 @@ def fetch_slack(
         # persistent cursor cache. A partial snapshot must not advance a
         # cursor past records that were never enumerated.
         if cache_dir is not None and max_documents is None:
-            yield from _fetch_slack_cached(
-                client,
-                channel_ids,
-                project,
-                cache_dir,
-                max_documents=max_documents,
-            )
+            yield from _fetch_slack_cached(client, channel_ids, project, cache_dir)
         else:
             yield from _fetch_slack_uncached(
                 client,
@@ -242,8 +235,11 @@ def _fetch_slack_cached(
     channel_ids: list[str],
     project: str,
     cache_dir: Path,
-    max_documents: int | None = None,
 ) -> Iterable[Document]:
+    """Refresh the per-channel cache, then emit the complete cached snapshot.
+
+    Only unbounded runs use the cache, so there is no document cap here.
+    """
     cache = _slack_cache(cache_dir)
     rate_limit = _SlackRateLimit(cache_dir)
     try:
@@ -393,11 +389,9 @@ def _fetch_slack_cached(
             cache.commit()
 
         rows = cache.execute(
-            "SELECT rowid,channel_id,parent_ts,body FROM slack_threads "
-            "ORDER BY CAST(parent_ts AS REAL)"
+            "SELECT channel_id,parent_ts,body FROM slack_threads ORDER BY CAST(parent_ts AS REAL)"
         )
-        emitted = 0
-        for _rowid, channel_id, parent_ts, body in rows:
+        for channel_id, parent_ts, body in rows:
             if str(channel_id) not in channel_ids:
                 continue
             try:
@@ -426,9 +420,6 @@ def _fetch_slack_cached(
                 cache.commit()
                 raise RuntimeError("Slack cache is invalid; a full refresh is required") from None
             yield document
-            emitted += 1
-            if max_documents is not None and emitted >= max_documents:
-                break
         cache.commit()
     finally:
         cache.close()
@@ -468,19 +459,7 @@ def _slack_order_timestamp(value: object) -> Decimal | None:
 
 
 def _slack_database(cache_dir: Path, name: str) -> sqlite3.Connection:
-    _cache_dir.prepare_private_cache_directory(cache_dir, "Slack")
-    path = cache_dir / name
-    if path.is_symlink():
-        raise RuntimeError(f"Slack cache path must not be a symlink: {path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o600)
-    os.close(descriptor)
-    path.chmod(0o600)
-    connection = sqlite3.connect(path)
-    connection.execute("PRAGMA journal_mode=DELETE")
-    connection.execute("PRAGMA synchronous=FULL")
-    return connection
+    return _cache_dir.open_private_database(cache_dir / name, "Slack", durable=True)
 
 
 def _slack_cache(cache_dir: Path) -> sqlite3.Connection:
@@ -517,8 +496,8 @@ def fetch_discord(
     rpc_factory: Callable[[str, str], _DiscordRpc] | None = None,
     retry_delay_seconds: float = 1.0,
 ) -> Iterable[Document]:
-    client_id = _read_discord_client_id(oauth_client_path)
-    access_token = _read_discord_access_token(token_path, oauth_client_path)
+    client_id, client_secret = _read_discord_oauth_client(oauth_client_path)
+    access_token = _read_discord_access_token(token_path, client_id, client_secret)
     factory = rpc_factory or _DiscordRpc.connect
     last_error: RuntimeError | None = None
     for attempt in range(2):
@@ -537,13 +516,7 @@ def fetch_discord(
         # older rows: RPC has no paginated history endpoint, so a snapshot is
         # not proof that older cached messages disappeared.
         if cache_dir is not None and max_documents is None:
-            yield from _fetch_discord_cached(
-                rpc,
-                channel_ids,
-                project,
-                cache_dir,
-                max_documents=max_documents,
-            )
+            yield from _fetch_discord_cached(rpc, channel_ids, project, cache_dir)
             return
         emitted = 0
         for channel_id in channel_ids:
@@ -564,8 +537,8 @@ def _fetch_discord_cached(
     channel_ids: list[str],
     project: str,
     cache_dir: Path,
-    max_documents: int | None = None,
 ) -> Iterable[Document]:
+    """Upsert the RPC snapshot, then emit the cached messages (unbounded runs only)."""
     cache = _discord_cache(cache_dir)
     try:
         for channel_id in channel_ids:
@@ -604,7 +577,6 @@ def _fetch_discord_cached(
         rows = cache.execute(
             "SELECT rowid,id,channel_id,body FROM discord_messages ORDER BY CAST(id AS INTEGER)"
         )
-        emitted = 0
         for rowid, message_id, channel_id, body in rows:
             if str(channel_id) not in channel_ids:
                 continue
@@ -623,27 +595,13 @@ def _fetch_discord_cached(
             document = _discord_document(cached_message, str(channel_id), project)
             if document is not None:
                 yield document
-                emitted += 1
-                if max_documents is not None and emitted >= max_documents:
-                    break
         cache.commit()
     finally:
         cache.close()
 
 
 def _discord_cache(cache_dir: Path) -> sqlite3.Connection:
-    _cache_dir.prepare_private_cache_directory(cache_dir, "Discord")
-    path = cache_dir / "discord.sqlite3"
-    if path.is_symlink():
-        raise RuntimeError(f"Discord cache path must not be a symlink: {path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o600)
-    os.close(descriptor)
-    path.chmod(0o600)
-    connection = sqlite3.connect(path)
-    connection.execute("PRAGMA journal_mode=MEMORY")
-    connection.execute("PRAGMA synchronous=NORMAL")
+    connection = _cache_dir.open_private_database(cache_dir / "discord.sqlite3", "Discord")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS discord_messages("
         "id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,body TEXT NOT NULL)"
@@ -751,7 +709,8 @@ def _discord_socket_paths() -> list[str]:
     return [os.path.join(root, f"discord-ipc-{index}") for root in roots for index in range(10)]
 
 
-def _read_discord_client_id(path: Path) -> str:
+def _read_discord_oauth_client(path: Path) -> tuple[str, str]:
+    """Return the validated client_id and the (possibly empty) client_secret."""
     data = _read_private_json(path, "Discord OAuth client")
     client_id = str(data.get("client_id") or "").strip()
     if (
@@ -760,10 +719,10 @@ def _read_discord_client_id(path: Path) -> str:
         or any(character.isspace() for character in client_id)
     ):
         raise RuntimeError("Discord OAuth client has an invalid client_id")
-    return client_id
+    return client_id, str(data.get("client_secret") or "").strip()
 
 
-def _read_discord_access_token(path: Path, oauth_client_path: Path) -> str:
+def _read_discord_access_token(path: Path, client_id: str, client_secret: str) -> str:
     data = _read_private_json(path, "Discord RPC token")
     token = str(data.get("access_token") or "").strip()
     if not token or len(token) > 16 * 1024 or any(character.isspace() for character in token):
@@ -777,22 +736,13 @@ def _read_discord_access_token(path: Path, oauth_client_path: Path) -> str:
         or any(character.isspace() for character in refresh_token)
     ):
         raise RuntimeError("Discord authorization cannot be refreshed; authorize Discord again")
-    client = _read_private_json(oauth_client_path, "Discord OAuth client")
-    client_id = str(client.get("client_id") or "").strip()
-    if (
-        not client_id
-        or len(client_id) > 2048
-        or any(character.isspace() for character in client_id)
-    ):
-        raise RuntimeError("Discord OAuth client has an invalid client_id")
     form: dict[str, str] = {
         "client_id": client_id,
         "refresh_token": refresh_token,
         "grant_type": "refresh_token",
     }
-    secret = str(client.get("client_secret") or "").strip()
-    if secret:
-        form["client_secret"] = secret
+    if client_secret:
+        form["client_secret"] = client_secret
     try:
         with httpx.Client(timeout=30, follow_redirects=False) as http:
             response = http.post("https://discord.com/api/oauth2/token", data=form)
@@ -880,28 +830,10 @@ def _write_private_json(path: Path, data: dict[str, Any], label: str) -> None:
 
 
 def _read_private_json(path: Path, label: str) -> dict[str, Any]:
-    if not path.is_absolute():
-        raise RuntimeError(f"{label} path must be absolute")
-    current = path
-    while True:
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            metadata = None
-        if metadata is not None and stat.S_ISLNK(metadata.st_mode):
-            raise RuntimeError(f"{label} must not contain a symlink")
-        if current == current.parent:
-            break
-        current = current.parent
-    if path.is_symlink() or not path.is_file():
-        raise RuntimeError(f"{label} must be a regular, non-symlink file")
-    if path.stat().st_mode & 0o077:
-        raise RuntimeError(f"{label} must be owner-only")
-    if path.stat().st_size > 64 * 1024:
-        raise RuntimeError(f"{label} exceeds 64 KiB")
+    path = _token_path.validate_private_file_path(path, label, 64 * 1024)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise RuntimeError(f"{label} JSON is invalid") from error
     if not isinstance(value, dict):
         raise RuntimeError(f"{label} JSON must be an object")
@@ -1089,16 +1021,25 @@ def _server_retry_after(response: httpx.Response) -> float | None:
 
 
 class _SlackRateLimit:
-    """Gate future requests without throwing away the response that set the limit."""
+    """Gate future requests without throwing away the response that set the limit.
+
+    With a cache directory the deadline is persisted so a later run honours it.
+    The persisted value is read once, before the first request, and written
+    only when a new deadline is recorded; every other request uses the
+    in-memory deadline.
+    """
+
+    _DATABASE = "slack-rate-limit.sqlite3"
 
     def __init__(self, cache_dir: Path | None = None) -> None:
         self._deadline = 0.0
         self._budget_exceeded = False
         self._cache_dir = cache_dir
+        self._loaded = cache_dir is None
 
     def _persistent(self) -> sqlite3.Connection:
         assert self._cache_dir is not None
-        db = _slack_database(self._cache_dir, "slack-rate-limit.sqlite3")
+        db = _slack_database(self._cache_dir, self._DATABASE)
         try:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS slack_rate_limit ("
@@ -1109,6 +1050,23 @@ class _SlackRateLimit:
             db.close()
             raise
         return db
+
+    def _merge(self, row: tuple[float, int] | None) -> None:
+        """Adopt a persisted wall-clock deadline if it is later than the in-memory one."""
+        if row is None:
+            return
+        deadline = time.monotonic() + (row[0] - time.time())
+        if deadline > self._deadline:
+            self._deadline = deadline
+            self._budget_exceeded = bool(row[1])
+
+    def _select(self, db: sqlite3.Connection) -> tuple[float, int] | None:
+        return cast(
+            "tuple[float, int] | None",
+            db.execute(
+                "SELECT deadline, budget_exceeded FROM slack_rate_limit WHERE id=1"
+            ).fetchone(),
+        )
 
     def observe(self, response: httpx.Response) -> None:
         if response.headers.get("x-ratelimit-remaining") != "0":
@@ -1129,10 +1087,9 @@ class _SlackRateLimit:
 
     def record_delay(self, delay: float) -> None:
         deadline = time.monotonic() + delay
-        budget_exceeded = delay > 60.0
         if deadline > self._deadline:
             self._deadline = deadline
-            self._budget_exceeded = budget_exceeded
+            self._budget_exceeded = delay > 60.0
         if self._cache_dir is not None:
             with closing(self._persistent()) as db, db:
                 db.execute(
@@ -1141,19 +1098,20 @@ class _SlackRateLimit:
                     "budget_exceeded=CASE WHEN excluded.deadline > deadline "
                     "THEN excluded.budget_exceeded ELSE budget_exceeded END, "
                     "deadline=MAX(deadline, excluded.deadline)",
-                    (time.time() + delay, budget_exceeded),
+                    (time.time() + delay, delay > 60.0),
                 )
+                # Another process may have stored a later deadline.
+                self._merge(self._select(db))
+            self._loaded = True
 
     def wait_before_request(self) -> None:
+        if not self._loaded:
+            self._loaded = True
+            assert self._cache_dir is not None
+            if (self._cache_dir / self._DATABASE).exists():
+                with closing(self._persistent()) as db:
+                    self._merge(self._select(db))
         delay = self._deadline - time.monotonic()
-        if self._cache_dir is not None and (self._cache_dir / "slack-rate-limit.sqlite3").exists():
-            with closing(self._persistent()) as db:
-                row = db.execute(
-                    "SELECT deadline, budget_exceeded FROM slack_rate_limit WHERE id=1"
-                ).fetchone()
-            if row is not None and row[0] - time.time() > delay:
-                delay = row[0] - time.time()
-                self._budget_exceeded = bool(row[1])
         if self._budget_exceeded and delay > 0:
             remaining = str(math.ceil(delay)) if math.isfinite(delay) else "an unbounded number of"
             raise RuntimeError(
@@ -1163,6 +1121,7 @@ class _SlackRateLimit:
         if delay > 0:
             time.sleep(delay)
         self._deadline = 0.0
+        self._budget_exceeded = False
 
 
 def _slack_payload(response: httpx.Response) -> dict[str, Any]:

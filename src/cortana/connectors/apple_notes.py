@@ -202,7 +202,12 @@ def _run_export(args: list[str], timeout: int) -> subprocess.CompletedProcess[st
                                 "Apple Notes export supervisor returned invalid data"
                             )
                         if b"\n" in control:
-                            message = json.loads(bytes(control).split(b"\n", 1)[0])
+                            try:
+                                message = json.loads(bytes(control).split(b"\n", 1)[0])
+                            except ValueError as error:
+                                raise RuntimeError(
+                                    "Apple Notes export supervisor returned invalid data"
+                                ) from error
                             if not isinstance(message, dict):
                                 raise RuntimeError(
                                     "Apple Notes export supervisor returned invalid data"
@@ -408,11 +413,7 @@ def fetch(
         raise RuntimeError(
             "Apple Notes export failed; open Notes and verify Automation access for Cortana"
         ) from error
-    if len(result.stdout.encode("utf-8")) > MAX_EXPORT_BYTES:
-        raise RuntimeError(
-            f"Apple Notes export exceeds the {MAX_EXPORT_BYTES} byte safety limit; "
-            "narrow the source before retrying"
-        )
+    # _run_export already bounds stdout to MAX_EXPORT_BYTES while reading it.
     try:
         rows: Any = json.loads(result.stdout)
     except json.JSONDecodeError as error:

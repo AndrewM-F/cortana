@@ -7,9 +7,10 @@ Rust core, Python connector boundaries, and Electrobun/Solid UI.
 ## Included
 
 - `accessibility` and `frontend-ui-engineering` for the desktop/web UX.
-- `shadcn` for the planned component-system migration; Cortana does not yet
-  have a `components.json`, so the CLI should not be run until that migration
-  is explicitly underway.
+- `shadcn` for the desktop component system. The M7 migration is complete
+  (see `docs/desktop-shadcn-migration.md`); shared components now come from
+  `@adea-ai/ui` under the rules in `docs/web-ui-standards.md`, so follow those
+  rules rather than generating components into this repository.
 - `performance-optimization` for measured retrieval, ingestion, and UI work.
 - `security-and-hardening` for connectors, auth, ACLs, and personal data.
 - `test-driven-development`, `incremental-implementation`, and

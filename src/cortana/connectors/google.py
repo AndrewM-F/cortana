@@ -14,6 +14,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -28,7 +29,7 @@ from urllib.parse import quote
 import httpx
 
 from . import _cache_dir, _token_path
-from .http import json_payload
+from .http import json_payload, retry_after_seconds
 from .model import Document
 
 DRIVE_FIELDS = (
@@ -95,8 +96,15 @@ MAX_DRIVE_ZIP_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 # as a complete source snapshot by the validation gate.
 PDF_EARLY_STOP_MARKER = "\n\n[Cortana stopped PDF extraction at the bounded text limit]\n\n"
 MAX_TOKEN_FILE_BYTES = _token_path.MAX_TOKEN_FILE_BYTES
-GOOGLE_REQUEST_RETRIES = 2
-GOOGLE_RETRY_BACKOFF_SECONDS = (0.25, 0.75)
+GOOGLE_REQUEST_RETRIES = 3
+# Exponential backoff base for transient failures without a Retry-After hint:
+# 0.25 s, 0.5 s, 1 s. A server-directed wait is honoured up to the cap; a longer
+# one is not slept through, so the caller sees the throttle immediately.
+GOOGLE_RETRY_BASE_SECONDS = 0.25
+GOOGLE_MAX_RETRY_AFTER_SECONDS = 30.0
+# Refresh an access token this long before its recorded expiry so a request
+# never starts with a token that lapses in flight.
+GOOGLE_TOKEN_REFRESH_MARGIN = dt.timedelta(seconds=60)
 GOOGLE_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 GOOGLE_OAUTH_ERROR_CODES = {
     "invalid_client",
@@ -110,10 +118,13 @@ GOOGLE_TRANSIENT_403_REASONS = {
     "userRateLimitExceeded",
     "backendError",
 }
+# messages.list omits these by default (includeSpamTrash=false), so the history
+# delta treats a message carrying either label as deleted.
+GMAIL_EXCLUDED_LABELS = frozenset({"TRASH", "SPAM"})
 GMAIL_DETAIL_RETRIES = 4
 GMAIL_DETAIL_RETRY_BACKOFF_SECONDS = (0.25, 0.75, 1.5, 3.0)
 # A throttled detail fetch has to outlast a quota window rather than a blip:
-# these requests run four at a time, the session's two cheap retries happen
+# these requests run four at a time, the session's short retries happen
 # inside that burst, and a 403 that is really a throttle must never be
 # mistaken for a permanently unavailable message; that misread skip fails the
 # whole source closed as a partial snapshot.
@@ -286,6 +297,7 @@ class GoogleSession:
         self._credential_snapshot = token_bytes
         self.client = client or httpx.Client(timeout=60, follow_redirects=False)
         self._owns_client = client is None
+        self._refresh_lock = threading.Lock()
 
     def __enter__(self) -> GoogleSession:
         return self
@@ -298,45 +310,34 @@ class GoogleSession:
         token = self._access_token()
         headers = dict(kwargs.pop("headers", {}))
         headers["Authorization"] = f"Bearer {token}"
-        method_upper = method.upper()
+        retryable = method.upper() in {"GET", "HEAD"}
         response: httpx.Response | None = None
         for attempt in range(GOOGLE_REQUEST_RETRIES + 1):
             try:
                 response = self.client.request(method, url, headers=headers, **kwargs)
             except httpx.TimeoutException:
-                if method_upper not in {"GET", "HEAD"} or attempt >= GOOGLE_REQUEST_RETRIES:
+                if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
                     raise
-                time.sleep(GOOGLE_RETRY_BACKOFF_SECONDS[attempt])
+                time.sleep(_google_backoff_seconds(attempt))
                 continue
-            if (
-                response.status_code in GOOGLE_RETRY_STATUSES
-                and method_upper in {"GET", "HEAD"}
-                and attempt < GOOGLE_REQUEST_RETRIES
-            ):
-                time.sleep(GOOGLE_RETRY_BACKOFF_SECONDS[attempt])
-                continue
-            if (
-                response.status_code == 403
-                and method_upper in {"GET", "HEAD"}
-                and attempt < GOOGLE_REQUEST_RETRIES
-                and self._google_403_should_retry(response)
-            ):
-                time.sleep(GOOGLE_RETRY_BACKOFF_SECONDS[attempt])
-                continue
-            break
+            if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
+                break
+            transient = response.status_code in GOOGLE_RETRY_STATUSES or (
+                response.status_code == 403 and _google_403_should_retry(response)
+            )
+            if not transient:
+                break
+            delay = _google_retry_delay(response, attempt)
+            if delay is None:
+                break
+            time.sleep(delay)
         if response is None:  # pragma: no cover - the retry loop either returns or raises.
             raise RuntimeError("Google request returned no response")
         if response.status_code == 401 and self.credentials.get("refresh_token"):
-            self._refresh()
-            headers["Authorization"] = f"Bearer {self._access_token()}"
+            headers["Authorization"] = f"Bearer {self._refresh_rejected_token(token)}"
             response = self.client.request(method, url, headers=headers, **kwargs)
         response.raise_for_status()
         return response
-
-    @staticmethod
-    def _google_403_should_retry(response: httpx.Response) -> bool:
-        """Session policy kept for callers that already hold this client."""
-        return _google_403_should_retry(response)
 
     @contextmanager
     def stream(self, method: str, url: str, **kwargs: Any) -> Iterator[httpx.Response]:
@@ -349,22 +350,52 @@ class GoogleSession:
                 response.raise_for_status()
                 yield response
                 return
-        self._refresh()
-        headers["Authorization"] = f"Bearer {self._access_token()}"
+        headers["Authorization"] = f"Bearer {self._refresh_rejected_token(token)}"
         with self.client.stream(method, url, headers=headers, **kwargs) as response:
             response.raise_for_status()
             yield response
 
+    def _stored_token(self) -> str:
+        return str(self.credentials.get("token") or self.credentials.get("access_token") or "")
+
+    def _token_expiring(self) -> bool:
+        """True when the stored expiry is near and the session can refresh."""
+        if not (self.credentials.get("refresh_token") and self.credentials.get("client_id")):
+            return False
+        raw = self.credentials.get("expiry")
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        try:
+            expiry = dt.datetime.fromisoformat(raw.strip())
+        except ValueError:
+            return False
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=dt.UTC)
+        return expiry - GOOGLE_TOKEN_REFRESH_MARGIN <= dt.datetime.now(dt.UTC)
+
     def _access_token(self) -> str:
-        token = str(self.credentials.get("token") or self.credentials.get("access_token") or "")
-        if not token:
-            self._refresh()
-            token = str(self.credentials.get("token") or self.credentials.get("access_token") or "")
+        token = self._stored_token()
+        if not token or self._token_expiring():
+            # Detail fetches run on a thread pool; one thread refreshes while
+            # the others wait and then reuse the token it stored.
+            with self._refresh_lock:
+                token = self._stored_token()
+                if not token or self._token_expiring():
+                    self._refresh()
+                    token = self._stored_token()
         if not token:
             raise RuntimeError(f"Google token file has no access token: {self.token_path}")
         return token
 
+    def _refresh_rejected_token(self, rejected: str) -> str:
+        """Refresh after a 401 unless another thread already replaced ``rejected``."""
+        with self._refresh_lock:
+            if self._stored_token() == rejected:
+                self._refresh()
+            return self._stored_token()
+
     def _refresh(self) -> None:
+        """Exchange the refresh token; callers hold ``_refresh_lock``."""
         required = ("refresh_token", "client_id")
         missing = [key for key in required if not self.credentials.get(key)]
         if missing:
@@ -392,12 +423,17 @@ class GoogleSession:
             detail = f": {code}" if code else ""
             raise RuntimeError(f"Google OAuth refresh failed ({response.status_code}{detail})")
         refreshed = json_payload(response)
-        if not isinstance(refreshed, dict):
+        access_token = refreshed.get("access_token") if isinstance(refreshed, dict) else None
+        if not isinstance(access_token, str) or not access_token.strip():
             raise RuntimeError("Google OAuth provider returned an invalid response")
-        self.credentials["token"] = refreshed["access_token"]
-        self.credentials["access_token"] = refreshed["access_token"]
+        try:
+            expires_in = int(refreshed.get("expires_in", 3600))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise RuntimeError("Google OAuth provider returned an invalid expiry") from error
+        self.credentials["token"] = access_token
+        self.credentials["access_token"] = access_token
         self.credentials["expiry"] = (
-            dt.datetime.now(dt.UTC) + dt.timedelta(seconds=int(refreshed.get("expires_in", 3600)))
+            dt.datetime.now(dt.UTC) + dt.timedelta(seconds=expires_in)
         ).isoformat()
         body = json.dumps(self.credentials, indent=2, sort_keys=True) + "\n"
         descriptor, temporary = tempfile.mkstemp(
@@ -412,6 +448,20 @@ class GoogleSession:
             os.replace(temporary, self.token_path)
         finally:
             Path(temporary).unlink(missing_ok=True)
+
+
+def _google_backoff_seconds(attempt: int) -> float:
+    return GOOGLE_RETRY_BASE_SECONDS * float(2**attempt)
+
+
+def _google_retry_delay(response: httpx.Response, attempt: int) -> float | None:
+    """Return the wait before retrying, or None when Retry-After exceeds the cap."""
+    server_delay = retry_after_seconds(response.headers.get("retry-after"))
+    if server_delay is None:
+        return _google_backoff_seconds(attempt)
+    if server_delay > GOOGLE_MAX_RETRY_AFTER_SECONDS:
+        return None
+    return max(server_delay, _google_backoff_seconds(attempt))
 
 
 def _google_oauth_error_code(response: httpx.Response) -> str | None:
@@ -597,7 +647,7 @@ def fetch_drive(
                                 if error_name is None:
                                     downloaded_ids.add(file_id)
                                 else:
-                                    stale = _stale_cached_drive_content(cache, file_id)
+                                    stale = _cached_drive_content(cache, file_id)
                                     if stale is not None:
                                         body = stale
                                         stale_ids.add(file_id)
@@ -645,56 +695,26 @@ def fetch_drive(
                             if pending_writes >= 100 and not staged_rebind:
                                 cache.commit()
                                 pending_writes = 0
-                        if not body.strip():
-                            if strict:
-                                # Preserve metadata for binary formats we do not
-                                # OCR yet instead of aborting an otherwise complete
-                                # Drive snapshot. The explicit marker keeps this
-                                # limitation visible to retrieval and operators.
-                                body = _DriveContent(DRIVE_NO_TEXT_MARKER, None, True)
-                            else:
-                                continue
-                        try:
-                            updated_at = _timestamp(item.get("modifiedTime"))
-                        except (TypeError, ValueError, OverflowError, OSError) as error:
-                            if strict:
-                                raise RuntimeError(
-                                    f"Drive file has invalid modifiedTime: id={file_id}"
-                                ) from error
-                            _warn_skipped_record("Drive file", file_id, error)
+                        if not body.strip() and not strict:
+                            # Bounded trials skip empty bodies; a strict run
+                            # keeps the item's metadata with an explicit
+                            # no-text marker (_drive_document adds it) instead
+                            # of aborting an otherwise complete snapshot.
                             continue
-                        content, content_truncated = _bounded_content(body, max_content_chars)
-                        yield Document(
-                            source="google-drive",
-                            source_id=file_id,
-                            title=str(item.get("name") or "Untitled Drive file"),
-                            content=content,
-                            uri=item.get("webViewLink"),
-                            updated_at=updated_at,
-                            project=project,
-                            metadata={
-                                "mime_type": item.get("mimeType"),
-                                "owners": [
-                                    owner.get("displayName")
-                                    for owner in item.get("owners", [])
-                                    if isinstance(owner, dict) and owner.get("displayName")
-                                ],
-                                "content_stale": file_id in stale_ids,
-                                "content_truncated": content_truncated
-                                or bool(getattr(body, "truncated", False)),
-                                "content_unavailable": any(
-                                    marker in str(body)
-                                    for marker in (
-                                        PDF_NO_TEXT_MARKER,
-                                        DOCX_NO_TEXT_MARKER,
-                                        DRIVE_NO_TEXT_MARKER,
-                                    )
-                                ),
-                                "content_original_chars": getattr(
-                                    body, "original_chars", len(body)
-                                ),
-                            },
-                        )
+                        try:
+                            document = _drive_document(
+                                item,
+                                body,
+                                project,
+                                max_content_chars,
+                                content_stale=file_id in stale_ids,
+                            )
+                        except RuntimeError as error:
+                            if strict:
+                                raise
+                            _warn_skipped_record("Drive file", file_id, error.__cause__ or error)
+                            continue
+                        yield document
                         emitted += 1
                         if max_documents is not None and emitted >= max_documents:
                             break
@@ -824,6 +844,7 @@ def fetch_gmail(
                     )
                     break
                 messages: dict[str, dict[str, Any]] = {}
+                cached_documents: dict[str, Document] = {}
                 missing_ids: list[str] = []
                 references = _google_records(
                     listing.get("messages"), "Gmail message", strict=strict
@@ -842,7 +863,7 @@ def fetch_gmail(
                         missing_ids.append(message_id)
                     else:
                         try:
-                            _gmail_document(message, project)
+                            cached_documents[message_id] = _gmail_document(message, project)
                         except (AttributeError, TypeError, ValueError, KeyError):
                             # Keep the old cached bytes until a replacement has
                             # been fetched and validated successfully.
@@ -932,7 +953,9 @@ def fetch_gmail(
                     else:
                         history_ids.append(message_history_id)
                     try:
-                        document = _gmail_document(message, project)
+                        document = cached_documents.pop(message_id, None) or _gmail_document(
+                            message, project
+                        )
                         if message_id in missing_set and cache is not None:
                             cache.execute(
                                 "INSERT OR REPLACE INTO messages(id,body) VALUES(?,?)",
@@ -1175,13 +1198,12 @@ def _fetch_gmail_history_delta(
                         f"Gmail history message detail id mismatch: requested={message_id}; "
                         "refusing incomplete delta"
                     )
-                try:
-                    _gmail_document(message, project)
-                except (AttributeError, TypeError, ValueError, KeyError) as error:
-                    raise RuntimeError(
-                        f"Gmail history message conversion failed: id={message_id}"
-                    ) from error
-                updates[message_id] = message
+                if _gmail_excluded(message):
+                    # The full listing omits trash and spam; a delta that saw
+                    # the message move there must drop it the same way.
+                    deleted.add(message_id)
+                else:
+                    updates[message_id] = message
 
     cache.execute("BEGIN")
     try:
@@ -1192,23 +1214,28 @@ def _fetch_gmail_history_delta(
                 "INSERT OR REPLACE INTO messages(id,body) VALUES(?,?)",
                 (message_id, json.dumps(message, separators=(",", ":"))),
             )
-        # Validate the resulting snapshot before committing either the cache
-        # changes or its history cursor. This also detects older corrupt cache
-        # entries that would otherwise survive every history replay.
-        rows = cache.execute("SELECT id,body FROM messages ORDER BY id").fetchall()
-        for message_id, body in rows:
-            try:
-                message = json.loads(body)
-                if not isinstance(message, dict) or message.get("id") != message_id:
-                    raise ValueError("cached id mismatch")
-                _gmail_document(message, project)
-            except (AttributeError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-                raise _InvalidCachedGmailMessage(message_id) from error
         cache.execute("DELETE FROM sync_state")
         cache.execute(
             "INSERT INTO sync_state(scope,history_id,unfiltered_snapshot) VALUES(?,?,1)",
             (scope, latest_history_id),
         )
+        # Convert and emit the resulting snapshot in one streamed pass; the
+        # cache changes and history cursor commit only once every row,
+        # including older cached entries, has converted. A failed run emits a
+        # partial stream that the host discards with the failed snapshot.
+        for message_id, body in cache.execute("SELECT id,body FROM messages ORDER BY id"):
+            try:
+                message = updates.get(message_id) or json.loads(body)
+                if not isinstance(message, dict) or message.get("id") != message_id:
+                    raise ValueError("cached id mismatch")
+                document = _gmail_document(message, project)
+            except (AttributeError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
+                if message_id in updates:
+                    raise RuntimeError(
+                        f"Gmail history message conversion failed: id={message_id}"
+                    ) from error
+                raise _InvalidCachedGmailMessage(message_id) from error
+            yield document
         cache.commit()
     except _InvalidCachedGmailMessage as error:
         cache.rollback()
@@ -1224,10 +1251,13 @@ def _fetch_gmail_history_delta(
         cache.rollback()
         raise
 
-    # Reuse the validated immutable rows without retaining a second copy of
-    # all converted document bodies in memory.
-    for _, body in rows:
-        yield _gmail_document(json.loads(body), project)
+
+def _gmail_excluded(message: dict[str, Any]) -> bool:
+    """True for messages in trash or spam, which the full listing never returns."""
+    labels = message.get("labelIds")
+    return isinstance(labels, list) and any(
+        label in GMAIL_EXCLUDED_LABELS for label in labels if isinstance(label, str)
+    )
 
 
 def _fetch_gmail_message(
@@ -1560,10 +1590,13 @@ def _fetch_calendar_cached(
                         next_sync_token = _apply_calendar_pages(
                             session, cache, calendar_id, query, None
                         )
-                    # Validate every cached row before advancing the token. A
-                    # malformed provider record must never bless a partial
-                    # snapshot for the next reconciliation.
-                    tuple(_iter_cached_calendar_documents(cache, calendar_id, calendar, project))
+                    # Convert and emit every cached row in one streamed pass.
+                    # The tokens commit only after every calendar converted, so
+                    # a malformed record never blesses a partial snapshot; a
+                    # failed run's partial stream is discarded by the host.
+                    yield from _iter_cached_calendar_documents(
+                        cache, calendar_id, calendar, project
+                    )
                     if next_sync_token and not query:
                         cache.execute(
                             "INSERT OR REPLACE INTO sync_tokens(calendar_id,scope,token) VALUES(?,?,?)",
@@ -1590,11 +1623,6 @@ def _fetch_calendar_cached(
             except Exception:
                 cache.rollback()
                 raise
-
-            # Emit only after the complete multi-calendar snapshot and all
-            # cursor updates are durable.
-            for calendar_id, calendar in active_calendars:
-                yield from _iter_cached_calendar_documents(cache, calendar_id, calendar, project)
     finally:
         try:
             if cache is not None:
@@ -1623,11 +1651,11 @@ def fetch_calendar(
 def _drive_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     if cache_dir is None:
         return None
-    connection = _private_cache(cache_dir / "drive.sqlite3")
     # A scope rebind can hold a transaction across network I/O. A disk
     # rollback journal protects the previous cache if the process is killed.
-    connection.execute("PRAGMA journal_mode=DELETE")
-    connection.execute("PRAGMA synchronous=FULL")
+    connection = _cache_dir.open_private_database(
+        cache_dir / "drive.sqlite3", "Google", durable=True
+    )
     connection.execute(
         "CREATE TABLE IF NOT EXISTS files("
         "id TEXT PRIMARY KEY,modified_time TEXT NOT NULL,body TEXT NOT NULL,"
@@ -1797,11 +1825,7 @@ def _iter_cached_drive_documents(
             item = json.loads(str(item_body))
             if not isinstance(item, dict) or str(item.get("id") or "").strip() != str(file_id):
                 raise ValueError("cached id mismatch")
-            stored_chars = int(original_chars or 0)
-            original = (
-                None if stored_chars == UNKNOWN_CONTENT_CHARS else (stored_chars or len(body))
-            )
-            content = _DriveContent(str(body), original, bool(truncated))
+            content = _cached_drive_body(body, original_chars, truncated)
             yield _drive_document(item, content, project, max_content_chars)
         except (AttributeError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
             raise RuntimeError(f"Drive cached file conversion failed: id={file_id}") from error
@@ -1912,7 +1936,7 @@ def _fetch_drive_changes_delta(
                 strict=True,
             ):
                 if error_name is not None:
-                    stale = _stale_cached_drive_content(cache, file_id)
+                    stale = _cached_drive_content(cache, file_id)
                     content_deferred = True
                     if stale is not None:
                         # Keep the cached row and its modified time untouched:
@@ -1949,65 +1973,48 @@ def _fetch_drive_changes_delta(
                 "INSERT INTO sync_state(scope,page_token) VALUES(?,?)",
                 (scope, new_start_page_token),
             )
-        # Validate every cached record before blessing the new cursor. This is
-        # intentionally streamed so a large cache does not become a second
-        # in-memory corpus.
-        for _document in _iter_cached_drive_documents(cache, project, max_content_chars):
-            pass
+        # Convert and emit every cached record in one streamed pass, so a large
+        # cache never becomes a second in-memory corpus. The new cursor
+        # commits only after every record converted; a failed run's partial
+        # stream is discarded by the host.
+        yield from _iter_cached_drive_documents(cache, project, max_content_chars)
         cache.commit()
     except Exception:
         cache.rollback()
         raise
 
-    yield from _iter_cached_drive_documents(cache, project, max_content_chars)
-
 
 def _private_cache(path: Path) -> sqlite3.Connection:
-    _cache_dir.prepare_private_cache_directory(path.parent, "Google")
-    if path.is_symlink():
-        raise RuntimeError(f"Google cache path must not be a symlink: {path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o600)
-    try:
-        os.fchmod(descriptor, 0o600)
-    finally:
-        os.close(descriptor)
-    connection = sqlite3.connect(path)
-    connection.execute("PRAGMA journal_mode=MEMORY")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    return connection
+    return _cache_dir.open_private_database(path, "Google")
 
 
 def _cached_drive_content(
-    cache: sqlite3.Connection | None, file_id: str, modified_time: str
+    cache: sqlite3.Connection | None, file_id: str, modified_time: str | None = None
 ) -> str | None:
+    """Return the cached body, limited to ``modified_time`` when it is given.
+
+    Without a modified time this returns a stale body to fall back on when a
+    fresh download fails.
+    """
     if cache is None:
         return None
-    row = cache.execute(
-        "SELECT body,original_chars,truncated FROM files WHERE id=? AND modified_time=?",
-        (file_id, modified_time),
-    ).fetchone()
-    if row is None:
-        return None
-    body = str(row[0])
-    stored_chars = int(row[1] or 0)
-    original_chars = None if stored_chars == UNKNOWN_CONTENT_CHARS else (stored_chars or len(body))
-    return _DriveContent(body, original_chars, bool(row[2]))
+    if modified_time is None:
+        row = cache.execute(
+            "SELECT body,original_chars,truncated FROM files WHERE id=?", (file_id,)
+        ).fetchone()
+    else:
+        row = cache.execute(
+            "SELECT body,original_chars,truncated FROM files WHERE id=? AND modified_time=?",
+            (file_id, modified_time),
+        ).fetchone()
+    return None if row is None else _cached_drive_body(row[0], row[1], row[2])
 
 
-def _stale_cached_drive_content(cache: sqlite3.Connection | None, file_id: str) -> str | None:
-    if cache is None:
-        return None
-    row = cache.execute(
-        "SELECT body,original_chars,truncated FROM files WHERE id=?", (file_id,)
-    ).fetchone()
-    if row is None:
-        return None
-    body = str(row[0])
-    stored_chars = int(row[1] or 0)
-    original_chars = None if stored_chars == UNKNOWN_CONTENT_CHARS else (stored_chars or len(body))
-    return _DriveContent(body, original_chars, bool(row[2]))
+def _cached_drive_body(body: Any, original_chars: Any, truncated: Any) -> _DriveContent:
+    text = str(body)
+    stored_chars = int(original_chars or 0)
+    original = None if stored_chars == UNKNOWN_CONTENT_CHARS else (stored_chars or len(text))
+    return _DriveContent(text, original, bool(truncated))
 
 
 def _cached_gmail_message(
@@ -2533,14 +2540,7 @@ def _gmail_document(message: dict[str, Any], project: str) -> Document:
         if isinstance(item, dict) and item.get("name")
     }
     body = _gmail_parts(payload)
-    sent_at = _timestamp(headers.get("date"))
-    if "internalDate" in message:
-        try:
-            sent_at = dt.datetime.fromtimestamp(int(message["internalDate"]) / 1000, dt.UTC)
-        except (TypeError, ValueError, OverflowError, OSError):
-            _warn_skipped_record(
-                "Gmail message timestamp", message.get("id"), "invalid internalDate"
-            )
+    sent_at = _gmail_sent_at(message, headers.get("date"))
     participants = [headers.get(name, "") for name in ("from", "to", "cc") if headers.get(name)]
     content = "\n".join(
         part
@@ -2568,6 +2568,27 @@ def _gmail_document(message: dict[str, Any], project: str) -> Document:
             "participants": participants,
         },
     )
+
+
+def _gmail_sent_at(message: dict[str, Any], date_header: str | None) -> dt.datetime:
+    """Prefer Gmail's internalDate; the sender-controlled Date header is a fallback.
+
+    A malformed header must never fail conversion: one bad message would
+    otherwise refuse the whole strict snapshot.
+    """
+    internal_date = message.get("internalDate")
+    if internal_date is not None:
+        try:
+            return dt.datetime.fromtimestamp(int(internal_date) / 1000, dt.UTC)
+        except (TypeError, ValueError, OverflowError, OSError):
+            _warn_skipped_record(
+                "Gmail message timestamp", message.get("id"), "invalid internalDate"
+            )
+    try:
+        return _timestamp(date_header)
+    except (TypeError, ValueError, OverflowError):
+        _warn_skipped_record("Gmail message timestamp", message.get("id"), "invalid Date header")
+        return dt.datetime.now(dt.UTC)
 
 
 def _gmail_parts(payload: dict[str, Any]) -> str:

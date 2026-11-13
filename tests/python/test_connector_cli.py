@@ -118,3 +118,19 @@ def test_connector_entrypoint_reports_expected_failures(
 
     assert connector_cli.entrypoint() == 1
     assert capsys.readouterr().err == "connector error: expected failure\n"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [json.JSONDecodeError("Expecting value", "", 0), KeyError("access_token"), ValueError("bad")],
+)
+def test_connector_entrypoint_reports_malformed_payload_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    def fail(_argv: list[str] | None = None) -> int:
+        raise error
+
+    monkeypatch.setattr(connector_cli, "main", fail)
+
+    assert connector_cli.entrypoint() == 1
+    assert capsys.readouterr().err.startswith("connector error: ")

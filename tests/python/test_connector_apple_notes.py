@@ -149,17 +149,10 @@ def test_apple_notes_reports_actionable_permission_denial(
         list(apple_notes.fetch())
 
 
-def test_apple_notes_rejects_malformed_or_oversized_exports(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_apple_notes_rejects_malformed_exports(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The size bound is enforced while _run_export reads stdout; see
+    # test_apple_notes_output_limits.py.
     malformed = subprocess.CompletedProcess(args=[], returncode=0, stdout="{}", stderr="")
     monkeypatch.setattr(apple_notes, "_run_export", lambda *_args, **_kwargs: malformed)
     with pytest.raises(RuntimeError, match="invalid export shape"):
-        list(apple_notes.fetch())
-
-    oversized = subprocess.CompletedProcess(
-        args=[], returncode=0, stdout="x" * (apple_notes.MAX_EXPORT_BYTES + 1), stderr=""
-    )
-    monkeypatch.setattr(apple_notes, "_run_export", lambda *_args, **_kwargs: oversized)
-    with pytest.raises(RuntimeError, match="safety limit"):
         list(apple_notes.fetch())

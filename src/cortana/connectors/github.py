@@ -78,6 +78,9 @@ MAX_BLOB_BYTES = 512 * 1024
 MAX_TREE_ENTRIES = 100_000
 MAX_REPOSITORIES = 32
 MAX_TOKEN_FILE_BYTES = _token_path.MAX_TOKEN_FILE_BYTES
+MAX_REQUEST_ATTEMPTS = 4
+MAX_RETRY_WAIT_SECONDS = 30.0
+_TRANSIENT_STATUSES = {500, 502, 503, 504}
 
 
 def fetch(
@@ -109,15 +112,10 @@ def fetch(
         raise RuntimeError(f"GitHub token environment variable is not configured: {token_env}")
 
     owns_client = client is None
+    # Authentication travels per request (see _get_json) so an injected
+    # client gets the same headers as the owned one.
     session = client or httpx.Client(
-        base_url="https://api.github.com",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        timeout=60,
-        follow_redirects=False,
+        base_url="https://api.github.com", timeout=60, follow_redirects=False
     )
     try:
         emitted = 0
@@ -258,34 +256,52 @@ def validate_token_path(path: Path) -> Path:
 
 
 def _get_json(client: httpx.Client, path: str, token: str) -> Any:
-    for attempt in range(4):
-        response = client.get(
-            path,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        )
-        if response.status_code in {429, 500, 502, 503, 504} and attempt < 3:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    for attempt in range(MAX_REQUEST_ATTEMPTS):
+        response = client.get(path, headers=headers)
+        rate_limited = _rate_limited(response)
+        if (rate_limited or response.status_code in _TRANSIENT_STATUSES) and (
+            attempt < MAX_REQUEST_ATTEMPTS - 1
+        ):
             delay = _retry_after(response, attempt)
             if delay is not None:
                 time.sleep(delay)
                 continue
+        if rate_limited:
+            raise RuntimeError(f"GitHub API request failed ({response.status_code}: rate limited)")
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as error:
             raise RuntimeError(f"GitHub API request failed ({response.status_code})") from error
         return json_payload(response)
-    raise RuntimeError("GitHub API request retry budget exhausted")
+    raise RuntimeError("GitHub API request retry budget exhausted")  # pragma: no cover
+
+
+def _rate_limited(response: httpx.Response) -> bool:
+    """GitHub signals primary and secondary rate limits with 429 or a marked 403."""
+    if response.status_code == 429:
+        return True
+    return response.status_code == 403 and (
+        response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
+    )
 
 
 def _retry_after(response: httpx.Response, attempt: int) -> float | None:
     """Return None when a server-directed wait exceeds the per-retry budget."""
     delay = retry_after_seconds(response.headers.get("retry-after"))
+    if delay is None and response.headers.get("x-ratelimit-remaining") == "0":
+        # A primary rate limit names the epoch second its window resets.
+        try:
+            delay = float(response.headers.get("x-ratelimit-reset", "")) - time.time()
+        except ValueError:
+            delay = None
     if delay is not None:
-        return max(0.1, delay) if delay <= 30.0 else None
-    return min(30.0, 0.5 * float(2**attempt))
+        return max(0.1, delay) if delay <= MAX_RETRY_WAIT_SECONDS else None
+    return min(MAX_RETRY_WAIT_SECONDS, 0.5 * float(2**attempt))
 
 
 def _decode_blob(

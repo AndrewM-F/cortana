@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 import httpx
@@ -62,7 +63,7 @@ def test_github_stops_when_server_retry_exceeds_budget(
     monkeypatch.setattr(github.time, "sleep", sleeps.append)
     with (
         _client(handler) as client,
-        pytest.raises(RuntimeError, match=r"GitHub API request failed \(429\)"),
+        pytest.raises(RuntimeError, match=r"GitHub API request failed \(429: rate limited\)"),
     ):
         github._get_json(client, "/rate-limited", "test-token")
     assert calls == 1
@@ -514,3 +515,61 @@ def test_github_fetch_validates_known_git_blob_vector(monkeypatch: pytest.Monkey
     assert [(doc.source_id, doc.content) for doc in docs] == [
         (f"acme/project:hello.py:{sha}", "hello\n")
     ]
+
+
+@pytest.mark.parametrize("primary_limit", [True, False])
+def test_github_retries_rate_limited_403(
+    monkeypatch: pytest.MonkeyPatch, primary_limit: bool
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+    headers = (
+        {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(time.time()) + 5)}
+        if primary_limit
+        else {"retry-after": "5"}
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.headers["authorization"] == "Bearer test-token"
+        if calls == 1:
+            return httpx.Response(403, headers=headers, json={}, request=request)
+        return _response(request, {"ok": True})
+
+    monkeypatch.setattr(github.time, "sleep", sleeps.append)
+    with _client(handler) as client:
+        assert github._get_json(client, "/limited", "test-token") == {"ok": True}
+    assert calls == 2
+    [delay] = sleeps
+    assert 3.0 <= delay <= 5.0
+
+
+def test_github_does_not_retry_permission_403_or_wait_out_long_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(github.time, "sleep", sleeps.append)
+
+    def forbidden(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403, headers={"x-ratelimit-remaining": "4999"}, json={}, request=request
+        )
+
+    with (
+        _client(forbidden) as client,
+        pytest.raises(RuntimeError, match=r"GitHub API request failed \(403\)$"),
+    ):
+        github._get_json(client, "/private", "test-token")
+
+    def exhausted(request: httpx.Request) -> httpx.Response:
+        reset = str(int(time.time()) + 3600)
+        headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": reset}
+        return httpx.Response(403, headers=headers, json={}, request=request)
+
+    with (
+        _client(exhausted) as client,
+        pytest.raises(RuntimeError, match=r"GitHub API request failed \(403: rate limited\)"),
+    ):
+        github._get_json(client, "/limited", "test-token")
+    assert sleeps == []

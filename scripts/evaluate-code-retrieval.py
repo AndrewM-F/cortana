@@ -62,27 +62,39 @@ def query_representation(strategy: str, query: str) -> array[float] | None:
     return vectorize(" ".join(subtokens(query)))
 
 
+def locate_declaration(document: dict[str, Any], source: str) -> tuple[int, int]:
+    """Return the 1-based line and byte offset of the document's symbol in its declaration.
+
+    The declaration is located by ``expected_fragment`` rather than a stored line number, so
+    unrelated edits that shift the file do not invalidate the fixture. The fragment must occur
+    exactly once as a whole identifier (``fn foo`` does not match ``fn foo_bar``) and contain
+    the symbol.
+    """
+    fragment = str(document["expected_fragment"])
+    symbol = str(document["symbol"])
+    if symbol not in fragment:
+        raise ValueError(f"expected_fragment for {document['id']} does not contain its symbol")
+    matches = list(re.finditer(rf"{re.escape(fragment)}(?![A-Za-z0-9_])", source))
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected_fragment {fragment!r} occurs {len(matches)} times in {document['path']}"
+        )
+    offset = matches[0].start() + fragment.index(symbol)
+    line = source.count("\n", 0, offset) + 1
+    return line, len(source[:offset].encode())
+
+
 def materialize_documents(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     documents: list[dict[str, Any]] = []
     for specification in manifest["documents"]:
         document = dict(specification)
         source = Path(document["path"]).read_text(encoding="utf-8")
-        lines = source.splitlines(keepends=True)
-        expected_line = int(document["expected_line"])
-        if expected_line < 1 or expected_line > len(lines):
-            raise ValueError(f"expected line is outside {document['path']}")
-        line = lines[expected_line - 1]
-        expected_fragment = str(document["expected_fragment"])
-        if expected_fragment not in line or document["symbol"] not in line:
-            raise ValueError(f"expected declaration drifted at {document['path']}:{expected_line}")
-        symbol_bytes = document["symbol"].encode()
-        line_start = len("".join(lines[: expected_line - 1]).encode())
-        start = line_start + line.encode().index(symbol_bytes)
-        end = start + len(symbol_bytes)
+        line, start = locate_declaration(document, source)
         document.update(
             source=source,
             text=source,
-            span={"start_byte": start, "end_byte": end},
+            line=line,
+            span={"start_byte": start, "end_byte": start + len(document["symbol"].encode())},
             lexical_tokens=sorted(set(tokens(f"{document['symbol']} {document['path']} {source}"))),
         )
         documents.append(document)
@@ -135,7 +147,7 @@ def span_is_correct(document: dict[str, Any]) -> bool:
     start = span["start_byte"]
     end = span["end_byte"]
     source = document["source"].encode()
-    line = document["source"].splitlines()[document["expected_line"] - 1]
+    line = document["source"].splitlines()[document["line"] - 1]
     return (
         0 <= start < end <= len(source)
         and source[start:end] == document["symbol"].encode()
