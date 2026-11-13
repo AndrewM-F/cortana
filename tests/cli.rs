@@ -883,7 +883,8 @@ fn offline_context_emits_cited_bundle_and_enforces_bounds() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"context\""))
-        .stdout(predicate::str::contains("### [1] Runbook"))
+        .stdout(predicate::str::contains("### [1] Evidence"))
+        .stdout(predicate::str::contains("Title: Runbook"))
         .stdout(predicate::str::contains("\"max_tokens\": 4096"))
         .stdout(predicate::str::contains("\"metrics\""));
 

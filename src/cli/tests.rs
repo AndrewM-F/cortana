@@ -1877,7 +1877,8 @@ async fn context_bundle_output_is_stable_cited_json() {
     )
     .await
     .expect("context bundle");
-    assert!(bundle.context.contains("### [1] Release runbook"));
+    assert!(bundle.context.contains("### [1] Evidence"));
+    assert!(bundle.context.contains("Title: Release runbook"));
     assert!(
         bundle
             .context
@@ -1902,7 +1903,8 @@ async fn context_bundle_output_is_stable_cited_json() {
     ] {
         assert!(json.contains(field), "missing {field} in {json}");
     }
-    assert!(json.contains("### [1] Release runbook"));
+    assert!(json.contains("### [1] Evidence"));
+    assert!(json.contains("Title: Release runbook"));
 }
 
 #[test]
