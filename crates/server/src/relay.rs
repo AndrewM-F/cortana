@@ -29,6 +29,10 @@ const MAILBOX_BUNDLE_LIMIT: usize = 64;
 const BUNDLE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 /// Bundles older than this are swept on access; the operator owns the disk.
 const RETENTION_DAYS: i64 = 14;
+const RELAY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Covers the largest bundle on a slow link; a stalled relay fails instead
+/// of hanging the sync that called it.
+const RELAY_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 struct RelayState {
     connection: Mutex<rusqlite::Connection>,
@@ -272,6 +276,20 @@ pub struct RemoteBundle {
     pub bytes: usize,
 }
 
+/// One HTTP client for every relay call. A pull lists the mailbox, then
+/// fetches and acknowledges each bundle: sharing the client reuses its
+/// connection pool and TLS setup instead of rebuilding both per request.
+fn relay_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(RELAY_CONNECT_TIMEOUT)
+            .timeout(RELAY_REQUEST_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// Push one sealed bundle to a relay mailbox (client side).
 pub async fn push_bundle(
     relay_url: &str,
@@ -279,7 +297,7 @@ pub async fn push_bundle(
     token: Option<&str>,
     payload: &[u8],
 ) -> Result<i64> {
-    let client = reqwest::Client::new();
+    let client = relay_client();
     let mut request = client
         .post(format!(
             "{}/v1/relay/bundles/{}",
@@ -308,7 +326,7 @@ pub async fn list_remote_bundles(
     recipient: &str,
     token: Option<&str>,
 ) -> Result<Vec<RemoteBundle>> {
-    let client = reqwest::Client::new();
+    let client = relay_client();
     let mut request = client.get(format!(
         "{}/v1/relay/bundles/{}",
         relay_url.trim_end_matches('/'),
@@ -351,7 +369,7 @@ pub async fn fetch_remote_bundle(
     id: i64,
     token: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let client = reqwest::Client::new();
+    let client = relay_client();
     let mut request = client.get(format!(
         "{}/v1/relay/bundles/{}/{}",
         relay_url.trim_end_matches('/'),
@@ -361,12 +379,27 @@ pub async fn fetch_remote_bundle(
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    let response = request.send().await.context("relay fetch failed")?;
+    let mut response = request.send().await.context("relay fetch failed")?;
     let status = response.status();
     if !status.is_success() {
         bail!("relay fetch rejected ({status})");
     }
-    Ok(response.bytes().await?.to_vec())
+    // A relay only accepts bundles up to the byte limit; refuse anything
+    // larger instead of buffering whatever the server sends.
+    if response
+        .content_length()
+        .is_some_and(|length| length > BUNDLE_BYTE_LIMIT as u64)
+    {
+        bail!("relay bundle exceeded {BUNDLE_BYTE_LIMIT} bytes");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("relay fetch body")? {
+        if body.len() + chunk.len() > BUNDLE_BYTE_LIMIT {
+            bail!("relay bundle exceeded {BUNDLE_BYTE_LIMIT} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Acknowledge (delete) a fetched bundle so the mailbox stays bounded.
@@ -376,7 +409,7 @@ pub async fn delete_remote_bundle(
     id: i64,
     token: Option<&str>,
 ) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = relay_client();
     let mut request = client.delete(format!(
         "{}/v1/relay/bundles/{}/{}",
         relay_url.trim_end_matches('/'),
@@ -418,6 +451,59 @@ mod tests {
         )
         .await
         .expect("response")
+    }
+
+    #[tokio::test]
+    async fn client_calls_share_one_client_and_bound_fetched_bundles() {
+        let directory = tempdir().expect("temp dir");
+        let server = RelayServer::open(directory.path(), Some("secret".into())).expect("relay");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let app = server.router();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let token = Some("secret");
+        let id = push_bundle(&url, "device-b", token, b"sealed")
+            .await
+            .expect("push");
+        let listed = list_remote_bundles(&url, "device-b", token)
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(
+            fetch_remote_bundle(&url, "device-b", id, token)
+                .await
+                .expect("fetch"),
+            b"sealed"
+        );
+        delete_remote_bundle(&url, "device-b", id, token)
+            .await
+            .expect("delete");
+        assert!(
+            list_remote_bundles(&url, "device-b", token)
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        assert!(std::ptr::eq(relay_client(), relay_client()));
+
+        // A misbehaving relay that serves more than the bundle limit is refused.
+        let oversized = Router::new().route(
+            "/v1/relay/bundles/{recipient}/{id}",
+            get(|| async { vec![0_u8; BUNDLE_BYTE_LIMIT + 1] }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let rogue = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, oversized).await });
+        let error = fetch_remote_bundle(&rogue, "device-b", 1, None)
+            .await
+            .expect_err("oversized bundle");
+        assert!(error.to_string().contains("exceeded"), "{error}");
     }
 
     #[tokio::test]

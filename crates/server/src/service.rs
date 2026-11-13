@@ -603,8 +603,9 @@ pub fn status() -> Result<ServiceReport> {
     }
     let domain = launch_domain()?;
     let launch_agents = launch_agents_directory()?;
-    let mut services = Vec::new();
-    for (name, label) in managed_services() {
+    // The Desktop polls this report: query the five jobs concurrently instead
+    // of paying five sequential `launchctl` round trips.
+    let services = in_parallel(managed_services(), |(name, label)| {
         let output = Command::new("launchctl")
             .args(["print", &format!("{domain}/{label}")])
             .output()?;
@@ -615,7 +616,7 @@ pub fn status() -> Result<ServiceReport> {
         } else {
             (None, None, None)
         };
-        services.push(ServiceStatus {
+        Ok(ServiceStatus {
             name,
             label,
             installed: launch_agents.join(format!("{label}.plist")).is_file(),
@@ -623,8 +624,10 @@ pub fn status() -> Result<ServiceReport> {
             state: state.or_else(|| loaded.then(|| "loaded".into())),
             pid,
             last_exit_status,
-        });
-    }
+        })
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     Ok(ServiceReport {
         platform: std::env::consts::OS,
         supported: true,
@@ -838,12 +841,42 @@ fn launchctl_job_loaded(domain: &str, label: &str) -> Result<bool> {
 }
 
 fn launch_domain() -> Result<String> {
-    let output = Command::new("id").arg("-u").output()?;
-    anyhow::ensure!(output.status.success(), "could not determine user ID");
-    Ok(format!(
-        "gui/{}",
-        String::from_utf8_lossy(&output.stdout).trim()
-    ))
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        Ok(format!("gui/{}", unsafe { libc::getuid() }))
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("launchd services are only available on macOS")
+    }
+}
+
+/// Map each item on its own scoped thread and return the results in input
+/// order. Service status shells out once or twice per service; running those
+/// commands side by side keeps the polled report fast.
+fn in_parallel<I, T, F>(items: I, map: F) -> Vec<T>
+where
+    I: IntoIterator,
+    I::Item: Send,
+    T: Send,
+    F: Fn(I::Item) -> T + Sync,
+{
+    let map = &map;
+    std::thread::scope(|scope| {
+        let handles = items
+            .into_iter()
+            .map(|item| scope.spawn(move || map(item)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
 }
 
 fn launch_agents_directory() -> Result<PathBuf> {
@@ -998,9 +1031,9 @@ fn status_systemd() -> Result<ServiceReport> {
         });
     }
     let unit_directory = systemd_unit_directory()?;
-    let services = managed_services()
-        .map(|(name, label)| systemd_service_status(name, label, &unit_directory))
-        .collect::<Vec<_>>();
+    let services = in_parallel(managed_services(), |(name, label)| {
+        systemd_service_status(name, label, &unit_directory)
+    });
     Ok(ServiceReport {
         platform: std::env::consts::OS,
         supported: true,
@@ -1022,8 +1055,21 @@ fn systemd_service_status(
     let installed = unit_directory.join(service_unit).is_file()
         && (!matches!(name, "sync" | "backup" | "vault")
             || unit_directory.join(systemd_timer_unit(name)).is_file());
-    let control = systemd_show(control_unit);
-    let service = systemd_show(service_unit);
+    let (control, service) = if control_unit == service_unit {
+        let shown = systemd_show(service_unit);
+        (shown.clone(), shown)
+    } else {
+        std::thread::scope(|scope| {
+            let control = scope.spawn(|| systemd_show(control_unit));
+            let service = systemd_show(service_unit);
+            (
+                control
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                service,
+            )
+        })
+    };
     let (state, pid, _) = control
         .as_ref()
         .map(|(_, body)| parse_systemd_status(body))
