@@ -26,10 +26,15 @@ commands:
   release-setup:
     description: The toolchain .mise.toml pins, the aws CLI, the dependencies and the release inputs
     steps:
+      # mise and the tools it installs are cached per architecture until .mise.toml changes.
+      - restore_cache:
+          keys:
+            - release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}
       - run:
           name: Install mise, the pinned tools and the aws CLI
           command: |
-            curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh
+            [ -x "$HOME/.local/bin/mise" ] ||
+              curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh
             "$HOME/.local/bin/mise" trust --yes "$PWD/.mise.toml"
             "$HOME/.local/bin/mise" install --yes
             # A static PATH prefix: bun's script shells source BASH_ENV too, and a live `mise env`
@@ -42,13 +47,24 @@ commands:
                 unzip -q /tmp/awscli.zip -d /tmp && sudo /tmp/aws/install
               fi
             fi
+      - save_cache:
+          key: release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}
+          paths: [~/.local/bin/mise, ~/.local/share/mise]
       # The framework's release script reads GitLab's CI variable names. The run id signs into the
       # descriptors and must be a positive integer: the build number, not the workflow id (a UUID).
       - run:
           name: Map CircleCI's release inputs to the release script's names
           command: |
             echo "export CI_COMMIT_TAG=\"$CIRCLE_TAG\" CI_COMMIT_SHA=\"$CIRCLE_SHA1\" CI_PIPELINE_ID=\"$CIRCLE_BUILD_NUM\"" >> "$BASH_ENV"
+      # bun's download cache, reused while bun.lock is unchanged (and as a base when it changes).
+      - restore_cache:
+          keys:
+            - release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}
+            - release-bun-v1-{{ arch }}-
       - run: bun install --frozen-lockfile
+      - save_cache:
+          key: release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}
+          paths: [~/.bun/install/cache]
 
 jobs:
   release:
