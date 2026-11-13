@@ -61,7 +61,14 @@ test("releases run the framework's adea-desktop-release for the Electrobun app",
       DESKTOP_RELEASE_APP_DIR: 'apps/desktop-electrobun',
       ADEA_APP_RENDERER: 'native',
     })
-  const setup = config.commands['release-setup'].steps.map((step) => step.run?.command ?? step.run)
+  const steps = config.commands['release-setup'].steps
+  const setup = steps.flatMap((step) => (step.run ? [step.run.command ?? step.run] : []))
+  // mise and bun's download cache are reused per architecture while what pins them is unchanged.
+  const cacheKeys = steps.flatMap((step) => (step.save_cache ? [step.save_cache.key] : []))
+  assert.deepEqual(cacheKeys, [
+    'release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}',
+    'release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}',
+  ])
   assert.ok(setup.some((command) => command.includes('CI_COMMIT_TAG=\\"$CIRCLE_TAG\\"')))
   // Descriptor signing takes only a positive integer run id, never the workflow id (a UUID).
   assert.ok(setup.some((command) => command.includes('CI_PIPELINE_ID=\\"$CIRCLE_BUILD_NUM\\"')))
