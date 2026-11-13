@@ -662,7 +662,11 @@ impl SourceJobs {
         approved: bool,
     ) -> Result<InitialSyncOutcome, String> {
         let source = settings::configured_source(config_path, source_name)?;
-        let data_dir = PathBuf::from(settings::load_at(config_path)?.runtime.data_dir);
+        let data_dir = PathBuf::from(
+            settings::load_without_secret_states_at(config_path)?
+                .runtime
+                .data_dir,
+        );
         match operation {
             InitialSyncOperation::Plan => self
                 .build_initial_sync_plan(config_path, &source, budget, &data_dir)

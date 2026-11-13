@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::types::Type;
+use rusqlite::types::{Type, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
     params_from_iter,
@@ -680,6 +680,8 @@ impl Store {
                ON documents(updated_at DESC,id DESC);
              CREATE INDEX IF NOT EXISTS idx_document_links_target
                ON document_links(target);
+             CREATE INDEX IF NOT EXISTS idx_documents_uri
+               ON documents(uri) WHERE uri IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_chunks_document_ordinal
                ON chunks(document_id,ordinal);
              CREATE INDEX IF NOT EXISTS idx_sync_runs_source
@@ -1299,6 +1301,42 @@ fn embedding_is_compatible(embedding: &[f32], expected_dimension: Option<usize>)
     !embedding.is_empty()
         && expected_dimension.is_none_or(|dimension| embedding.len() == dimension)
         && embedding.iter().all(|value| value.is_finite())
+}
+
+fn embedding_norm(embedding: &[f32]) -> f32 {
+    embedding
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt()
+}
+
+/// Cosine similarity between `query` (whose norm the caller computed once)
+/// and a little-endian `f32` blob, without decoding the blob into a vector.
+/// The accumulation order matches [`cosine`], so both return bit-identical
+/// scores for the same inputs.
+fn cosine_with_encoded(query: &[f32], query_norm: f32, encoded: &[u8]) -> Result<f32> {
+    let (values, remainder) = encoded.as_chunks::<4>();
+    anyhow::ensure!(
+        remainder.is_empty(),
+        "embedding blob length is not divisible by four"
+    );
+    if values.len() != query.len() || query.is_empty() {
+        return Ok(0.0);
+    }
+    let mut dot = 0.0_f32;
+    let mut stored_norm = 0.0_f32;
+    for (left, bytes) in query.iter().zip(values) {
+        let right = f32::from_le_bytes(*bytes);
+        dot += left * right;
+        stored_norm += right * right;
+    }
+    let stored_norm = stored_norm.sqrt();
+    Ok(if query_norm == 0.0 || stored_norm == 0.0 {
+        0.0
+    } else {
+        dot / (query_norm * stored_norm)
+    })
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f32 {

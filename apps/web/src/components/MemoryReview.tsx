@@ -340,27 +340,43 @@ export function MemoryReview(props: {
     disposed = true
   })
 
-  const refresh = async () => {
+  // The canonical, derived and consolidation reads depend only on the client
+  // and project, so a query or view change refetches the candidates alone.
+  let loadedScope: { client: MemoryReviewClient; project: string | undefined } | null = null
+  const refresh = async (candidatesOnly = false) => {
     const version = ++refreshVersion
+    const scope = { client: client(), project: props.project }
+    const full =
+      !candidatesOnly ||
+      loadedScope?.client !== scope.client ||
+      loadedScope?.project !== scope.project
     setLoading(true)
     setError('')
     try {
-      const [nextCandidates, nextCanonical, nextDerived, consolidationState] = await Promise.all([
-        client().listCandidates(
-          props.project,
+      const [nextCandidates, scoped] = await Promise.all([
+        scope.client.listCandidates(
+          scope.project,
           query().trim() || undefined,
           view() === 'all' ? undefined : view()
         ),
-        client().listCanonical(props.project),
-        client().listDerived(props.project),
-        client().getConsolidationState(),
+        full
+          ? Promise.all([
+              scope.client.listCanonical(scope.project),
+              scope.client.listDerived(scope.project),
+              scope.client.getConsolidationState(),
+            ])
+          : null,
       ])
       if (version !== refreshVersion) return
       setCandidates(nextCandidates)
-      setCanonical(nextCanonical.slice(0, 100))
-      setDerived(nextDerived)
-      setPaused(consolidationState.paused)
-      setCanControl(consolidationState.canControl)
+      if (scoped) {
+        const [nextCanonical, nextDerived, consolidationState] = scoped
+        setCanonical(nextCanonical.slice(0, 100))
+        setDerived(nextDerived)
+        setPaused(consolidationState.paused)
+        setCanControl(consolidationState.canControl)
+        loadedScope = scope
+      }
       setSelectedId((current) =>
         nextCandidates.some((candidate) => candidate.id === current)
           ? current
@@ -388,7 +404,7 @@ export function MemoryReview(props: {
     setSelectedId('')
     setSelectedIds(new Set<string>())
     setEditing(false)
-    const timer = window.setTimeout(() => void refresh(), 200)
+    const timer = window.setTimeout(() => void refresh(true), 200)
     onCleanup(() => {
       ++refreshVersion
       window.clearTimeout(timer)
@@ -398,6 +414,7 @@ export function MemoryReview(props: {
   createEffect(() => {
     client()
     void props.project
+    loadedScope = null
     setCanonical([])
     setDerived(null)
     setPaused(false)

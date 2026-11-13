@@ -135,8 +135,10 @@ pub async fn reconcile_connectors(
 }
 
 async fn connector_needs_reconcile(cli: &CortanaCli, connector_workspace: Option<&Path>) -> bool {
-    let connector = connector_status(connector_workspace).await;
-    let bundled_version = runtime_version(cli).await;
+    // Both probes spawn a process (the connector's Python entry point is the
+    // slow one); run them together so the startup check costs the slower one.
+    let (connector, bundled_version) =
+        tokio::join!(connector_status(connector_workspace), runtime_version(cli));
     let cortana = bundled_runtime_status(bundled_version.as_ref());
     should_reconcile_connector(&connector, cortana.version.as_deref())
 }
@@ -368,7 +370,7 @@ fn release_version(value: &str) -> Option<&str> {
 }
 
 async fn embedding_runtime_status(config_path: &Path) -> ToolStatus {
-    let settings = settings::load_at(config_path).ok();
+    let settings = settings::load_without_secret_states_at(config_path).ok();
     let required = settings
         .as_ref()
         .is_none_or(|snapshot| snapshot.embedding.provider == "local");

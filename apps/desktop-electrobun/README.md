@@ -72,26 +72,17 @@ On a platform Cortana does not release, the commands report `unavailable`.
 ## Release lane
 
 `release-config.json` is the framework release configuration: macOS arm64, Windows x64 and
-Linux x64 installers and update archives named `Cortana-<tag>-<platform>...`, dev, daily and
+Linux x64 installers and update archives named `Cortana-<tag>-<platform>...`, daily and
 stable descriptors per platform, the version from `apps/web/package.json` on Release Please
 tags, and both sidecars (`cortana-desktop-bridge`, `cortana`), which installer qualification and
-update staging require. The `release:*` scripts are the ones the framework's reusable release
-workflows call.
+update staging require. The `release:*` scripts are the ones the framework's release CLIs call.
 
-Pull requests build and smoke-launch the dev shell on each OS. The release payload is built,
-staged, inspected and installer-qualified on all three OSes by the release lane, which cuts a dev
-release on every push to main.
-
-Publishing runs on the framework's reusable `desktop-release-control.yml`,
-`desktop-release-assets.yml` and `desktop-release-finalize.yml`, called from the workflows of the
-same names in `.github/workflows/` and pinned to a full framework commit SHA. `releaseWorkflows`
-names the control and assets callers, the only runs the framework CLIs accept as release
-provenance. There are no dev releases. The daily schedule cuts a daily and then promotes
-a qualified daily to stable, and finalize publishes the Release Please draft after a successful
-daily assets run; [docs/release-policy.md](../../docs/release-policy.md) has the details. The
-assets caller passes the update-signing key from the `DESKTOP_UPDATE_SIGNING_KEY` secret as the
+Merge requests build and smoke-launch the dev shell. Releases run on CircleCI from each Release
+Please tag (`.circleci/config.yml`, workflow `desktop-release`): the framework's
+`adea-desktop-release` builds, signs and publishes the daily, then promotes a qualified daily to
+stable after the soak. There are no dev releases. The lane passes the update-signing key as the
 framework's `ADEA_RELEASE_SIGNING_KEY` with key id `cortana-desktop-2026b`, whose public key is in
-`releaseSigningKeys`.
+`releaseSigningKeys`; [docs/release-policy.md](../../docs/release-policy.md) has the details.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;
 the bridge runs them concurrently. Any other command fails with "is not available in this

@@ -659,3 +659,45 @@ test('mobile support launch pending after sheet close is cleared when the app un
     else Reflect.deleteProperty(window, 'matchMedia')
   }
 })
+test('a completed recovered source job does not leave the boot state loading', async () => {
+  // Launch recovers finished jobs, whose completion triggers its own status
+  // read. That read must not strand the first poll's end of the boot state.
+  const { demoStatus } = await import('./demo/demo')
+  const first = Promise.withResolvers<typeof demoStatus>()
+  const originalStatus = state.status
+  let reads = 0
+  state.status = () => {
+    reads += 1
+    return reads === 1 ? first.promise : Promise.resolve(demoStatus)
+  }
+  state.recoveredSourceJobs = [
+    {
+      id: 'job-recovered-1',
+      operation: 'validation',
+      source: 'work-code',
+      kind: 'filesystem',
+      project: 'work',
+      acl: ['work'],
+      status: 'succeeded',
+      summary: 'Validated work-code',
+      log: '',
+      started_at_unix_seconds: 1785000000,
+      completed_at_unix_seconds: 1785000010,
+      exit_code: 0,
+      retryable: false,
+      writes_indexed_data: false,
+      budget: null,
+    },
+  ]
+  try {
+    render(() => <App />)
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2))
+    await act(async () => {
+      first.resolve(demoStatus)
+      await first.promise
+    })
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'Answer' })).toBeNull())
+  } finally {
+    state.status = originalStatus
+  }
+})

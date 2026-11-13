@@ -19,45 +19,82 @@ impl Store {
         limit: usize,
         principal_acl: &[String],
     ) -> Result<Vec<(String, f32)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // This is a brute-force scan over every chunk in scope, so keep the
+        // per-row work minimal: decide each distinct ACL once, skip rows the
+        // principal cannot see before decoding their vectors, score blobs in
+        // place without allocating a `Vec<f32>`, and allocate a row's id only
+        // when it enters the top-`limit` heap.
+        let query_norm = embedding_norm(query_embedding);
         let connection = self.connection.lock().expect("store lock poisoned");
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT c.id,c.embedding_blob,c.embedding_json,d.acl_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
              WHERE (?1 IS NULL OR d.project=?1) AND (?2 IS NULL OR d.source=?2)",
         )?;
-        let rows = statement.query_map(params![project, source], |row| {
-            let id = row.get::<_, String>(0)?;
-            let blob = row.get::<_, Option<Vec<u8>>>(1)?;
-            let json = row.get::<_, String>(2)?;
-            let acl = serde_json::from_str::<Vec<String>>(&row.get::<_, String>(3)?).map_err(
-                |error| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error)),
-            )?;
-            let embedding = blob.map_or_else(
-                || {
-                    serde_json::from_str(&json).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
-                    })
-                },
-                |blob| {
-                    decode_embedding(&blob).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(1, Type::Blob, error.into())
-                    })
-                },
-            )?;
-            Ok((id, cosine(query_embedding, &embedding), acl))
-        })?;
+        let mut rows = statement.query(params![project, source])?;
+        let mut acl_decisions = HashMap::<String, bool>::new();
         let mut best = BinaryHeap::<Reverse<SemanticCandidate>>::with_capacity(limit);
-        for row in rows {
-            let (id, score, acl) = row?;
-            if !acl_allows(&acl, principal_acl) {
+        while let Some(row) = rows.next()? {
+            let acl_json = row.get_ref(3)?.as_str()?;
+            let allowed = match acl_decisions.get(acl_json) {
+                Some(allowed) => *allowed,
+                None => {
+                    let acl = serde_json::from_str::<Vec<String>>(acl_json).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error))
+                    })?;
+                    let allowed = acl_allows(&acl, principal_acl);
+                    acl_decisions.insert(acl_json.to_owned(), allowed);
+                    allowed
+                }
+            };
+            if !allowed {
                 continue;
             }
-            let candidate = SemanticCandidate { id, score };
+            let score = match row.get_ref(1)? {
+                ValueRef::Blob(blob) => cosine_with_encoded(query_embedding, query_norm, blob)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(1, Type::Blob, error.into())
+                    })?,
+                ValueRef::Null => {
+                    let embedding = serde_json::from_str::<Vec<f32>>(row.get_ref(2)?.as_str()?)
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                2,
+                                Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    cosine(query_embedding, &embedding)
+                }
+                other => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        1,
+                        "embedding_blob".into(),
+                        other.data_type(),
+                    )
+                    .into());
+                }
+            };
+            let id = row.get_ref(0)?.as_str()?;
             if best.len() < limit {
-                best.push(Reverse(candidate));
-            } else if best.peek().is_some_and(|current| candidate > current.0) {
+                best.push(Reverse(SemanticCandidate {
+                    id: id.to_owned(),
+                    score,
+                }));
+            } else if best.peek().is_some_and(|current| {
+                score
+                    .total_cmp(&current.0.score)
+                    .then_with(|| id.cmp(current.0.id.as_str()))
+                    .is_gt()
+            }) {
                 best.pop();
-                best.push(Reverse(candidate));
+                best.push(Reverse(SemanticCandidate {
+                    id: id.to_owned(),
+                    score,
+                }));
             }
         }
         let mut ranked = best

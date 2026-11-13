@@ -40,7 +40,8 @@ fn main() -> ExitCode {
         Ok(autostart) => autostart,
         Err(error) => return usage_error(&error),
     };
-    let backend = match BackendClient::new() {
+    let config_path = settings::default_config_path();
+    let backend = match BackendClient::new(config_path.clone()) {
         Ok(backend) => backend,
         Err(error) => {
             eprintln!("cortana-desktop-bridge: build the Cortana runtime client: {error}");
@@ -49,7 +50,7 @@ fn main() -> ExitCode {
     };
     let context = BridgeContext {
         desktop_version: arguments.desktop_version,
-        config_path: settings::default_config_path(),
+        config_path,
         backend,
         cli: CortanaCli::new(arguments.cortana_cli),
         // A build without the workspace still serves everything else; the

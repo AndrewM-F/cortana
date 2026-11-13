@@ -71,7 +71,7 @@ release_batching_schedule: '23 12 * * *'
 release_batching_prerelease: true
 release_defer_publication: true
 release_prerelease: true
-# Desktop dev/daily cuts and stable promotion are repository-owned: desktop-release-control.yml.
+# Desktop daily cuts and stable promotion are repository-owned: .circleci/config.yml.
 monorepo_tool: vite-plus
 
 # Preserve the existing application formatter explicitly.

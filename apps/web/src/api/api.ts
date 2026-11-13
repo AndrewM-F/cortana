@@ -169,7 +169,7 @@ export async function setDesktopAutostart(enabled: boolean): Promise<DesktopInfo
 
 export async function getDesktopServices(): Promise<DesktopServiceReport> {
   if (!isDesktopApp) throw new Error('Service status is available in Cortana Desktop')
-  return invokeDesktop<DesktopServiceReport>('desktop_services_status')
+  return parseDesktopServiceReport(await invokeDesktop<unknown>('desktop_services_status'))
 }
 
 export async function installDesktopServices(): Promise<DesktopServiceReport> {
@@ -453,7 +453,8 @@ export async function startDesktopInitialSync(
 
 export async function getStatus(signal?: AbortSignal): Promise<BrainStatus> {
   if (isDemoMode) return (await import('../demo/demo')).demoStatus
-  if (isDesktopApp) return invokeDesktop<BrainStatus>('brain_status', undefined, signal)
+  if (isDesktopApp)
+    return parseBrainStatus(await invokeDesktop<unknown>('brain_status', undefined, signal))
   const response = await authorizedFetch('/v1/status', { signal })
   if (!response.ok) {
     // A local embedding restart can temporarily block the first statistics
@@ -497,16 +498,18 @@ export async function getContext(
     }
   }
   if (isDesktopApp) {
-    return invokeDesktop<ContextBundle>(
-      'brain_context',
-      {
-        request: {
-          query,
-          project: project || null,
-          source: source || null,
+    return parseContextBundle(
+      await invokeDesktop<unknown>(
+        'brain_context',
+        {
+          request: {
+            query,
+            project: project || null,
+            source: source || null,
+          },
         },
-      },
-      signal
+        signal
+      )
     )
   }
   const response = await authorizedFetch('/v1/context', {
@@ -542,7 +545,7 @@ export async function getReflection(
     source: source || null,
   }
   if (isDesktopApp) {
-    return invokeDesktop<ReflectResponse>('brain_reflect', { request }, signal)
+    return parseReflectResponse(await invokeDesktop<unknown>('brain_reflect', { request }, signal))
   }
   const response = await authorizedFetch('/v1/memory/reflect', {
     method: 'POST',
@@ -604,11 +607,13 @@ export async function classifyMemoryCandidate(id: string): Promise<MemoryCandida
     return { ...demoMemoryClassification, candidate_id: id }
   }
   if (isDesktopApp) {
-    return invokeDesktop<MemoryCandidateClassification>('brain_memory_candidate_action', {
-      id,
-      action: 'classify',
-      request: null,
-    })
+    return parseMemoryCandidateClassification(
+      await invokeDesktop<unknown>('brain_memory_candidate_action', {
+        id,
+        action: 'classify',
+        request: null,
+      })
+    )
   }
   const response = await authorizedFetch(
     `/v1/memory/candidates/${encodeURIComponent(id)}/classify`,
@@ -642,11 +647,13 @@ export async function actOnMemoryCandidate(
   }
   const request = { policy: consolidationPolicy(policy), edit: edit || null }
   if (isDesktopApp) {
-    return invokeDesktop<MemoryCandidateActionResult>('brain_memory_candidate_action', {
-      id,
-      action,
-      request,
-    })
+    return parseMemoryCandidateActionResult(
+      await invokeDesktop<unknown>('brain_memory_candidate_action', {
+        id,
+        action,
+        request,
+      })
+    )
   }
   if (action === 'edit-approve') {
     const edited = await authorizedFetch(`/v1/memory/candidates/${encodeURIComponent(id)}/edit`, {
@@ -729,7 +736,9 @@ export async function listDerivedMemories(project?: string): Promise<DerivedMemo
   if (isDemoMode) return (await import('../demo/demo')).demoDerivedMemories
   const request = { project: project || null, limit: 64 }
   if (isDesktopApp) {
-    return invokeDesktop<DerivedMemoryResponse>('brain_memory_derived', { request })
+    return parseDerivedMemoryResponse(
+      await invokeDesktop<unknown>('brain_memory_derived', { request })
+    )
   }
   const query = new URLSearchParams({ limit: '64' })
   if (project) query.set('project', project)
@@ -745,7 +754,7 @@ export async function listCanonicalMemories(project?: string): Promise<AgentMemo
   }
   const request = { project: project || null, limit: 100 }
   if (isDesktopApp) {
-    return invokeDesktop<AgentMemory[]>('brain_memory_export', { request })
+    return parseAgentMemories(await invokeDesktop<unknown>('brain_memory_export', { request }))
   }
   const query = new URLSearchParams({ limit: '100' })
   if (project) query.set('project', project)
@@ -814,18 +823,20 @@ export async function getDocuments(
     return { documents, next_cursor: null }
   }
   if (isDesktopApp) {
-    return invokeDesktop<BrainDocumentPage>(
-      'brain_documents',
-      {
-        request: {
-          project: project || null,
-          source: source || null,
-          query: query || null,
-          cursor: cursor || null,
-          limit: 50,
+    return parseBrainDocumentPage(
+      await invokeDesktop<unknown>(
+        'brain_documents',
+        {
+          request: {
+            project: project || null,
+            source: source || null,
+            query: query || null,
+            cursor: cursor || null,
+            limit: 50,
+          },
         },
-      },
-      signal
+        signal
+      )
     )
   }
   const params = new URLSearchParams({ limit: '50' })
@@ -868,7 +879,7 @@ export async function getDocument(id: string, signal?: AbortSignal): Promise<Bra
     }
   }
   if (isDesktopApp) {
-    return invokeDesktop<BrainDocument>('brain_document', { id }, signal)
+    return parseBrainDocument(await invokeDesktop<unknown>('brain_document', { id }, signal))
   }
   const response = await authorizedFetch(`/v1/documents/${encodeURIComponent(id)}`, { signal })
   if (!response.ok) throw new Error(`Document read failed (${response.status})`)
@@ -1060,16 +1071,18 @@ export async function getAnswer(
     }
   }
   if (isDesktopApp) {
-    return invokeDesktop<AnswerResponse>(
-      'brain_answer',
-      {
-        request: {
-          query,
-          project: project || null,
-          source: source || null,
+    return parseAnswerResponse(
+      await invokeDesktop<unknown>(
+        'brain_answer',
+        {
+          request: {
+            query,
+            project: project || null,
+            source: source || null,
+          },
         },
-      },
-      signal
+        signal
+      )
     )
   }
   const response = await authorizedFetch('/v1/answer', {

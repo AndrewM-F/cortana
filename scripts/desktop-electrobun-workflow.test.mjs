@@ -139,15 +139,6 @@ test('the desktop aggregate gates every lane and rejects unexpected skips', () =
 
 test('release payloads are built and qualified by the release lane, not on pull requests', () => {
   assert.doesNotMatch(workflow, /electrobun_release|build:release/)
-  const assets = readFileSync(
-    new URL('../.github/workflows/desktop-release-assets.yml', import.meta.url),
-    'utf8'
-  )
-  assert.match(
-    assets,
-    /uses: adea-ai\/app-framework\/\.github\/workflows\/desktop-release-assets\.yml@[0-9a-f]{40}/
-  )
-  assert.match(assets, /platforms: '\["macos-arm64","windows-x64","linux-x64"\]'/)
 })
 
 function requiresDesktop(paths) {

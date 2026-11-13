@@ -13,7 +13,7 @@ use crate::settings;
 /// Open the configured secret file in the user's editor and record the open
 /// (never the contents) in the desktop audit log.
 pub fn open_secret_file(config_path: &Path) -> Result<(), String> {
-    let path = settings::load_at(config_path)?.secret_file_path;
+    let path = settings::load_without_secret_states_at(config_path)?.secret_file_path;
     if !Path::new(&path).is_file() {
         return Err("secret file is unavailable".into());
     }
@@ -214,7 +214,7 @@ fn configured_file_target(config_path: &Path, url: &Url) -> Result<PathBuf, Stri
         .map_err(|_| "file links must contain an absolute local path".to_string())?;
     let target =
         fs::canonicalize(&target).map_err(|error| format!("resolve local source path: {error}"))?;
-    let settings = settings::load_at(config_path)?;
+    let settings = settings::load_without_secret_states_at(config_path)?;
     let roots = settings
         .sources
         .iter()
