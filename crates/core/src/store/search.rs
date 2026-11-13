@@ -24,7 +24,8 @@ impl Store {
     /// 16k-document benchmark the exact top 80 needed at most the 87 best
     /// approximate candidates; this keeps 224. Rows without a quantized
     /// vector (written by an older binary, or not quantizable) are always
-    /// rescored.
+    /// rescored. With the vector cache configured, the scan reads the same
+    /// rows from memory (see `vector_cache`).
     pub fn semantic_ids_scoped(
         &self,
         query_embedding: &[f32],
@@ -64,92 +65,111 @@ impl Store {
                 principal_acl,
             );
         }
-        // Visibility of every document in scope, by rowid, from the covering
-        // scope index. Each distinct ACL is parsed once.
-        let mut acl_decisions = HashMap::<String, Option<bool>>::new();
-        let mut visible = HashMap::<i64, bool>::new();
-        {
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT d.rowid,d.acl_json,d.id FROM documents d WHERE {}",
-                document_scope_filter(project, source)
-            ))?;
-            let mut rows = statement.query(params![project, source])?;
-            while let Some(row) = rows.next()? {
-                let acl_json = row.get_ref(1)?.as_str()?;
-                let decision = match acl_decisions.get(acl_json) {
-                    Some(decision) => *decision,
-                    None => {
-                        let decision = serde_json::from_str::<Vec<String>>(acl_json)
-                            .ok()
-                            .map(|acl| acl_allows(&acl, principal_acl));
-                        acl_decisions.insert(acl_json.to_owned(), decision);
-                        decision
-                    }
-                };
-                if decision.is_none() {
-                    tracing::warn!(
-                        document_id = row.get_ref(2)?.as_str()?,
-                        "skipping the chunks of a document with an unreadable ACL in a vector search"
-                    );
-                }
-                visible.insert(row.get(0)?, decision == Some(true));
-            }
-        }
-        // An unscoped search reads `chunk_vectors` in order; a scoped one
-        // walks the documents in scope and their vector rowids through the
-        // covering indexes, then looks each vector up by rowid.
-        let sql = if project.is_none() && source.is_none() {
-            "SELECT v.chunk_rowid,v.document_rowid,v.quantized FROM chunk_vectors v
-             WHERE ?1 IS NULL AND ?2 IS NULL"
-                .to_owned()
-        } else {
-            format!(
-                "SELECT v.chunk_rowid,v.document_rowid,v.quantized
-                 FROM documents d
-                 CROSS JOIN chunk_vectors v ON v.document_rowid=d.rowid
-                 WHERE {}",
-                document_scope_filter(project, source)
-            )
-        };
         let keep = limit.saturating_mul(2).saturating_add(64);
         let mut prefilter = ApproximateTopK::new(keep);
         let mut rescore_always = Vec::new();
-        {
-            let mut statement = connection.prepare_cached(&sql)?;
-            let mut rows = statement.query(params![project, source])?;
-            // A document's chunks are stored together, so most rows reuse
-            // the previous row's decision.
-            let mut last_document: Option<(i64, bool)> = None;
-            while let Some(row) = rows.next()? {
-                let chunk_rowid: i64 = row.get(0)?;
-                let Some(document_rowid) = row.get::<_, Option<i64>>(1)? else {
-                    rescore_always.push(chunk_rowid);
-                    continue;
-                };
-                let allowed = match last_document {
-                    Some((rowid, allowed)) if rowid == document_rowid => allowed,
-                    _ => {
-                        let allowed = visible.get(&document_rowid).copied().unwrap_or(false);
-                        last_document = Some((document_rowid, allowed));
-                        allowed
-                    }
-                };
-                if !allowed {
-                    continue;
-                }
-                match row.get_ref(2)? {
-                    ValueRef::Blob(quantized) if quantized.len() == query_embedding.len() => {
-                        prefilter.offer(
-                            cosine_with_quantized(query_embedding, query_norm, quantized),
-                            chunk_rowid,
+        let cached = if self.vector_cache.enabled() {
+            self.vector_cache.snapshot(&connection)?
+        } else {
+            None
+        };
+        let visibility = if let Some(snapshot) = cached {
+            let visible = snapshot.visibility(project, source, principal_acl);
+            snapshot.scan(
+                query_embedding,
+                query_norm,
+                project.is_some() || source.is_some(),
+                &visible,
+                |score, chunk_rowid| prefilter.offer(score, chunk_rowid),
+                |chunk_rowid| rescore_always.push(chunk_rowid),
+            );
+            Visibility::Cached { snapshot, visible }
+        } else {
+            // Visibility of every document in scope, by rowid, from the covering
+            // scope index. Each distinct ACL is parsed once.
+            let mut acl_decisions = HashMap::<String, Option<bool>>::new();
+            let mut visible = HashMap::<i64, bool>::new();
+            {
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT d.rowid,d.acl_json,d.id FROM documents d WHERE {}",
+                    document_scope_filter(project, source)
+                ))?;
+                let mut rows = statement.query(params![project, source])?;
+                while let Some(row) = rows.next()? {
+                    let acl_json = row.get_ref(1)?.as_str()?;
+                    let decision = match acl_decisions.get(acl_json) {
+                        Some(decision) => *decision,
+                        None => {
+                            let decision = serde_json::from_str::<Vec<String>>(acl_json)
+                                .ok()
+                                .map(|acl| acl_allows(&acl, principal_acl));
+                            acl_decisions.insert(acl_json.to_owned(), decision);
+                            decision
+                        }
+                    };
+                    if decision.is_none() {
+                        tracing::warn!(
+                            document_id = row.get_ref(2)?.as_str()?,
+                            "skipping the chunks of a document with an unreadable ACL in a vector search"
                         );
                     }
-                    // Pending, unquantizable, or of another dimension (which
-                    // scores zero, tied with every other such row).
-                    _ => rescore_always.push(chunk_rowid),
+                    visible.insert(row.get(0)?, decision == Some(true));
                 }
             }
-        }
+            // An unscoped search reads `chunk_vectors` in order; a scoped one
+            // walks the documents in scope and their vector rowids through the
+            // covering indexes, then looks each vector up by rowid.
+            let sql = if project.is_none() && source.is_none() {
+                "SELECT v.chunk_rowid,v.document_rowid,v.quantized FROM chunk_vectors v
+                 WHERE ?1 IS NULL AND ?2 IS NULL"
+                    .to_owned()
+            } else {
+                format!(
+                    "SELECT v.chunk_rowid,v.document_rowid,v.quantized
+                     FROM documents d
+                     CROSS JOIN chunk_vectors v ON v.document_rowid=d.rowid
+                     WHERE {}",
+                    document_scope_filter(project, source)
+                )
+            };
+            {
+                let mut statement = connection.prepare_cached(&sql)?;
+                let mut rows = statement.query(params![project, source])?;
+                // A document's chunks are stored together, so most rows reuse
+                // the previous row's decision.
+                let mut last_document: Option<(i64, bool)> = None;
+                while let Some(row) = rows.next()? {
+                    let chunk_rowid: i64 = row.get(0)?;
+                    let Some(document_rowid) = row.get::<_, Option<i64>>(1)? else {
+                        rescore_always.push(chunk_rowid);
+                        continue;
+                    };
+                    let allowed = match last_document {
+                        Some((rowid, allowed)) if rowid == document_rowid => allowed,
+                        _ => {
+                            let allowed = visible.get(&document_rowid).copied().unwrap_or(false);
+                            last_document = Some((document_rowid, allowed));
+                            allowed
+                        }
+                    };
+                    if !allowed {
+                        continue;
+                    }
+                    match row.get_ref(2)? {
+                        ValueRef::Blob(quantized) if quantized.len() == query_embedding.len() => {
+                            prefilter.offer(
+                                cosine_with_quantized(query_embedding, query_norm, quantized),
+                                chunk_rowid,
+                            );
+                        }
+                        // Pending, unquantizable, or of another dimension (which
+                        // scores zero, tied with every other such row).
+                        _ => rescore_always.push(chunk_rowid),
+                    }
+                }
+            }
+            Visibility::Scanned(visible)
+        };
         let mut candidates = prefilter.into_rowids();
         candidates.extend(rescore_always);
         candidates.sort_unstable();
@@ -169,7 +189,7 @@ impl Store {
             let Some(row) = rows.next()? else {
                 continue;
             };
-            if !visible.get(&row.get(3)?).copied().unwrap_or(false) {
+            if !visibility.allows(row.get(3)?) {
                 continue;
             }
             let score = exact_chunk_score(row, query_embedding, query_norm)?;
@@ -803,6 +823,26 @@ impl ApproximateTopK {
             );
         }
         rowids
+    }
+}
+
+/// Which documents a vector search may return, by rowid.
+enum Visibility {
+    Scanned(HashMap<i64, bool>),
+    Cached {
+        snapshot: Arc<vector_cache::VectorSnapshot>,
+        visible: Vec<bool>,
+    },
+}
+
+impl Visibility {
+    fn allows(&self, document_rowid: i64) -> bool {
+        match self {
+            Self::Scanned(visible) => visible.get(&document_rowid).copied().unwrap_or(false),
+            Self::Cached { snapshot, visible } => {
+                snapshot.document_visible(visible, document_rowid)
+            }
+        }
     }
 }
 

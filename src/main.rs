@@ -473,6 +473,10 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let store = Store::open(&config.database_path())?;
     store.configure_memory_limit(config.memory.max_active)?;
+    store.configure_vector_cache(
+        config.query.vector_cache,
+        std::time::Duration::from_secs(config.query.vector_cache_idle_seconds),
+    )?;
     if let Some(Command::Memory { action }) = cli.command.as_ref() {
         return manage_memory(&config, &store, action);
     }
