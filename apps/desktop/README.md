@@ -26,17 +26,17 @@ the app, and follow the guided **Readiness** panel. The panel is read-only until
 tool installation or a source action: Cortana does not authorize accounts, index content, or start
 recurring ingestion on its own. Create a workspace, configure one source, run **Validate**, and
 then use the confirmation-gated **Initial sync** for a small trial. The repository
-[README](../../README.md#desktop-first-launch-recommended) is the short user path; this file covers
+[README](../../README.md#get-started) is the short user path; this file covers
 the native control-plane boundary and contributor setup.
 
-For the complete, plain-language checklist, use [Getting started](../../docs/getting-started.md).
+For the complete, plain-language checklist, see the [Cortana docs](https://adea.dev/docs/reference/cortana/).
 The normal user journey is intentionally only six actions: install Desktop, approve optional
 tooling, create one workspace, configure one source, validate it, and confirm one bounded initial
 sync. Everything else in this file is an operational or contributor reference.
 
 The published package and the source checkout are intentionally versioned separately. Check
 `cortana --version` (or the Desktop About panel) before comparing behavior with the
-[release history](../../docs/releases.md); source-tree hardening is not downloadable-release
+[release history](https://gitlab.com/adea-ai/ade/cortana/-/releases); source-tree hardening is not downloadable-release
 evidence until its package, signatures, and packaged-core checks have been verified.
 
 ## Development
@@ -57,7 +57,7 @@ bun run desktop:core:clippy
 ```
 
 Installers and update archives are built, qualified and signed only by the desktop release
-workflows ([release policy](../../docs/release-policy.md)). Local builds need no release secret.
+workflows ([Cortana deployment](https://adea.dev/docs/architecture/cortana/deployment/)). Local builds need no release secret.
 
 The Settings **Readiness** panel runs an explicit, read-only scan. It checks the bundled runtime,
 uv, Python 3.11+, the connector environment, the configured local embedding runtime, and the core

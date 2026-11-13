@@ -85,7 +85,7 @@ pub struct SyncEntry {
 /// Journal IDs are only comparable within one `incarnation` of one device. A
 /// restore starts a new incarnation, so a peer can tell that "journal 3" now
 /// means something different, and a receiver can tell that the sender
-/// acknowledged more than it still holds. See `docs/specs/sync-restore-fencing.md`.
+/// acknowledged more than it still holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncFence {
     /// The sender's journal incarnation.

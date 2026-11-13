@@ -1,6 +1,6 @@
 # Contributing
 
-Cortana is the local-first knowledge store and memory for people and their agents. Read the [README](README.md) for what it does, [AGENTS.md](AGENTS.md) for the layout and commands, and [docs/README.md](docs/README.md) for the documentation map.
+Cortana is the local-first knowledge store and memory for people and their agents. Read the [README](README.md) for what it does, [AGENTS.md](AGENTS.md) for the layout and commands, and [adea.dev/docs](https://adea.dev/docs/reference/cortana/) for the documentation.
 
 Issues, merge requests, CI and releases live on GitLab at
 [gitlab.com/adea-ai/ade/cortana](https://gitlab.com/adea-ai/ade/cortana). GitHub is a read-only mirror
@@ -33,7 +33,7 @@ unrelated change.
    ```sh
    bun run format:check
    bun run lint
-   bun run docs:check
+   bun run release:check
    bun run type-check
    bun run test:unit
    ```

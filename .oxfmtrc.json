@@ -15,7 +15,6 @@
     "target",
     "uv.lock",
     "Cargo.lock",
-    "docs/design/*.png",
     "design/b1-canvas/harness/assets/",
     "design/b1-canvas/project/Confirm*.dc.html",
     "design/b1-canvas/project/Update*.dc.html",

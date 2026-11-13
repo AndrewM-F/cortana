@@ -28,7 +28,7 @@ const lanes = [
     ],
   ],
   ['pytest', ['uv', 'run', 'pytest', '-m', 'not integration and not smoke']],
-  ['docs', ['uv', 'run', 'python', 'scripts/check-docs-consistency.py']],
+  ['release', ['uv', 'run', 'python', 'scripts/check-release-consistency.py']],
   [
     'eval',
     hasNextest

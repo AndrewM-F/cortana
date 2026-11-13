@@ -83,7 +83,7 @@ Please tag (`.circleci/config.yml`, workflow `desktop-release`): the framework's
 `adea-desktop-release` builds, signs and publishes the daily, then promotes a qualified daily to
 stable after the soak. There are no dev releases. The lane passes the update-signing key as the
 framework's `ADEA_RELEASE_SIGNING_KEY` with key id `cortana-desktop-2026b`, whose public key is in
-`releaseSigningKeys`; [docs/release-policy.md](../../docs/release-policy.md) has the details.
+`releaseSigningKeys`. [Cortana deployment](https://adea.dev/docs/architecture/cortana/deployment/) has the details.
 
 `BRIDGE_COMMANDS` in `src/bun/desktop-services.ts` lists the commands this shell serves;
 the bridge runs them concurrently. Any other command fails with "is not available in this
