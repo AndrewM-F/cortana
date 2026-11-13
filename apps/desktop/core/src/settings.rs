@@ -21,6 +21,7 @@ const MAX_SOURCES: usize = 128;
 const MAX_AUTH_PRINCIPALS: usize = 64;
 const MAX_SECRET_BYTES: usize = 16 * 1024;
 const MAX_AUDIT_READ_BYTES: u64 = 2 * 1024 * 1024;
+const INITIAL_AUDIT_READ_BYTES: u64 = 64 * 1024;
 const DEFAULT_AUDIT_MAX_EVENTS: usize = 10_000;
 const MAX_DESKTOP_AUDIT_EVENTS: usize = 1_000_000;
 const MAX_PORTABLE_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
@@ -544,19 +545,36 @@ pub fn desktop_audit_events_at(
         .metadata()
         .map_err(|error| format!("inspect desktop audit log: {error}"))?
         .len();
-    let offset = length.saturating_sub(MAX_AUDIT_READ_BYTES);
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|error| format!("seek desktop audit log: {error}"))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_AUDIT_READ_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read desktop audit log: {error}"))?;
-    let body = String::from_utf8_lossy(&bytes);
+    // Polled readers want the newest few events: start with a small tail and
+    // widen it only while the window holds fewer than `limit` events, instead
+    // of reading and decoding the whole 2 MiB tail on every call.
+    let mut window = INITIAL_AUDIT_READ_BYTES;
+    loop {
+        let offset = length.saturating_sub(window);
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("seek desktop audit log: {error}"))?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(window)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read desktop audit log: {error}"))?;
+        let events = newest_audit_events(&bytes, offset > 0, limit);
+        if events.len() >= limit || offset == 0 || window >= MAX_AUDIT_READ_BYTES {
+            return Ok(events);
+        }
+        window = window.saturating_mul(4).min(MAX_AUDIT_READ_BYTES);
+    }
+}
+
+/// The newest `limit` recorded events in a tail of the audit log, newest
+/// first. A tail that starts mid-file drops its first, possibly partial, line.
+fn newest_audit_events(bytes: &[u8], partial_start: bool, limit: usize) -> Vec<serde_json::Value> {
+    let body = String::from_utf8_lossy(bytes);
     let mut lines = body.lines();
-    if offset > 0 {
+    if partial_start {
         let _ = lines.next();
     }
-    Ok(lines
+    lines
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|event| {
@@ -567,7 +585,7 @@ pub fn desktop_audit_events_at(
                     == Some(false)
         })
         .take(limit)
-        .collect())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -4301,5 +4319,37 @@ scopes = ["status"]
         let events = desktop_audit_events_at(&config_path, 100).expect("read audit events");
         assert_eq!(events[0]["id"], 22);
         assert_eq!(events[19]["id"], 3);
+    }
+
+    #[test]
+    fn audit_tail_widens_past_unrecorded_lines_and_matches_a_full_read() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config_path = temp.path().join("config.toml");
+        let log = temp.path().join("desktop-audit.jsonl");
+        let mut body = String::new();
+        for id in 0..400 {
+            body.push_str(&format!(
+                "{{\"id\":{id},\"event\":\"test\",\"secret_values_recorded\":false}}\n"
+            ));
+        }
+        // Newer lines that are not recorded events fill the first 64 KiB
+        // window, so the reader must widen to find enough events.
+        let filler = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        for _ in 0..100 {
+            body.push_str(&filler);
+        }
+        fs::write(&log, &body).expect("audit log");
+        let events = desktop_audit_events_at(&config_path, 100).expect("read audit events");
+        assert_eq!(events.len(), 100);
+        assert_eq!(events[0]["id"], 399);
+        assert_eq!(events[99]["id"], 300);
+        assert_eq!(
+            events,
+            newest_audit_events(body.as_bytes(), false, 100),
+            "the widened window returns what a full read returns"
+        );
+        let few = desktop_audit_events_at(&config_path, 3).expect("read audit events");
+        assert_eq!(few.len(), 3);
+        assert_eq!(few[0]["id"], 399);
     }
 }
