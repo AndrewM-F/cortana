@@ -1,7 +1,7 @@
 [project]
 name = "cortana-brain"
 version = "0.75.0"
-description = "Local-first, agent-native second brain with configurable ingestion and hybrid retrieval."
+description = "Your own knowledge stack, managed: local-first ingestion, hybrid retrieval and an agent knowledge base."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"

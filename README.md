@@ -1,6 +1,8 @@
 # Cortana
 
-Cortana is a local-first, agent-native second brain for people and the AI agents that work with them. It turns explicitly approved notes, messages, documents, calendars, code, and other sources into one canonical evidence store; maintains a separate native memory lifecycle for bounded conclusions; and compiles cited, token-bounded context for supported agents.
+Cortana is your own knowledge stack, managed. It runs a complete retrieval stack on your own machine or server: it reads the sources you approve, embeds and indexes them, keeps the index current, and serves small, cited context to you and your AI agents.
+
+At its center is an agent knowledge base. Approved notes, messages, documents, calendars and code become one evidence store (world knowledge), and a separate native memory holds the bounded conclusions you and your agents choose to keep (working memory).
 
 You can use it on its own through the desktop app (Electrobun), an MCP stdio server, a local HTTP API, or the CLI.
 
@@ -17,6 +19,7 @@ Cortana is not a crawler, a backup service, an agent harness, or a hosted data s
 Everything else lives at [adea.dev/docs](https://adea.dev/docs/reference/cortana/):
 
 - [Cortana reference](https://adea.dev/docs/reference/cortana/)
+- [Support matrix](https://adea.dev/docs/reference/cortana/support-matrix/): platforms, sources, runtimes and backends
 - [Architecture](https://adea.dev/docs/architecture/cortana/)
 - [Connect Cortana over MCP](https://adea.dev/docs/cookbook/connect-cortana-over-mcp/)
 - [Index a folder](https://adea.dev/docs/cookbook/index-a-folder-with-cortana/)

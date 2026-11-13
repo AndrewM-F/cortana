@@ -1,6 +1,6 @@
 [package]
 name = "cortana-server"
-description = "HTTP API, service runtime, and relay surfaces for the Cortana second brain"
+description = "HTTP API, service runtime, and relay surfaces for the Cortana knowledge stack"
 version = "0.75.0"
 edition.workspace = true
 rust-version.workspace = true

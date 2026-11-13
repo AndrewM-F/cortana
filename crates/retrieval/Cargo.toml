@@ -1,6 +1,6 @@
 [package]
 name = "cortana-retrieval"
-description = "Embedding, retrieval, and answer engine for the Cortana second brain"
+description = "Embedding, retrieval, and answer engine for the Cortana knowledge stack"
 version = "0.75.0"
 edition.workspace = true
 rust-version.workspace = true

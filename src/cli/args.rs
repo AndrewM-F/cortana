@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug, Parser)]
-#[command(name = "cortana", version, about = "Agent-native second brain")]
+#[command(name = "cortana", version, about = "Your own knowledge stack, managed")]
 pub(crate) struct Cli {
     #[arg(long, global = true, env = "CORTANA_CONFIG")]
     pub(crate) config: Option<PathBuf>,
