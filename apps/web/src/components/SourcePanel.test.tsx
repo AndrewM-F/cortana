@@ -740,7 +740,8 @@ test('active source jobs lock a source that uses a canonical label', () => {
   const toggle = screen.getByRole('switch', {
     name: 'Disable work-code',
   })
-  expect(toggle.hasAttribute('data-disabled')).toBe(true)
+  // The switch role sits on ui's native checkbox, which carries the disabled state itself.
+  expect((toggle as HTMLInputElement).disabled).toBe(true)
 })
 test('an emptied document list stays mounted for the next scope and starts it from the top', () => {
   const [documents, setDocuments] = createSignal<BrainDocumentSummary[]>(explorerDocs)

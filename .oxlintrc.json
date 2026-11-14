@@ -94,7 +94,8 @@
     "adea/no-interactive-wrappers": "error",
     "adea/no-inline-styles": "error",
     "adea/no-class-list": "error",
-    "adea/require-action-button-tooltip": "error"
+    "adea/require-action-button-tooltip": "error",
+    "adea/single-slot-read": "error"
   },
   "overrides": [],
   "ignorePatterns": [

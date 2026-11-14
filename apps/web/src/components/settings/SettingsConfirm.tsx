@@ -51,7 +51,18 @@ const focusStranded = () => {
 export function SettingsConfirmProvider(props: { children: JSX.Element }) {
   // One dialog per tree: Settings brings its own provider for standalone use,
   // and inside the app it shares the shell's instead of nesting a second one.
-  if (useContext(SettingsConfirmContext) !== browserConfirm) return props.children
+  const Host =
+    useContext(SettingsConfirmContext) === browserConfirm ? SettingsConfirmHost : SharedConfirm
+  return <Host>{props.children}</Host>
+}
+
+/** Inside a tree that already has a confirmation dialog: render as is. */
+function SharedConfirm(props: { children: JSX.Element }) {
+  return props.children
+}
+
+/** Owns the tree's confirmation dialog and provides it to the children. */
+function SettingsConfirmHost(props: { children: JSX.Element }) {
   const [pending, setPending] = createSignal<PendingConfirmation | null>(null)
   let pendingRef: PendingConfirmation | null = null
   let restoreTimer: number | undefined
