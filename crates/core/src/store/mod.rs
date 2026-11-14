@@ -547,6 +547,8 @@ pub struct SourceSyncStats {
     pub budget_documents: i64,
     pub budget_bytes: i64,
     pub budget_seconds: i64,
+    pub secret_documents_redacted: i64,
+    pub secret_documents_skipped: i64,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -713,7 +715,9 @@ impl Store {
                progress_bytes INTEGER NOT NULL DEFAULT 0,
                progress_updated_at TEXT,
                budget_documents INTEGER NOT NULL, budget_bytes INTEGER NOT NULL,
-               budget_seconds INTEGER NOT NULL);
+               budget_seconds INTEGER NOT NULL,
+               secret_documents_redacted INTEGER NOT NULL DEFAULT 0,
+               secret_documents_skipped INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS query_cache(
                cache_key TEXT PRIMARY KEY, response_json TEXT NOT NULL,
                created_at TEXT NOT NULL, last_used_at TEXT NOT NULL,
@@ -912,6 +916,18 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&connection, "sync_runs", "progress_updated_at", "TEXT")?;
+        ensure_column(
+            &connection,
+            "sync_runs",
+            "secret_documents_redacted",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "sync_runs",
+            "secret_documents_skipped",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         let had_legacy_import_watermark =
             column_exists(&connection, "sync_watermarks", "legacy_imported_watermark")?;
         ensure_column(

@@ -39,6 +39,27 @@ impl Store {
         Ok(true)
     }
 
+    /// Record count-only secret-scan outcomes without persisting any matched
+    /// content, source identity, or token text.
+    pub fn record_secret_scan_audit(&self, redacted: usize, skipped: usize) -> Result<()> {
+        let max_events = self.audit_max_events();
+        for (outcome, count) in [("redacted", redacted), ("skipped", skipped)] {
+            if count > 0 {
+                self.record_audit(
+                    "owner",
+                    "ingestion.secret_scan",
+                    None,
+                    None,
+                    outcome,
+                    Some(count),
+                    0,
+                    max_events,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Set the audit retention cap the store applies to audit rows it writes
     /// on its own (memory consolidation and candidate lifecycle events).
     /// Every `record_audit` call also refreshes it with the caller's

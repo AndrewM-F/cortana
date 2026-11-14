@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -20,6 +22,9 @@ const TEXT_EXTENSIONS: &[&str] = &[
 pub struct FilesystemPlan {
     pub documents: usize,
     pub bytes: u64,
+    /// Number of credential-shaped paths excluded before the walker reads
+    /// their contents. A pruned credential directory counts as one path.
+    pub secret_paths_skipped: usize,
     /// Whether the walk covered the entire source within the requested
     /// budgets. `false` means the walk stopped at a budget, so the plan is a
     /// bounded sample of a larger corpus and must never authorize a
@@ -44,15 +49,46 @@ pub fn filesystem_plan(
     max_duration: Duration,
     sample: bool,
 ) -> Result<FilesystemPlan> {
+    filesystem_plan_with_options(
+        root,
+        excludes,
+        true,
+        max_documents,
+        max_bytes,
+        max_duration,
+        sample,
+    )
+}
+
+pub fn filesystem_plan_with_options(
+    root: &Path,
+    excludes: &[String],
+    exclude_sensitive_files: bool,
+    max_documents: usize,
+    max_bytes: u64,
+    max_duration: Duration,
+    sample: bool,
+) -> Result<FilesystemPlan> {
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("source root does not exist: {}", root.display()))?;
+    if exclude_sensitive_files && is_sensitive_path(&canonical_root) {
+        return Ok(FilesystemPlan {
+            documents: 0,
+            bytes: 0,
+            secret_paths_skipped: 1,
+            complete: true,
+        });
+    }
     let filter_root = canonical_root.clone();
     let filter_excludes = excludes.to_vec();
+    let skipped_paths = Arc::new(AtomicUsize::new(0));
+    let filter_skipped_paths = Arc::clone(&skipped_paths);
     let started = Instant::now();
     let mut plan = FilesystemPlan {
         documents: 0,
         bytes: 0,
+        secret_paths_skipped: 0,
         complete: true,
     };
     for entry in WalkBuilder::new(&canonical_root)
@@ -61,8 +97,16 @@ pub fn filesystem_plan(
         .git_global(true)
         .git_exclude(true)
         .filter_entry(move |entry| {
-            !is_generated(entry.path(), &filter_root)
-                && !is_excluded(entry.path(), &filter_root, &filter_excludes)
+            if is_generated(entry.path(), &filter_root)
+                || is_excluded(entry.path(), &filter_root, &filter_excludes)
+            {
+                return false;
+            }
+            if exclude_sensitive_files && is_sensitive_path(entry.path()) {
+                filter_skipped_paths.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
         })
         .build()
     {
@@ -85,6 +129,7 @@ pub fn filesystem_plan(
             // time budget is still enforced above as a hard error.
             if plan.documents >= max_documents || plan.bytes.saturating_add(bytes) > max_bytes {
                 plan.complete = false;
+                plan.secret_paths_skipped = skipped_paths.load(Ordering::Relaxed);
                 return Ok(plan);
             }
         } else {
@@ -100,6 +145,7 @@ pub fn filesystem_plan(
         plan.documents = plan.documents.saturating_add(1);
         plan.bytes = plan.bytes.saturating_add(bytes);
     }
+    plan.secret_paths_skipped = skipped_paths.load(Ordering::Relaxed);
     Ok(plan)
 }
 
@@ -113,7 +159,18 @@ pub fn filesystem_documents_with_excludes(
     project: &str,
     excludes: &[String],
 ) -> Result<Vec<Document>> {
-    filesystem_document_iter(root, source, project, excludes)?.collect()
+    filesystem_documents_with_options(root, source, project, excludes, true)
+}
+
+pub fn filesystem_documents_with_options(
+    root: &Path,
+    source: &str,
+    project: &str,
+    excludes: &[String],
+    exclude_sensitive_files: bool,
+) -> Result<Vec<Document>> {
+    filesystem_document_iter_with_options(root, source, project, excludes, exclude_sensitive_files)?
+        .collect()
 }
 
 pub fn filesystem_document_iter(
@@ -122,9 +179,22 @@ pub fn filesystem_document_iter(
     project: &str,
     excludes: &[String],
 ) -> Result<Box<dyn Iterator<Item = Result<Document>>>> {
+    filesystem_document_iter_with_options(root, source, project, excludes, true)
+}
+
+pub fn filesystem_document_iter_with_options(
+    root: &Path,
+    source: &str,
+    project: &str,
+    excludes: &[String],
+    exclude_sensitive_files: bool,
+) -> Result<Box<dyn Iterator<Item = Result<Document>>>> {
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("source root does not exist: {}", root.display()))?;
+    if exclude_sensitive_files && is_sensitive_path(&canonical_root) {
+        return Ok(Box::new(std::iter::empty()));
+    }
     let filter_root = canonical_root.clone();
     let filter_excludes = excludes.to_vec();
     let document_root = canonical_root.clone();
@@ -137,8 +207,15 @@ pub fn filesystem_document_iter(
         .git_global(true)
         .git_exclude(true)
         .filter_entry(move |entry| {
-            !is_generated(entry.path(), &filter_root)
-                && !is_excluded(entry.path(), &filter_root, &filter_excludes)
+            if is_generated(entry.path(), &filter_root)
+                || is_excluded(entry.path(), &filter_root, &filter_excludes)
+            {
+                return false;
+            }
+            if exclude_sensitive_files && is_sensitive_path(entry.path()) {
+                return false;
+            }
+            true
         })
         .build()
         .filter_map(move |entry| match entry {
@@ -252,6 +329,62 @@ fn is_excluded(path: &Path, root: &Path, excludes: &[String]) -> bool {
         .any(|excluded| !excluded.as_os_str().is_empty() && relative.starts_with(excluded))
 }
 
+fn is_sensitive_path(path: &Path) -> bool {
+    path.components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .any(|component| {
+            matches!(component.as_str(), ".aws" | ".ssh" | ".gnupg")
+                || is_sensitive_name(&component)
+        })
+}
+
+fn is_sensitive_name(name: &str) -> bool {
+    name.starts_with(".env")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.contains("credentials")
+        || name.contains("secret")
+        || matches!(name, ".npmrc" | ".netrc")
+}
+
+/// Check a stored filesystem document identity without reading source files.
+/// Code documents prefix the relative path with their repository identity;
+/// ordinary filesystem documents store the relative path directly.
+pub fn source_id_has_sensitive_path(source_id: &str, metadata: &serde_json::Value) -> bool {
+    let code_repository_id = metadata
+        .get("code")
+        .and_then(|code| code.get("repository_id"))
+        .and_then(serde_json::Value::as_str);
+    let relative_path = code_repository_id
+        .and_then(|repository_id| {
+            let prefix = format!("{repository_id}:");
+            source_id.strip_prefix(&prefix)
+        })
+        .unwrap_or(source_id);
+
+    relative_path
+        .split(['/', '\\'])
+        .map(str::to_ascii_lowercase)
+        .any(|component| {
+            matches!(component.as_str(), ".aws" | ".ssh" | ".gnupg")
+                || is_sensitive_name(&component)
+        })
+}
+
+pub fn metadata_has_sensitive_filesystem_root(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("root")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|root| {
+            matches!(root.as_str(), ".aws" | ".ssh" | ".gnupg") || is_sensitive_name(&root)
+        })
+}
+
 fn is_text(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -342,6 +475,97 @@ mod tests {
         let other_documents =
             filesystem_documents(other.path(), "code", "work").expect("other repository documents");
         assert_ne!(documents[0].source_id, other_documents[0].source_id);
+    }
+
+    #[test]
+    fn filesystem_source_skips_sensitive_paths_by_default_and_allows_source_override() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for (name, content) in [
+            ("keep.md", "ordinary notes"),
+            (".env", "NAME=value"),
+            (".env.local", "NAME=value"),
+            ("credentials.json", "{\"safe\":false}"),
+            ("deploy-secret.md", "deployment notes"),
+            ("tls.pem", "private-key fixture"),
+            ("signing.key", "private-key fixture"),
+            ("archive.p12", "certificate fixture"),
+            ("id_rsa", "private-key fixture"),
+            ("id_ed25519.pub", "public-key fixture"),
+            (".npmrc", "registry fixture"),
+            (".netrc", "machine fixture"),
+        ] {
+            std::fs::write(directory.path().join(name), content).expect("fixture file");
+        }
+        for (directory_name, filename) in [
+            (".aws", "config.md"),
+            (".ssh", "config.md"),
+            (".gnupg", "notes.md"),
+        ] {
+            std::fs::create_dir_all(directory.path().join(directory_name))
+                .expect("credential directory");
+            std::fs::write(
+                directory.path().join(directory_name).join(filename),
+                "must not be read",
+            )
+            .expect("credential file");
+        }
+
+        let plan = filesystem_plan_with_options(
+            directory.path(),
+            &[],
+            true,
+            100,
+            1_000_000,
+            Duration::from_secs(5),
+            false,
+        )
+        .expect("default secure plan");
+        assert_eq!(plan.documents, 1);
+        assert_eq!(plan.secret_paths_skipped, 14);
+
+        let documents =
+            filesystem_documents_with_options(directory.path(), "code", "work", &[], true)
+                .expect("default secure documents");
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].title, "keep.md");
+
+        let overridden =
+            filesystem_documents_with_options(directory.path(), "code", "work", &[], false)
+                .expect("source override documents");
+        assert!(
+            overridden
+                .iter()
+                .any(|document| document.title == "credentials.json")
+        );
+        assert!(
+            overridden
+                .iter()
+                .any(|document| document.title == "deploy-secret.md")
+        );
+    }
+
+    #[test]
+    fn filesystem_source_excludes_a_sensitive_single_file_root() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().join("credentials.md");
+        std::fs::write(&root, "synthetic fixture value").expect("credential file");
+
+        let plan = filesystem_plan_with_options(
+            &root,
+            &[],
+            true,
+            10,
+            10_000,
+            Duration::from_secs(5),
+            false,
+        )
+        .expect("single-file plan");
+        let documents = filesystem_documents_with_options(&root, "notes", "work", &[], true)
+            .expect("single-file documents");
+
+        assert_eq!(plan.documents, 0);
+        assert_eq!(plan.secret_paths_skipped, 1);
+        assert!(documents.is_empty());
     }
 
     #[test]

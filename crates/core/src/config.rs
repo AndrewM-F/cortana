@@ -309,6 +309,16 @@ pub struct ConnectorConfig {
     pub timeout_seconds: u64,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPolicy {
+    #[default]
+    Redact,
+    Skip,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SourceConfig {
     pub name: String,
@@ -380,6 +390,16 @@ pub struct SourceConfig {
     pub max_duration_seconds: Option<u64>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Skip `.env*`, `*.pem`, `*.key`, `*.p12`, `id_rsa*`, `id_ed25519*`,
+    /// `*credentials*`, `*secret*`, `.npmrc`, `.netrc`, and `.aws`, `.ssh`,
+    /// `.gnupg` paths for filesystem sources. Defaults to `true`; set `false`
+    /// only when this source is intentionally meant to include those paths.
+    #[serde(default = "default_sensitive_file_exclusion")]
+    pub exclude_sensitive_files: bool,
+    /// Redact detected secret values before indexing, or skip the affected
+    /// document entirely. The default is `redact`.
+    #[serde(default)]
+    pub secret_policy: SecretPolicy,
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
@@ -1230,6 +1250,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_sensitive_file_exclusion() -> bool {
+    true
+}
+
 fn deserialize_sources<'de, D>(deserializer: D) -> Result<Vec<SourceConfig>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1341,6 +1365,8 @@ mod tests {
             kind = "filesystem"
             root = "/tmp/project"
             source = "code"
+            exclude_sensitive_files = false
+            secret_policy = "skip"
 
             [[sources]]
             name = "github-code"
@@ -1385,6 +1411,10 @@ mod tests {
         assert_eq!(config.sources[0].max_bytes, Some(2_048));
         assert_eq!(config.sources[0].max_duration_seconds, Some(30));
         assert_eq!(config.sources[1].source.as_deref(), Some("code"));
+        assert!(!config.sources[1].exclude_sensitive_files);
+        assert!(config.sources[2].exclude_sensitive_files);
+        assert_eq!(config.sources[0].secret_policy, SecretPolicy::Redact);
+        assert_eq!(config.sources[1].secret_policy, SecretPolicy::Skip);
         assert_eq!(config.sources[2].repositories, ["Acme/Project"]);
         assert_eq!(
             config.sources[3].servers,
@@ -1450,6 +1480,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         });
@@ -1500,6 +1532,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         });
@@ -1748,6 +1782,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         });
@@ -1815,6 +1851,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         };
@@ -1853,6 +1891,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         };

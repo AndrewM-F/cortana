@@ -52,6 +52,7 @@ pub struct SourceValidationSummary {
     pub complete: Option<bool>,
     pub documents: Option<usize>,
     pub bytes: Option<u64>,
+    pub secret_paths_skipped: Option<usize>,
     pub max_documents: usize,
     pub max_bytes: u64,
     pub max_seconds: u64,
@@ -190,6 +191,7 @@ pub fn validation_summary(
         complete: status.complete,
         documents: status.documents,
         bytes: status.bytes,
+        secret_paths_skipped: status.secret_paths_skipped,
         max_documents: status.max_documents,
         max_bytes: status.max_bytes,
         max_seconds: status.max_seconds,
@@ -511,6 +513,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: crate::config::SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         }
@@ -660,6 +664,7 @@ mod tests {
             validated_at: Utc::now(),
             documents: Some(12),
             bytes: Some(512),
+            secret_paths_skipped: Some(3),
             max_documents: 25,
             max_bytes: 1024,
             max_seconds: 60,
@@ -673,8 +678,13 @@ mod tests {
     fn summary_exposes_a_bounded_sample_as_incomplete() {
         let summary = validation_summary(&validated_status(Some(false)), 168);
         assert_eq!(summary.complete, Some(false));
+        assert_eq!(summary.secret_paths_skipped, Some(3));
         let json = serde_json::to_value(&summary).expect("summary serializes");
         assert_eq!(json.get("complete"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            json.get("secret_paths_skipped").and_then(|v| v.as_u64()),
+            Some(3)
+        );
     }
 
     #[test]

@@ -471,6 +471,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: crate::config::SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         };
@@ -517,6 +519,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: crate::config::SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         };
@@ -566,6 +570,8 @@ mod tests {
             max_bytes: None,
             max_duration_seconds: None,
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: crate::config::SecretPolicy::Redact,
             command: Vec::new(),
             acl: Vec::new(),
         };
@@ -604,6 +610,8 @@ mod tests {
                 max_bytes: None,
                 max_duration_seconds: None,
                 exclude: Vec::new(),
+                exclude_sensitive_files: true,
+                secret_policy: crate::config::SecretPolicy::Redact,
                 command: Vec::new(),
                 acl: Vec::new(),
             }],

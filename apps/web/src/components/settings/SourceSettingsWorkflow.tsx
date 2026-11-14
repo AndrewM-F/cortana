@@ -1275,6 +1275,16 @@ export function SourcesSection(
                                     </Text>
                                   )}
                                 </Show>
+                                <Show
+                                  when={
+                                    summaryFor(source())?.validation?.secret_paths_skipped != null
+                                  }
+                                >
+                                  <Text variant="micro" tone="muted">
+                                    Credential paths skipped:{' '}
+                                    {summaryFor(source())?.validation?.secret_paths_skipped}
+                                  </Text>
+                                </Show>
                               </div>
                             </div>
                             {!workspaceAssigned() && (

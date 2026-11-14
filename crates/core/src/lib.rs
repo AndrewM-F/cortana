@@ -26,6 +26,7 @@ pub mod oauth_common;
 pub mod observation;
 pub mod provider;
 pub mod provider_models;
+pub mod secret_scanning;
 pub mod slack_oauth;
 pub mod source_status;
 pub mod source_validation;

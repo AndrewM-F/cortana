@@ -31,9 +31,10 @@ pub(crate) async fn validate_configured_source(
                 .root
                 .as_ref()
                 .with_context(|| format!("source {} requires root", source.name))?;
-            let scope = connectors::filesystem_plan(
+            let scope = connectors::filesystem_plan_with_options(
                 root,
                 &source.exclude,
+                source.exclude_sensitive_files,
                 limits.max_documents,
                 limits.max_bytes,
                 control.remaining(&source.name)?,
@@ -42,6 +43,7 @@ pub(crate) async fn validate_configured_source(
             return Ok(serde_json::json!({
                 "documents": scope.documents,
                 "bytes": scope.bytes,
+                "secret_paths_skipped": scope.secret_paths_skipped,
                 "complete": scope.complete,
                 "inspection": if scope.complete {
                     "filesystem preflight"
@@ -66,6 +68,7 @@ pub(crate) async fn validate_configured_source(
         Ok(serde_json::json!({
             "documents": scope.documents,
             "bytes": scope.bytes,
+            "secret_paths_skipped": scope.secret_paths_skipped,
             "complete": true,
             "inspection": "connector snapshot"
         }))
@@ -83,6 +86,7 @@ pub(crate) async fn validate_configured_source(
                 validated_at,
                 documents: None,
                 bytes: None,
+                secret_paths_skipped: None,
                 max_documents: limits.max_documents,
                 max_bytes: limits.max_bytes,
                 max_seconds: limits.max_seconds,
@@ -110,6 +114,10 @@ pub(crate) async fn validate_configured_source(
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok()),
             bytes: result.get("bytes").and_then(serde_json::Value::as_u64),
+            secret_paths_skipped: result
+                .get("secret_paths_skipped")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok()),
             max_documents: limits.max_documents,
             max_bytes: limits.max_bytes,
             max_seconds: limits.max_seconds,
@@ -281,6 +289,8 @@ pub(crate) fn ad_hoc_filesystem_source(
         max_bytes: None,
         max_duration_seconds: None,
         exclude: exclude.to_vec(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     }

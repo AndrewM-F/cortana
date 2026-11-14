@@ -113,6 +113,10 @@ impl VectorCache {
         }
     }
 
+    pub(super) fn invalidate(&self) {
+        lock_recovering(&self.state, "vector cache").snapshot = None;
+    }
+
     pub(super) fn enabled(&self) -> bool {
         self.enabled.load(AtomicOrdering::Acquire)
     }

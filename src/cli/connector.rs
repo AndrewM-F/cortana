@@ -86,6 +86,7 @@ pub(super) fn validate_connector_spool(
         seen: Vec::new(),
         documents,
         bytes: content_bytes,
+        secret_paths_skipped: 0,
     })
 }
 

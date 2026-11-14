@@ -10,11 +10,13 @@ use clap::Parser;
 use super::{
     AclAction, Cancellation, Cli, Command, DEFAULT_CONTEXT_LIMIT, FleetAction, IdentityAction,
     MemoryAction, ServiceAction, SourceControl, SourceLimits, SyncBundleAction, SyncLock,
-    SyncOverrides, SyncRunStatus, cleanup_connector_spools, command_requires_sync_lock,
-    configured_connector_command, context_bundle, ensure_recurring_sync_validated, failure_status,
-    flush_ingest_batch, ingest_documents, is_budget_exceeded, manage_memory, private_file,
-    require_sync_validation, run_connector_to_spool, validate_configured_source,
-    validate_connector_spool, validation_overrides, write_bounded_candidate_json,
+    SyncOverrides, SyncProgress, SyncRunStatus, cleanup_connector_spools,
+    command_requires_sync_lock, configured_connector_command, context_bundle,
+    ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings,
+    ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory, private_file,
+    require_sync_validation, run_connector_to_spool, sync_source_documents,
+    validate_configured_source, validate_connector_spool, validation_overrides,
+    write_bounded_candidate_json,
 };
 use cortana::chunking::chunk_document;
 use cortana::config::{Config, SourceConfig};
@@ -209,6 +211,8 @@ async fn connector_spool_validation_rejects_snapshots_over_the_document_budget()
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     };
@@ -265,6 +269,8 @@ fn bounded_validation_caps_builtin_drive_without_mutating_cache() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     };
@@ -318,6 +324,8 @@ fn bounded_sync_caps_builtin_drive_without_no_cache() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     };
@@ -378,6 +386,8 @@ fn github_connector_commands_include_only_explicit_repositories() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     };
@@ -430,6 +440,8 @@ fn external_connector_commands_never_receive_budget_flags() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: vec![
             "/usr/bin/upstream-sync".into(),
             "--profile".into(),
@@ -479,6 +491,8 @@ fn recurring_sync_requires_current_validation_for_each_enabled_source() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     });
@@ -551,6 +565,8 @@ fn recurring_sync_requires_a_fresh_validation_not_just_a_successful_one() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     };
@@ -565,6 +581,7 @@ fn recurring_sync_requires_a_fresh_validation_not_just_a_successful_one() {
         validated_at: chrono::Utc::now() - chrono::Duration::days(30),
         documents: Some(1),
         bytes: Some(8),
+        secret_paths_skipped: None,
         max_documents: limits.max_documents,
         max_bytes: limits.max_bytes,
         max_seconds: limits.max_seconds,
@@ -615,6 +632,8 @@ fn filesystem_source(name: &str) -> SourceConfig {
         max_bytes: Some(1024),
         max_duration_seconds: Some(60),
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     }
@@ -637,6 +656,7 @@ fn record_success(
             validated_at: Utc::now(),
             documents: Some(1),
             bytes: Some(64),
+            secret_paths_skipped: None,
             max_documents,
             max_bytes,
             max_seconds,
@@ -729,6 +749,7 @@ fn sampled_validation_blesses_only_equally_bounded_non_reconciling_syncs() {
             validated_at: Utc::now(),
             documents: Some(1),
             bytes: Some(64),
+            secret_paths_skipped: None,
             max_documents: 25,
             max_bytes: 1024,
             max_seconds: 60,
@@ -869,6 +890,11 @@ async fn filesystem_validation_records_a_partial_scope_only_when_sampled() {
     std::fs::create_dir_all(&root).expect("source root");
     std::fs::write(root.join("one.rs"), "aa").expect("first file");
     std::fs::write(root.join("two.rs"), "bb").expect("second file");
+    std::fs::write(root.join(".env"), "synthetic fixture value").expect("environment file");
+    std::fs::write(root.join("credentials.json"), "{}").expect("credential file");
+    std::fs::create_dir_all(root.join(".aws")).expect("credential directory");
+    std::fs::write(root.join(".aws/config.md"), "synthetic fixture value")
+        .expect("credential directory entry");
     let data_dir = directory.path().join("data");
     let mut config = Config {
         data_dir: data_dir.clone(),
@@ -900,6 +926,8 @@ async fn filesystem_validation_records_a_partial_scope_only_when_sampled() {
         max_bytes: None,
         max_duration_seconds: None,
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: Vec::new(),
         acl: Vec::new(),
     });
@@ -949,6 +977,7 @@ async fn filesystem_validation_records_a_partial_scope_only_when_sampled() {
     let validations = cortana::source_validation::load(&data_dir).expect("validation state");
     assert_eq!(validations["work-code"].complete, Some(true));
     assert_eq!(validations["work-code"].documents, Some(2));
+    assert_eq!(validations["work-code"].secret_paths_skipped, Some(3));
 
     // --sample is rejected for non-filesystem kinds before any connector
     // is contacted.
@@ -968,6 +997,217 @@ async fn filesystem_validation_records_a_partial_scope_only_when_sampled() {
     .await
     .expect_err("--sample must be rejected for connector sources");
     assert!(format!("{error:#}").contains("does not support --sample"));
+    cancellation.stop();
+}
+
+#[tokio::test]
+async fn filesystem_sync_reports_sensitive_paths_without_indexing_them() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("root");
+    std::fs::create_dir_all(&root).expect("source root");
+    std::fs::write(root.join("keep.md"), "ordinary notes").expect("safe document");
+    std::fs::write(root.join("credentials.json"), "synthetic fixture value")
+        .expect("credential document");
+    std::fs::create_dir_all(root.join(".ssh")).expect("credential directory");
+    std::fs::write(root.join(".ssh/config.md"), "synthetic fixture value")
+        .expect("credential directory entry");
+
+    let mut config = Config {
+        data_dir: directory.path().join("data"),
+        ..Config::default()
+    };
+    let mut source = filesystem_source("work-code");
+    source.root = Some(root);
+    source.exclude_sensitive_files = true;
+    config.sources.push(source.clone());
+    let store = Store::open(&config.data_dir.join("cortana.sqlite3")).expect("store");
+    let indexed_source = source.source.as_deref().unwrap_or(&source.name);
+    for source_id in ["credentials.json", ".ssh/config.md"] {
+        let previous = Document {
+            source: indexed_source.to_string(),
+            source_id: source_id.into(),
+            title: source_id.into(),
+            content: "synthetic previously indexed credential fixture".into(),
+            uri: None,
+            updated_at: chrono::Utc::now(),
+            project: source.project.clone(),
+            acl: Vec::new(),
+            metadata: serde_json::json!({}),
+        };
+        store
+            .upsert(
+                &previous,
+                &[(
+                    "synthetic previously indexed credential fixture".into(),
+                    vec![0.25, -0.5],
+                )],
+            )
+            .expect("seed previously indexed sensitive path");
+    }
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+    let cancellation = Cancellation::inert();
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 10_000,
+            max_seconds: 10,
+            document_batch_size: 10,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+
+    let scope = sync_source_documents(&config, &store, &embedder, &source, &control, false)
+        .await
+        .expect("sync safe source paths");
+
+    assert_eq!(scope.documents, 1);
+    assert_eq!(scope.secret_paths_skipped, 2);
+    assert_eq!(
+        store.all_chunks(None, None).expect("stored chunks").len(),
+        1
+    );
+    assert_eq!(
+        store
+            .all_chunks(Some(&source.project), Some(indexed_source))
+            .expect("source evidence after non-reconciling sync")
+            .len(),
+        1
+    );
+    cancellation.stop();
+}
+
+#[tokio::test]
+async fn sensitive_root_transition_keeps_prior_safe_root_evidence() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let safe_root = directory.path().join("project");
+    std::fs::create_dir_all(&safe_root).expect("safe source root");
+    std::fs::write(safe_root.join("keep.md"), "ordinary project notes").expect("safe document");
+    let sensitive_root = directory.path().join(".ssh");
+    std::fs::create_dir_all(&sensitive_root).expect("sensitive source root");
+    std::fs::write(
+        sensitive_root.join("current.md"),
+        "synthetic secret-path fixture",
+    )
+    .expect("sensitive path fixture");
+
+    let mut config = Config {
+        data_dir: directory.path().join("data"),
+        ..Config::default()
+    };
+    let mut source = filesystem_source("work-code");
+    source.root = Some(safe_root.clone());
+    config.sources.push(source.clone());
+    let store = Store::open(&config.data_dir.join("cortana.sqlite3")).expect("store");
+    let source_identity = source.source.clone().unwrap_or_else(|| source.name.clone());
+    let safe_document = cortana::connectors::filesystem_documents_with_options(
+        &safe_root,
+        &source_identity,
+        &source.project,
+        &source.exclude,
+        true,
+    )
+    .expect("safe filesystem documents")
+    .into_iter()
+    .next()
+    .expect("safe document");
+    store
+        .upsert(
+            &safe_document,
+            &[("ordinary project notes".into(), vec![0.25, -0.5])],
+        )
+        .expect("seed evidence from safe root");
+    let previously_secret = Document {
+        source: source_identity.clone(),
+        source_id: "old-key.md".into(),
+        title: "old-key.md".into(),
+        content: "synthetic prior sensitive-root fixture".into(),
+        uri: None,
+        updated_at: chrono::Utc::now(),
+        project: source.project.clone(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({"root": ".ssh"}),
+    };
+    store
+        .upsert(
+            &previously_secret,
+            &[(
+                "synthetic prior sensitive-root fixture".into(),
+                vec![0.25, -0.5],
+            )],
+        )
+        .expect("seed evidence from a previously sensitive root");
+
+    let cancellation = Cancellation::inert();
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+
+    let safe_scope = {
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 10,
+                max_bytes: 10_000,
+                max_seconds: 10,
+                document_batch_size: 10,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        sync_source_documents(&config, &store, &embedder, &source, &control, false)
+            .await
+            .expect("non-reconciling safe-root sync removes stored sensitive-root evidence")
+    };
+    assert_eq!(safe_scope.documents, 1);
+    assert_eq!(
+        store
+            .all_chunks(Some(&source.project), Some(&source_identity))
+            .expect("safe-root evidence after provenance cleanup")
+            .len(),
+        1
+    );
+
+    store
+        .upsert(
+            &previously_secret,
+            &[(
+                "synthetic prior sensitive-root fixture".into(),
+                vec![0.25, -0.5],
+            )],
+        )
+        .expect("restore the old sensitive-root record for reverse transition");
+    source.root = Some(sensitive_root);
+    let scope = {
+        let control = SourceControl {
+            limits: SourceLimits {
+                max_documents: 10,
+                max_bytes: 10_000,
+                max_seconds: 10,
+                document_batch_size: 10,
+                request_concurrency: 1,
+            },
+            started: Instant::now(),
+            cancellation: &cancellation,
+            progress: None,
+        };
+        sync_source_documents(&config, &store, &embedder, &source, &control, false)
+            .await
+            .expect("non-reconciling sensitive-root sync preserves safe-root evidence")
+    };
+
+    assert_eq!(scope.documents, 0);
+    assert_eq!(scope.secret_paths_skipped, 1);
+    let retained = store
+        .all_chunks(Some(&source.project), Some(&source_identity))
+        .expect("remaining source chunks");
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].source_id, safe_document.source_id);
     cancellation.stop();
 }
 
@@ -1006,6 +1246,8 @@ async fn validate_source_cancellation_terminates_connector() {
         max_bytes: Some(1024),
         max_duration_seconds: Some(30),
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
         acl: Vec::new(),
     });
@@ -1320,6 +1562,19 @@ async fn expired_connector_does_not_spawn_or_leave_spool_files() {
     cancellation.stop();
 }
 
+struct FailingEmbedder;
+
+#[async_trait]
+impl Embedder for FailingEmbedder {
+    async fn embed(&self, _input: &[String]) -> Result<Vec<Vec<f32>>> {
+        anyhow::bail!("synthetic embedding failure")
+    }
+
+    fn fingerprint(&self) -> String {
+        "failing:1".into()
+    }
+}
+
 struct BatchRecordingEmbedder {
     maximum: AtomicUsize,
 }
@@ -1478,6 +1733,8 @@ async fn connector_polling_does_not_block_other_async_tasks() {
         max_bytes: Some(1024),
         max_duration_seconds: Some(2),
         exclude: Vec::new(),
+        exclude_sensitive_files: true,
+        secret_policy: cortana::config::SecretPolicy::Redact,
         command: vec!["sh".into(), "-c".into(), "sleep 0.2; printf done".into()],
         acl: Vec::new(),
     };
@@ -1514,6 +1771,520 @@ async fn connector_polling_does_not_block_other_async_tasks() {
         ticks.load(Ordering::SeqCst) > 0,
         "connector polling blocked the Tokio runtime"
     );
+}
+
+#[tokio::test]
+async fn ingestion_redacts_before_storing_documents_chunks_and_code_indexes() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+    let token = format!("ghp_{}", "T".repeat(36));
+    let high_entropy_fixture = ["K9vT2mR8xP", "5qW1zA6nC3"].concat();
+    let high_entropy = high_entropy_fixture.as_str();
+    let document = Document {
+        source: "repo".into(),
+        source_id: "repo-1:src/lib.rs".into(),
+        title: format!("Release {token}"),
+        content: format!("/// token: {token}\npub fn safe_start() {{}}\n"),
+        uri: Some(format!("https://example.test/{token}")),
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({
+            "code": {
+                "repository_id": "repo-1",
+                "revision": "main",
+                "description": token,
+            },
+            "credentials": {"api_key": high_entropy},
+        }),
+    };
+    store
+        .upsert(
+            &document,
+            &[(format!("old indexed chunk {token}"), vec![1.0])],
+        )
+        .expect("seed the previously indexed secret version");
+    store
+        .cache_embedding("recording:1", &token, &[1.0])
+        .expect("cache the prior secret vector");
+    store
+        .cache_query("old-secret-query", &format!("{{\"text\":\"{token}\"}}"), 10)
+        .expect("cache a response containing the prior secret");
+    let cancellation = Cancellation::inert();
+    let run = store
+        .begin_sync("repo", "work", 10, 10_000, 30)
+        .expect("begin sync");
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 10_000,
+            max_seconds: 30,
+            document_batch_size: 10,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: Some(SyncProgress {
+            store: store.clone(),
+            run_id: run.clone(),
+        }),
+    };
+
+    ingest_documents_controlled(
+        &store,
+        &embedder,
+        vec![document],
+        "repo",
+        cortana::config::SecretPolicy::Redact,
+        &control,
+    )
+    .await
+    .expect("redacted ingestion");
+    store
+        .finish_sync(&run, SyncRunStatus::Succeeded, Some(1), Some(100), Some(0))
+        .expect("finish sync");
+
+    let stored = store
+        .code_document_by_source_id_scoped("repo-1:src/lib.rs", Some("work"), &["*".into()])
+        .expect("load redacted document")
+        .expect("document remains indexed");
+    assert!(!stored.content.contains(&token));
+    assert!(!stored.title.contains(&token));
+    assert!(!stored.uri.as_deref().unwrap_or_default().contains(&token));
+    assert!(!stored.metadata.to_string().contains(&token));
+    assert!(!stored.metadata.to_string().contains(high_entropy));
+
+    let chunks = store
+        .all_chunks(Some("work"), Some("repo"))
+        .expect("stored chunks");
+    assert!(!chunks.is_empty());
+    assert!(chunks.iter().all(|chunk| {
+        !chunk.content.contains(&token)
+            && !chunk.title.contains(&token)
+            && !chunk.uri.as_deref().unwrap_or_default().contains(&token)
+            && !chunk.metadata.to_string().contains(&token)
+            && !chunk.metadata.to_string().contains(high_entropy)
+    }));
+    assert!(
+        store
+            .search_code_symbols(
+                &token,
+                Some("work"),
+                Some("repo"),
+                &cortana::code_intelligence::CodeSymbolFilters::default(),
+                &["*".into()],
+                10,
+            )
+            .expect("search sanitized code index")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .cached_query("old-secret-query", 10)
+            .expect("cached query after cleanup"),
+        None
+    );
+    let stats = store.stats().expect("sync stats");
+    assert_eq!(stats.embedding_cache_entries, 0);
+    assert_eq!(stats.sync_runs[0].secret_documents_redacted, 1);
+    assert_eq!(stats.sync_runs[0].secret_documents_skipped, 0);
+    let audit = store.audit_events(10).expect("secret scan audit");
+    let serialized_audit = serde_json::to_string(&audit).expect("serialize audit");
+    assert!(!serialized_audit.contains(&token));
+    assert!(!serialized_audit.contains(high_entropy));
+    assert!(audit.iter().any(|event| {
+        event.action == "ingestion.secret_scan"
+            && event.outcome == "redacted"
+            && event.result_count == Some(1)
+    }));
+    cancellation.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn python_connector_output_is_normalized_then_scanned_before_indexing() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = Config {
+        data_dir: directory.path().join("data"),
+        ..Config::default()
+    };
+    let store = Store::open(&config.data_dir.join("store.sqlite3")).expect("store");
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+    let token = format!("ghp_{}", "P".repeat(36));
+    let document = Document {
+        source: token.clone(),
+        source_id: "repo-1:src/python.py".into(),
+        title: format!("Python connector {token}"),
+        content: format!("# {token}\ndef safe_value():\n    return 1\n"),
+        uri: Some(format!("https://example.test/{token}")),
+        updated_at: Utc::now(),
+        project: token.clone(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({
+            "code": {
+                "repository_id": "repo-1",
+                "revision": "main",
+                "description": token,
+            },
+        }),
+    };
+    let input = directory.path().join("python-document.json");
+    std::fs::write(
+        &input,
+        serde_json::to_string(&document).expect("serialize document"),
+    )
+    .expect("write connector fixture");
+    let python = "import json, pathlib, sys; print(json.dumps(json.loads(pathlib.Path(sys.argv[1]).read_text())))";
+    let mut source = filesystem_source("python-fixture");
+    source.kind = "external".into();
+    source.root = None;
+    source.source = Some("python-repo".into());
+    source.command = vec![
+        "python3".into(),
+        "-c".into(),
+        python.into(),
+        input.display().to_string(),
+    ];
+    source.secret_policy = cortana::config::SecretPolicy::Redact;
+    config.sources.push(source.clone());
+
+    let cancellation = Cancellation::inert();
+    let run = store
+        .begin_sync("python-repo", "work", 10, 10_000, 30)
+        .expect("begin sync");
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 10_000,
+            max_seconds: 30,
+            document_batch_size: 10,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: Some(SyncProgress {
+            store: store.clone(),
+            run_id: run.clone(),
+        }),
+    };
+    let scope = sync_source_documents(&config, &store, &embedder, &source, &control, false)
+        .await
+        .expect("scan normalized Python connector document");
+    store
+        .finish_sync(
+            &run,
+            SyncRunStatus::Succeeded,
+            Some(scope.documents),
+            Some(scope.bytes),
+            Some(0),
+        )
+        .expect("finish sync");
+
+    let stored = store
+        .code_document_by_source_id_scoped("repo-1:src/python.py", Some("work"), &["*".into()])
+        .expect("load normalized Python document")
+        .expect("document remains indexed");
+    assert_eq!(stored.source, "python-repo");
+    assert_eq!(stored.project, "work");
+    assert!(!stored.content.contains(&token));
+    assert!(!stored.title.contains(&token));
+    assert!(!stored.uri.as_deref().unwrap_or_default().contains(&token));
+    assert!(!stored.metadata.to_string().contains(&token));
+    assert!(stored.metadata.to_string().contains("[REDACTED]"));
+    assert_eq!(
+        store.stats().expect("sync stats").sync_runs[0].secret_documents_redacted,
+        1
+    );
+    assert!(
+        store
+            .search_code_symbols(
+                &token,
+                Some("work"),
+                Some("python-repo"),
+                &cortana::code_intelligence::CodeSymbolFilters::default(),
+                &["*".into()],
+                10,
+            )
+            .expect("search sanitized Python code index")
+            .is_empty()
+    );
+    cancellation.stop();
+}
+
+#[tokio::test]
+async fn redacted_ingestion_drops_legacy_secret_before_embedding_can_fail() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let token = format!("ghp_{}", "F".repeat(36));
+    let document = Document {
+        source: "repo".into(),
+        source_id: "repo-1:src/legacy.rs".into(),
+        title: "Legacy source".into(),
+        content: format!("/// {token}\npub fn legacy() {{}}\n"),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({"code": {"repository_id": "repo-1"}}),
+    };
+    store
+        .upsert(
+            &document,
+            &[(format!("old secret chunk {token}"), vec![1.0])],
+        )
+        .expect("seed legacy secret evidence");
+    store
+        .cache_embedding("failing:1", &token, &[1.0])
+        .expect("cache legacy secret vector");
+    store
+        .cache_query("legacy-secret-query", &token, 10)
+        .expect("cache response containing legacy secret");
+
+    let cancellation = Cancellation::inert();
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 10_000,
+            max_seconds: 30,
+            document_batch_size: 10,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: None,
+    };
+    let error = ingest_documents_controlled(
+        &store,
+        &FailingEmbedder,
+        vec![document.clone()],
+        "repo",
+        cortana::config::SecretPolicy::Redact,
+        &control,
+    )
+    .await
+    .expect_err("synthetic embedding failure");
+    assert!(error.to_string().contains("synthetic embedding failure"));
+    assert!(
+        store
+            .code_document_by_source_id_scoped(&document.source_id, Some("work"), &["*".into()],)
+            .expect("load legacy document")
+            .is_none()
+    );
+    assert!(
+        store
+            .all_chunks(Some("work"), Some("repo"))
+            .expect("remaining chunks")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .cached_query("legacy-secret-query", 10)
+            .expect("cached query after cleanup"),
+        None
+    );
+    assert_eq!(
+        store.stats().expect("cache stats").embedding_cache_entries,
+        0
+    );
+    let audit = serde_json::to_string(&store.audit_events(10).expect("scan audit"))
+        .expect("serialize audit");
+    assert!(!audit.contains(&token));
+    cancellation.stop();
+}
+
+#[tokio::test]
+async fn skip_policy_removes_legacy_secret_identity_and_records_safe_counts() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let token = format!("ghp_{}", "S".repeat(36));
+    let document = Document {
+        source: "repo".into(),
+        source_id: "repo-1:src/skip.rs".into(),
+        title: "Old source".into(),
+        content: format!("old content {token}"),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({"code": {"repository_id": "repo-1"}}),
+    };
+    store
+        .upsert(
+            &document,
+            &[(format!("old secret chunk {token}"), vec![1.0])],
+        )
+        .expect("seed legacy secret document");
+    store
+        .cache_embedding("recording:1", &token, &[1.0])
+        .expect("cache prior secret vector");
+    store
+        .cache_query("skip-secret-query", &token, 10)
+        .expect("cache prior secret response");
+
+    let cancellation = Cancellation::inert();
+    let run = store
+        .begin_sync("repo", "new-work", 10, 10_000, 30)
+        .expect("begin sync");
+    let control = SourceControl {
+        limits: SourceLimits {
+            max_documents: 10,
+            max_bytes: 10_000,
+            max_seconds: 30,
+            document_batch_size: 10,
+            request_concurrency: 1,
+        },
+        started: Instant::now(),
+        cancellation: &cancellation,
+        progress: Some(SyncProgress {
+            store: store.clone(),
+            run_id: run.clone(),
+        }),
+    };
+
+    ingest_documents_controlled(
+        &store,
+        &BatchRecordingEmbedder {
+            maximum: AtomicUsize::new(0),
+        },
+        vec![Document {
+            project: "new-work".into(),
+            ..document.clone()
+        }],
+        "repo",
+        cortana::config::SecretPolicy::Skip,
+        &control,
+    )
+    .await
+    .expect("skip unsafe document");
+    store
+        .finish_sync(&run, SyncRunStatus::Succeeded, Some(1), Some(100), Some(0))
+        .expect("finish sync");
+
+    assert!(
+        store
+            .code_document_by_source_id_scoped(&document.source_id, None, &["*".into()],)
+            .expect("load skipped document")
+            .is_none()
+    );
+    assert!(
+        store
+            .all_chunks(None, None)
+            .expect("remaining chunks")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .cached_query("skip-secret-query", 10)
+            .expect("cached query after cleanup"),
+        None
+    );
+    let stats = store.stats().expect("sync stats");
+    assert_eq!(stats.sync_runs[0].secret_documents_redacted, 0);
+    assert_eq!(stats.sync_runs[0].secret_documents_skipped, 1);
+    assert_eq!(stats.embedding_cache_entries, 0);
+    let audit = serde_json::to_string(&store.audit_events(10).expect("scan audit"))
+        .expect("serialize audit");
+    assert!(!audit.contains(&token));
+    assert!(audit.contains("\"outcome\":\"skipped\""));
+    cancellation.stop();
+}
+
+#[test]
+fn preembedded_import_skips_secret_chunk_vectors_without_reconciling_other_docs() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let token = format!("glpat-{}", "L".repeat(24));
+    let prior = Document {
+        source: "repo".into(),
+        source_id: "repo-1:src/import.rs".into(),
+        title: "Prior evidence".into(),
+        content: format!("old vector-derived secret {token}"),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({"code": {"repository_id": "repo-1"}}),
+    };
+    store
+        .upsert(&prior, &[(format!("old chunk {token}"), vec![1.0])])
+        .expect("seed prior secret document");
+    let unrelated = Document {
+        source: "repo".into(),
+        source_id: "repo-1:src/safe.rs".into(),
+        title: "Safe evidence".into(),
+        content: "safe unrelated source".into(),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({"code": {"repository_id": "repo-1"}}),
+    };
+    store
+        .upsert(&unrelated, &[(unrelated.content.clone(), vec![1.0])])
+        .expect("seed unrelated safe document");
+
+    let incoming = Document {
+        source: prior.source.clone(),
+        source_id: prior.source_id.clone(),
+        title: "Safe source header".into(),
+        content: "safe canonical body".into(),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "new-work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({}),
+    };
+    let record = serde_json::json!({
+        "type": "document",
+        "embedding_fingerprint": "recording:1",
+        "document": incoming,
+        "chunks": [{"content": format!("unsafe imported chunk {token}"), "embedding": [1.0]}],
+    });
+    let complete = serde_json::json!({"type": "complete", "records": 1});
+    let input = directory.path().join("embedded.jsonl");
+    std::fs::write(&input, format!("{}\n{}\n", record, complete))
+        .expect("write synthetic embedded import");
+
+    import_embeddings(
+        &store,
+        &BatchRecordingEmbedder {
+            maximum: AtomicUsize::new(0),
+        },
+        input.to_str().expect("UTF-8 input path"),
+        1,
+        100,
+        true,
+    )
+    .expect("skip unsafe pre-embedded vector");
+
+    assert!(
+        store
+            .code_document_by_source_id_scoped(&prior.source_id, None, &["*".into()])
+            .expect("load skipped document")
+            .is_none()
+    );
+    assert!(
+        store
+            .all_chunks(None, None)
+            .expect("remaining chunks")
+            .iter()
+            .all(|chunk| chunk.source_id != prior.source_id)
+    );
+    assert!(
+        store
+            .code_document_by_source_id_scoped(&unrelated.source_id, Some("work"), &["*".into()])
+            .expect("load unrelated document")
+            .is_some()
+    );
+    let audit = serde_json::to_string(&store.audit_events(10).expect("scan audit"))
+        .expect("serialize audit");
+    assert!(!audit.contains(&token));
+    assert!(audit.contains("\"outcome\":\"skipped\""));
 }
 
 #[tokio::test]

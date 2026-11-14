@@ -952,6 +952,8 @@ mod tests {
             max_bytes: Some(1024),
             max_duration_seconds: Some(60),
             exclude: Vec::new(),
+            exclude_sensitive_files: true,
+            secret_policy: crate::config::SecretPolicy::Redact,
             command: Vec::new(),
             acl: vec!["work".into()],
         }
@@ -971,6 +973,7 @@ mod tests {
             validated_at: chrono::Utc::now(),
             documents: Some(5),
             bytes: Some(256),
+            secret_paths_skipped: None,
             max_documents,
             max_bytes,
             max_seconds,
