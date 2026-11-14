@@ -1151,16 +1151,19 @@ test('committed purge restarts core even when settings refresh fails', async () 
   expect(screen.queryByRole('button', { name: 'Remove work-code' })).toBeNull()
 })
 
-test('committed purge reports a restart failure while retaining native saved settings', async () => {
+test('committed purge reports a restart failure once while retaining native saved settings', async () => {
   state.serviceActionError = new Error('fixture restart unavailable')
   const saved: DesktopSettings[] = []
   render(() => <SettingsView onSaved={(next) => saved.push(next)} initialSection="sources" />)
   fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
   await screen.findByRole('alertdialog')
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-  await screen.findAllByText(
-    'Source removed, but service restart failed: fixture restart unavailable'
+  const message = 'Source removed, but service restart failed: fixture restart unavailable'
+  await screen.findAllByText(message)
+  await waitFor(() =>
+    expect((document.querySelector('.settings-view') as HTMLElement).inert).toBe(false)
   )
+  expect(screen.getAllByText(message)).toHaveLength(1)
   expect(saved.at(-1)?.sources).toEqual([])
   expect(saved.at(-1)?.restart_required).toBe(true)
   expect(state.savedSourceLists).toEqual([])
