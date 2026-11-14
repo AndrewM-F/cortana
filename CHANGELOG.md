@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.78.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.78.0...v0.78.1) (2026-11-14)
+
+
+### Bug Fixes
+
+* **sources:** display purge restart failures once ([c92e0a2](https://gitlab.com/adea-ai/ade/cortana/commit/c92e0a282e691fc410c35d626c7fa619ae8d7f03))
+
 ## [0.78.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.77.0...v0.78.0) (2026-11-14)
 
 
