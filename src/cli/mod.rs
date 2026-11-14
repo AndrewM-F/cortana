@@ -14,6 +14,7 @@ mod maintenance;
 mod memory;
 mod query;
 mod services;
+mod source_removal;
 mod sources;
 mod sync;
 mod sync_bundle;
@@ -23,6 +24,7 @@ pub(crate) use self::{
     acl::*, args::*, audit::*, connector::*, connector_supervisor::*, identity::*, ingest::*,
     maintenance::*, memory::*, query::*, services::*, sources::*, sync::*, sync_bundle::*, team::*,
 };
+pub(crate) use source_removal::*;
 
 #[cfg(test)]
 mod tests;

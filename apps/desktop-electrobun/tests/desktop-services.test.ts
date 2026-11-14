@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
@@ -117,6 +117,11 @@ describe.skipIf(!existsSync(realBridge))('real bridge', () => {
   test('serves desktop_info, the settings round trip and runtime commands through the host services', async () => {
     const home = mkdtempSync(join(tmpdir(), 'cortana-bridge-'))
     const config = join(home, 'cortana', 'config.toml')
+    mkdirSync(join(home, 'cortana'), { recursive: true })
+    writeFileSync(
+      config,
+      `data_dir = ${JSON.stringify(join(home, 'data'))}\n[auth]\nowner_token_native = false\n`
+    )
     const services = createServiceRegistry<string>()
     const bridge = createBridge({
       executable: realBridge,
@@ -198,6 +203,91 @@ describe.skipIf(!existsSync(realBridge))('real bridge', () => {
         ok: false,
         code: 'unauthorized',
       })
+    } finally {
+      bridge.stop()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})
+
+describe.skipIf(!existsSync(realBridge) || !existsSync(realCli))('real source removal', () => {
+  test('the host previews then purges only after approval through the bundled CLI', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'cortana-source-removal-'))
+    const config = join(home, 'config.toml')
+    const input = join(home, 'fixture.jsonl')
+    writeFileSync(
+      config,
+      `data_dir = ${JSON.stringify(join(home, 'data'))}
+[auth]
+owner_token_native = false
+[[sources]]
+name = "notes"
+kind = "filesystem"
+project = "work"
+root = ${JSON.stringify(home)}
+`
+    )
+    writeFileSync(
+      input,
+      `${JSON.stringify({ source: 'notes', source_id: 'one', title: 'Fixture', content: 'retained source evidence', project: 'work' })}\n`
+    )
+    const seeded = Bun.spawnSync([realCli, '--config', config, '--offline', 'ingest', input])
+    expect(seeded.exitCode).toBe(0)
+    const services = createServiceRegistry<string>()
+    const bridge = createBridge({
+      executable: realBridge,
+      cliExecutable: realCli,
+      connectorWorkspace: home,
+      desktopVersion: '0.75.0',
+      autostartName: 'cortana-source-removal-test',
+      appLauncher: join(home, 'launcher'),
+      env: { ...Bun.env, CORTANA_CONFIG: config },
+    })
+    try {
+      registerBridgeServices({ services, bridge, authorize })
+      const preview = await services.dispatch(
+        'desktop_source_remove',
+        { source: 'notes', plan: true, approved: false },
+        'app-window'
+      )
+      expect(preview).toMatchObject({ ok: true, value: { documents: 1, chunks: 1 } })
+      if (!preview.ok) throw new Error('source preview failed')
+      const expectedFingerprint = (preview.value as { configuration_fingerprint: string })
+        .configuration_fingerprint
+      expect(typeof expectedFingerprint).toBe('string')
+      expect(
+        await services.dispatch(
+          'desktop_source_remove',
+          { source: 'notes', plan: false, approved: true },
+          'app-window'
+        )
+      ).toMatchObject({
+        ok: false,
+        code: 'service_error',
+        error: { message: 'Source purge requires a current preview receipt' },
+      })
+      expect(
+        await services.dispatch(
+          'desktop_source_remove',
+          { source: 'notes', plan: false, approved: false },
+          'app-window'
+        )
+      ).toMatchObject({ ok: false, code: 'service_error' })
+      expect(
+        await services.dispatch(
+          'desktop_source_remove',
+          { source: 'notes', plan: true, approved: false },
+          'app-window'
+        )
+      ).toMatchObject({ ok: true, value: { documents: 1, chunks: 1 } })
+      expect(
+        await services.dispatch(
+          'desktop_source_remove',
+          { source: 'notes', plan: false, approved: true, expectedFingerprint },
+          'app-window'
+        )
+      ).toMatchObject({ ok: true, value: { purged: true, deleted_documents: 1 } })
+      expect(readFileSync(config, 'utf8')).not.toContain('name = "notes"')
     } finally {
       bridge.stop()
       rmSync(home, { recursive: true, force: true })

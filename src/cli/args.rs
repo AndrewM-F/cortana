@@ -43,6 +43,11 @@ pub(crate) enum Command {
     },
     /// Validate configuration, storage, and the embedding provider.
     Doctor,
+    /// Remove configured sources; indexed evidence is retained unless --purge is set.
+    Source {
+        #[command(subcommand)]
+        action: SourceAction,
+    },
     /// Adopt a reviewed embedding generation without rebuilding indexed documents.
     MigrateEmbedding {
         #[arg(long, value_name = "FINGERPRINT")]
@@ -1086,3 +1091,20 @@ pub(crate) enum AuditExportFormat {
 }
 
 pub(crate) const MAX_AUDIT_EXPORT_EVENTS: usize = 100_000;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SourceAction {
+    /// Remove configuration only; --purge also deletes the source's indexed evidence.
+    Remove {
+        name: String,
+        /// Delete documents, chunks, vectors, code indexes and links in the source workspace.
+        #[arg(long)]
+        purge: bool,
+        /// Preview the evidence counts without removing configuration or data.
+        #[arg(long, requires = "purge")]
+        plan: bool,
+        /// Refuse deletion if configuration or store location changed after preview.
+        #[arg(long, requires = "purge")]
+        expected_fingerprint: Option<String>,
+    },
+}

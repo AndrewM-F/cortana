@@ -2564,6 +2564,7 @@ function CortanaApplication() {
                 desktopSettings={desktopSettings() ?? undefined}
                 sourceSummaries={status()?.ingestion.configured_sources ?? []}
                 onLoaded={applyDesktopSettings}
+                onInvalidated={() => setDesktopSettings(null)}
                 initialSection={settingsSection()}
                 onDirtyChange={setSettingsDirty}
                 onJob={sourceJobs.remember}

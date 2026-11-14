@@ -126,6 +126,13 @@ function jobFor(budget: InitialSyncBudget, status: DesktopSourceJob['status']): 
 const realApi = await import('../api/api')
 const state = {
   settings: settingsWith(workSource),
+  savedSourceLists: [] as SourceSettings[][],
+  sourcesAddedAfterPurge: [] as SourceSettings[],
+  purgeExecution: null as Deferred<void> | null,
+  serviceActions: [] as string[],
+  serviceActionError: null as Error | null,
+  purgeProject: 'work',
+  purgeCalls: [] as Array<{ source: string; plan: boolean; expectedFingerprint?: string }>,
   planCalls: [] as Array<{
     source: string
     budget: InitialSyncBudget
@@ -154,6 +161,13 @@ const state = {
   serviceRefreshReports: [] as DesktopServiceReport[],
 }
 beforeEach(() => {
+  state.purgeProject = 'work'
+  state.savedSourceLists = []
+  state.sourcesAddedAfterPurge = []
+  state.purgeExecution = null
+  state.serviceActions = []
+  state.serviceActionError = null
+  state.purgeCalls = []
   state.settings = settingsWith(workSource)
   state.planCalls = []
   state.executeCalls = []
@@ -178,6 +192,31 @@ const apiDouble = {
   ...realSettingsApi,
   ...realApi,
   isDesktopApp: true,
+  removeDesktopSource: async (source: string, plan: boolean, expectedFingerprint?: string) => {
+    state.purgeCalls.push({ source, plan, ...(expectedFingerprint ? { expectedFingerprint } : {}) })
+    if (plan)
+      return {
+        documents: 3,
+        chunks: 7,
+        configuration_fingerprint: 'fixture-preview',
+        source,
+        project: state.purgeProject,
+      }
+    if (state.purgeExecution) await state.purgeExecution.promise
+    state.settings = {
+      ...state.settings,
+      sources: [
+        ...state.settings.sources.filter((item) => item.name !== source),
+        ...state.sourcesAddedAfterPurge,
+      ],
+    }
+    return { deleted_documents: 3 }
+  },
+  saveDesktopSettings: async (update: { sources: SourceSettings[] }) => {
+    state.savedSourceLists.push(update.sources)
+    state.settings = { ...state.settings, sources: update.sources }
+    return state.settings
+  },
   getDesktopSettings: () =>
     state.settingsLoadError
       ? Promise.reject(state.settingsLoadError)
@@ -203,8 +242,10 @@ const apiDouble = {
       ? state.serviceRefreshAfterAction.promise
       : Promise.resolve(state.serviceRefreshReports.at(-1) ?? state.serviceRefreshReports[0])
   },
-  runDesktopServicesActionAll: () => {
-    if (!state.serviceActionResponse) return Promise.reject(new Error('Service action unavailable'))
+  runDesktopServicesActionAll: (action: string) => {
+    state.serviceActions.push(action)
+    if (state.serviceActionError) return Promise.reject(state.serviceActionError)
+    if (!state.serviceActionResponse) return Promise.resolve(runningServicesReport())
     return state.serviceActionResponse.promise
   },
   getRuntimeAudit: () => Promise.resolve([]),
@@ -1016,4 +1057,111 @@ test('source-job cancellation disables duplicate clicks while native cancellatio
   } finally {
     window.confirm = originalConfirm
   }
+})
+
+test('source purge previews its scope and waits for explicit confirmation', async () => {
+  openSources()
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  expect(screen.getByText(/Currently 3 documents and 7 chunks/)).toBeTruthy()
+  expect(screen.getByText(/Native memory and backups are retained/)).toBeTruthy()
+  expect(state.purgeCalls).toEqual([{ source: 'work-code', plan: true }])
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  expect(state.purgeCalls).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  await waitFor(() =>
+    expect(state.purgeCalls.at(-1)).toEqual({
+      source: 'work-code',
+      plan: false,
+      expectedFingerprint: 'fixture-preview',
+    })
+  )
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove work-code' })).toBeNull())
+})
+
+test('successful source purge leaves real SettingsView saved and clean', async () => {
+  const saved: DesktopSettings[] = []
+  render(() => <SettingsView onSaved={(next) => saved.push(next)} initialSection="sources" />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  // The CLI owns the persisted removal. Another native writer can add a
+  // source after removal commits but before the renderer refreshes; saving
+  // its old snapshot loses it.
+  state.sourcesAddedAfterPurge = [{ ...workSource, name: 'native-added' }]
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  await waitFor(() =>
+    expect(saved.at(-1)?.sources.map((source) => source.name)).toEqual(['native-added'])
+  )
+  expect(state.savedSourceLists).toEqual([])
+  expect(screen.queryByText('Save or discard changes first.')).toBeNull()
+  expect(isActionDisabled(screen.getByRole('button', { name: 'Save changes' }))).toBe(true)
+})
+
+test('purge confirmation describes the native preview workspace after configuration changes', async () => {
+  state.purgeProject = 'personal'
+  openSources()
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  expect(screen.getByText(/permanently delete its indexed evidence in personal/)).toBeTruthy()
+  expect(state.purgeCalls).toEqual([{ source: 'work-code', plan: true }])
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+})
+
+test('purge blocks settings writes through native execution and the complete restart', async () => {
+  state.purgeExecution = deferred<void>()
+  state.serviceActionResponse = deferred<DesktopServiceReport>()
+  openSources()
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  await waitFor(() => expect(state.purgeCalls.at(-1)?.plan).toBe(false))
+  const view = document.querySelector('.settings-view') as HTMLElement
+  expect(view.inert).toBe(true)
+  fireEvent.submit(document.getElementById('settings-form')!)
+  expect(state.savedSourceLists).toEqual([])
+  state.purgeExecution.resolve()
+  await waitFor(() => expect(state.serviceActions).toEqual(['restart']))
+  expect(view.inert).toBe(true)
+  fireEvent.submit(document.getElementById('settings-form')!)
+  expect(state.savedSourceLists).toEqual([])
+  state.serviceActionResponse.resolve(runningServicesReport())
+  await waitFor(() => expect(view.inert).toBe(false))
+  expect(screen.queryByRole('button', { name: 'Remove work-code' })).toBeNull()
+})
+
+test('committed purge restarts core even when settings refresh fails', async () => {
+  openSources()
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  state.settingsLoadError = new Error('fixture reload unavailable')
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  await screen.findAllByText(
+    'Source removed, but settings refresh failed: fixture reload unavailable'
+  )
+  expect(state.serviceActions).toEqual(['restart'])
+  expect(state.settings.sources).toEqual([])
+  expect(state.savedSourceLists).toEqual([])
+  expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
+  state.settingsLoadError = null
+  fireEvent.click(screen.getByRole('button', { name: 'Retry settings' }))
+  await screen.findByRole('button', { name: 'Save changes' })
+  expect(screen.queryByRole('button', { name: 'Remove work-code' })).toBeNull()
+})
+
+test('committed purge reports a restart failure while retaining native saved settings', async () => {
+  state.serviceActionError = new Error('fixture restart unavailable')
+  const saved: DesktopSettings[] = []
+  render(() => <SettingsView onSaved={(next) => saved.push(next)} initialSection="sources" />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove and purge' }))
+  await screen.findByRole('alertdialog')
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  await screen.findAllByText(
+    'Source removed, but service restart failed: fixture restart unavailable'
+  )
+  expect(saved.at(-1)?.sources).toEqual([])
+  expect(saved.at(-1)?.restart_required).toBe(true)
+  expect(state.savedSourceLists).toEqual([])
 })

@@ -50,6 +50,7 @@ import {
   listDesktopDiscordServers,
   listDesktopGithubRepositories,
   listDesktopSlackWorkspaces,
+  removeDesktopSource,
   pickDesktopPath,
   planDesktopInitialSync,
   startDesktopInitialSync,
@@ -273,6 +274,8 @@ export function SourcesSection(
     onJob?: (job: DesktopSourceJob) => void | (() => void)
     sourceJobs?: DesktopSourceJob[]
     onPersistSources?: (sources: SourceSettings[]) => Promise<DesktopSettings>
+    onSourceRemoved?: () => Promise<DesktopSettings>
+    onRemovingChange?: (removing: boolean) => void
   }
 ) {
   const props = incoming
@@ -283,11 +286,38 @@ export function SourcesSection(
     return props.onJob?.(next)
   }
   const [error, setError] = createSignal('')
+  const [removing, setRemoving] = createSignal(false)
   // Per-source actions (setup, authorize, test, sync) all have to run against
   // saved configuration. Hiding them while the form is dirty left an empty row
   // with no hint that anything was missing, so the row keeps them and explains
   // the reason instead.
-  const actionsBlocked = () => Boolean(activeJob())
+  const actionsBlocked = () => Boolean(activeJob()) || removing()
+  const purgeSource = async (source: SourceSettings) => {
+    if (!props.canValidate || actionsBlocked()) return
+    setRemoving(true)
+    props.onRemovingChange?.(true)
+    setError('')
+    try {
+      const plan = await removeDesktopSource(source.name, true)
+      if (!plan.configuration_fingerprint || plan.source !== source.name || !plan.project)
+        throw new Error('Source purge preview is invalid')
+      const approved = await confirm(
+        `Remove ${plan.source} and permanently delete its indexed evidence in ${plan.project}? Currently ${plan.documents ?? 0} documents and ${plan.chunks ?? 0} chunks. This also deletes their vectors, code indexes and graph links. Native memory and backups are retained.`,
+        { destructive: true }
+      )
+      if (!approved) return
+      await removeDesktopSource(source.name, false, plan.configuration_fingerprint)
+      const sources = props.settings.sources.filter((item) => item.name !== source.name)
+      if (initialSync()?.source === source.name) setInitialSync(null)
+      if (props.onSourceRemoved) await props.onSourceRemoved()
+      else props.update((current) => ({ ...current, sources }))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Source purge failed')
+    } finally {
+      setRemoving(false)
+      props.onRemovingChange?.(false)
+    }
+  }
   const summaryFor = (source: SourceSettings) =>
     props.sourceSummaries?.find((item) => item.name === source.name)
   /**
@@ -1222,7 +1252,7 @@ export function SourcesSection(
                       ? props.settings.secrets.find((item) => item.name === source().token_env)
                       : undefined
                   const runningThis = () => activeJob()?.source === source().name
-                  const sourceLocked = () => runningThis()
+                  const sourceLocked = () => runningThis() || removing()
                   const secretDisabledReason = () =>
                     !source().editable
                       ? 'This source is managed by policy'
@@ -1431,6 +1461,16 @@ export function SourcesSection(
                                 }}
                               >
                                 <Trash2 size={14} aria-hidden="true" />
+                              </ActionButton>
+                              <ActionButton
+                                variant="destructive"
+                                size="sm"
+                                type="button"
+                                tooltip="Remove this saved source and permanently delete its indexed evidence"
+                                disabled={!props.canValidate || actionsBlocked()}
+                                onClick={() => void purgeSource(source())}
+                              >
+                                Remove and purge
                               </ActionButton>
                             </div>
                           </div>
