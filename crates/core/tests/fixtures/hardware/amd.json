@@ -1,0 +1,19 @@
+{
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu_model": "Synthetic fixture CPU",
+  "logical_cores": 8,
+  "total_memory_bytes": 34359738368,
+  "available_memory_bytes": 17179869184,
+  "disk_available_bytes": 107374182400,
+  "amd_gpus": [
+    {
+      "vendor": "amd",
+      "model": "AMD Radeon RX 7900 XTX",
+      "total_memory_bytes": 25769803776,
+      "available_memory_bytes": 21474836480,
+      "unified_memory": false
+    }
+  ],
+  "rocm_info": "Name: gfx1100\n"
+}

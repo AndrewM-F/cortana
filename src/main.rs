@@ -114,6 +114,46 @@ fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Hardware { json }) = cli.command.as_ref() {
+        let directory = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+        let report = cortana::hardware::probe(&directory).await;
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "{} {}: {} logical CPU cores",
+                report.os, report.arch, report.cpu.logical_cores
+            );
+            let capacity = |bytes: Option<u64>| {
+                bytes.map_or_else(
+                    || "unknown".to_owned(),
+                    |bytes| format!("{:.1} GiB", bytes as f64 / 1_073_741_824.0),
+                )
+            };
+            println!(
+                "RAM: {} total, {} available",
+                capacity(report.memory.total_bytes),
+                capacity(report.memory.available_bytes)
+            );
+            println!("Disk: {} available", capacity(report.disk_available_bytes));
+            for gpu in &report.gpus {
+                println!(
+                    "GPU: {} ({}, {} available)",
+                    gpu.model,
+                    gpu.vendor,
+                    capacity(gpu.available_memory_bytes)
+                );
+            }
+            for backend in &report.backends {
+                let availability = match backend.availability {
+                    cortana::hardware::Availability::Available => "available",
+                    cortana::hardware::Availability::Unknown => "unknown",
+                };
+                println!("{}: {}", backend.name, availability);
+            }
+        }
+        return Ok(());
+    }
     if let Some(Command::Init {
         connector_command,
         data_dir,
@@ -598,7 +638,8 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Doctor) => doctor(&store, embedder.as_ref()).await,
         Some(
-            Command::Backup { .. }
+            Command::Hardware { .. }
+            | Command::Backup { .. }
             | Command::Verify { .. }
             | Command::Restore { .. }
             | Command::EmbeddingService

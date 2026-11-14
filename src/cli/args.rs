@@ -41,6 +41,11 @@ pub(crate) enum Command {
         )]
         force: bool,
     },
+    /// Inspect hardware without loading configuration or starting services.
+    Hardware {
+        #[arg(long)]
+        json: bool,
+    },
     /// Validate configuration, storage, and the embedding provider.
     Doctor,
     /// Remove configured sources; indexed evidence is retained unless --purge is set.
