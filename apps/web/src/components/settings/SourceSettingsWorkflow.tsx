@@ -274,7 +274,7 @@ export function SourcesSection(
     onJob?: (job: DesktopSourceJob) => void | (() => void)
     sourceJobs?: DesktopSourceJob[]
     onPersistSources?: (sources: SourceSettings[]) => Promise<DesktopSettings>
-    onSourceRemoved?: () => Promise<DesktopSettings>
+    onSourceRemoved?: () => Promise<void>
     onRemovingChange?: (removing: boolean) => void
   }
 ) {

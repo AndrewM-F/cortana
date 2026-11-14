@@ -566,7 +566,7 @@ function SettingsViewContent(incoming: {
       setSaving(false)
     }
   }
-  async function refreshAfterSourceRemoval(): Promise<DesktopSettings> {
+  async function refreshAfterSourceRemoval(): Promise<void> {
     setError('')
     let restartError: unknown
     props.onServiceActivity?.({
@@ -605,22 +605,16 @@ function SettingsViewContent(incoming: {
       if (restartError) {
         const message = `Source removed, but service restart failed: ${restartError instanceof Error ? restartError.message : 'Open Services to retry.'}`
         setError(message)
-        throw new Error(message, { cause: restartError })
       }
-      return next
     } catch (caught) {
       const detail = caught instanceof Error ? caught.message : 'Reopen Settings to retry.'
       // A stale snapshot must not become editable after committed removal.
       // The empty-state retry reads native settings before exposing the form.
-      if (!detail.startsWith('Source removed,')) {
-        setSettings(null)
-        props.onInvalidated?.()
-      }
-      const message = detail.startsWith('Source removed,')
-        ? detail
-        : `Source removed, but settings refresh failed: ${detail}${restartError ? '; service restart also failed.' : ''}`
-      setError(message)
-      throw new Error(message, { cause: caught })
+      setSettings(null)
+      props.onInvalidated?.()
+      setError(
+        `Source removed, but settings refresh failed: ${detail}${restartError ? '; service restart also failed.' : ''}`
+      )
     }
   }
   async function persistConnectedSources(sources: SourceSettings[]): Promise<DesktopSettings> {
