@@ -947,12 +947,12 @@ async fn run(cli: Cli) -> Result<()> {
                 embedder.clone(),
                 query_model,
                 config.query.clone(),
-            )
-            .with_reranker(reranker);
+            );
             api::serve(
                 api::AppState::new(store, embedder)
                     .with_config(&config, service::sync_job_installed())
                     .with_answer_engine(answer)
+                    .with_reranker(reranker)
                     .with_auth_policy(auth)
                     .with_auth_config_path(config_path.clone())
                     .with_addon_root_option(addon_root),

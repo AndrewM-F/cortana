@@ -75,7 +75,7 @@ pub(super) async fn search(
     let started = Instant::now();
     state.metrics.record(&principal, PrincipalMetric::Search);
     let acl = principal.visible_acl();
-    match retrieval::retrieve_scoped_with_status_tuned(
+    match retrieval::retrieve_scoped_with_reranker(
         &state.store,
         &state.embedder,
         &request.query,
@@ -84,6 +84,7 @@ pub(super) async fn search(
         request.limit.min(50),
         &acl,
         state.retrieval_tuning,
+        state.reranker.as_deref(),
     )
     .await
     {
@@ -203,7 +204,7 @@ pub(super) async fn context(
             (memories, memory_revision, store.corpus_revision())
         })
     };
-    let retrieval_work = retrieval::retrieve_scoped_with_status_tuned(
+    let retrieval_work = retrieval::retrieve_scoped_with_reranker(
         &state.store,
         &state.embedder,
         &request.query,
@@ -212,6 +213,7 @@ pub(super) async fn context(
         request.limit.min(50),
         &acl,
         state.retrieval_tuning,
+        state.reranker.as_deref(),
     );
     let (retrieval, (memories, memory_revision, corpus_revision)) =
         tokio::join!(retrieval_work, memory_work);

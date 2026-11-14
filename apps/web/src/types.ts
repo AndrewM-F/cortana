@@ -863,7 +863,7 @@ export type ContextBundle = {
     estimated_tokens: number
     max_tokens: number
   }
-  retrieval_mode?: 'hybrid' | 'lexical-fallback'
+  retrieval_mode?: 'hybrid' | 'lexical-fallback' | 'rerank-fallback'
   degradation?: {
     code: string
     detail?: string | null
