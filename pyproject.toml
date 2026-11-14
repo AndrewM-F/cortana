@@ -1,6 +1,6 @@
 [project]
 name = "cortana-brain"
-version = "0.79.1"
+version = "0.80.0"
 description = "Your own knowledge stack, managed: local-first ingestion, hybrid retrieval and an agent knowledge base."
 readme = "README.md"
 requires-python = ">=3.11"
