@@ -64,6 +64,25 @@ pub fn configured_reranker(
     Ok(Some(Arc::new(client)))
 }
 
+pub fn configured_reranker_from_config(
+    config: &crate::config::Config,
+) -> Result<Option<Arc<dyn Reranker>>> {
+    let api_key = config
+        .query
+        .local_reranker
+        .as_ref()
+        .map(|profile| {
+            crate::auth::provider_secret(config, &profile.api_key_env)?.with_context(|| {
+                format!(
+                    "reranker credential reference {} is not configured",
+                    profile.api_key_env
+                )
+            })
+        })
+        .transpose()?;
+    configured_reranker(&config.query, api_key)
+}
+
 impl LocalReranker {
     pub fn new(
         endpoint: &str,

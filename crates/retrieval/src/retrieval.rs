@@ -314,7 +314,7 @@ pub async fn retrieve_scoped_with_reranker(
     } else {
         limit
     };
-    let mut outcome = retrieve_scoped_with_status_tuned(
+    let outcome = retrieve_scoped_with_status_tuned(
         store,
         embedder,
         query,
@@ -325,6 +325,47 @@ pub async fn retrieve_scoped_with_reranker(
         tuning,
     )
     .await?;
+    finish_model_reranking(query, outcome, limit, reranker).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn retrieve_sources_scoped_with_reranker(
+    store: &Store,
+    embedder: &Arc<dyn Embedder>,
+    query: &str,
+    project: Option<&str>,
+    sources: &[String],
+    limit: usize,
+    principal_acl: &[String],
+    tuning: RetrievalTuning,
+    reranker: Option<&dyn crate::rerank::Reranker>,
+) -> Result<RetrievalOutcome> {
+    let limit = limit.min(MAX_RESULT_LIMIT);
+    let candidates = if reranker.is_some() && limit > 0 {
+        MAX_RESULT_LIMIT
+    } else {
+        limit
+    };
+    let outcome = retrieve_sources_scoped_with_status(
+        store,
+        embedder,
+        query,
+        project,
+        sources,
+        candidates,
+        principal_acl,
+        tuning,
+    )
+    .await?;
+    finish_model_reranking(query, outcome, limit, reranker).await
+}
+
+async fn finish_model_reranking(
+    query: &str,
+    mut outcome: RetrievalOutcome,
+    limit: usize,
+    reranker: Option<&dyn crate::rerank::Reranker>,
+) -> Result<RetrievalOutcome> {
     if let Some(reranker) = reranker.filter(|_| !outcome.evidence.is_empty() && limit > 0) {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
