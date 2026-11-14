@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -17,11 +18,11 @@ import time
 import tomllib
 import urllib.request
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 
@@ -329,6 +330,103 @@ def current_host() -> RuntimeHost:
     )
 
 
+class _HostCommands:
+    def __init__(self, incoming: TextIO, outgoing: TextIO) -> None:
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.sequence = 0
+
+    def __call__(
+        self, arguments: list[Any], *, cwd: Path, env: dict[str, str], timeout: int
+    ) -> str:
+        sequence = self.sequence
+        self.sequence += 1
+        request = json.dumps(
+            {
+                "kind": "command",
+                "id": sequence,
+                "argv": [os.fspath(value) for value in arguments],
+                "cwd": str(cwd),
+                "env": env,
+                "timeout_seconds": timeout,
+            }
+        )
+        if len(request) > 65_536 or sequence >= 8:
+            raise ValueError("Runtime command exceeds its protocol limit")
+        self.outgoing.write(request + "\n")
+        self.outgoing.flush()
+        line = self.incoming.readline(65_537)
+        if len(line) > 65_536 or not line.endswith("\n"):
+            raise ValueError("Runtime host response is missing or oversized")
+        result = json.loads(line)
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"kind", "id", "returncode", "stdout"}
+            or result["kind"] != "result"
+            or type(result["id"]) is not int
+            or result["id"] != sequence
+            or type(result["returncode"]) is not int
+            or result["returncode"] != 0
+            or not isinstance(result["stdout"], str)
+        ):
+            raise ValueError("Runtime host did not complete the requested command")
+        return result["stdout"]
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """Internal native-owner protocol; this worker never launches commands itself."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("plan", "install"))
+    parser.add_argument("--resources", type=Path, required=True)
+    parser.add_argument("--backend", choices=("cpu", "cuda", "rocm"), default="cpu")
+    parser.add_argument("--verified-backend-abi", default="")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--accept-plan")
+    options = parser.parse_args(arguments)
+    if options.operation == "install" and (options.root is None or not options.accept_plan):
+        parser.error("install requires --root and --accept-plan")
+    try:
+        host = current_host()
+        host = RuntimeHost(
+            host.platform, host.os_version, host.glibc_version, options.verified_backend_abi
+        )
+        plan = load_plan(options.resources, options.backend, host)
+        if options.operation == "plan":
+            event = {
+                "kind": "plan",
+                "contract_version": "cortana.runtime-installer.v1",
+                "plan_digest": plan.approval_digest,
+                "backend": plan.backend,
+                "platform": plan.platform,
+                "python_version": plan.python_version,
+                "uv_version": plan.uv_version,
+                "archive_download_bytes": plan.python_archive.size_bytes
+                + plan.uv_archive.size_bytes,
+                "archives": [asdict(plan.python_archive), asdict(plan.uv_archive)],
+            }
+        else:
+            installed = install_environment(
+                plan,
+                options.root,
+                accepted_digest=options.accept_plan,
+                execute=_HostCommands(sys.stdin, sys.stdout),
+            )
+            event = {
+                "kind": "installed",
+                "contract_version": "cortana.runtime-installer.v1",
+                "plan_digest": plan.approval_digest,
+                "directory": str(installed.directory),
+                "python": str(installed.python),
+                "adapter": str(installed.adapter),
+            }
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        event = {"kind": "error", "code": "runtime_installation_failed"}
+        print(json.dumps(event), flush=True)
+        return 1
+    print(json.dumps(event), flush=True)
+    return 0
+
+
 def install_environment(
     plan: RuntimePlan,
     root: Path,
@@ -606,3 +704,7 @@ def _installation_lock(root: Path) -> Iterator[None]:
             else:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
