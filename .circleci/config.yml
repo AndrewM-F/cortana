@@ -67,6 +67,36 @@ commands:
           paths: [~/.bun/install/cache]
 
 jobs:
+  model-offline-acceptance:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    steps:
+      - checkout
+      - run:
+          name: Search, context and memory with a real model and no external network
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            cache_dir="$PWD/artifacts/offline-cache"
+            mkdir -p "$cache_dir"
+            test "$(git rev-parse HEAD)" = "$CIRCLE_SHA1"
+            git archive --format=tar --prefix=cortana/ "$CIRCLE_SHA1" > "$cache_dir/source.tar"
+            python3 scripts/offline_acceptance.py prepare --cache "$cache_dir"
+            python3 scripts/offline_acceptance.py build --cache "$cache_dir" \
+              --source-archive "$cache_dir/source.tar" --source-sha "$CIRCLE_SHA1"
+            python3 scripts/offline_acceptance.py run --cache "$cache_dir" \
+              --source-sha "$CIRCLE_SHA1" --report artifacts/offline-acceptance/evidence.json
+      - store_artifacts:
+          path: artifacts/offline-acceptance
+          destination: offline-acceptance
+      - store_artifacts:
+          path: artifacts/offline-cache/build.log
+          destination: offline-build.log
+      - store_artifacts:
+          path: artifacts/offline-cache/acceptance.log
+          destination: offline-runtime.log
+
   release:
     docker:
       - image: cimg/node:24.22.2
@@ -206,3 +236,9 @@ workflows:
           filters:
             tags:
               only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
+
+  model-offline-acceptance:
+    when:
+      equal: [main, << pipeline.git.branch >>]
+    jobs:
+      - model-offline-acceptance
