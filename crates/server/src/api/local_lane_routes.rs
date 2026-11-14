@@ -166,7 +166,7 @@ async fn local_context(
         Err(outcome) => return outcome_response(*outcome),
     };
     let remaining = chrono::DateTime::parse_from_rfc3339(&request.deadline)
-        .map(|deadline| deadline.with_timezone(&Utc) - now)
+        .map(|deadline| deadline.with_timezone(&Utc) - Utc::now())
         .ok()
         .and_then(|delta| delta.to_std().ok())
         .unwrap_or(Duration::ZERO);
@@ -174,9 +174,11 @@ async fn local_context(
     // slow embedding service then degrades to lexical retrieval inside the
     // deadline instead of turning every lane call into a timeout.
     let embedding_budget = remaining / 2;
+    // Reserve another quarter for reranking so stalled models can return
+    // the retrieved baseline before the complete request expires.
     match tokio::time::timeout(
         remaining,
-        build_lane_bundle(&state, &scope, embedding_budget),
+        build_lane_bundle(&state, &scope, embedding_budget, remaining / 4),
     )
     .await
     {
@@ -196,6 +198,7 @@ async fn build_lane_bundle(
     state: &AppState,
     scope: &LaneScope,
     embedding_budget: Duration,
+    reranking_budget: Duration,
 ) -> anyhow::Result<ContextBundle> {
     // Recall and revision reads are synchronous SQLite work that does not
     // depend on retrieval: run them on the blocking pool while retrieval
@@ -228,7 +231,7 @@ async fn build_lane_bundle(
         if !scope.include_evidence {
             return Ok((Vec::new(), "memory-only".to_string(), None));
         }
-        let retrieval = retrieval::retrieve_scoped_within(
+        let retrieval = retrieval::retrieve_scoped_with_reranker_within(
             &state.store,
             &state.embedder,
             &scope.query,
@@ -237,7 +240,9 @@ async fn build_lane_bundle(
             LANE_EVIDENCE_LIMIT,
             &scope.acl,
             state.retrieval_tuning,
+            state.reranker.as_deref(),
             embedding_budget,
+            reranking_budget,
         )
         .await?;
         anyhow::Ok((

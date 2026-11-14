@@ -11,6 +11,7 @@ use crate::model::{Evidence, StoredChunk};
 use crate::store::Store;
 
 const INTERACTIVE_EMBEDDING_TIMEOUT: Duration = Duration::from_secs(5);
+const INTERACTIVE_RERANKING_TIMEOUT: Duration = Duration::from_secs(5);
 const NEIGHBOR_RADIUS: usize = 1;
 const MAX_EXPANDED_CONTENT_BYTES: usize = 16 * 1024;
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
@@ -308,13 +309,43 @@ pub async fn retrieve_scoped_with_reranker(
     tuning: RetrievalTuning,
     reranker: Option<&dyn crate::rerank::Reranker>,
 ) -> Result<RetrievalOutcome> {
+    retrieve_scoped_with_reranker_within(
+        store,
+        embedder,
+        query,
+        project,
+        source,
+        limit,
+        principal_acl,
+        tuning,
+        reranker,
+        INTERACTIVE_EMBEDDING_TIMEOUT,
+        INTERACTIVE_RERANKING_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn retrieve_scoped_with_reranker_within(
+    store: &Store,
+    embedder: &Arc<dyn Embedder>,
+    query: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    limit: usize,
+    principal_acl: &[String],
+    tuning: RetrievalTuning,
+    reranker: Option<&dyn crate::rerank::Reranker>,
+    embedding_budget: Duration,
+    reranking_budget: Duration,
+) -> Result<RetrievalOutcome> {
     let limit = limit.min(MAX_RESULT_LIMIT);
     let candidates = if reranker.is_some() && limit > 0 {
         MAX_RESULT_LIMIT
     } else {
         limit
     };
-    let outcome = retrieve_scoped_with_status_tuned(
+    let outcome = retrieve_scoped_within(
         store,
         embedder,
         query,
@@ -323,9 +354,10 @@ pub async fn retrieve_scoped_with_reranker(
         candidates,
         principal_acl,
         tuning,
+        embedding_budget,
     )
     .await?;
-    finish_model_reranking(query, outcome, limit, reranker).await
+    finish_model_reranking(query, outcome, limit, reranker, reranking_budget).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,7 +389,14 @@ pub async fn retrieve_sources_scoped_with_reranker(
         tuning,
     )
     .await?;
-    finish_model_reranking(query, outcome, limit, reranker).await
+    finish_model_reranking(
+        query,
+        outcome,
+        limit,
+        reranker,
+        INTERACTIVE_RERANKING_TIMEOUT,
+    )
+    .await
 }
 
 async fn finish_model_reranking(
@@ -365,14 +404,19 @@ async fn finish_model_reranking(
     mut outcome: RetrievalOutcome,
     limit: usize,
     reranker: Option<&dyn crate::rerank::Reranker>,
+    reranking_budget: Duration,
 ) -> Result<RetrievalOutcome> {
     if let Some(reranker) = reranker.filter(|_| !outcome.evidence.is_empty() && limit > 0) {
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::rerank::rerank_evidence(reranker, query, &mut outcome.evidence, limit),
-        )
-        .await;
-        if !matches!(result, Ok(Ok(()))) {
+        let succeeded = !reranking_budget.is_zero()
+            && matches!(
+                tokio::time::timeout(
+                    reranking_budget.min(INTERACTIVE_RERANKING_TIMEOUT),
+                    crate::rerank::rerank_evidence(reranker, query, &mut outcome.evidence, limit),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+        if !succeeded {
             const DETAIL: &str = "local model reranking unavailable; using retrieved ordering";
             if outcome.mode == RetrievalMode::Hybrid {
                 outcome.mode = RetrievalMode::RerankFallback;
@@ -1796,6 +1840,24 @@ mod model_reranking_tests {
             assert!(result.evidence.is_empty());
             assert!(!result.degraded());
         }
+        assert_eq!(reranker.0.load(Ordering::SeqCst), 0);
+        let exhausted = retrieve_scoped_with_reranker_within(
+            &store,
+            &embedder,
+            content,
+            Some("work"),
+            None,
+            1,
+            &["*".into()],
+            RetrievalTuning::default(),
+            Some(&reranker),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exhausted.mode, RetrievalMode::RerankFallback);
+        assert_eq!(exhausted.evidence.len(), 1);
         assert_eq!(reranker.0.load(Ordering::SeqCst), 0);
         let result = tokio::time::timeout(
             Duration::from_secs(7),

@@ -1329,3 +1329,179 @@ async fn memory_write_is_unavailable_when_the_addon_is_disabled() {
             .exists()
     );
 }
+
+#[derive(Clone, Copy)]
+enum LaneRerankerBehavior {
+    Ready,
+    Failed,
+    Hanging,
+}
+
+struct LaneRerankerFixture {
+    behavior: LaneRerankerBehavior,
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl cortana::rerank::Reranker for LaneRerankerFixture {
+    async fn rerank(
+        &self,
+        _query: &str,
+        documents: &[String],
+    ) -> anyhow::Result<Vec<cortana::rerank::RerankedDocument>> {
+        self.seen.lock().unwrap().extend_from_slice(documents);
+        match self.behavior {
+            LaneRerankerBehavior::Failed => anyhow::bail!("synthetic private lane diagnostic"),
+            LaneRerankerBehavior::Hanging => std::future::pending().await,
+            LaneRerankerBehavior::Ready => Ok(documents
+                .iter()
+                .enumerate()
+                .map(|(index, text)| cortana::rerank::RerankedDocument {
+                    index,
+                    score: if text.contains("two service environments") {
+                        2.0
+                    } else {
+                        0.0
+                    },
+                })
+                .collect()),
+        }
+    }
+    fn fingerprint(&self) -> String {
+        "synthetic-lane-reranker-v1".into()
+    }
+}
+
+#[tokio::test]
+async fn local_lane_reranks_only_approved_evidence_and_falls_back_inside_its_deadline() {
+    let machine = machine().await;
+    let query = "deployment guidance";
+    let embedding = machine
+        .embedder
+        .embed(&[query.into()])
+        .await
+        .unwrap()
+        .remove(0);
+    let mut records = (0..21)
+        .map(|index| {
+            (
+                format!("distractor-{index}"),
+                format!("deployment guidance deployment guidance {index}"),
+                vec!["proj-a".into()],
+            )
+        })
+        .collect::<Vec<_>>();
+    records.push((
+        "semantic".into(),
+        "Use two service environments for workspace A releases.".into(),
+        vec!["proj-a".into()],
+    ));
+    records.push((
+        "private-acl".into(),
+        "private ACL two service environments".into(),
+        vec!["proj-b".into()],
+    ));
+    for (id, content, acl) in records {
+        machine
+            .store
+            .upsert(
+                &Document {
+                    source: "notes".into(),
+                    source_id: id.clone(),
+                    title: content.clone(),
+                    content: content.clone(),
+                    uri: Some(format!("https://example.invalid/{id}")),
+                    updated_at: Utc::now(),
+                    project: "proj-a".into(),
+                    acl,
+                    metadata: Value::Null,
+                },
+                &[(content, embedding.clone())],
+            )
+            .unwrap();
+    }
+    let corpus = machine.store.corpus_revision().unwrap();
+    for (behavior, hanging_embedding) in [
+        (LaneRerankerBehavior::Ready, false),
+        (LaneRerankerBehavior::Failed, false),
+        (LaneRerankerBehavior::Hanging, false),
+        (LaneRerankerBehavior::Hanging, true),
+    ] {
+        let model = Arc::new(LaneRerankerFixture {
+            behavior,
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let embedder = if hanging_embedding {
+            Arc::new(HangingEmbedder) as Arc<dyn Embedder>
+        } else {
+            machine.embedder.clone()
+        };
+        let app = api::router(
+            AppState::new(machine.store.clone(), embedder)
+                .with_auth_policy_for_listener(token_policy(), false)
+                .with_addon_root(&machine.data_root)
+                .with_reranker(Some(model.clone())),
+        );
+        let mut request = context_request("workspace-a", "proj-a", "agent-a");
+        request["objective"] = json!(query);
+        request["includeMemory"] = json!(false);
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            LOCAL_CONTEXT_PATH,
+            Some(request.clone()),
+            OTHER_TOKEN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(model.seen.lock().unwrap().is_empty());
+        let mut memory_only = request.clone();
+        memory_only["includeEvidence"] = json!(false);
+        memory_only["includeMemory"] = json!(true);
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            LOCAL_CONTEXT_PATH,
+            Some(memory_only),
+            AGENT_TOKEN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(model.seen.lock().unwrap().is_empty());
+        request["deadline"] = json!((Utc::now() + Duration::milliseconds(1500)).to_rfc3339());
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            call(
+                &app,
+                Method::POST,
+                LOCAL_CONTEXT_PATH,
+                Some(request.clone()),
+                AGENT_TOKEN,
+            ),
+        )
+        .await
+        .expect("reranker must degrade before the lane deadline");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bundle = control_plane_accepts(&body, &request).unwrap();
+        assert!(!bundle.evidence.is_empty());
+        let ready = matches!(behavior, LaneRerankerBehavior::Ready);
+        assert_eq!(bundle.degraded, !ready);
+        if ready {
+            assert_eq!(bundle.evidence[0].source_ref, "notes:semantic");
+        }
+        assert!(
+            !body
+                .to_string()
+                .contains("synthetic private lane diagnostic")
+        );
+        let sent = model.seen.lock().unwrap();
+        assert!(sent.len() > 20, "rerank before the lane evidence cap");
+        assert!(sent.len() <= 50);
+        assert!(
+            sent.iter()
+                .all(|text| !text.to_lowercase().contains("private")
+                    && !text.contains("Workspace B"))
+        );
+        assert_eq!(machine.store.corpus_revision().unwrap(), corpus);
+    }
+}
