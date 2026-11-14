@@ -5,7 +5,7 @@ import {
   runDesktopSmoke,
   smokeRequested,
 } from '../src/bun/smoke'
-import { devBuildDirectoryName, findLauncher, parseTimeout, smokeVerdict } from '../scripts/smoke'
+import { buildDirectoryName, findLauncher, parseSmokeOptions, smokeVerdict } from '../scripts/smoke'
 
 const info = {
   desktop_version: '1.2.3',
@@ -68,10 +68,22 @@ describe('host smoke hook', () => {
 
 describe('launcher smoke script', () => {
   test('uses the Electrobun dev build directory for each platform', () => {
-    expect(devBuildDirectoryName('darwin', 'arm64')).toBe('dev-macos-arm64')
-    expect(devBuildDirectoryName('win32', 'x64')).toBe('dev-win-x64')
-    expect(devBuildDirectoryName('linux', 'x64')).toBe('dev-linux-x64')
-    expect(() => devBuildDirectoryName('freebsd', 'x64')).toThrow()
+    expect(buildDirectoryName('darwin', 'arm64')).toBe('dev-macos-arm64')
+    expect(buildDirectoryName('win32', 'x64')).toBe('dev-win-x64')
+    expect(buildDirectoryName('linux', 'x64')).toBe('dev-linux-x64')
+    expect(() => buildDirectoryName('freebsd', 'x64')).toThrow()
+  })
+
+  test('selects the actual stable payload instead of a development build', () => {
+    expect(buildDirectoryName('win32', 'x64', 'stable')).toBe('stable-win-x64')
+    expect(buildDirectoryName('darwin', 'arm64', 'stable')).toBe('stable-macos-arm64')
+    expect(buildDirectoryName('linux', 'x64', 'stable')).toBe('stable-linux-x64')
+    expect(parseSmokeOptions(['--environment=stable', '--timeout-ms=5000'])).toEqual({
+      environment: 'stable',
+      timeoutMs: 5000,
+    })
+    expect(() => parseSmokeOptions(['--environment=beta'])).toThrow()
+    expect(() => parseSmokeOptions(['--environment=../stable'])).toThrow()
   })
 
   test('requires exactly one native launcher', () => {
@@ -94,9 +106,9 @@ describe('launcher smoke script', () => {
   })
 
   test('bounds the timeout argument', () => {
-    expect(parseTimeout([])).toBe(180_000)
-    expect(parseTimeout(['--timeout-ms=5000'])).toBe(5000)
-    expect(() => parseTimeout(['--timeout-ms=10'])).toThrow()
-    expect(() => parseTimeout(['--other'])).toThrow()
+    expect(parseSmokeOptions([])).toEqual({ environment: 'dev', timeoutMs: 180_000 })
+    expect(parseSmokeOptions(['--timeout-ms=5000']).timeoutMs).toBe(5000)
+    expect(() => parseSmokeOptions(['--timeout-ms=10'])).toThrow()
+    expect(() => parseSmokeOptions(['--other'])).toThrow()
   })
 })

@@ -3,6 +3,7 @@ import {
   desktopUpdateChannelService,
   parseDesktopUpdateStatus,
   type DesktopServiceInvoke,
+  type UpdateChannel,
 } from '@adea-ai/app-framework/update-adapter'
 import { createDesktopInvoker, detectDesktopShell } from './desktopTransport'
 import { safeSourceLink } from '../sourceLinks'
@@ -107,7 +108,7 @@ export async function getDesktopUpdate(): Promise<DesktopUpdate> {
   return parseDesktopUpdateStatus(await invokeDesktopUpdate('desktop_update_status'))
 }
 
-export type DesktopUpdateChannel = 'stable' | 'pre-release' | 'dev'
+export type DesktopUpdateChannel = UpdateChannel
 
 const desktopUpdateChannels = desktopUpdateChannelService(invokeDesktopUpdate)
 

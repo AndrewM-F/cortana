@@ -1,12 +1,12 @@
 /**
- * Launch smoke test for the dev build from `bun run build`: start the packaged
+ * Launch smoke test for a dev or stable build: start the packaged
  * launcher with CORTANA_DESKTOP_SMOKE=1 and isolated user directories, wait
  * for the host to report that the bridge answered `desktop_info`
  * (src/bun/smoke.ts), and kill the whole process tree on exit or timeout.
  *
  * Linux needs a display: run it under `xvfb-run -a dbus-run-session --`.
  *
- * Usage: bun scripts/smoke.ts [--timeout-ms=180000]
+ * Usage: bun scripts/smoke.ts [--environment=dev|stable] [--timeout-ms=180000]
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -14,8 +14,12 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { SMOKE_ENV, SMOKE_RESULT_PREFIX } from '../src/bun/smoke'
 
-/** Electrobun's dev build directory name for this platform, e.g. `dev-macos-arm64`. */
-export function devBuildDirectoryName(platform: string, arch: string): string {
+/** Electrobun's selected build directory, e.g. `stable-win-x64`. */
+export function buildDirectoryName(
+  platform: string,
+  arch: string,
+  environment: 'dev' | 'stable' = 'dev'
+): string {
   const os =
     platform === 'darwin'
       ? 'macos'
@@ -25,7 +29,7 @@ export function devBuildDirectoryName(platform: string, arch: string): string {
           ? 'linux'
           : ''
   if (!os) throw new Error(`Unsupported smoke platform ${platform}`)
-  return `dev-${os}-${arch}`
+  return `${environment}-${os}-${arch}`
 }
 
 /** Every file below `directory`, depth first. */
@@ -56,16 +60,25 @@ export function smokeVerdict(output: string): string | undefined {
   return undefined
 }
 
-export function parseTimeout(argv: readonly string[]): number {
+export function parseSmokeOptions(argv: readonly string[]): {
+  environment: 'dev' | 'stable'
+  timeoutMs: number
+} {
   let timeoutMs = 180_000
+  let environment: 'dev' | 'stable' = 'dev'
   for (const argument of argv) {
+    const selectedEnvironment = /^--environment=(dev|stable)$/.exec(argument)
+    if (selectedEnvironment) {
+      environment = selectedEnvironment[1] as 'dev' | 'stable'
+      continue
+    }
     const match = /^--timeout-ms=(\d+)$/.exec(argument)
     if (!match) throw new Error(`Unknown argument: ${argument}`)
     timeoutMs = Number(match[1])
   }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600_000)
     throw new Error('--timeout-ms must be between 1000 and 600000')
-  return timeoutMs
+  return { environment, timeoutMs }
 }
 
 function killTree(pid: number, home: string): void {
@@ -96,20 +109,20 @@ function killTree(pid: number, home: string): void {
 }
 
 async function main() {
-  const timeoutMs = parseTimeout(process.argv.slice(2))
+  const { environment, timeoutMs } = parseSmokeOptions(process.argv.slice(2))
   if (process.platform === 'linux' && !process.env.DISPLAY)
     throw new Error('The Linux smoke test needs a display; run it under xvfb-run')
   const packageRoot = resolve(import.meta.dir, '..')
   const buildRoot = join(
     packageRoot,
     'build',
-    devBuildDirectoryName(process.platform, process.arch)
+    buildDirectoryName(process.platform, process.arch, environment)
   )
   let paths: string[]
   try {
     paths = listFiles(buildRoot)
   } catch {
-    throw new Error(`Missing ${buildRoot}; run \`bun run desktop:electrobun:build\` first`)
+    throw new Error(`Missing ${buildRoot}; build the ${environment} desktop payload first`)
   }
   const launcher = findLauncher(paths)
   const home = mkdtempSync(join(tmpdir(), 'cortana-electrobun-smoke-'))

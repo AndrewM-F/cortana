@@ -168,7 +168,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.151.15 published dist/NOTICE
+# @adea-ai/ui 0.154.0 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -214,7 +214,8 @@ than copied:
                                    upstream notice in `src/lib/cn-tables.generated.ts`
 
 The shadcn/ui design vocabulary is used throughout the system. Its NativeSelect
-source is translated in one component and separately attributed below.
+and Kbd sources are translated in two components and separately attributed
+below.
 
 The component architecture — the folder-per-component layout, the registry
 build, and the convention of composing higher-level blocks on top of an
@@ -224,6 +225,14 @@ shadcn-storybook-template (MIT), Kibo UI (MIT), and Dice UI (MIT) projects.
 Origin UI / coss (AGPL-3.0-or-later) was consulted for visual ideas only. No
 code, class string, or asset from that project is reproduced here, because its
 licence is incompatible with this distribution.
+
+## Kbd translated from shadcn/ui
+
+`packages/ui/src/components/ui/kbd/kbd.tsx` translates shadcn/ui's `Kbd` and
+`KbdGroup` from `apps/v4/registry/new-york-v4/ui/kbd.tsx`. The Solid component
+keeps the upstream cap (UI face, `text-xs`, muted fill, no border) and adds
+a compact size and a chord helper. It is distributed under the same MIT
+licence as NativeSelect below.
 
 ## NativeSelect translated from shadcn/ui
 
@@ -744,7 +753,7 @@ React, Tauri, Hugeicons, and Terax runtime state are not included. The donor
 contains no Tree ARIA or row-focus contract, so those semantics are supplied by
 this Solid component and are checked under the packed consumer.
 
-# @adea-ai/app-framework 0.28.1 published NOTICE
+# @adea-ai/app-framework 0.42.0 published NOTICE
 
 App framework
 
