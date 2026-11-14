@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.80.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.79.1...v0.80.0) (2026-11-14)
+
+
+### Features
+
+* **runtime:** provide offline embedding and reranking adapters ([e3ec619](https://gitlab.com/adea-ai/ade/cortana/commit/e3ec6199bc30fe94d90179a8a82643825c74accc))
+
 ## [0.79.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.79.0...v0.79.1) (2026-11-14)
 
 
