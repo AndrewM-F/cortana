@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.79.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.78.1...v0.79.0) (2026-11-14)
+
+
+### Features
+
+* **ci:** qualify the native Windows desktop package ([e2207c0](https://gitlab.com/adea-ai/ade/cortana/commit/e2207c0e33de015a0645dab1dd96292738e930b2)), refs [#166](https://gitlab.com/adea-ai/ade/cortana/issues/166)
+
+
+### Tests
+
+* **offline:** verify real-model retrieval without external networking ([3dec45c](https://gitlab.com/adea-ai/ade/cortana/commit/3dec45c8e95843c8cd12d4cc5f425bce44caa6b0))
+
 ## [0.78.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.78.0...v0.78.1) (2026-11-14)
 
 
