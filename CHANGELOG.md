@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.79.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.79.0...v0.79.1) (2026-11-14)
+
+
+### Bug Fixes
+
+* **deps:** move to app-framework 0.43, ui 0.157 and themes 0.12 ([170f78b](https://gitlab.com/adea-ai/ade/cortana/commit/170f78ba90e78e6804e1c26cfebdda5fd0fb4faf))
+
 ## [0.79.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.78.1...v0.79.0) (2026-11-14)
 
 
