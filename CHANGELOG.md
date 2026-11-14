@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.76.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.75.0...v0.76.0) (2026-11-14)
+
+
+### Features
+
+* **context:** fence untrusted evidence and bound doctor probes ([0858f82](https://gitlab.com/adea-ai/ade/cortana/commit/0858f82d168510c99809df014682436bf2633c2d))
+* **ingestion:** exclude credential paths and redact detected secrets ([2c8b6ff](https://gitlab.com/adea-ai/ade/cortana/commit/2c8b6ff5cb1ed8708cf9923293bd6fa240ede687))
+
+
+### Bug Fixes
+
+* **security:** require owner authentication and validate HTTP hosts ([c9ffed2](https://gitlab.com/adea-ai/ade/cortana/commit/c9ffed24112daa96d02d5614160ab6d5bed16c4a))
+
+
+### Documentation
+
+* cut the desktop and B1 canvas READMEs to short pointers at adea.dev/docs ([4e79e41](https://gitlab.com/adea-ai/ade/cortana/commit/4e79e41a6a3edbf812d34e557d4160b8b8453ff5))
+* reposition Cortana as a managed knowledge stack (D0-02) ([c6bac55](https://gitlab.com/adea-ai/ade/cortana/commit/c6bac55f5bcb14f03e6e555b5c61fdc19ceb00eb)), refs [#203](https://gitlab.com/adea-ai/ade/cortana/issues/203)
+
+
+### Maintenance
+
+* **cli:** label parked modules and point crate metadata at GitLab ([5c516c4](https://gitlab.com/adea-ai/ade/cortana/commit/5c516c40305da8710d1580964e6a9d2bca13253f)), refs [#154](https://gitlab.com/adea-ai/ade/cortana/issues/154)
+* **deps:** app-framework 0.39.4 (no dev releases, sidecar cancel) ([e94b1f5](https://gitlab.com/adea-ai/ade/cortana/commit/e94b1f568d74e2dca92e3694872898779c60013b))
+
 ## [0.75.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.74.5...v0.75.0) (2026-11-13)
 
 
