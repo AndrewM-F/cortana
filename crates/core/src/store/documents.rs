@@ -1,6 +1,82 @@
 use super::*;
 
 impl Store {
+    pub fn source_evidence_counts(&self, source: &str, project: &str) -> Result<(usize, usize)> {
+        self.reader().query_row(
+            "SELECT COUNT(*),COALESCE(SUM((SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id)),0) FROM documents d WHERE d.source=?1 AND d.project=?2",
+            params![source, project], |row| Ok((
+                usize::try_from(row.get::<_, i64>(0)?).unwrap_or(usize::MAX),
+                usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
+            )),
+        ).map_err(Into::into)
+    }
+
+    /// Explicitly delete one source's evidence in one workspace. Derived
+    /// tables cascade from documents; FTS needs explicit row deletion.
+    /// Memory, backups and evidence in other scopes are deliberately retained.
+    pub fn purge_source(&self, source: &str, project: &str) -> Result<usize> {
+        self.purge_source_at_revision(source, project, None)
+    }
+
+    pub fn purge_source_at_revision(
+        &self,
+        source: &str,
+        project: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            !source.is_empty() && !project.is_empty(),
+            "purge needs an exact source and workspace"
+        );
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        if let Some(expected) = expected_revision {
+            let revision: String = transaction.query_row(
+                "SELECT value FROM meta WHERE key='corpus_revision'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                revision.parse::<u64>()? == expected,
+                "source evidence changed since the preview; preview again"
+            );
+        }
+        let ids = {
+            let mut statement =
+                transaction.prepare("SELECT id FROM documents WHERE source=?1 AND project=?2")?;
+            statement
+                .query_map(params![source, project], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        delete_documents_chunk_fts(&transaction, &ids)?;
+        for id in &ids {
+            Self::release_tenant_bytes(&transaction, id)?;
+            transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
+            crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
+        }
+        // Caches are rebuildable and not source-scoped. Clear them rather than
+        // retaining deleted content or vectors under a content hash.
+        transaction.execute("DELETE FROM query_cache", [])?;
+        transaction.execute("DELETE FROM embedding_cache", [])?;
+        bump_corpus_revision(&transaction)?;
+        anyhow::ensure!(
+            record_audit_in_transaction(
+                &transaction,
+                "owner",
+                "source.purge",
+                Some(project),
+                Some(source),
+                "succeeded",
+                Some(ids.len()),
+                DEFAULT_AUDIT_MAX_EVENTS,
+            ),
+            "source purge audit could not be recorded"
+        );
+        transaction.commit()?;
+        self.vector_cache.invalidate();
+        Ok(ids.len())
+    }
+
     pub fn upsert(&self, document: &Document, chunks: &[(String, Vec<f32>)]) -> Result<bool> {
         self.upsert_generic(document, chunks)
     }

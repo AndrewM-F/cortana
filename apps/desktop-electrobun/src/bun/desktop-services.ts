@@ -42,6 +42,7 @@ export const BRIDGE_COMMANDS = [
   'desktop_installer_status',
   'desktop_installer_cancel',
   'desktop_source_validation_start',
+  'desktop_source_remove',
   'desktop_source_connection_check_start',
   'desktop_source_authorization_start',
   'desktop_source_trial_sync_start',
@@ -82,6 +83,7 @@ export const BRIDGE_CALL_TIMEOUT_MS: Readonly<Partial<Record<string, number>>> =
   desktop_services_action_all: 3 * SERVICE_RUN_MS + MINUTE,
   desktop_readiness_scan: 15_000 + 45_000 + 330_000 + MINUTE,
   desktop_embedding_generation_migrate: 90_000 + MINUTE,
+  desktop_source_remove: 120_000 + MINUTE,
 }
 
 /** The bridge's own request line limit (`MAX_REQUEST_BYTES` in bridge.rs). */

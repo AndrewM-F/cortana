@@ -182,6 +182,8 @@ function SettingsViewContent(incoming: {
   sourceSummaries?: ConfiguredSourceSummary[]
   /** Report a standalone settings load back to the Desktop shell. */
   onLoaded?: (settings: DesktopSettings) => void
+  /** Drop a shell snapshot that no longer represents persisted settings. */
+  onInvalidated?: () => void
   onSaved: (settings: DesktopSettings) => void
   onDirtyChange?: (dirty: boolean) => void
   initialSection?: Section
@@ -233,6 +235,7 @@ function SettingsViewContent(incoming: {
   const [secretValues, setSecretValues] = createSignal<Record<string, string>>({})
   const [clearedSecrets, setClearedSecrets] = createSignal<Set<string>>(new Set())
   const [saving, setSaving] = createSignal(false)
+  const [removingSource, setRemovingSource] = createSignal(false)
   const [error, setError] = createSignal('')
   const [saved, setSaved] = createSignal(false)
   const [dirty, setDirty] = createSignal(false)
@@ -353,7 +356,13 @@ function SettingsViewContent(incoming: {
     void getDesktopSettings()
       .then(applyLoadedSettings)
       .catch((caught: unknown) =>
-        setError(caught instanceof Error ? caught.message : 'Unable to load settings')
+        setError((current) =>
+          current.startsWith('Source removed,')
+            ? current
+            : caught instanceof Error
+              ? caught.message
+              : 'Unable to load settings'
+        )
       )
   })
   // The shell can retarget the visible section (for example a status-bar
@@ -418,6 +427,7 @@ function SettingsViewContent(incoming: {
     restartServices(next)
   }
   const update = (change: (draft: DesktopSettings) => DesktopSettings) => {
+    if (removingSource()) return
     setSettings((current) => (current ? change(current) : current))
     setSaved(false)
     setDirty(true)
@@ -447,6 +457,7 @@ function SettingsViewContent(incoming: {
     )
   )
   const clearSecret = (name: string) => {
+    if (removingSource()) return
     setClearedSecrets((current) => new Set(current).add(name))
     setSecretValues((current) => ({
       ...current,
@@ -456,6 +467,7 @@ function SettingsViewContent(incoming: {
     setSaved(false)
   }
   const stageSecrets = (values: Record<string, string>) => {
+    if (removingSource()) return
     setSecretValues(values)
     setClearedSecrets((current) => {
       const next = new Set(current)
@@ -476,7 +488,7 @@ function SettingsViewContent(incoming: {
       )
   }
   const discard = async () => {
-    if (!dirty() || saving()) return
+    if (!dirty() || saving() || removingSource()) return
     if (
       !(await confirm('Discard unsaved Cortana settings changes?', {
         destructive: true,
@@ -503,7 +515,7 @@ function SettingsViewContent(incoming: {
     // Enter can submit a form even when the visible Save button is disabled.
     // Avoid creating a no-op settings audit event or touching secrets when
     // there is no draft to persist.
-    if (!settings()! || !dirty() || saving()) return
+    if (!settings()! || !dirty() || saving() || removingSource()) return
     const sourceIdentityError = validateSourceIdentityScopes(settings()!.sources)
     if (sourceIdentityError) {
       setError(sourceIdentityError)
@@ -554,8 +566,65 @@ function SettingsViewContent(incoming: {
       setSaving(false)
     }
   }
+  async function refreshAfterSourceRemoval(): Promise<DesktopSettings> {
+    setError('')
+    let restartError: unknown
+    props.onServiceActivity?.({
+      target: 'core services',
+      action: 'restart',
+      status: 'running',
+      detail: null,
+    })
+    try {
+      // Restart even if the subsequent settings read fails. The CLI has
+      // committed removal and the running core holds the old inventory.
+      await runDesktopServicesActionAll('restart')
+      props.onServiceActivity?.({
+        target: 'core services',
+        action: 'restart',
+        status: 'succeeded',
+        detail: null,
+      })
+    } catch (caught) {
+      restartError = caught
+      props.onServiceActivity?.({
+        target: 'core services',
+        action: 'restart',
+        status: 'failed',
+        detail: caught instanceof Error ? caught.message : 'Core services restart failed',
+      })
+    }
+    try {
+      // The CLI already persisted removal. Reload instead of writing the
+      // renderer's older snapshot over changes from another native writer.
+      const next = { ...(await getDesktopSettings()), restart_required: Boolean(restartError) }
+      applyLoadedSettings(next)
+      setSaved(true)
+      setDirty(false)
+      props.onSaved(next)
+      if (restartError) {
+        const message = `Source removed, but service restart failed: ${restartError instanceof Error ? restartError.message : 'Open Services to retry.'}`
+        setError(message)
+        throw new Error(message, { cause: restartError })
+      }
+      return next
+    } catch (caught) {
+      const detail = caught instanceof Error ? caught.message : 'Reopen Settings to retry.'
+      // A stale snapshot must not become editable after committed removal.
+      // The empty-state retry reads native settings before exposing the form.
+      if (!detail.startsWith('Source removed,')) {
+        setSettings(null)
+        props.onInvalidated?.()
+      }
+      const message = detail.startsWith('Source removed,')
+        ? detail
+        : `Source removed, but settings refresh failed: ${detail}${restartError ? '; service restart also failed.' : ''}`
+      setError(message)
+      throw new Error(message, { cause: caught })
+    }
+  }
   async function persistConnectedSources(sources: SourceSettings[]): Promise<DesktopSettings> {
-    if (!settings()! || dirty() || saving()) {
+    if (!settings()! || dirty() || saving() || removingSource()) {
       throw new Error('Save or discard changes first.')
     }
     setSaving(true)
@@ -655,7 +724,7 @@ function SettingsViewContent(incoming: {
               settings={settings()!}
               update={update}
               sourceSummaries={props.sourceSummaries}
-              canValidate={!dirty() && !saving()}
+              canValidate={!dirty() && !saving() && !removingSource()}
               secretValues={secretValues()}
               onSecret={stageSecrets}
               clearedSecrets={clearedSecrets()}
@@ -663,6 +732,8 @@ function SettingsViewContent(incoming: {
               onJob={props.onJob}
               sourceJobs={props.sourceJobs}
               onPersistSources={persistConnectedSources}
+              onSourceRemoved={refreshAfterSourceRemoval}
+              onRemovingChange={setRemovingSource}
             />
           </Suspense>
         </>
@@ -860,7 +931,7 @@ function SettingsViewContent(incoming: {
       </Match>
       <Match when={true}>
         <>
-          <div tabIndex={-1} class="settings-view">
+          <div tabIndex={-1} class="settings-view" inert={removingSource()}>
             <PageHeader>
               <PageHeaderContent>
                 <Text variant="overline">

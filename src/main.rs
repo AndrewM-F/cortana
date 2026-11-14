@@ -462,6 +462,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Team { action }) = cli.command.as_ref() {
         return manage_team(action);
     }
+    if let Some(Command::Source { action }) = cli.command.as_ref() {
+        return remove_source(&config_path, action);
+    }
     // Store::open may run schema/backfill migrations and ensure_fingerprint
     // below may write metadata. Acquire the same process-wide lock before
     // opening the store for commands that mutate the index so startup work
@@ -608,6 +611,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Command::Fleet { .. }
             | Command::Tenant { .. }
             | Command::Team { .. }
+            | Command::Source { .. }
             | Command::Migrations { .. }
             | Command::Relay { .. }
             | Command::ProviderModels { .. },

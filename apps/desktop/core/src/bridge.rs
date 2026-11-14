@@ -100,6 +100,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_installer_status",
     "desktop_installer_cancel",
     "desktop_source_validation_start",
+    "desktop_source_remove",
     "desktop_source_connection_check_start",
     "desktop_source_authorization_start",
     "desktop_source_trial_sync_start",
@@ -333,6 +334,16 @@ struct SourceArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SourceRemovalArgs {
+    source: String,
+    plan: bool,
+    approved: bool,
+    #[serde(default)]
+    expected_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceValidationArgs {
     source: String,
@@ -384,6 +395,45 @@ pub async fn dispatch(
         ..
     } = context.as_ref();
     let value = match command.as_str() {
+        "desktop_source_remove" => {
+            let SourceRemovalArgs {
+                source,
+                plan,
+                approved,
+                expected_fingerprint,
+            } = parse_args(&command, args)?;
+            if !plan && !approved {
+                return Err("Source purge requires explicit approval".into());
+            }
+            if !plan && expected_fingerprint.as_ref().is_none_or(String::is_empty) {
+                return Err("Source purge requires a current preview receipt".into());
+            }
+            if source.is_empty() || source.starts_with('-') {
+                return Err("Source name is invalid".into());
+            }
+            let mut arguments = vec![
+                "--config".into(),
+                config_path.to_string_lossy().into_owned(),
+                "source".into(),
+                "remove".into(),
+                source,
+                "--purge".into(),
+            ];
+            if plan {
+                arguments.push("--plan".into());
+            }
+            if let Some(fingerprint) = expected_fingerprint {
+                arguments.extend(["--expected-fingerprint".into(), fingerprint]);
+            }
+            let output = cli
+                .run(arguments, 64 * 1024, std::time::Duration::from_secs(120))
+                .await?;
+            if !output.success {
+                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            }
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| format!("Invalid source removal result: {error}"))
+        }
         "brain_status" => {
             let NoArgs {} = parse_args(&command, args)?;
             return backend.status().await.map(Reply::Raw);
@@ -1445,6 +1495,17 @@ mod tests {
             error(4).starts_with("parse portable settings"),
             "{}",
             error(4)
+        );
+    }
+
+    #[test]
+    fn source_purge_requires_explicit_approval_before_running_the_cli() {
+        let directory = tempfile::tempdir().unwrap();
+        let replies = run(&context(&directory), b"{\"id\":1,\"command\":\"desktop_source_remove\",\"args\":{\"source\":\"notes\",\"plan\":false,\"approved\":false}}\n");
+        assert_eq!(replies[0]["ok"], false);
+        assert_eq!(
+            replies[0]["error"],
+            "Source purge requires explicit approval"
         );
     }
 

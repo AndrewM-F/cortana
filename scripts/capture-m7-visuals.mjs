@@ -556,7 +556,8 @@ async function headerControlOrders(page) {
         await page.waitForFunction(
           () => document.activeElement?.getAttribute('aria-label') === 'Actions'
         )
-        for (const action of ['Add source', 'Source settings']) {
+        // SourcePanel exposes one settings action; adding a source happens in Settings.
+        for (const action of ['Source settings']) {
           await page.getByRole('button', { name: 'Actions' }).click()
           await page
             .getByRole('menuitem', { name: 'Open sources' })
@@ -659,7 +660,7 @@ async function headerControlOrders(page) {
           .getByRole('menuitem', { name: 'Open agent context' })
           .dispatchEvent('keydown', { key: 'Enter' })
         await page.locator('[data-m7-context-panel]').waitFor()
-        if (await page.locator('.graph-view').count())
+        if (await page.locator('.graph-view').isVisible())
           throw new Error('Open agent context left Graph covering the panel')
         if (await page.getByRole('button', { name: 'Close sources', exact: true }).count())
           throw new Error('Desktop sources exposes a mobile close action')

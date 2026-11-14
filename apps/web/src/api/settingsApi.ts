@@ -38,6 +38,27 @@ import type {
   SlackWorkspaceList,
 } from '../types'
 
+export async function removeDesktopSource(
+  source: string,
+  plan: boolean,
+  expectedFingerprint?: string
+): Promise<{
+  documents?: number
+  chunks?: number
+  deleted_documents?: number
+  configuration_fingerprint?: string
+  source?: string
+  project?: string
+}> {
+  if (!isDesktopApp) throw new Error('Source purge is available in Cortana Desktop')
+  return invokeDesktop('desktop_source_remove', {
+    source,
+    plan,
+    approved: !plan,
+    ...(expectedFingerprint ? { expectedFingerprint } : {}),
+  })
+}
+
 export async function migrateDesktopSecrets(): Promise<DesktopSecretStorageMigration> {
   if (!isDesktopApp) throw new Error('Secure-storage migration is available in Cortana Desktop')
   return invokeDesktop<DesktopSecretStorageMigration>('desktop_secret_storage_migrate', {
