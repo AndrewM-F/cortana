@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.78.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.77.0...v0.78.0) (2026-11-14)
+
+
+### Features
+
+* **hardware:** inspect local machine capabilities without setup ([9aa2abc](https://gitlab.com/adea-ai/ade/cortana/commit/9aa2abc8d9aa402478e486b14e0e03ad8e074b7a))
+
 ## [0.77.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.76.0...v0.77.0) (2026-11-14)
 
 
