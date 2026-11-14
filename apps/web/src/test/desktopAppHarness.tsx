@@ -223,12 +223,10 @@ export const state = {
   getDesktopServicesCalls: 0,
   getDesktopUpdateCalls: 0,
   getDesktopUpdateChannelCalls: 0,
-  updateChannel: 'stable' as 'stable' | 'pre-release' | 'dev',
+  updateChannel: 'stable' as 'stable' | 'pre-release',
   saveDesktopUpdateChannelCalls: [] as string[],
   deferDesktopUpdateChannelSave: false,
-  deferredDesktopUpdateChannelSaves: [] as Array<
-    (channel: 'stable' | 'pre-release' | 'dev') => void
-  >,
+  deferredDesktopUpdateChannelSaves: [] as Array<(channel: 'stable' | 'pre-release') => void>,
   desktopUpdateChannelSaveError: null as Error | null,
   checkDesktopUpdateCalls: 0,
   checkedUpdateChannels: [] as string[],
@@ -522,13 +520,13 @@ const apiMock = {
     state.getDesktopUpdateChannelCalls += 1
     return Promise.resolve(state.updateChannel)
   },
-  saveDesktopUpdateChannel: (channel: 'stable' | 'pre-release' | 'dev') => {
+  saveDesktopUpdateChannel: (channel: 'stable' | 'pre-release') => {
     state.saveDesktopUpdateChannelCalls.push(channel)
     if (state.desktopUpdateChannelSaveError) {
       return Promise.reject(state.desktopUpdateChannelSaveError)
     }
     if (state.deferDesktopUpdateChannelSave) {
-      return new Promise<'stable' | 'pre-release' | 'dev'>((resolve) => {
+      return new Promise<'stable' | 'pre-release'>((resolve) => {
         state.deferredDesktopUpdateChannelSaves.push((saved) => {
           state.updateChannel = saved
           resolve(saved)
@@ -541,10 +539,10 @@ const apiMock = {
   checkDesktopUpdate: () => {
     state.checkDesktopUpdateCalls += 1
     state.checkedUpdateChannels.push(state.updateChannel)
-    if (state.desktopUpdateCheckError && state.updateChannel === 'dev') {
+    if (state.desktopUpdateCheckError && state.updateChannel === 'pre-release') {
       return Promise.reject(state.desktopUpdateCheckError)
     }
-    const available_version = state.updateChannel === 'dev' ? '10.0.0-dev.1' : '9.9.9'
+    const available_version = state.updateChannel === 'pre-release' ? '10.0.0-daily.1' : '9.9.9'
     return Promise.resolve({ ...desktopUpdate, available_version })
   },
   getRuntimeAudit: (limit: number) =>

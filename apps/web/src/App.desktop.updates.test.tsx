@@ -206,7 +206,7 @@ test('updates offer install again only for a fresh offer after a rejected payloa
     await waitFor(() => expect(state.checkDesktopUpdateCalls).toBeGreaterThan(checks))
     await installUpdateFromDialog()
     await waitFor(() => expect(state.installDesktopUpdateCalls).toBe(2))
-    expect(state.lastInstallDesktopUpdate?.expectedVersion).toBe('9.9.9')
+    expect(state.lastInstallDesktopUpdate?.expectedVersion).toBe('10.0.0-daily.1')
   } finally {
     state.desktopUpdateSnapshot = null
     state.installDesktopUpdateError = originalError
@@ -408,17 +408,17 @@ test('changing the update channel saves first and refreshes the shared updater o
   expect(await within(dialog).findByText('A newer release, v9.9.9, is ready.')).toBeTruthy()
   await waitFor(() => expect(channel.disabled).toBe(false))
 
-  fireEvent.change(channel, { target: { value: 'dev' } })
-  await waitFor(() => expect(state.saveDesktopUpdateChannelCalls).toEqual(['dev']))
+  fireEvent.change(channel, { target: { value: 'pre-release' } })
+  await waitFor(() => expect(state.saveDesktopUpdateChannelCalls).toEqual(['pre-release']))
   expect(channel.disabled).toBe(true)
   expect(state.checkedUpdateChannels).toEqual(['stable'])
 
   const finishSave = state.deferredDesktopUpdateChannelSaves.shift()
-  await act(async () => finishSave?.('dev'))
-  await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable', 'dev']))
-  await waitFor(() => expect(channel.value).toBe('dev'))
+  await act(async () => finishSave?.('pre-release'))
+  await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable', 'pre-release']))
+  await waitFor(() => expect(channel.value).toBe('pre-release'))
   await waitFor(() => expect(channel.disabled).toBe(false))
-  expect(within(dialog).getByText('A newer release, v10.0.0-dev.1, is ready.')).toBeTruthy()
+  expect(within(dialog).getByText('A newer release, v10.0.0-daily.1, is ready.')).toBeTruthy()
   expect(within(dialog).queryByText('A newer release, v9.9.9, is ready.')).toBeNull()
 })
 test('a failed channel save rolls the controlled selection back without checking', async () => {
@@ -436,14 +436,14 @@ test('a failed channel save rolls the controlled selection back without checking
   // The control stays disabled until that first check has answered.
   await waitFor(() => expect(channel.disabled).toBe(false))
 
-  fireEvent.change(channel, { target: { value: 'dev' } })
+  fireEvent.change(channel, { target: { value: 'pre-release' } })
   await waitFor(() => expect(channel.value).toBe('stable'))
-  expect(state.saveDesktopUpdateChannelCalls).toEqual(['dev'])
+  expect(state.saveDesktopUpdateChannelCalls).toEqual(['pre-release'])
   expect(state.checkedUpdateChannels).toEqual(['stable'])
   expect(state.updateChannel).toBe('stable')
 })
 test('a failed new-channel check keeps the channel that persisted successfully', async () => {
-  state.desktopUpdateCheckError = new Error('dev release feed unavailable')
+  state.desktopUpdateCheckError = new Error('pre-release feed unavailable')
   render(() => <App />)
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
@@ -457,11 +457,11 @@ test('a failed new-channel check keeps the channel that persisted successfully',
   // The control stays disabled until that first check has answered.
   await waitFor(() => expect(channel.disabled).toBe(false))
 
-  fireEvent.change(channel, { target: { value: 'dev' } })
-  await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable', 'dev']))
-  await waitFor(() => expect(channel.value).toBe('dev'))
-  await waitFor(() => expect(state.updateChannel).toBe('dev'))
-  expect(within(dialog).getByText('dev release feed unavailable')).toBeTruthy()
+  fireEvent.change(channel, { target: { value: 'pre-release' } })
+  await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable', 'pre-release']))
+  await waitFor(() => expect(channel.value).toBe('pre-release'))
+  await waitFor(() => expect(state.updateChannel).toBe('pre-release'))
+  expect(within(dialog).getByText('pre-release feed unavailable')).toBeTruthy()
 })
 test('closing the shared updater restores focus to the utilities trigger', async () => {
   render(() => <App />)
