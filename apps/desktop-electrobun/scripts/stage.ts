@@ -84,7 +84,11 @@ const [binaries] = await Promise.all([
     build(join(repositoryRoot, 'Cargo.toml'), 'cortana', CLI_NAME),
   ]),
   run(
-    ['node', join(repositoryRoot, 'scripts/prepare-desktop-resources.mjs')],
+    [
+      'node',
+      join(repositoryRoot, 'scripts/prepare-desktop-resources.mjs'),
+      '--with-python-bootstrap',
+    ],
     'connector workspace preparation failed'
   ),
 ])

@@ -13,6 +13,10 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  copyPythonBootstrapResource,
+  ensurePythonBootstrapArchive,
+} from './runtime-bootstrap-resource.mjs'
 
 const LOCK_WAIT_MS = 100
 const LOCK_TIMEOUT_MS = 60_000
@@ -57,7 +61,12 @@ function acquireLock(lockPath) {
 
 export function prepareResources(
   root = resolve(dirname(fileURLToPath(import.meta.url)), '..'),
-  { renameDirectory = renameSync } = {}
+  {
+    renameDirectory = renameSync,
+    bootstrapArchive,
+    bootstrapPlatform = process.platform,
+    bootstrapArch = process.arch,
+  } = {}
 ) {
   const source = resolve(root, 'src/cortana')
   // Electrobun copies build/cortana-connectors into the app bundle, where the
@@ -111,6 +120,10 @@ export function prepareResources(
       cpSync(input, output)
     }
 
+    if (bootstrapArchive) {
+      copyPythonBootstrapResource(root, staging, bootstrapArchive, bootstrapPlatform, bootstrapArch)
+    }
+
     // Swap only fully materialized trees. The lock serializes the brief rename
     // window so parallel desktop builds can never observe a deleted or partial
     // connector directory.
@@ -136,6 +149,21 @@ export function prepareResources(
   }
 }
 
+export async function prepareBundledResources(
+  root = resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+  options = {}
+) {
+  const bootstrapArchive = await ensurePythonBootstrapArchive(root, options)
+  return prepareResources(root, {
+    bootstrapArchive,
+    bootstrapPlatform: options.platform,
+    bootstrapArch: options.arch,
+  })
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  prepareResources()
+  const args = process.argv.slice(2)
+  if (args.length === 1 && args[0] === '--with-python-bootstrap') await prepareBundledResources()
+  else if (args.length === 0) prepareResources()
+  else throw new Error('Unknown resource preparation arguments')
 }
