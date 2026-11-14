@@ -802,13 +802,16 @@ async fn run(cli: Cli) -> Result<()> {
             source,
             limit,
         }) => {
+            let reranker = cortana::rerank::configured_reranker_from_config(&config)?;
             search(
                 &store,
-                embedder.as_ref(),
+                &embedder,
                 &query,
                 project.as_deref(),
                 source.as_deref(),
                 limit,
+                config.query.retrieval_tuning(),
+                reranker.as_deref(),
             )
             .await
         }
@@ -819,6 +822,7 @@ async fn run(cli: Cli) -> Result<()> {
             limit,
             max_tokens,
         }) => {
+            let reranker = cortana::rerank::configured_reranker_from_config(&config)?;
             let started = Instant::now();
             let project = project.as_deref();
             let source = source.as_deref();
@@ -830,6 +834,8 @@ async fn run(cli: Cli) -> Result<()> {
                 source,
                 limit,
                 max_tokens.unwrap_or(config.query.context_tokens),
+                config.query.retrieval_tuning(),
+                reranker.as_deref(),
             )
             .await;
             match result {
@@ -839,7 +845,11 @@ async fn run(cli: Cli) -> Result<()> {
                         config.auth.audit_max_events,
                         project,
                         source,
-                        "succeeded",
+                        if bundle.degradation.is_some() {
+                            "degraded"
+                        } else {
+                            "succeeded"
+                        },
                         Some(bundle.evidence.len().saturating_add(bundle.memories.len())),
                         started,
                     );
