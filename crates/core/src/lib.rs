@@ -15,6 +15,7 @@ pub mod discord_rpc;
 pub mod fleet;
 pub mod github_oauth;
 pub mod google_oauth;
+pub mod hardware;
 pub mod integration;
 pub mod knowledge_graph;
 pub mod local_lane;

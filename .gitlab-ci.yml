@@ -50,3 +50,30 @@ desktop-core-test:
     - cargo build --locked --bin cortana
     - export CORTANA_TEST_RUNTIME="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug/cortana"
     - cargo test --manifest-path apps/desktop/core/Cargo.toml --locked
+
+# This runner executes amd64 containers through Rosetta; native-host acceptance is separate.
+hardware-linux-x64:
+  extends: .adea-rust-test-lane
+  stage: test
+  variables:
+    ADEA_TEST_PLATFORM: linux-x64
+  rules:
+    - !reference [.adea-rules, skip-main-push]
+    - changes:
+        - crates/core/src/hardware.rs
+        - tests/hardware_cli.rs
+        - src/main.rs
+        - src/cli/args.rs
+        - Cargo.lock
+        - .mise.toml
+        - .gitlab-ci.yml
+  before_script:
+    - !reference [.adea-linux-tmp, script]
+    - mise install --yes rust
+    - eval "$(mise env -s bash)"
+    - !reference [.adea-cargo-cache, script]
+    - cargo fetch --locked
+  script:
+    - test "$(uname -m)" = x86_64
+    - cargo test -p cortana-core hardware::tests --lib --locked
+    - cargo test -p cortana --test hardware_cli --locked
