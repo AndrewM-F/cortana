@@ -364,9 +364,11 @@ function AgentToolsView(props: {
           </Show>
         </Show>
         <Show when={props.contextError}>
-          <Alert variant="destructive" role="alert">
-            <AlertDescription>{props.contextError}</AlertDescription>
-          </Alert>
+          {(contextError) => (
+            <Alert variant="destructive" role="alert">
+              <AlertDescription>{contextError()}</AlertDescription>
+            </Alert>
+          )}
         </Show>
       </section>
       <section class="flex min-w-0 flex-col gap-3">

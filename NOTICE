@@ -8,7 +8,7 @@ The web application incorporates the shared UI and theme packages listed below,
 each distributed under the Apache License, Version 2.0. The full published
 notices record their design, component, and palette provenance.
 
-# @adea-ai/themes 0.11.16 published NOTICE
+# @adea-ai/themes 0.12.0 published NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -39,11 +39,11 @@ from any package at runtime. They were produced once, by
 `scripts/vendor-palettes.ts`, which reproduces the Base24 scheme for each theme from
 one pinned revision of:
 
-- **oklch-terminal-themes** — https://github.com/williamzujkowski/oklch-terminal-themes
-  — revision `9e800e7fe760081d4c10317498038ed4227341d6` — MIT.
+- **oklch-terminal-themes**: https://github.com/williamzujkowski/oklch-terminal-themes,
+  revision `9e800e7fe760081d4c10317498038ed4227341d6`, MIT.
   This is the bootstrap dataset. Its Base24 schemes are, in turn, derived from the
   terminal ports published in:
-- **iTerm2-Color-Schemes** — https://github.com/mbadolato/iTerm2-Color-Schemes — MIT.
+- **iTerm2-Color-Schemes**: https://github.com/mbadolato/iTerm2-Color-Schemes, MIT.
 
 `oklch-terminal-themes` is a build-time input only. It is not a dependency of this
 package, in either `dependencies` or `devDependencies`, and nothing here reads it at
@@ -52,8 +52,8 @@ against each palette's own project before being committed.
 
 ## The palettes, and the terms they are used under
 
-Each entry names the project the palette belongs to — the place its design is
-defined and the authority on what "Catppuccin Mocha" means — and the licence the
+Each entry names the project the palette belongs to, the place its design is
+defined and the authority on what "Catppuccin Mocha" means, and the licence the
 vendored values are used under. `tests/provenance.test.ts` asserts that the
 background and foreground of every one of these matches the project's published
 palette.
@@ -108,8 +108,8 @@ of the catalogue, so the composed results are used under MIT as well as under th
 package's Apache-2.0.
 
 **Neither canvas was adjusted to make the composition work, and no hue was either.**
-GitHub's hues measure between 7.2:1 and 8.8:1 against Aardvark Ink's canvas — *more*
-contrast than they have against GitHub's own — so the dark theme's vibrant set arrives
+GitHub's hues measure between 7.2:1 and 8.8:1 against Aardvark Ink's canvas, *more*
+contrast than they have against GitHub's own, so the dark theme's vibrant set arrives
 intact. On Nord Light's canvas the same hues measure between 2.5:1 and 4.1:1, which is
 legible as an accent and not as terminal text, so the whole set is **transposed down by
 one common step of 0.244 in lightness**; hue and chroma are untouched, and the relative
@@ -119,8 +119,8 @@ are asserted rather than assumed.
 One value *is* a deliberate deviation, and it is aesthetic rather than a correction:
 Nord Light's canvas carries 0.010 of chroma against Aardvark Ink's 0.024, so rendering
 the same hue at half the tint made the light theme read as neutral grey beside a partner
-that is plainly navy. The light canvas is deepened to 0.016 — two thirds of the dark
-theme's — at the same lightness and hue, so no contrast pairing moves. It is recorded in
+that is plainly navy. The light canvas is deepened to 0.016, two thirds of the dark
+theme's, at the same lightness and hue, so no contrast pairing moves. It is recorded in
 `COMPOSED_SOURCES` and can be reverted by deleting one line.
 
 ### Two entries that need a note
@@ -137,7 +137,7 @@ licensed artefact of Monokai's own to vendor from. The values in this package ar
 therefore taken from the MIT-licensed iTerm2-Color-Schemes port through the chain
 above, which is the artefact the MIT licence attaches to, and Monokai is credited as
 the design's origin without a licence claim being made on its behalf. If Monokai's
-terms are ever clarified, this entry should be revisited — and if they turn out to
+terms are ever clarified, this entry should be revisited, and if they turn out to
 be incompatible, `monokai` should be removed from `VENDORED_SOURCES` and the
 catalogue regenerated, which is a one-line change plus a rebuild.
 
@@ -153,6 +153,40 @@ build.
 
 ---
 
+# Syntax colours
+
+Syntax colours for a code view come from each theme's own VS Code colour theme,
+not from its terminal palette, so that a theme looks in Adea's editor the way it
+looks in VS Code. `scripts/vendor-syntax.ts` downloads the pinned package VS Code
+installs, from Open VSX (https://open-vsx.org), checks it against the registry's
+published SHA-256, checks it carries an MIT grant, and resolves each syntax role
+from the theme's `tokenColors` with the rules VS Code itself applies. The resolved
+hex values are committed in `palettes/syntax/`, and each catalogue entry records
+the package and its digest on its `syntaxProvenance` field. Nothing is fetched at
+build or run time.
+
+| Themes                            | Editor theme package                            | Licence |
+| --------------------------------- | ----------------------------------------------- | ------- |
+| Adea (six variants)               | GitHub/github-vscode-theme 6.3.5 (primer)       | MIT     |
+| Ayu, Ayu Mirage, Ayu Light        | teabyii/ayu 1.6.0                               | MIT     |
+| Catppuccin (four flavours)        | Catppuccin/catppuccin-vsc 3.19.0                | MIT     |
+| Dracula                           | dracula-theme/theme-dracula 2.25.1              | MIT     |
+| Everforest Dark, Light            | sainnhe/everforest 0.3.0                        | MIT     |
+| Gruvbox Dark, Light               | jdinhlife/gruvbox 1.29.2                        | MIT     |
+| Kanagawa                          | metaphore/kanagawa-vscode-color-theme 0.5.0     | MIT     |
+| Monokai, Solarized Dark and Light | Visual Studio Code 1.95.3 built-ins (Microsoft) | MIT     |
+| Nord                              | arcticicestudio/nord-visual-studio-code 0.19.0  | MIT     |
+| One Dark                          | zhuangtongfa/material-theme 3.20.6 (One Dark Pro) | MIT   |
+| Rosé Pine, Moon, Dawn             | mvllow/rose-pine 2.15.2                         | MIT     |
+| Tokyo Night Night, Storm          | enkia/tokyo-night 1.1.2                         | MIT     |
+| Vesper                            | raunofreiberg/vesper 0.0.39                     | MIT     |
+
+Aardvark, Nord Light and Tokyo Night Day have no editor theme of their own
+(Tokyo Night's "Light" VS Code theme is a different palette from Day), and keep
+syntax roles derived from their ANSI colours.
+
+---
+
 # Contrast repairs
 
 Some themes in this catalogue do not ship the exact colour a palette specifies for
@@ -161,14 +195,14 @@ own background. Solarized Light's body text is the clearest case: `#657b83` on
 `#fdf6e3` measures 4.28:1, below the WCAG AA floor of 4.5:1.
 
 Where that happens, the value's **lightness** is moved by the smallest amount that
-clears the floor, and nothing else is changed — OKLCH makes that a single-axis edit
+clears the floor, and nothing else is changed, OKLCH makes that a single-axis edit
 that preserves hue and chroma exactly, and `tests/provenance.test.ts` asserts the hue
 is unmoved. In the rare case where lightness alone cannot reach the floor, the colour
 is blended toward the palette's own foreground, which is recorded on the entry and
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.154.0 published dist/NOTICE
+# @adea-ai/ui 0.157.0 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -753,7 +787,34 @@ React, Tauri, Hugeicons, and Terax runtime state are not included. The donor
 contains no Tree ARIA or row-focus contract, so those semantics are supplied by
 this Solid component and are checked under the packed consumer.
 
-# @adea-ai/app-framework 0.42.0 published NOTICE
+## Prompt input and message actions translated from AI Elements and t3code
+
+`packages/ui/src/components/composites/prompt-input/prompt-input.tsx` and the
+`MessageAction` part in `packages/ui/src/components/ui/message/message.tsx`
+follow the part structure and names of Vercel AI Elements
+(`prompt-input.tsx`, `message.tsx`, https://elements.ai-sdk.dev), translated
+from React to Solid onto this library's InputGroup, Button and ActionButton.
+
+    Copyright 2023 Vercel, Inc.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+`PromptInputControl` and the prompt card translate
+`apps/web/src/components/chat/ComposerControl.tsx` and `ComposerSurface.tsx`
+from t3code at revision `ff7aa5ace3`, under the MIT License, Copyright (c)
+2026 T3 Tools Inc., reproduced in the floating preview section above.
+
+# @adea-ai/app-framework 0.43.0 published NOTICE
 
 App framework
 

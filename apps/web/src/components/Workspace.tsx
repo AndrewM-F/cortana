@@ -158,6 +158,7 @@ export function Workspace(props: {
   createEffect(() => {
     if (props.loading || props.answer || props.reflection) void loadWorkspaceResults()
   })
+  const error = () => props.error
   const active = () => props.evidence[props.selected] ?? null
   const hasResults = () =>
     props.answer !== null || props.reflection !== null || props.evidence.length > 0
@@ -250,14 +251,14 @@ export function Workspace(props: {
       </Tabs>
       <Show
         when={
-          props.error &&
+          error() &&
           (props.tab === 'graph' ||
             (props.tab === 'document' && (props.document || props.documentLoading)))
         }
       >
         <Alert variant="destructive" role="alert" class="m-3 w-auto">
           <AlertDescription>
-            {props.error}
+            {error()}
             <ActionButton
               tooltip="Retry the failed request"
               variant="outline"
@@ -337,14 +338,16 @@ export function Workspace(props: {
         </Match>
         {/* Rendered by the kept-alive graph pane above. */}
         <Match when={props.tab === 'graph'}>{null}</Match>
-        <Match when={props.error}>
-          <EmptyState
-            class="self-stretch"
-            title="Cortana could not reach the brain"
-            detail={`${props.error.replace(/[.!?\s]+$/, '')}. Start the API, or add ?demo=1 to preview.`}
-            action={props.onRetry}
-            announceAs="alert"
-          />
+        <Match when={error()}>
+          {(message) => (
+            <EmptyState
+              class="self-stretch"
+              title="Cortana could not reach the brain"
+              detail={`${message().replace(/[.!?\s]+$/, '')}. Start the API, or add ?demo=1 to preview.`}
+              action={props.onRetry}
+              announceAs="alert"
+            />
+          )}
         </Match>
         <Match when={props.tab === 'document'}>
           <EmptyState

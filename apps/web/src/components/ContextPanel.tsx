@@ -202,9 +202,11 @@ export function ContextPanel(props: {
                 : 'Build MCP-equivalent context'}
             </ActionButton>
             <Show when={props.contextError}>
-              <Alert variant="destructive">
-                <AlertDescription>{props.contextError}</AlertDescription>
-              </Alert>
+              {(contextError) => (
+                <Alert variant="destructive">
+                  <AlertDescription>{contextError()}</AlertDescription>
+                </Alert>
+              )}
             </Show>
             <Show when={props.serverContext}>
               {(serverContext) => (
