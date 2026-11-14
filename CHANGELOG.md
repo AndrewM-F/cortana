@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.77.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.76.0...v0.77.0) (2026-11-14)
+
+
+### Features
+
+* **sources:** preview and confirm removal of indexed evidence ([0903b77](https://gitlab.com/adea-ai/ade/cortana/commit/0903b770055fe826efcf8ec3de109cf49fd21cca)), refs [#155](https://gitlab.com/adea-ai/ade/cortana/issues/155)
+
 ## [0.76.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.75.0...v0.76.0) (2026-11-14)
 
 
