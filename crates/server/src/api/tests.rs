@@ -4392,3 +4392,162 @@ async fn framework_rejections_render_the_contract_envelope() {
     let error: serde_json::Value = serde_json::from_slice(&bytes).expect("envelope JSON");
     assert_eq!(error["code"], "unauthorized");
 }
+
+struct SearchRerankerFixture {
+    seen: Mutex<Vec<String>>,
+    fail: bool,
+}
+
+#[async_trait]
+impl crate::rerank::Reranker for SearchRerankerFixture {
+    async fn rerank(
+        &self,
+        _query: &str,
+        documents: &[String],
+    ) -> anyhow::Result<Vec<crate::rerank::RerankedDocument>> {
+        self.seen.lock().unwrap().extend_from_slice(documents);
+        if self.fail {
+            anyhow::bail!("synthetic private provider diagnostic");
+        }
+        Ok(documents
+            .iter()
+            .enumerate()
+            .map(|(index, text)| crate::rerank::RerankedDocument {
+                index,
+                score: if text.contains("two service environments") {
+                    2.0
+                } else {
+                    0.0
+                },
+            })
+            .collect())
+    }
+    fn fingerprint(&self) -> String {
+        "synthetic-search-reranker-v1".into()
+    }
+}
+
+#[tokio::test]
+async fn search_and_context_rerank_before_limiting_and_preserve_failure_order() {
+    let (_directory, state) = test_state();
+    let query = "deployment guidance";
+    let embedding = state
+        .embedder
+        .embed(&[query.into()])
+        .await
+        .unwrap()
+        .remove(0);
+    for (id, project, source, content, acl) in [
+        (
+            "lexical",
+            "work",
+            "notes",
+            "deployment guidance deployment guidance",
+            vec![],
+        ),
+        (
+            "semantic",
+            "work",
+            "notes",
+            "Use two service environments for releases.",
+            vec![],
+        ),
+        (
+            "other-project",
+            "personal",
+            "notes",
+            "private project two service environments",
+            vec![],
+        ),
+        (
+            "other-source",
+            "work",
+            "messages",
+            "private source two service environments",
+            vec![],
+        ),
+        (
+            "other-acl",
+            "work",
+            "notes",
+            "private ACL two service environments",
+            vec!["private-team".into()],
+        ),
+    ] {
+        state
+            .store
+            .upsert(
+                &Document {
+                    source: source.into(),
+                    source_id: id.into(),
+                    title: content.into(),
+                    content: content.into(),
+                    uri: Some(format!("https://example.invalid/{id}")),
+                    updated_at: chrono::Utc::now(),
+                    project: project.into(),
+                    acl,
+                    metadata: serde_json::json!({}),
+                },
+                &[(content.into(), embedding.clone())],
+            )
+            .unwrap();
+    }
+    let mut config = Config::default();
+    config.environment.insert(
+        "RERANK_TEST_ACCESS".into(),
+        "synthetic-rerank-access".into(),
+    );
+    config.auth.tokens = vec![AuthTokenConfig {
+        principal: "rerank-reader".into(),
+        token_env: "RERANK_TEST_ACCESS".into(),
+        scopes: vec![QUERY_SCOPE.into()],
+        acl: vec!["work".into()],
+    }];
+    let state = state.with_auth_policy(AuthPolicy::from_config(&config).unwrap());
+    for path in ["/v1/search", "/v1/context"] {
+        for fail in [false, true] {
+            let reranker = Arc::new(SearchRerankerFixture {
+                seen: Mutex::new(Vec::new()),
+                fail,
+            });
+            let response = router(state.clone().with_reranker(Some(reranker.clone()))).oneshot(
+                request_builder().method("POST").uri(path).header(header::CONTENT_TYPE,"application/json").header(header::AUTHORIZATION,"Bearer synthetic-rerank-access")
+                .body(Body::from(r#"{"query":"deployment guidance","project":"work","source":"notes","limit":1}"#)).unwrap()
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let expected_mode = if fail { "rerank-fallback" } else { "hybrid" };
+            if path == "/v1/search" {
+                assert_eq!(
+                    response.headers()["x-cortana-retrieval-mode"],
+                    expected_mode
+                );
+                assert_eq!(
+                    response.headers()["x-cortana-retrieval-degraded"],
+                    if fail { "true" } else { "false" }
+                );
+                assert_eq!(response.headers()["x-cortana-retrieval-returned"], "1");
+            }
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let evidence = if path == "/v1/context" {
+                assert_eq!(json["retrieval_mode"], expected_mode);
+                assert_eq!(json["degradation"].is_object(), fail);
+                assert!(json["canonical_digest"].as_str().unwrap().len() == 64);
+                &json["evidence"]
+            } else {
+                &json
+            };
+            assert_eq!(evidence.as_array().unwrap().len(), 1);
+            assert_eq!(
+                evidence[0]["source_id"],
+                if fail { "lexical" } else { "semantic" }
+            );
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("synthetic private provider diagnostic")
+            );
+            let sent = reranker.seen.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().all(|text| !text.contains("private")));
+        }
+    }
+}

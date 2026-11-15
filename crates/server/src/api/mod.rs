@@ -85,6 +85,7 @@ pub use local_lane_routes::AddonRuntime;
 pub struct AppState {
     pub store: Store,
     pub embedder: Arc<dyn Embedder>,
+    reranker: Option<Arc<dyn crate::rerank::Reranker>>,
     metrics: Arc<RuntimeMetrics>,
     auth: Arc<RwLock<AuthRuntime>>,
     ingestion: Arc<IngestionStatus>,
@@ -142,6 +143,7 @@ impl AppState {
         Self {
             store,
             embedder,
+            reranker: None,
             metrics: Arc::new(RuntimeMetrics::new()),
             auth: Arc::new(RwLock::new(AuthRuntime::new(AuthPolicy::default(), false))),
             ingestion: Arc::new(IngestionStatus::default()),
@@ -185,6 +187,12 @@ impl AppState {
     pub fn with_answer_engine(mut self, answer: AnswerEngine) -> Self {
         self.retrieval_tuning = answer.retrieval_tuning();
         self.answer = answer;
+        self
+    }
+
+    pub fn with_reranker(mut self, reranker: Option<Arc<dyn crate::rerank::Reranker>>) -> Self {
+        self.answer = self.answer.with_reranker(reranker.clone());
+        self.reranker = reranker;
         self
     }
 

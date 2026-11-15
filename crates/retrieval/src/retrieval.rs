@@ -39,6 +39,7 @@ pub struct RetrievalDiagnostics {
 pub enum RetrievalMode {
     Hybrid,
     LexicalFallback,
+    RerankFallback,
 }
 
 impl RetrievalMode {
@@ -46,6 +47,7 @@ impl RetrievalMode {
         match self {
             Self::Hybrid => "hybrid",
             Self::LexicalFallback => "lexical-fallback",
+            Self::RerankFallback => "rerank-fallback",
         }
     }
 }
@@ -60,7 +62,7 @@ pub struct RetrievalOutcome {
 
 impl RetrievalOutcome {
     pub fn degraded(&self) -> bool {
-        self.mode == RetrievalMode::LexicalFallback
+        self.mode != RetrievalMode::Hybrid
     }
 }
 
@@ -292,6 +294,57 @@ pub async fn retrieve_scoped_with_status_tuned(
         tuning,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn retrieve_scoped_with_reranker(
+    store: &Store,
+    embedder: &Arc<dyn Embedder>,
+    query: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    limit: usize,
+    principal_acl: &[String],
+    tuning: RetrievalTuning,
+    reranker: Option<&dyn crate::rerank::Reranker>,
+) -> Result<RetrievalOutcome> {
+    let limit = limit.min(MAX_RESULT_LIMIT);
+    let candidates = if reranker.is_some() && limit > 0 {
+        MAX_RESULT_LIMIT
+    } else {
+        limit
+    };
+    let mut outcome = retrieve_scoped_with_status_tuned(
+        store,
+        embedder,
+        query,
+        project,
+        source,
+        candidates,
+        principal_acl,
+        tuning,
+    )
+    .await?;
+    if let Some(reranker) = reranker.filter(|_| !outcome.evidence.is_empty() && limit > 0) {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::rerank::rerank_evidence(reranker, query, &mut outcome.evidence, limit),
+        )
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            const DETAIL: &str = "local model reranking unavailable; using retrieved ordering";
+            if outcome.mode == RetrievalMode::Hybrid {
+                outcome.mode = RetrievalMode::RerankFallback;
+            }
+            outcome.warning = Some(match outcome.warning {
+                Some(warning) => format!("{warning}; {DETAIL}"),
+                None => DETAIL.into(),
+            });
+        }
+    }
+    outcome.evidence.truncate(limit);
+    outcome.diagnostics.returned = outcome.evidence.len();
+    Ok(outcome)
 }
 
 /// Like [`retrieve_scoped_with_status_tuned`], but the query embedding gets
@@ -1631,5 +1684,100 @@ mod tests {
         .await
         .expect("personal retrieval");
         assert_eq!(personal.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod model_reranking_tests {
+    use super::*;
+    use crate::{
+        embed::DeterministicEmbedder,
+        model::Document,
+        rerank::{RerankedDocument, Reranker},
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingReranker(AtomicUsize);
+    #[async_trait]
+    impl Reranker for PendingReranker {
+        async fn rerank(
+            &self,
+            _query: &str,
+            _documents: &[String],
+        ) -> Result<Vec<RerankedDocument>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+        fn fingerprint(&self) -> String {
+            "synthetic-pending-reranker".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn model_reranking_deadline_preserves_evidence_and_empty_results_skip_the_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
+        let content = "deployment guidance";
+        let embedding = embedder.embed(&[content.into()]).await.unwrap().remove(0);
+        store
+            .upsert(
+                &Document {
+                    source: "notes".into(),
+                    source_id: "deadline".into(),
+                    title: content.into(),
+                    content: content.into(),
+                    uri: None,
+                    updated_at: Utc::now(),
+                    project: "work".into(),
+                    acl: vec![],
+                    metadata: serde_json::json!({}),
+                },
+                &[(content.into(), embedding)],
+            )
+            .unwrap();
+        let reranker = PendingReranker(AtomicUsize::new(0));
+        for (project, limit) in [("work", 0), ("missing", 1)] {
+            let result = retrieve_scoped_with_reranker(
+                &store,
+                &embedder,
+                content,
+                Some(project),
+                None,
+                limit,
+                &["*".into()],
+                RetrievalTuning::default(),
+                Some(&reranker),
+            )
+            .await
+            .unwrap();
+            assert!(result.evidence.is_empty());
+            assert!(!result.degraded());
+        }
+        assert_eq!(reranker.0.load(Ordering::SeqCst), 0);
+        let result = tokio::time::timeout(
+            Duration::from_secs(7),
+            retrieve_scoped_with_reranker(
+                &store,
+                &embedder,
+                content,
+                Some("work"),
+                None,
+                1,
+                &["*".into()],
+                RetrievalTuning::default(),
+                Some(&reranker),
+            ),
+        )
+        .await
+        .expect("bounded caller budget")
+        .unwrap();
+        assert_eq!(result.mode, RetrievalMode::RerankFallback);
+        assert!(result.degraded());
+        assert_eq!(result.evidence.len(), 1);
+        assert_eq!(result.evidence[0].source_id, "deadline");
+        assert_eq!(result.diagnostics.returned, 1);
+        assert_eq!(reranker.0.load(Ordering::SeqCst), 1);
     }
 }
