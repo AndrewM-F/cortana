@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.80.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.80.0...v0.80.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* **ci:** isolate Rust test fixtures on runner tmpfs ([8232a96](https://gitlab.com/adea-ai/ade/cortana/commit/8232a9631018d6510424d8b2d7aac1b3d408d339))
+
 ## [0.80.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.79.1...v0.80.0) (2026-11-14)
 
 
