@@ -2910,3 +2910,17 @@ fn model_commands_require_one_explicit_catalog_source() {
         .is_err()
     );
 }
+
+#[test]
+fn model_setup_plan_requires_a_destination_and_explicit_catalog_source() {
+    Cli::try_parse_from([
+        "cortana",
+        "models",
+        "--release-catalog",
+        "setup-plan",
+        "--data-dir",
+        "synthetic-destination",
+    ])
+    .expect("setup planning accepts a destination before it exists");
+    assert!(Cli::try_parse_from(["cortana", "models", "--release-catalog", "setup-plan"]).is_err());
+}

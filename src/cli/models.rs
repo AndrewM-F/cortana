@@ -29,6 +29,21 @@ async fn recommend_at(
     cortana::model_recommendation::recommend(&hardware, catalog)
 }
 
+async fn setup_plan_at(
+    catalog: &cortana::model_catalog::VerifiedModelCatalog,
+    directory: &std::path::Path,
+) -> serde_json::Value {
+    let hardware = cortana::hardware::probe(directory).await;
+    let recommendations = cortana::model_recommendation::recommend(&hardware, catalog);
+    serde_json::json!({
+        "contract_version": "cortana.model-setup.v1",
+        "catalog_digest": catalog.digest(),
+        "catalog": catalog.catalog(),
+        "hardware": hardware,
+        "recommendations": recommendations,
+    })
+}
+
 pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAction) -> Result<()> {
     anyhow::ensure!(
         source.path.is_some() != source.release_catalog,
@@ -51,6 +66,10 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
                 .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir));
             let recommendations = recommend_at(&catalog, &directory).await;
             println!("{}", serde_json::to_string_pretty(&recommendations)?);
+        }
+        ModelAction::SetupPlan { data_dir } => {
+            let report = setup_plan_at(&catalog, data_dir).await;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ModelAction::AcceptLicense {
             model,
@@ -150,6 +169,46 @@ mod tests {
                 "model_catalog_source_required"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn setup_plan_uses_one_verified_catalog_and_does_not_initialize_the_destination() {
+        use cortana::{
+            addon::AddonSigningKeyConfig,
+            model_catalog::{SignedModelCatalog, verify_signed_model_catalog},
+        };
+        let signed: SignedModelCatalog = serde_json::from_str(include_str!(
+            "../../tests/fixtures/model-catalog-v1.rust-signed.synthetic.json"
+        ))
+        .unwrap();
+        let key: AddonSigningKeyConfig = serde_json::from_str(include_str!(
+            "../../tests/fixtures/model-catalog-v1.rust-public-key.synthetic.json"
+        ))
+        .unwrap();
+        let catalog = verify_signed_model_catalog(&signed, &[key.trusted_key().unwrap()]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("uninitialized-model-setup");
+        let report = setup_plan_at(&catalog, &data).await;
+        assert_eq!(report["contract_version"], "cortana.model-setup.v1");
+        assert_eq!(report["catalog_digest"], catalog.digest());
+        assert_eq!(
+            report["recommendations"]["catalog_digest"],
+            catalog.digest()
+        );
+        assert_eq!(
+            report["catalog"],
+            serde_json::to_value(catalog.catalog()).unwrap()
+        );
+        assert_eq!(
+            report["hardware"]["contract_version"],
+            "cortana.hardware.v1"
+        );
+        assert!(!data.exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
