@@ -858,9 +858,16 @@ mod tests {
 
     #[test]
     fn credential_paths_must_be_absolute_nested_and_normalized() {
-        assert!(is_secure_path_shape(Path::new("/home/user/token.json")));
-        for invalid in ["relative.json", "/token.json", "/home/../token.json"] {
-            assert!(!is_secure_path_shape(Path::new(invalid)), "{invalid}");
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("user/token.json");
+        let root = directory.path().ancestors().last().unwrap();
+        assert!(is_secure_path_shape(&nested));
+        for invalid in [
+            PathBuf::from("relative.json"),
+            root.join("token.json"),
+            directory.path().join("user/../token.json"),
+        ] {
+            assert!(!is_secure_path_shape(&invalid), "{invalid:?}");
         }
     }
 

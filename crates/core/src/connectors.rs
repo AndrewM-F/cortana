@@ -685,8 +685,10 @@ mod tests {
         let documents = filesystem_documents(&root, "code", "work").expect("documents");
 
         assert_eq!(documents.len(), 1);
-        assert!(documents[0].source_id.ends_with(":nested/mod.rs"));
-        assert_eq!(documents[0].title, "nested/mod.rs");
+        let relative = Path::new("nested").join("mod.rs");
+        let relative = relative.to_string_lossy();
+        assert!(documents[0].source_id.ends_with(&format!(":{relative}")));
+        assert_eq!(documents[0].title, relative);
     }
 
     #[test]
@@ -694,15 +696,15 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let root = directory.path().join("project with #hash");
         std::fs::create_dir_all(&root).expect("source root");
-        let file = root.join("notes ? draft.md");
+        let file = root.join("notes # draft.md");
         std::fs::write(&file, "encoded source link").expect("source file");
 
         let documents = filesystem_documents(&root, "code", "work").expect("documents");
-        assert_eq!(documents[0].source_id, "notes ? draft.md");
+        assert_eq!(documents[0].source_id, "notes # draft.md");
         assert!(documents[0].metadata.get("code").is_none());
         let uri = documents[0].uri.as_deref().expect("filesystem URI");
         assert!(uri.starts_with("cortana://filesystem/"));
-        assert!(uri.ends_with("/notes%20%3F%20draft.md"));
+        assert!(uri.ends_with("/notes%20%23%20draft.md"));
         assert!(!uri.contains(directory.path().to_string_lossy().as_ref()));
     }
 }

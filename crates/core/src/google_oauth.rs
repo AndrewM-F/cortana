@@ -492,7 +492,8 @@ mod tests {
 
     #[test]
     fn token_path_environment_value_can_authorize_and_share_scopes() {
-        let token = PathBuf::from("/tmp/cortana/env-token.json");
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("env-token.json");
         let source = |name: &str, kind: &str| SourceConfig {
             name: name.into(),
             kind: kind.into(),
@@ -582,13 +583,15 @@ mod tests {
 
     #[test]
     fn credentials_cannot_be_stored_inside_an_indexed_filesystem_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("documents");
         let config = Config {
             sources: vec![SourceConfig {
                 name: "documents".into(),
                 kind: "filesystem".into(),
                 enabled: false,
                 project: "personal".into(),
-                root: Some(PathBuf::from("/tmp/cortana/documents")),
+                root: Some(root.clone()),
                 source: None,
                 channels: Vec::new(),
                 folders: Vec::new(),
@@ -621,7 +624,7 @@ mod tests {
             crate::oauth_common::ensure_outside_filesystem_roots(
                 "Google",
                 &config,
-                Path::new("/tmp/cortana/documents/token.json"),
+                &root.join("token.json"),
                 "token"
             )
             .is_err()
