@@ -48,12 +48,8 @@ pub(crate) enum Command {
     },
     /// Inspect a release-signed model catalog without starting services.
     Models {
-        #[arg(
-            long,
-            value_name = "SIGNED_CATALOG",
-            help = "Path to a release-signed model catalog"
-        )]
-        catalog: PathBuf,
+        #[command(flatten)]
+        catalog: ModelCatalogSource,
         #[command(subcommand)]
         action: ModelAction,
     },
@@ -1123,6 +1119,20 @@ pub(crate) enum SourceAction {
         #[arg(long, requires = "purge")]
         expected_fingerprint: Option<String>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct ModelCatalogSource {
+    #[arg(
+        long = "catalog",
+        value_name = "SIGNED_CATALOG",
+        help = "Path to a release-signed model catalog"
+    )]
+    pub(crate) path: Option<PathBuf>,
+    /// Fetch and verify the catalog published for this Cortana release.
+    #[arg(long)]
+    pub(crate) release_catalog: bool,
 }
 
 #[derive(Debug, Subcommand)]

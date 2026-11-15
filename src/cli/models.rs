@@ -29,15 +29,20 @@ async fn recommend_at(
     cortana::model_recommendation::recommend(&hardware, catalog)
 }
 
-pub(crate) async fn manage_models(
-    catalog_path: &std::path::Path,
-    action: &ModelAction,
-) -> Result<()> {
-    let catalog = cortana::model_catalog::load_signed_model_catalog(
-        catalog_path,
-        &cortana::addon::release_trusted_keys(),
-    )
-    .context("model_catalog_invalid: a valid release-signed catalog is required")?;
+pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAction) -> Result<()> {
+    anyhow::ensure!(
+        source.path.is_some() != source.release_catalog,
+        "model_catalog_source_required"
+    );
+    let catalog = if let Some(path) = source.path.as_deref() {
+        cortana::model_catalog::load_signed_model_catalog(
+            path,
+            &cortana::addon::release_trusted_keys(),
+        )
+        .context("model_catalog_invalid: a valid release-signed catalog is required")?
+    } else {
+        cortana::model_catalog::fetch_release_model_catalog().await?
+    };
     match action {
         ModelAction::List => println!("{}", serde_json::to_string_pretty(catalog.catalog())?),
         ModelAction::Recommend { data_dir } => {
@@ -124,6 +129,28 @@ pub(crate) async fn manage_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_commands_reject_ambiguous_sources_before_any_catalog_access() {
+        for (path, release) in [
+            (None, false),
+            (Some(std::path::Path::new("synthetic-missing.json")), true),
+        ] {
+            assert_eq!(
+                manage_models(
+                    &ModelCatalogSource {
+                        path: path.map(std::path::Path::to_path_buf),
+                        release_catalog: release
+                    },
+                    &ModelAction::List
+                )
+                .await
+                .unwrap_err()
+                .to_string(),
+                "model_catalog_source_required"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn recommendations_do_not_require_or_create_a_first_run_data_directory() {
