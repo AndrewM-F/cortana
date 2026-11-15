@@ -720,8 +720,29 @@ async fn failure_matrix_disabled_unavailable_and_corrupt_are_explicit() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Uninstalled (corrupt state still removable): the lane is unavailable.
-    machine.host.uninstall().unwrap();
+    // Uninstall follows service shutdown, which releases the SQLite handles.
+    drop(app);
+    let Machine {
+        _root,
+        data_root,
+        host,
+        store,
+        embedder,
+        ..
+    } = machine;
+    drop(store);
+    let removal = host.uninstall().unwrap();
+    assert!(removal.removed && removal.residue.is_empty());
+    assert_eq!(host.availability(), AddonAvailability::NotInstalled);
+    assert!(!host.addon_root().exists());
+
+    // Keep the HTTP availability probe independent of the removed add-on store.
+    let probe_store = Store::open(&_root.path().join("uninstalled-lane-probe.sqlite3")).unwrap();
+    let app = api::router(
+        AppState::new(probe_store, embedder)
+            .with_auth_policy_for_listener(token_policy(), false)
+            .with_addon_root(&data_root),
+    );
     let (status, _) = call(
         &app,
         Method::POST,
@@ -731,6 +752,7 @@ async fn failure_matrix_disabled_unavailable_and_corrupt_are_explicit() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!host.addon_root().exists());
 }
 
 #[tokio::test]
