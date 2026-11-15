@@ -45,12 +45,9 @@ post_release_workflow:
 post_release_mode: auto
 sync_mode: overlay
 custom_workflows: preserve
-# Preserve the five existing Rust scopes and include the vendored updater.
-# scripts/codeql-rust-scopes.test.mjs inventories every tracked .rs file and
-# checks all generated callers against this source configuration. Actual new-
-# scope scan results still require qualification; historical analyses/alerts
-# are retained and are not dismissed by this source coverage repair.
-codeql_rust_shards: '["src","crates","tests","apps/desktop/core"]'
+# Include every tracked Rust source, including the root build script.
+# The inventory test checks coverage and alignment with generated callers.
+codeql_rust_shards: '["src","crates","tests","apps/desktop/core","build.rs"]'
 codeql_rust_threads: 4
 codeql_rust_max_parallel: 4
 release_merge_strategy: squash

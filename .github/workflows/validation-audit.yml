@@ -36,7 +36,7 @@ jobs:
       performance-runner: ubuntu-latest
       security-runner: ubuntu-slim
       codeql-runner: ubuntu-latest
-      rust-shards: '["src","crates","tests","apps/desktop/core"]'
+      rust-shards: '["src","crates","tests","apps/desktop/core","build.rs"]'
       rust-threads: '4'
       rust-max-parallel: 4
     secrets:

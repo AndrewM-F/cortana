@@ -209,7 +209,7 @@ jobs:
       security-runner: ubuntu-slim
       eval-runner: ubuntu-latest
       codeql-runner: ubuntu-latest
-      rust-shards: '["src","crates","tests","apps/desktop/core"]'
+      rust-shards: '["src","crates","tests","apps/desktop/core","build.rs"]'
       rust-threads: '4'
       rust-max-parallel: 4
       # The sync renderer rewrites both values from the e2e_shards config key;
@@ -242,6 +242,6 @@ jobs:
       runtime-repository: 0xPlayerOne/code-foundry
       runtime-ref: v1.54.0
       runner: ubuntu-latest
-      rust-shards: '["src","crates","tests","apps/desktop/core"]'
+      rust-shards: '["src","crates","tests","apps/desktop/core","build.rs"]'
       rust-threads: '4'
       rust-max-parallel: 4

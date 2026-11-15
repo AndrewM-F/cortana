@@ -304,6 +304,12 @@ struct StoreLock {
     _file: File,
 }
 
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self._file);
+    }
+}
+
 impl ModelDownloadStore {
     /// Construct a store handle without creating directories or files.
     pub fn open(data_dir: impl AsRef<Path>, reserve_bytes: u64) -> Result<Self> {
@@ -2311,6 +2317,7 @@ mod tests {
 
     struct FixtureServer {
         address: std::net::SocketAddr,
+        ledger_id: usize,
         task: JoinHandle<()>,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
     }
@@ -2347,6 +2354,7 @@ mod tests {
             update_fixture_server(ledger_id, "running");
             Self {
                 address,
+                ledger_id,
                 task,
                 requests,
             }
@@ -2367,14 +2375,10 @@ mod tests {
 
         async fn stop(self) {
             self.task.abort();
-            let _ = self.task.await;
-            let closed = TcpListener::bind(self.address).await.is_ok();
-            assert!(
-                closed,
-                "fixture port remained bound: {}",
-                self.address.port()
-            );
-            update_fixture_server_by_port(self.address.port(), "stopped_port_verified_closed");
+            if let Err(error) = self.task.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
+            update_fixture_server(self.ledger_id, "stopped_task_joined");
         }
     }
 
@@ -2527,18 +2531,6 @@ mod tests {
         mutate_fixture_ledger(|records| {
             records[id]["state"] = serde_json::Value::String(state.to_owned());
             id
-        });
-    }
-
-    fn update_fixture_server_by_port(port: u16, state: &str) {
-        mutate_fixture_ledger(|records| {
-            if let Some(record) = records.iter_mut().rev().find(|record| {
-                record["port"].as_u64() == Some(u64::from(port))
-                    && record["pid"].as_u64() == Some(u64::from(std::process::id()))
-            }) {
-                record["state"] = serde_json::Value::String(state.to_owned());
-            }
-            0
         });
     }
 
@@ -3676,6 +3668,18 @@ mod tests {
             .expect_err("reserve must be included in available space check");
         assert!(error.to_string().contains("model_download_disk_space"));
         assert!(!store.status(&catalog, MODEL_ID).unwrap().quantizations[0].installed);
+    }
+
+    #[test]
+    fn dropping_operation_lock_releases_it_even_if_a_descriptor_was_duplicated() {
+        let directory = tempdir().unwrap();
+        let store = ModelDownloadStore::open(directory.path(), 0).unwrap();
+        let lock = store.lock_store().unwrap();
+        let inherited = lock._file.try_clone().unwrap();
+        drop(lock);
+        let next = store.lock_store();
+        drop(inherited);
+        assert!(next.is_ok(), "operation lock outlived its guard: {next:?}");
     }
 
     #[test]

@@ -330,7 +330,10 @@ class Slow:
 config = runtime.RuntimeConfig(role="embed", model_id="synthetic/deadline", artifact_dir=Path(sys.argv[1]), dimensions=2, max_context_tokens=16, auth_token=os.environ["CORTANA_DEADLINE_TEST_TOKEN"], device="cpu")
 model = runtime.ModelRuntime(config, inference=Slow())
 server = model.make_server("127.0.0.1", 0, on_inference_timeout=lambda: os._exit(70))
-Path(sys.argv[2]).write_text(str(server.server_address[1]))
+marker = Path(sys.argv[2])
+pending = marker.with_suffix(".pending")
+pending.write_text(str(server.server_address[1]))
+pending.replace(marker)
 server.serve_forever()
 """
     token = secrets.token_urlsafe(32)
