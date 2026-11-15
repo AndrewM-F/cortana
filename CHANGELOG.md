@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.84.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.83.1...v0.84.0) (2026-11-15)
+
+
+### Features
+
+* **models:** fetch the release-signed catalog for guided setup ([03b8e74](https://gitlab.com/adea-ai/ade/cortana/commit/03b8e744b0888ce9166179e37d3417f18c430a50))
+
+
+### Tests
+
+* **core:** use native paths in platform fixtures ([c248336](https://gitlab.com/adea-ai/ade/cortana/commit/c2483363aa22153e6b85e2f281996c58f668f584))
+
 ## [0.83.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.83.0...v0.83.1) (2026-11-15)
 
 
