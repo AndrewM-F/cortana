@@ -1550,7 +1550,12 @@ mod tests {
 
     #[test]
     fn restore_reads_only_an_approved_existing_snapshot() {
-        let directory = tempfile::tempdir().expect("tempdir");
+        let directory = tempfile::tempdir_in(
+            std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical tempdir"),
+        )
+        .expect("tempdir");
         let missing = directory.path().join("missing.sqlite3");
         let mut input = Vec::new();
         for (id, path, approved) in [
@@ -1656,7 +1661,12 @@ mod tests {
 
     #[test]
     fn backup_writes_only_an_approved_new_snapshot() {
-        let directory = tempfile::tempdir().expect("tempdir");
+        let directory = tempfile::tempdir_in(
+            std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical tempdir"),
+        )
+        .expect("tempdir");
         let existing = directory.path().join("cortana-backup.sqlite3");
         std::fs::write(&existing, "").expect("existing snapshot");
         let mut input = Vec::new();

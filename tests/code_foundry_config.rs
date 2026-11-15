@@ -164,8 +164,8 @@ fn release_merge_policy_matches_runtime_contract() {
     assert_eq!(config_value("release_merge_strategy"), "squash");
 }
 
-/// CodeQL scans the root package, its workspace crates, the integration tests
-/// and the desktop bridge. The tracked-source inventory verifies full coverage
+/// CodeQL scans the root package, its workspace crates, integration tests,
+/// the desktop bridge and root build script. The inventory verifies coverage
 /// and caller consistency.
 /// Historical analyses and alerts remain retained; fresh scope results must
 /// qualify before any historical-metadata disposition. Four threads per shard
@@ -174,14 +174,16 @@ fn release_merge_policy_matches_runtime_contract() {
 fn rust_codeql_shards_standalone_manifests() {
     assert_eq!(
         config_value("codeql_rust_shards"),
-        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/core\"]'"
+        "'[\"src\",\"crates\",\"tests\",\"apps/desktop/core\",\"build.rs\"]'"
     );
     assert_eq!(config_value("codeql_rust_threads"), "4");
     assert_eq!(config_value("codeql_rust_max_parallel"), "4");
 
     let caller = read(".github/workflows/validation.yml");
     assert!(
-        caller.contains("rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/core\"]'"),
+        caller.contains(
+            "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/core\",\"build.rs\"]'"
+        ),
         "validation caller must forward the shard list:\n{caller}"
     );
     assert!(caller.contains("rust-threads: '4'"), "{caller}");

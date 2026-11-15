@@ -68,7 +68,13 @@ struct ProbeEvidence {
 }
 
 pub async fn probe(data_directory: &std::path::Path) -> HardwareReport {
-    let mut directory = data_directory.to_path_buf();
+    let mut directory = if data_directory.is_absolute() {
+        data_directory.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|current| current.join(data_directory))
+            .unwrap_or_else(|_| data_directory.to_path_buf())
+    };
     while !directory.is_dir() && directory.pop() {}
     let mut evidence = ProbeEvidence {
         os: std::env::consts::OS.into(),
@@ -516,6 +522,22 @@ fn bounded_label(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_absent_relative_destination_probes_its_current_volume_without_creation() {
+        let relative = std::path::PathBuf::from(format!(
+            "cortana-synthetic-uncreated-{}",
+            uuid::Uuid::new_v4()
+        ));
+        assert!(!relative.exists());
+        let report = super::probe(&relative).await;
+        assert!(
+            report.disk_available_bytes.is_some(),
+            "relative destination lost its volume: {:?}",
+            report.warnings
+        );
+        assert!(!relative.exists());
+    }
 
     #[test]
     fn missing_optional_tools_leave_accelerators_unknown() {

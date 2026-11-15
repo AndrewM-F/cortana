@@ -510,7 +510,12 @@ mod tests {
 
     #[tokio::test]
     async fn approval_comes_before_the_dialog_and_a_cancelled_dialog_does_nothing() {
-        let directory = tempfile::tempdir().expect("tempdir");
+        let directory = tempfile::tempdir_in(
+            std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical tempdir"),
+        )
+        .expect("tempdir");
         let config = directory.path().join("config.toml");
         let cli = CortanaCli::new(directory.path().join("missing-cortana"));
         let never = || async { panic!("the dialog must not open without approval") };
