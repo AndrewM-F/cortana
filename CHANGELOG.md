@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.81.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.80.1...v0.81.0) (2026-11-15)
+
+
+### Features
+
+* **retrieval:** support authenticated local model reranking ([2300137](https://gitlab.com/adea-ai/ade/cortana/commit/2300137621fd1132036975b3b6f71eb890c3ab46))
+* **runtime:** pin managed Python environments by backend ([d9b9ed0](https://gitlab.com/adea-ai/ade/cortana/commit/d9b9ed08a6a0705b5e2466c3ca1bd3a780ecbaa6))
+
 ## [0.80.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.80.0...v0.80.1) (2026-11-15)
 
 
