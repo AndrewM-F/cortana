@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.81.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.81.1...v0.81.2) (2026-11-15)
+
+
+### Bug Fixes
+
+* **ci:** unblock native acceptance and bound Rust caches ([fa03d16](https://gitlab.com/adea-ai/ade/cortana/commit/fa03d16e5eb15c4a7d253de7549ad77dde449fff))
+
 ## [0.81.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.81.0...v0.81.1) (2026-11-15)
 
 
