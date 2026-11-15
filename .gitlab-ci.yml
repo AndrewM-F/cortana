@@ -28,6 +28,12 @@ unit:
   variables:
     UNIT_LANE_SKIP: eval web
 
+# Keep temporary database fixtures off the shared Docker builds volume.
+rust-test:
+  variables:
+    ADEA_TMPFS_TMPDIR: '1'
+    RUST_TEST_THREADS: '2'
+
 # The desktop bridge is its own Cargo workspace (excluded from the root one), so rust-test never ran
 # its tests, lints or formatting. The tests that drive the real runtime (provider models, readiness,
 # services, source jobs) skip without a root `cortana` build, so build it first and point the tests
