@@ -12,6 +12,7 @@ mod identity;
 mod ingest;
 mod maintenance;
 mod memory;
+mod models;
 mod query;
 mod services;
 mod source_removal;
@@ -22,7 +23,8 @@ mod team;
 
 pub(crate) use self::{
     acl::*, args::*, audit::*, connector::*, connector_supervisor::*, identity::*, ingest::*,
-    maintenance::*, memory::*, query::*, services::*, sources::*, sync::*, sync_bundle::*, team::*,
+    maintenance::*, memory::*, models::*, query::*, services::*, sources::*, sync::*,
+    sync_bundle::*, team::*,
 };
 pub(crate) use source_removal::*;
 
