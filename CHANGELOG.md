@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.82.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.81.2...v0.82.0) (2026-11-15)
+
+
+### Features
+
+* **runtime:** install approval-bound Python model environments ([969ffee](https://gitlab.com/adea-ai/ade/cortana/commit/969ffeea08124c08b91d5b4274bc4f20233da721))
+
+
+### Tests
+
+* **windows:** release add-on stores before uninstall certification ([ef635fc](https://gitlab.com/adea-ai/ade/cortana/commit/ef635fc4cd3ffef7f00c737ce352aa0926629205))
+
 ## [0.81.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.81.1...v0.81.2) (2026-11-15)
 
 
