@@ -1,0 +1,608 @@
+"""Pinned, approval-bound model runtime environments."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import urllib.request
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any
+from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class RuntimeHost:
+    platform: str
+    os_version: str = ""
+    glibc_version: str = ""
+    verified_backend_abi: str = ""
+
+
+@dataclass(frozen=True)
+class Archive:
+    name: str
+    url: str
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class RuntimePlan:
+    backend: str
+    platform: str
+    python_version: str
+    uv_version: str
+    python_archive: Archive
+    uv_archive: Archive
+    project: bytes = field(repr=False)
+    lock: bytes = field(repr=False)
+    adapter: bytes = field(repr=False)
+    minimum_os: str = ""
+    minimum_glibc: str = ""
+
+    @property
+    def approval_digest(self) -> str:
+        payload = asdict(self)
+        for name in ("project", "lock", "adapter"):
+            payload[name] = hashlib.sha256(payload[name]).hexdigest()
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _read_file(path: Path, limit: int = 8 * 1024 * 1024) -> bytes:
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > limit or path.is_symlink():
+            raise ValueError("Runtime profile must be a bounded regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Runtime profile exceeds its size limit")
+        return data
+    finally:
+        os.close(descriptor)
+
+
+def _version(value: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"\d+(?:\.\d+)+", value):
+        raise ValueError("Runtime host compatibility is unknown")
+    return tuple(int(part) for part in value.split("."))
+
+
+def _archive(data: dict[str, Any], publisher: str) -> Archive:
+    archive = Archive(**data)
+    url = urlsplit(archive.url)
+    if (
+        url.scheme != "https"
+        or url.netloc != "github.com"
+        or not url.path.startswith(f"/{publisher}/releases/download/")
+        or url.query
+        or url.fragment
+        or not re.fullmatch(r"[a-zA-Z0-9_.+-]+", archive.name)
+        or type(archive.size_bytes) is not int
+        or not 0 < archive.size_bytes <= 128 * 1024 * 1024
+        or not re.fullmatch(r"[0-9a-f]{64}", archive.sha256)
+    ):
+        raise ValueError("Invalid pinned runtime archive")
+    return archive
+
+
+def load_plan(resources: Path, backend: str, host: RuntimeHost) -> RuntimePlan:
+    if backend not in {"cpu", "cuda", "rocm"}:
+        raise ValueError("Unsupported runtime backend")
+    if resources.is_symlink() or (resources / backend).is_symlink():
+        raise ValueError("Runtime resources must not be links")
+    manifest = json.loads(_read_file(resources / "distributions-v1.json"))
+    if manifest.get("contract_version") != "cortana.python-runtime-distributions.v1":
+        raise ValueError("Invalid runtime distribution contract")
+    profile = manifest["profiles"][backend]
+    if not profile["lock_ready"] or host.platform not in profile["platforms"]:
+        raise ValueError("Runtime backend is unavailable on this platform")
+    requirements = profile["platform_requirements"][host.platform]
+    for key, observed in (("minimum_os", host.os_version), ("minimum_glibc", host.glibc_version)):
+        if key in requirements and _version(observed) < _version(requirements[key]):
+            raise ValueError("Runtime host does not meet the platform requirement")
+    if backend != "cpu" and host.verified_backend_abi != profile["backend_abi"]:
+        raise ValueError("Runtime accelerator compatibility is not verified")
+    project = _read_file(resources / backend / "pyproject.toml")
+    lock = _read_file(resources / backend / "uv.lock")
+    _validate_profile(project, lock, profile)
+    python, uv = manifest["python"], manifest["uv"]
+    return RuntimePlan(
+        backend,
+        host.platform,
+        python["version"],
+        uv["version"],
+        _archive(python["distributions"][host.platform], "astral-sh/python-build-standalone"),
+        _archive(uv["distributions"][host.platform], "astral-sh/uv"),
+        project,
+        lock,
+        _adapter_payload(),
+        requirements.get("minimum_os", ""),
+        requirements.get("minimum_glibc", ""),
+    )
+
+
+def _adapter_payload() -> bytes:
+    buffer = io.BytesIO()
+    sources = {
+        "__main__.py": b"from cortana.model_runtime import main\nraise SystemExit(main())\n",
+        "cortana/__init__.py": b"",
+    }
+    for name in ("model_runtime.py", "mlx_runtime.py"):
+        sources[f"cortana/{name}"] = _read_file(Path(__file__).parent / name)
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, content in sources.items():
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o100600 << 16
+            archive.writestr(info, content)
+    return buffer.getvalue()
+
+
+def _validate_profile(project_bytes: bytes, lock_bytes: bytes, profile: dict[str, Any]) -> None:
+    project = tomllib.loads(project_bytes.decode())["project"]
+    lock = tomllib.loads(lock_bytes.decode())
+    dependencies = profile["direct_dependencies"]
+    if set(project["dependencies"]) != {
+        f"{name}=={version}" for name, version in dependencies.items()
+    }:
+        raise ValueError("Runtime project dependencies do not match the pinned profile")
+    packages = lock.get("package", [])
+    if not 1 <= len(packages) <= 200:
+        raise ValueError("Invalid runtime dependency graph")
+    allowed_sources = {"https://pypi.org/simple", profile["torch_index"]}
+    found = set()
+    for package in packages:
+        source = package.get("source", {})
+        if source == {"virtual": "."} and package["name"] == project["name"]:
+            continue
+        if set(source) != {"registry"} or source["registry"] not in allowed_sources:
+            raise ValueError("Runtime dependency source is not an approved registry")
+        name = package["name"]
+        if name in dependencies:
+            if package["version"].split("+", 1)[0] != dependencies[name]:
+                raise ValueError("Runtime dependency version does not match its pin")
+            found.add(name)
+        wheels = package.get("wheels", [])
+        if not wheels:
+            raise ValueError("Runtime dependencies must provide binary wheels")
+        for wheel in wheels:
+            url = urlsplit(wheel["url"])
+            if (
+                url.scheme != "https"
+                or url.netloc
+                not in {"files.pythonhosted.org", "download.pytorch.org", "download-r2.pytorch.org"}
+                or not url.path.endswith(".whl")
+                or url.query
+                or url.fragment
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", wheel.get("hash", ""))
+                or (
+                    "size" in wheel
+                    and (type(wheel["size"]) is not int or not 0 < wheel["size"] <= 4 * 1024**3)
+                )
+            ):
+                raise ValueError("Runtime wheel is not a pinned publisher artifact")
+    if found != set(dependencies):
+        raise ValueError("Runtime dependency graph omits a direct dependency")
+
+
+def _extract_archive(source: Path, pin: Archive, destination: Path) -> None:
+    payload = _read_file(source, pin.size_bytes)
+    if len(payload) != pin.size_bytes or hashlib.sha256(payload).hexdigest() != pin.sha256:
+        raise ValueError("Runtime archive verification failed")
+    seen: set[str] = set()
+    expanded = 0
+
+    def check(name: str, size: int) -> None:
+        nonlocal expanded
+        parts = PurePosixPath(name).parts
+        expanded += size
+        if (
+            not parts
+            or name.startswith("/")
+            or any(part == ".." for part in parts)
+            or "\\" in name
+            or ":" in name
+            or name in seen
+            or len(parts) > 32
+            or len(name) > 512
+            or len(seen) >= 30_000
+            or size < 0
+            or expanded > 1024**3
+        ):
+            raise ValueError("Runtime archive contains an unsafe or oversized entry")
+        seen.add(name)
+
+    created = False
+    try:
+        if pin.name.endswith(".tar.gz"):
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+                members = []
+                for member in archive:
+                    check(member.name, member.size)
+                    if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                        raise ValueError("Runtime archive contains a special file")
+                    members.append(member)
+                destination.mkdir(mode=0o700)
+                created = True
+                archive.extractall(destination, members=members, filter="data")
+        elif pin.name.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(payload)) as zip_archive:
+                for item in zip_archive.infolist():
+                    check(item.filename, item.file_size)
+                    kind = stat.S_IFMT(item.external_attr >> 16)
+                    if kind not in {0, stat.S_IFREG, stat.S_IFDIR}:
+                        raise ValueError("Runtime archive contains a special file")
+                destination.mkdir(mode=0o700)
+                created = True
+                zip_archive.extractall(destination)
+        else:
+            raise ValueError("Unsupported runtime archive format")
+    except BaseException:
+        if created:
+            shutil.rmtree(destination)
+        raise
+
+
+class _HttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("Runtime archive redirect must use HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_archive(url: str, *, timeout: int) -> Any:
+    if urlsplit(url).scheme != "https":
+        raise ValueError("Runtime archive download must use HTTPS")
+    return urllib.request.build_opener(_HttpsRedirect()).open(url, timeout=timeout)
+
+
+def _download(pin: Archive, cache: Path, *, fetch: Any = _open_archive) -> Path:
+    if cache.is_symlink():
+        raise ValueError("Runtime cache must not be a link")
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination = cache / f"{pin.sha256}-{pin.name}"
+    if destination.exists() or destination.is_symlink():
+        payload = _read_file(destination, pin.size_bytes)
+        if len(payload) != pin.size_bytes or hashlib.sha256(payload).hexdigest() != pin.sha256:
+            raise ValueError("Cached runtime archive verification failed")
+        return destination
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
+            temporary = Path(stream.name)
+            size = 0
+            digest = hashlib.sha256()
+            deadline = time.monotonic() + 180
+            with fetch(pin.url, timeout=30) as response:
+                while chunk := response.read(65_536):
+                    size += len(chunk)
+                    if size > pin.size_bytes or time.monotonic() > deadline:
+                        raise ValueError("Runtime archive download exceeded its limit")
+                    digest.update(chunk)
+                    stream.write(chunk)
+            if size != pin.size_bytes or digest.hexdigest() != pin.sha256:
+                raise ValueError("Runtime archive download verification failed")
+        os.replace(temporary, destination)
+        return destination
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class InstalledEnvironment:
+    directory: Path
+    python: Path
+    adapter: Path
+
+
+def current_host() -> RuntimeHost:
+    system = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(
+        platform.system(), "unknown"
+    )
+    machine = {"arm64": "aarch64", "aarch64": "aarch64", "amd64": "x86_64", "x86_64": "x86_64"}.get(
+        platform.machine().lower(), "unknown"
+    )
+    libc, version = platform.libc_ver()
+    return RuntimeHost(
+        f"{system}-{machine}", platform.mac_ver()[0], version if libc == "glibc" else ""
+    )
+
+
+def install_environment(
+    plan: RuntimePlan,
+    root: Path,
+    *,
+    accepted_digest: str,
+    execute: Any = None,
+    fetch: Any = _open_archive,
+) -> InstalledEnvironment:
+    if accepted_digest != plan.approval_digest:
+        raise ValueError("Runtime installation requires approval for this exact plan")
+    if execute is None:
+        raise ValueError("Runtime installation requires an owned native command runner")
+    host = current_host()
+    if host.platform != plan.platform:
+        raise ValueError("Runtime plan does not match the current host")
+    for required, observed in (
+        (plan.minimum_os, host.os_version),
+        (plan.minimum_glibc, host.glibc_version),
+    ):
+        if required and _version(observed) < _version(required):
+            raise ValueError("Runtime host does not meet the approved plan")
+    if root.is_symlink():
+        raise ValueError("Managed runtime root must not be a link")
+    root = root.absolute()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _installation_lock(root):
+        return _install_locked(plan, root, execute, fetch)
+
+
+def _install_locked(
+    plan: RuntimePlan, root: Path, execute: Any, fetch: Any
+) -> InstalledEnvironment:
+    destination = root / plan.approval_digest
+    pending = {
+        "contract_version": "cortana.python-runtime-pending.v1",
+        "plan_digest": plan.approval_digest,
+    }
+    if destination.exists() or destination.is_symlink():
+        if destination.is_symlink() or not destination.is_dir():
+            raise ValueError("Managed runtime destination must be a directory")
+        if (destination / ".cortana-runtime.json").exists():
+            raise ValueError("This runtime environment is already installed")
+        try:
+            previous = json.loads(_read_file(destination / ".install-pending.json"))
+        except (OSError, ValueError):
+            raise ValueError("Refusing to replace an unrecognized runtime directory") from None
+        if previous != pending:
+            raise ValueError("Refusing to replace a different pending runtime installation")
+        shutil.rmtree(destination)
+    _create_pending_directory(root, destination, pending)
+    try:
+        for label, pin in (("python-dist", plan.python_archive), ("uv-dist", plan.uv_archive)):
+            archive = _download(pin, root / "archive-cache", fetch=fetch)
+            _extract_archive(archive, pin, destination / label)
+        windows = plan.platform.startswith("windows-")
+        python = (
+            destination / "python-dist/python" / ("python.exe" if windows else "bin/python3.11")
+        )
+        uv_directory = {
+            "macos-aarch64": "uv-aarch64-apple-darwin",
+            "linux-x86_64": "uv-x86_64-unknown-linux-gnu",
+            "windows-x86_64": "",
+        }[plan.platform]
+        uv = destination / "uv-dist" / uv_directory / ("uv.exe" if windows else "uv")
+        for tool in (python, uv):
+            if tool.is_symlink() or not tool.is_file():
+                raise ValueError("Runtime archive did not provide its expected executable")
+        profile = destination / "profile"
+        profile.mkdir(mode=0o700)
+        (profile / "pyproject.toml").write_bytes(plan.project)
+        (profile / "uv.lock").write_bytes(plan.lock)
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key
+            in {
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "TMP",
+                "TEMP",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+            }
+        }
+        venv = destination / "environment"
+        environment.update(
+            UV_NO_CONFIG="1",
+            UV_PYTHON_DOWNLOADS="never",
+            UV_LINK_MODE="copy",
+            UV_CACHE_DIR=str(root / "wheel-cache"),
+            UV_PROJECT_ENVIRONMENT=str(venv),
+            UV_HTTP_TIMEOUT="30",
+            UV_CONCURRENT_DOWNLOADS="2",
+            HF_HUB_OFFLINE="1",
+            TRANSFORMERS_OFFLINE="1",
+        )
+
+        def run(*arguments: Any, timeout: int = 600) -> str:
+            return str(execute(list(arguments), cwd=profile, env=environment, timeout=timeout))
+
+        if run(uv, "--version", timeout=10).split()[:2] != ["uv", plan.uv_version]:
+            raise ValueError("Runtime uv version does not match its pin")
+        if (
+            run(python, "--version", timeout=10).strip()
+            != f"Python {plan.python_version.split('+')[0]}"
+        ):
+            raise ValueError("Runtime Python version does not match its pin")
+        run(
+            uv,
+            "--quiet",
+            "lock",
+            "--locked",
+            "--offline",
+            "--project",
+            str(profile),
+            "--python",
+            str(python),
+            "--no-python-downloads",
+        )
+        run(uv, "--quiet", "venv", "--python", str(python), "--no-python-downloads", str(venv))
+        run(
+            uv,
+            "--quiet",
+            "sync",
+            "--frozen",
+            "--no-build",
+            "--no-install-project",
+            "--no-editable",
+            "--no-dev",
+            "--no-python-downloads",
+            "--python",
+            str(python),
+            "--project",
+            str(profile),
+        )
+        installed_python = venv / ("Scripts/python.exe" if windows else "bin/python")
+        adapter = destination / "adapter.pyz"
+        adapter.write_bytes(plan.adapter)
+        package_names = [
+            dependency.split("==")[0]
+            for dependency in tomllib.loads(plan.project.decode())["project"]["dependencies"]
+        ]
+        health = json.loads(
+            run(
+                installed_python,
+                "-I",
+                "-c",
+                _HEALTH_SCRIPT,
+                json.dumps(package_names),
+                str(adapter),
+                timeout=120,
+            )
+        )
+        _validate_health(plan, health)
+        if _read_file(adapter) != plan.adapter:
+            raise ValueError("Runtime installation changed its approved adapter")
+        if (profile / "uv.lock").read_bytes() != plan.lock:
+            raise ValueError("Runtime installation changed its dependency lock")
+        receipt = {
+            "contract_version": "cortana.python-runtime-install.v1",
+            "plan_digest": plan.approval_digest,
+            "backend": plan.backend,
+            "platform": plan.platform,
+            "python": str(installed_python.relative_to(destination)),
+            "adapter": "adapter.pyz",
+            "adapter_sha256": hashlib.sha256(plan.adapter).hexdigest(),
+            "health": health,
+        }
+        temporary = destination / ".receipt-pending.json"
+        temporary.write_text(json.dumps(receipt, sort_keys=True) + "\n")
+        os.replace(temporary, destination / ".cortana-runtime.json")
+        (destination / ".install-pending.json").unlink()
+        return InstalledEnvironment(destination, installed_python, adapter)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def _create_pending_directory(root: Path, destination: Path, pending: dict[str, str]) -> None:
+    staging = Path(tempfile.mkdtemp(prefix=".runtime-pending-", dir=root))
+    published = False
+    try:
+        with (staging / ".install-pending.json").open("x") as marker:
+            json.dump(pending, marker)
+            marker.flush()
+            os.fsync(marker.fileno())
+        os.rename(staging, destination)
+        published = True
+    finally:
+        if not published:
+            shutil.rmtree(staging)
+
+
+_HEALTH_SCRIPT = """import importlib.metadata, json, sys, torch, sentence_transformers
+sys.path.insert(0, sys.argv[2])
+import cortana.model_runtime, cortana.mlx_runtime
+print(json.dumps({"python": ".".join(map(str, sys.version_info[:3])), "packages": {name: importlib.metadata.version(name) for name in json.loads(sys.argv[1])}, "cuda_available": torch.cuda.is_available(), "cuda": torch.version.cuda, "hip": torch.version.hip}))
+"""
+
+
+def _validate_health(plan: RuntimePlan, health: dict[str, Any]) -> None:
+    expected = dict(
+        dependency.split("==")
+        for dependency in tomllib.loads(plan.project.decode())["project"]["dependencies"]
+    )
+    packages = health.get("packages", {})
+    if health.get("python") != plan.python_version.split("+")[0] or any(
+        not isinstance(packages.get(name), str) or packages[name].split("+", 1)[0] != version
+        for name, version in expected.items()
+    ):
+        raise ValueError("Installed runtime packages do not match the approved profile")
+    if plan.backend != "cpu":
+        observed = health.get("cuda" if plan.backend == "cuda" else "hip")
+        required = "13.2" if plan.backend == "cuda" else "7.2"
+        if (
+            health.get("cuda_available") is not True
+            or not isinstance(observed, str)
+            or not (observed == required or observed.startswith(required + "."))
+        ):
+            raise ValueError("Installed runtime accelerator is unavailable or incompatible")
+
+
+def uninstall_environment(plan: RuntimePlan, root: Path, *, accepted_digest: str) -> None:
+    if accepted_digest != plan.approval_digest:
+        raise ValueError("Runtime removal requires approval for this exact plan")
+    destination = root / plan.approval_digest
+    if root.is_symlink() or destination.is_symlink():
+        raise ValueError("Managed runtime directory must not be a link")
+    with _installation_lock(root):
+        receipt = json.loads(_read_file(destination / ".cortana-runtime.json"))
+        if (
+            receipt.get("contract_version") != "cortana.python-runtime-install.v1"
+            or receipt.get("plan_digest") != plan.approval_digest
+        ):
+            raise ValueError("Runtime removal requires a matching installation receipt")
+        shutil.rmtree(destination)
+
+
+@contextmanager
+def _installation_lock(root: Path) -> Iterator[None]:
+    path = root / ".cortana-runtime.lock"
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    acquired = False
+    try:
+        metadata = os.fstat(descriptor)
+        if path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise ValueError("Managed runtime lock must be a regular owned file")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                if metadata.st_size == 0:
+                    os.write(descriptor, b"0")
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            raise RuntimeError("Another runtime installation is already running") from None
+        yield
+    finally:
+        if acquired:
+            if sys.platform == "win32":
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)

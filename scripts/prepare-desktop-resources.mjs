@@ -3,6 +3,7 @@
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   renameSync,
@@ -54,7 +55,10 @@ function acquireLock(lockPath) {
   }
 }
 
-export function prepareResources(root = resolve(dirname(fileURLToPath(import.meta.url)), '..')) {
+export function prepareResources(
+  root = resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+  { renameDirectory = renameSync } = {}
+) {
   const source = resolve(root, 'src/cortana')
   // Electrobun copies build/cortana-connectors into the app bundle, where the
   // bridge's installer builds the connector environment from it.
@@ -79,18 +83,42 @@ export function prepareResources(root = resolve(dirname(fileURLToPath(import.met
       recursive: true,
       filter: (path) => {
         const normalized = path.replaceAll('\\', '/')
-        return !normalized.includes('/__pycache__/') && !normalized.endsWith('.pyc')
+        if (
+          normalized.endsWith('/__pycache__') ||
+          normalized.includes('/__pycache__/') ||
+          normalized.endsWith('.pyc')
+        )
+          return false
+        const metadata = lstatSync(path)
+        if (metadata.isSymbolicLink() || (!metadata.isFile() && !metadata.isDirectory()))
+          throw new Error('Connector resources must contain regular files and directories')
+        return true
       },
     })
+    for (const relative of [
+      'distributions-v1.json',
+      ...['cpu', 'cuda', 'rocm'].flatMap((backend) => [
+        `${backend}/pyproject.toml`,
+        `${backend}/uv.lock`,
+      ]),
+    ]) {
+      const input = resolve(root, 'packaging/runtimes/python', relative)
+      const metadata = lstatSync(input)
+      if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 8 * 1024 * 1024)
+        throw new Error('Runtime profiles must be bounded regular files')
+      const output = resolve(staging, 'runtime-profiles', relative)
+      mkdirSync(dirname(output), { recursive: true })
+      cpSync(input, output)
+    }
 
     // Swap only fully materialized trees. The lock serializes the brief rename
     // window so parallel desktop builds can never observe a deleted or partial
     // connector directory.
     if (existsSync(destination)) {
       previous = `${destination}.previous-${process.pid}-${Date.now()}`
-      renameSync(destination, previous)
+      renameDirectory(destination, previous)
     }
-    renameSync(staging, destination)
+    renameDirectory(staging, destination)
     staging = null
     if (previous) rmSync(previous, { recursive: true, force: true })
     console.log(`Prepared desktop connector resources: ${destination}`)
@@ -99,12 +127,11 @@ export function prepareResources(root = resolve(dirname(fileURLToPath(import.met
     if (staging) rmSync(staging, { recursive: true, force: true })
     // If the new tree could not be installed, restore the last known-good tree.
     if (previous && !existsSync(destination) && existsSync(previous)) {
-      renameSync(previous, destination)
+      renameDirectory(previous, destination)
       previous = null
     }
     throw error
   } finally {
-    if (previous) rmSync(previous, { recursive: true, force: true })
     releaseLock()
   }
 }
