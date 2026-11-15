@@ -5,7 +5,9 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -28,6 +30,14 @@ function makeFixture() {
   const source = join(root, 'src', 'cortana')
   mkdirSync(source, { recursive: true })
   writeFileSync(join(source, 'connector.py'), 'print("ok")\n')
+  const profiles = join(root, 'packaging', 'runtimes', 'python')
+  mkdirSync(profiles, { recursive: true })
+  writeFileSync(join(profiles, 'distributions-v1.json'), '{"fixture":true}\n')
+  for (const backend of ['cpu', 'cuda', 'rocm']) {
+    mkdirSync(join(profiles, backend))
+    writeFileSync(join(profiles, backend, 'pyproject.toml'), `# ${backend} project\n`)
+    writeFileSync(join(profiles, backend, 'uv.lock'), `# ${backend} lock\n`)
+  }
   return root
 }
 
@@ -36,6 +46,12 @@ test('prepares a complete connector tree and leaves no staging directories', () 
   try {
     const destination = prepareResources(root)
     expect(readFileSync(join(destination, 'pyproject.toml'), 'utf8')).toContain('fixture')
+    expect(readFileSync(join(destination, 'runtime-profiles', 'cpu', 'uv.lock'), 'utf8')).toBe(
+      '# cpu lock\n'
+    )
+    expect(
+      readFileSync(join(destination, 'runtime-profiles', 'distributions-v1.json'), 'utf8')
+    ).toBe('{"fixture":true}\n')
     expect(readFileSync(join(destination, 'src', 'cortana', 'connector.py'), 'utf8')).toContain(
       'ok'
     )
@@ -49,6 +65,64 @@ test('prepares a complete connector tree and leaves no staging directories', () 
     expect(readdirSync(join(root, 'apps', 'desktop-electrobun', 'build'))).toEqual([
       'cortana-connectors',
     ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a missing runtime profile preserves the previous complete resource bundle', () => {
+  const root = makeFixture()
+  try {
+    const destination = prepareResources(root)
+    rmSync(join(root, 'packaging', 'runtimes', 'python', 'cuda', 'uv.lock'))
+    expect(() => prepareResources(root)).toThrow()
+    expect(readFileSync(join(destination, 'runtime-profiles', 'cuda', 'uv.lock'), 'utf8')).toBe(
+      '# cuda lock\n'
+    )
+    expect(readdirSync(join(root, 'apps', 'desktop-electrobun', 'build'))).toEqual([
+      'cortana-connectors',
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed publish and rollback preserve the previous resource tree for recovery', () => {
+  const root = makeFixture()
+  try {
+    const destination = prepareResources(root)
+    expect(() =>
+      prepareResources(root, {
+        renameDirectory: (source, target) => {
+          if (source === destination) return renameSync(source, target)
+          throw new Error('synthetic publish and rollback failure')
+        },
+      })
+    ).toThrow('rollback failure')
+    const parent = join(root, 'apps', 'desktop-electrobun', 'build')
+    const backup = readdirSync(parent).find((name) => name.includes('.previous-'))
+    expect(backup).toBeTruthy()
+    expect(readFileSync(join(parent, backup, 'src/cortana/connector.py'), 'utf8')).toContain('ok')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('connector source links are rejected before publishing a new resource bundle', () => {
+  const root = makeFixture()
+  try {
+    const destination = prepareResources(root)
+    const outside = join(root, 'outside')
+    mkdirSync(outside)
+    writeFileSync(join(outside, 'escape.py'), 'synthetic outside module\n')
+    symlinkSync(
+      outside,
+      join(root, 'src/cortana/escaped'),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    )
+    expect(() => prepareResources(root)).toThrow('regular files')
+    expect(existsSync(join(destination, 'src/cortana/escaped'))).toBe(false)
+    expect(readFileSync(join(outside, 'escape.py'), 'utf8')).toContain('outside module')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
