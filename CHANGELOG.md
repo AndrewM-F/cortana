@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.83.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.82.0...v0.83.0) (2026-11-15)
+
+
+### Features
+
+* **query:** configure authenticated local model reranking ([19b84cc](https://gitlab.com/adea-ai/ade/cortana/commit/19b84cc320a251486d97ffc50c804f3f770c070a))
+* **retrieval:** rerank scoped HTTP search and context ([1ffacc1](https://gitlab.com/adea-ai/ade/cortana/commit/1ffacc1084c6d4b05546d3ed28035bb88f14e451))
+* **runtime:** bridge approved installs to native command owners ([6b258e2](https://gitlab.com/adea-ai/ade/cortana/commit/6b258e26b111cda129bea600287ab64340a74b20))
+
+
+### Bug Fixes
+
+* **runtime:** clear native platform acceptance blockers ([8be0bc9](https://gitlab.com/adea-ai/ade/cortana/commit/8be0bc9b8e9ff671aa5760e44118ad3a872a682f))
+
 ## [0.82.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.81.2...v0.82.0) (2026-11-15)
 
 
