@@ -1147,6 +1147,11 @@ pub(crate) enum ModelAction {
         )]
         data_dir: Option<PathBuf>,
     },
+    /// Inspect hardware, verified model metadata and recommendations for setup.
+    SetupPlan {
+        #[arg(long, help = "Destination directory; no files are created")]
+        data_dir: PathBuf,
+    },
     /// Record explicit acceptance of the named model's signed license identity.
     AcceptLicense {
         model: String,
