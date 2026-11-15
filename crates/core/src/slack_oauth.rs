@@ -835,14 +835,12 @@ mod tests {
             "errors must not name environment variables when no path is configured"
         );
 
-        let config_source = source(
-            "slack",
-            Some(PathBuf::from("/tmp/cortana/slack-user-token.json")),
-            None,
-        );
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("slack-user-token.json");
+        let config_source = source("slack", Some(token.clone()), None);
         assert_eq!(
             configured_token_path(&Config::default(), &config_source).unwrap(),
-            PathBuf::from("/tmp/cortana/slack-user-token.json")
+            token
         );
     }
 
