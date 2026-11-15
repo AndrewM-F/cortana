@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.81.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.81.0...v0.81.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* **ci:** restore Windows acceptance from verified source bundles ([f2737ce](https://gitlab.com/adea-ai/ade/cortana/commit/f2737ce453ccf8c432d28c66fdfc5d26dbeba1ae))
+
 ## [0.81.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.80.1...v0.81.0) (2026-11-15)
 
 
