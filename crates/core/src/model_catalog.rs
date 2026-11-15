@@ -7,6 +7,9 @@ use crate::{
     contracts::stable_json_digest,
 };
 
+mod release;
+pub use release::fetch_release_model_catalog;
+
 pub const MODEL_CATALOG_CONTRACT_VERSION: &str = "cortana.model-catalog.v1";
 const MODEL_CATALOG_SIGNATURE_DOMAIN: &str = "cortana.model-catalog.signature.v1";
 const MAX_MODELS: usize = 256;

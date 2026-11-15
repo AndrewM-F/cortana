@@ -2890,3 +2890,23 @@ fn destructive_tenant_and_team_commands_require_a_typed_confirmation() {
     let error = super::manage_tenant(&action).expect_err("mismatched confirmation");
     assert!(format!("{error:#}").contains("confirmation"), "{error:#}");
 }
+
+#[test]
+fn model_commands_require_one_explicit_catalog_source() {
+    Cli::try_parse_from(["cortana", "models", "--release-catalog", "list"])
+        .expect("the current signed release catalog can be selected");
+    Cli::try_parse_from(["cortana", "models", "--catalog", "synthetic.json", "list"])
+        .expect("a local signed catalog remains supported");
+    assert!(Cli::try_parse_from(["cortana", "models", "list"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "cortana",
+            "models",
+            "--release-catalog",
+            "--catalog",
+            "synthetic.json",
+            "list",
+        ])
+        .is_err()
+    );
+}
