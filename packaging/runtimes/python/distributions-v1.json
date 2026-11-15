@@ -1,0 +1,116 @@
+{
+  "contract_version": "cortana.python-runtime-distributions.v1",
+  "python": {
+    "version": "3.11.18+20261110",
+    "publisher": "astral-sh/python-build-standalone",
+    "release_url": "https://github.com/astral-sh/python-build-standalone/releases/tag/20261110",
+    "distributions": {
+      "macos-aarch64": {
+        "name": "cpython-3.11.18+20261110-aarch64-apple-darwin-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.11.18%2B20261110-aarch64-apple-darwin-install_only.tar.gz",
+        "size_bytes": 27111938,
+        "sha256": "73f1ed14486aa278d331e95f7d6d452f5cfb69d90b418e26e62fd4846d53557d"
+      },
+      "linux-x86_64": {
+        "name": "cpython-3.11.18+20261110-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.11.18%2B20261110-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "size_bytes": 49244720,
+        "sha256": "ac0b758b6ae4ba1cb87f7091eb6bb17c9a383a9bcdb5c18493cdd4f34e35ae8c"
+      },
+      "windows-x86_64": {
+        "name": "cpython-3.11.18+20261110-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.11.18%2B20261110-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "size_bytes": 49079288,
+        "sha256": "5ca7e23bbcc8933a75f4ae9c3a5e5d1ffae5fd143aec9a9d77cf5124cc6e0eef"
+      }
+    }
+  },
+  "uv": {
+    "version": "0.13.8",
+    "publisher": "astral-sh/uv",
+    "release_url": "https://github.com/astral-sh/uv/releases/tag/0.13.8",
+    "distributions": {
+      "macos-aarch64": {
+        "name": "uv-aarch64-apple-darwin.tar.gz",
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.8/uv-aarch64-apple-darwin.tar.gz",
+        "size_bytes": 14375545,
+        "sha256": "6b71028a6b904f2ae3340ef52e595512de807d06c0a20eaef2f692581b246558"
+      },
+      "linux-x86_64": {
+        "name": "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.8/uv-x86_64-unknown-linux-gnu.tar.gz",
+        "size_bytes": 16855069,
+        "sha256": "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
+      },
+      "windows-x86_64": {
+        "name": "uv-x86_64-pc-windows-msvc.zip",
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.8/uv-x86_64-pc-windows-msvc.zip",
+        "size_bytes": 15529884,
+        "sha256": "529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8"
+      }
+    }
+  },
+  "profiles": {
+    "cpu": {
+      "lock_ready": true,
+      "project": "cpu/pyproject.toml",
+      "lockfile": "cpu/uv.lock",
+      "platforms": ["macos-aarch64", "linux-x86_64", "windows-x86_64"],
+      "platform_requirements": {
+        "macos-aarch64": { "minimum_os": "14.0" },
+        "linux-x86_64": { "minimum_glibc": "2.28" },
+        "windows-x86_64": {}
+      },
+      "backend_abi": "cpu",
+      "direct_dependencies": {
+        "sentence-transformers": "6.1.0",
+        "transformers": "5.7.0",
+        "torch": "2.15.0"
+      },
+      "torch_index": "https://download.pytorch.org/whl/cpu",
+      "runtime_qualification": "pending-native-and-model-probes"
+    },
+    "cuda": {
+      "lock_ready": true,
+      "project": "cuda/pyproject.toml",
+      "lockfile": "cuda/uv.lock",
+      "platforms": ["linux-x86_64", "windows-x86_64"],
+      "platform_requirements": {
+        "linux-x86_64": { "minimum_glibc": "2.28" },
+        "windows-x86_64": {}
+      },
+      "backend_abi": "cuda-13.2",
+      "direct_dependencies": {
+        "sentence-transformers": "6.1.0",
+        "transformers": "5.7.0",
+        "torch": "2.15.0"
+      },
+      "torch_index": "https://download.pytorch.org/whl/cu132",
+      "runtime_qualification": "pending-native-and-model-probes"
+    },
+    "rocm": {
+      "lock_ready": true,
+      "project": "rocm/pyproject.toml",
+      "lockfile": "rocm/uv.lock",
+      "platforms": ["linux-x86_64"],
+      "platform_requirements": {
+        "linux-x86_64": { "minimum_glibc": "2.28" }
+      },
+      "backend_abi": "rocm-7.2",
+      "direct_dependencies": {
+        "sentence-transformers": "6.1.0",
+        "transformers": "5.7.0",
+        "torch": "2.12.0",
+        "triton-rocm": "3.7.0"
+      },
+      "torch_index": "https://download.pytorch.org/whl/rocm7.2",
+      "runtime_qualification": "pending-native-rocm-host-and-model-probes"
+    }
+  },
+  "selection_policy": {
+    "unknown_backend": "refuse",
+    "missing_or_unlocked_profile": "refuse",
+    "fallback": "none",
+    "managed_environment": "Install into a private app-owned environment using only the selected profile's verified Python/uv archives and locked dependencies. Runtime resolution and package-index access are disabled."
+  }
+}
