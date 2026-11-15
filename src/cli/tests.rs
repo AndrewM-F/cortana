@@ -2924,3 +2924,26 @@ fn model_setup_plan_requires_a_destination_and_explicit_catalog_source() {
     .expect("setup planning accepts a destination before it exists");
     assert!(Cli::try_parse_from(["cortana", "models", "--release-catalog", "setup-plan"]).is_err());
 }
+
+#[test]
+fn model_catalog_approval_can_accompany_exactly_one_source() {
+    for source in [
+        vec!["--release-catalog"],
+        vec!["--catalog", "synthetic.json"],
+    ] {
+        let mut args = vec!["cortana", "models"];
+        args.extend(source);
+        args.extend(["--expected-catalog-digest", "synthetic-preview", "list"]);
+        Cli::try_parse_from(args).expect("approval accompanies the selected source");
+    }
+    assert!(
+        Cli::try_parse_from([
+            "cortana",
+            "models",
+            "--expected-catalog-digest",
+            "synthetic-preview",
+            "list"
+        ])
+        .is_err()
+    );
+}

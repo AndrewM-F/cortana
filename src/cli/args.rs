@@ -1122,7 +1122,8 @@ pub(crate) enum SourceAction {
 }
 
 #[derive(Debug, clap::Args)]
-#[group(required = true, multiple = false)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("catalog_source").required(true).multiple(false).args(["path", "release_catalog"])))]
 pub(crate) struct ModelCatalogSource {
     #[arg(
         long = "catalog",
@@ -1133,6 +1134,9 @@ pub(crate) struct ModelCatalogSource {
     /// Fetch and verify the catalog published for this Cortana release.
     #[arg(long)]
     pub(crate) release_catalog: bool,
+    /// Require the signed catalog digest shown by the setup preview.
+    #[arg(long, value_name = "SHA256")]
+    pub(crate) expected_catalog_digest: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
