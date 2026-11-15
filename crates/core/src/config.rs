@@ -130,6 +130,21 @@ pub struct IngestionConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRerankerConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub revision: String,
+    pub api_key_env: String,
+    #[serde(default = "default_local_reranker_timeout")]
+    pub request_timeout_seconds: u64,
+}
+
+fn default_local_reranker_timeout() -> u64 {
+    2
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct QueryConfig {
     #[serde(default)]
     pub synthesis_enabled: bool,
@@ -139,6 +154,8 @@ pub struct QueryConfig {
     pub model: String,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_reranker: Option<LocalRerankerConfig>,
     #[serde(default = "default_query_max_planned_queries")]
     pub max_planned_queries: usize,
     #[serde(default = "default_query_retrieval_limit")]
@@ -467,6 +484,7 @@ impl Default for QueryConfig {
             base_url: default_query_model_url(),
             model: default_query_model(),
             api_key_env: None,
+            local_reranker: None,
             max_planned_queries: default_query_max_planned_queries(),
             retrieval_limit: default_query_retrieval_limit(),
             result_limit: default_query_result_limit(),
