@@ -58,17 +58,43 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
     } else {
         cortana::model_catalog::fetch_release_model_catalog().await?
     };
+    execute_model_action(
+        &catalog,
+        action,
+        source.expected_catalog_digest.as_deref(),
+        source.release_catalog,
+    )
+    .await
+}
+
+async fn execute_model_action(
+    catalog: &cortana::model_catalog::VerifiedModelCatalog,
+    action: &ModelAction,
+    expected_digest: Option<&str>,
+    release_catalog: bool,
+) -> Result<()> {
+    let installs = matches!(
+        action,
+        ModelAction::AcceptLicense { .. } | ModelAction::Download { .. }
+    );
+    anyhow::ensure!(
+        !release_catalog || !installs || expected_digest.is_some(),
+        "model_catalog_approval_required"
+    );
+    if let Some(expected) = expected_digest {
+        anyhow::ensure!(expected == catalog.digest(), "model_catalog_approval_stale");
+    }
     match action {
         ModelAction::List => println!("{}", serde_json::to_string_pretty(catalog.catalog())?),
         ModelAction::Recommend { data_dir } => {
             let directory = data_dir
                 .clone()
                 .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir));
-            let recommendations = recommend_at(&catalog, &directory).await;
+            let recommendations = recommend_at(catalog, &directory).await;
             println!("{}", serde_json::to_string_pretty(&recommendations)?);
         }
         ModelAction::SetupPlan { data_dir } => {
-            let report = setup_plan_at(&catalog, data_dir).await;
+            let report = setup_plan_at(catalog, data_dir).await;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ModelAction::AcceptLicense {
@@ -77,14 +103,14 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
             accept,
         } => {
             anyhow::ensure!(*accept, "model_license_acceptance_required");
-            let accepted = model_store(data_dir)?.accept_license(&catalog, model)?;
+            let accepted = model_store(data_dir)?.accept_license(catalog, model)?;
             println!(
                 "{}",
                 serde_json::json!({"model_id": model, "catalog_digest": catalog.digest(), "accepted_at_unix_ms": accepted})
             );
         }
         ModelAction::Status { model, data_dir } => {
-            let status = model_store(data_dir)?.status(&catalog, model)?;
+            let status = model_store(data_dir)?.status(catalog, model)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
@@ -97,7 +123,7 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
             let cancellation = DownloadCancellation::new();
             let token = std::env::var("CORTANA_MODEL_TOKEN").ok();
             let download = store.download(
-                &catalog,
+                catalog,
                 &selection.model,
                 &selection.quantization,
                 current_model_platform()?,
@@ -119,7 +145,7 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
             let store = model_store(&selection.data_dir)?;
             let cancellation = DownloadCancellation::new();
             let verification = store.verify_for_use(
-                &catalog,
+                catalog,
                 &selection.model,
                 &selection.quantization,
                 current_model_platform()?,
@@ -150,6 +176,95 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn installation_requires_the_previewed_catalog_before_creating_a_store() {
+        use cortana::{
+            addon::AddonSigningKeyConfig,
+            model_catalog::{SignedModelCatalog, verify_signed_model_catalog},
+        };
+        let signed: SignedModelCatalog = serde_json::from_str(include_str!(
+            "../../tests/fixtures/model-catalog-v1.rust-signed.synthetic.json"
+        ))
+        .unwrap();
+        let key: AddonSigningKeyConfig = serde_json::from_str(include_str!(
+            "../../tests/fixtures/model-catalog-v1.rust-public-key.synthetic.json"
+        ))
+        .unwrap();
+        let catalog = verify_signed_model_catalog(&signed, &[key.trusted_key().unwrap()]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("unapproved-install");
+        let action = ModelAction::AcceptLicense {
+            model: catalog.catalog().models[0].id.clone(),
+            data_dir: data.clone(),
+            accept: true,
+        };
+        for (expected, code) in [
+            (None, "model_catalog_approval_required"),
+            (Some("stale-preview-digest"), "model_catalog_approval_stale"),
+        ] {
+            let error = execute_model_action(&catalog, &action, expected, true)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), code);
+            assert!(!data.exists());
+        }
+        let download = ModelAction::Download {
+            selection: ModelSelection {
+                model: catalog.catalog().models[0].id.clone(),
+                quantization: "synthetic".into(),
+                data_dir: data.clone(),
+            },
+        };
+        for (expected, code) in [
+            (None, "model_catalog_approval_required"),
+            (Some("stale-preview-digest"), "model_catalog_approval_stale"),
+        ] {
+            assert_eq!(
+                execute_model_action(&catalog, &download, expected, true)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                code
+            );
+            assert!(!data.exists());
+        }
+        std::fs::create_dir(&data).unwrap();
+        execute_model_action(&catalog, &action, Some(catalog.digest()), true)
+            .await
+            .unwrap();
+        let accepted = model_store(&data)
+            .unwrap()
+            .status(&catalog, &catalog.catalog().models[0].id)
+            .unwrap();
+        assert!(accepted.license_accepted_at_unix_ms.is_some());
+        let local = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("local-catalog-install");
+        std::fs::create_dir(&local).unwrap();
+        let local_action = ModelAction::AcceptLicense {
+            model: catalog.catalog().models[0].id.clone(),
+            data_dir: local.clone(),
+            accept: true,
+        };
+        execute_model_action(&catalog, &local_action, None, false)
+            .await
+            .unwrap();
+        assert!(
+            model_store(&local)
+                .unwrap()
+                .status(&catalog, &catalog.catalog().models[0].id)
+                .unwrap()
+                .license_accepted_at_unix_ms
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn model_commands_reject_ambiguous_sources_before_any_catalog_access() {
         for (path, release) in [
             (None, false),
@@ -159,7 +274,8 @@ mod tests {
                 manage_models(
                     &ModelCatalogSource {
                         path: path.map(std::path::Path::to_path_buf),
-                        release_catalog: release
+                        release_catalog: release,
+                        expected_catalog_digest: None,
                     },
                     &ModelAction::List
                 )
