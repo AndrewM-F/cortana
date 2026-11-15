@@ -5,7 +5,10 @@ import type { AnswerResponse } from '../types'
 
 afterEach(cleanup)
 
-function renderAnswer(retrievalMode: 'incomplete' | 'lexical-fallback') {
+function renderAnswer(
+  retrievalMode: NonNullable<AnswerResponse['retrieval_mode']>,
+  overrides: Partial<AnswerResponse> = {}
+) {
   const answer: AnswerResponse = {
     query: 'release status',
     answer: 'Evidence is limited.',
@@ -14,9 +17,23 @@ function renderAnswer(retrievalMode: 'incomplete' | 'lexical-fallback') {
     mode: 'extractive',
     cached: false,
     latency_ms: 20,
-    warnings: [],
+    warnings:
+      retrievalMode === 'rerank-fallback'
+        ? [
+            'local model reranking unavailable; using retrieved ordering',
+            'Planner unavailable; using the original question.',
+          ]
+        : [],
+    degradation:
+      retrievalMode === 'rerank-fallback'
+        ? {
+            code: 'reranker_unavailable',
+            detail: 'local model reranking unavailable; using retrieved ordering',
+          }
+        : null,
     retrieval_mode: retrievalMode,
     retrieval_degraded: true,
+    ...overrides,
   }
   render(() => (
     <Workspace
@@ -56,3 +73,46 @@ test('lexical fallback still describes exact-term evidence', async () => {
   expect(screen.getByText('Semantic search unavailable. Showing exact-term matches.')).toBeTruthy()
   expect(screen.queryByText('incomplete retrieval')).toBeNull()
 })
+
+test('reranker fallback preserves the distinction from unavailable semantic search', async () => {
+  renderAnswer('rerank-fallback')
+  expect(
+    screen.queryByText('local model reranking unavailable; using retrieved ordering')
+  ).toBeNull()
+  expect(screen.getByText('Planner unavailable; using the original question.')).toBeTruthy()
+  expect(await screen.findByText('rerank fallback')).toBeTruthy()
+  expect(
+    screen.getByText('Model reranking unavailable. Showing hybrid search results.')
+  ).toBeTruthy()
+  expect(screen.queryByText('lexical fallback')).toBeNull()
+  expect(screen.queryByText('Semantic search unavailable. Showing exact-term matches.')).toBeNull()
+})
+
+for (const mode of ['lexical-fallback', 'incomplete'] as const) {
+  test(`${mode} also explains model reranking failure once`, async () => {
+    renderAnswer(mode, {
+      warnings: [
+        'local model reranking unavailable; using retrieved ordering',
+        'Planner unavailable; using the original question.',
+      ],
+      degradation: { code: 'answer_degraded', detail: 'semantic retrieval unavailable' },
+    })
+    expect(
+      await screen.findByText('Model reranking unavailable. Showing retrieved results.')
+    ).toBeTruthy()
+    expect(
+      screen.getAllByText('Model reranking unavailable. Showing retrieved results.')
+    ).toHaveLength(1)
+    expect(
+      screen.queryByText('local model reranking unavailable; using retrieved ordering')
+    ).toBeNull()
+    expect(screen.getByText('Planner unavailable; using the original question.')).toBeTruthy()
+    expect(
+      screen.getByText(
+        mode === 'incomplete'
+          ? 'Retrieval incomplete. Evidence may be partial.'
+          : 'Semantic search unavailable. Showing exact-term matches.'
+      )
+    ).toBeTruthy()
+  })
+}

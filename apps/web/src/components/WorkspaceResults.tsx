@@ -10,7 +10,8 @@ import { Callout } from '@adea-ai/ui/components/ui/callout'
 import { Card, CardContent } from '@adea-ai/ui/components/ui/card'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
-import { For, Show } from 'solid-js'
+import { createMemo, For, Show } from 'solid-js'
+import { answerRetrievalStatus } from '../answerRetrievalStatus'
 import { codeRevisionLabel } from '../codeEvidence'
 import type { AnswerResponse, Evidence, ReflectResponse } from '../types'
 import { AppIcon } from './AppIcon'
@@ -127,6 +128,7 @@ export function AnswerView(props: {
   evidence: Evidence[]
   onSelect: (index: number) => void
 }) {
+  const retrievalStatus = createMemo(() => answerRetrievalStatus(props.response))
   return (
     <article class="answer-view">
       <Text variant="overline" class="eyebrow">
@@ -137,13 +139,7 @@ export function AnswerView(props: {
         {(response) => (
           <div class="answer-meta">
             <Badge variant="secondary">{response().mode}</Badge>
-            <Badge variant="secondary">
-              {response().retrieval_mode === 'incomplete'
-                ? 'incomplete retrieval'
-                : response().retrieval_degraded
-                  ? 'lexical fallback'
-                  : response().retrieval_mode || 'hybrid retrieval'}
-            </Badge>
+            <Badge variant="secondary">{retrievalStatus().label}</Badge>
             <Badge variant="secondary">
               {response().cached ? 'cache hit' : `${response().latency_ms} ms`}
             </Badge>
@@ -179,22 +175,20 @@ export function AnswerView(props: {
           </AccordionItem>
         </Accordion>
       </Show>
-      <For each={props.response?.warnings ?? []}>
+      <For each={retrievalStatus().warnings}>
         {(warning) => (
           <Alert variant="warning">
             <AlertDescription>{warning}</AlertDescription>
           </Alert>
         )}
       </For>
-      <Show when={props.response?.retrieval_degraded}>
-        <Alert variant="warning" role="status">
-          <AlertDescription>
-            {props.response?.retrieval_mode === 'incomplete'
-              ? 'Retrieval incomplete. Evidence may be partial.'
-              : 'Semantic search unavailable. Showing exact-term matches.'}
-          </AlertDescription>
-        </Alert>
-      </Show>
+      <For each={retrievalStatus().statuses}>
+        {(status) => (
+          <Alert variant="warning" role="status">
+            <AlertDescription>{status}</AlertDescription>
+          </Alert>
+        )}
+      </For>
       <Text tone="muted" class="lead">
         {props.evidence.length} cited passages
       </Text>

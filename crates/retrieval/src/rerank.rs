@@ -1,0 +1,507 @@
+use std::{net::IpAddr, time::Duration};
+
+use anyhow::{Result, ensure};
+use async_trait::async_trait;
+use reqwest::{Client, Url, redirect::Policy};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+
+const MAX_DOCUMENTS: usize = 128;
+const MAX_TEXT_BYTES: usize = 16 * 1024;
+const MAX_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RerankedDocument {
+    pub index: usize,
+    pub score: f32,
+}
+
+#[async_trait]
+pub trait Reranker: Send + Sync {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<RerankedDocument>>;
+    fn fingerprint(&self) -> String;
+}
+
+pub struct LocalReranker {
+    client: Client,
+    endpoint: Url,
+    model: String,
+    fingerprint: String,
+    token: String,
+    timeout: Duration,
+    concurrency: Semaphore,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    model: String,
+    results: Vec<Score>,
+}
+
+#[derive(Deserialize)]
+struct Score {
+    index: usize,
+    relevance_score: f32,
+}
+
+impl LocalReranker {
+    pub fn new(
+        endpoint: &str,
+        model: &str,
+        revision: &str,
+        token: String,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let endpoint = Url::parse(endpoint)?;
+        let address = endpoint
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>();
+        ensure!(
+            endpoint.scheme() == "http"
+                && address.is_ok_and(|ip| ip.is_loopback())
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.path() == "/v1/rerank"
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none(),
+            "local reranker requires an unambiguous loopback endpoint"
+        );
+        ensure!(
+            !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
+            "local reranker model identity is invalid"
+        );
+        ensure!(
+            [40, 64].contains(&revision.len())
+                && revision
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "local reranker requires an immutable model revision"
+        );
+        ensure!(
+            token.len() >= 43
+                && token.len() <= 256
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "local reranker requires a strong private token"
+        );
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(5),
+            "local reranker timeout exceeds the interactive budget"
+        );
+        let fingerprint = format!(
+            "cortana.local-reranker.v1:{}",
+            Sha256::digest(serde_json::to_vec(&(endpoint.as_str(), model, revision))?)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        Ok(Self {
+            client: Client::builder()
+                .no_proxy()
+                .redirect(Policy::none())
+                .timeout(timeout)
+                .build()?,
+            endpoint,
+            model: model.into(),
+            fingerprint,
+            token,
+            timeout,
+            concurrency: Semaphore::new(1),
+        })
+    }
+
+    async fn request(&self, query: &str, documents: &[String]) -> Result<Vec<RerankedDocument>> {
+        let _permit = self.concurrency.acquire().await?;
+        let body = serde_json::to_vec(
+            &serde_json::json!({"model":self.model,"query":query,"documents":documents,"top_n":documents.len()}),
+        )?;
+        ensure!(
+            body.len() <= MAX_REQUEST_BYTES,
+            "local reranker request exceeds its limit"
+        );
+        let mut response = self
+            .client
+            .post(self.endpoint.clone())
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await?;
+        ensure!(
+            response.status().is_success(),
+            "local reranker response was not successful"
+        );
+        ensure!(
+            !response
+                .content_length()
+                .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64),
+            "local reranker response exceeds its limit"
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES,
+                "local reranker response exceeds its limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        let response: Response = serde_json::from_slice(&body)?;
+        ensure!(
+            response.model == self.model && response.results.len() == documents.len(),
+            "local reranker returned the wrong model or result count"
+        );
+        let mut seen = [false; MAX_DOCUMENTS];
+        let mut results = Vec::with_capacity(response.results.len());
+        for score in response.results {
+            ensure!(
+                score.index < documents.len()
+                    && !seen[score.index]
+                    && score.relevance_score.is_finite(),
+                "local reranker returned invalid scores or indices"
+            );
+            seen[score.index] = true;
+            results.push(RerankedDocument {
+                index: score.index,
+                score: score.relevance_score,
+            });
+        }
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        Ok(results)
+    }
+}
+
+#[async_trait]
+impl Reranker for LocalReranker {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<RerankedDocument>> {
+        ensure!(
+            !query.trim().is_empty()
+                && query.len() <= MAX_TEXT_BYTES
+                && !documents.is_empty()
+                && documents.len() <= MAX_DOCUMENTS,
+            "local reranker input exceeds its limits"
+        );
+        ensure!(
+            documents
+                .iter()
+                .all(|d| !d.is_empty() && d.len() <= MAX_TEXT_BYTES)
+                && documents
+                    .iter()
+                    .fold(query.len(), |total, d| total.saturating_add(d.len()))
+                    <= MAX_TOTAL_BYTES,
+            "local reranker text exceeds its limits"
+        );
+        tokio::time::timeout(self.timeout, self.request(query, documents))
+            .await
+            .map_err(|_| anyhow::anyhow!("local reranker deadline reached"))?
+    }
+
+    fn fingerprint(&self) -> String {
+        self.fingerprint.clone()
+    }
+}
+
+pub async fn rerank_evidence(
+    reranker: &dyn Reranker,
+    query: &str,
+    evidence: &mut Vec<crate::model::Evidence>,
+    limit: usize,
+) -> Result<()> {
+    if evidence.is_empty() || limit == 0 {
+        evidence.truncate(limit);
+        return Ok(());
+    }
+    ensure!(
+        evidence.len() <= MAX_DOCUMENTS,
+        "reranking candidate count exceeds its limit"
+    );
+    let documents = evidence
+        .iter()
+        .map(|item| item.content.clone())
+        .collect::<Vec<_>>();
+    let mut ranked = reranker.rerank(query, &documents).await?;
+    ensure!(
+        ranked.len() == evidence.len(),
+        "reranking result count is invalid"
+    );
+    let mut seen = [false; MAX_DOCUMENTS];
+    for item in &ranked {
+        ensure!(
+            item.index < evidence.len() && !seen[item.index] && item.score.is_finite(),
+            "reranking indices or scores are invalid"
+        );
+        seen[item.index] = true;
+    }
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let mut original = std::mem::take(evidence)
+        .into_iter()
+        .map(Some)
+        .collect::<Vec<_>>();
+    *evidence = ranked
+        .into_iter()
+        .take(limit)
+        .filter_map(|item| original[item.index].take())
+        .collect();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    use serde_json::{Value, json};
+
+    const TOKEN: &str = "synthetic_only_reranking_fixture_not_a_live_key_1234";
+    const REVISION: &str = "1111111111111111111111111111111111111111";
+
+    struct Server(tokio::task::JoinHandle<()>);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_model_response_reorders_by_complete_finite_scores() {
+        let app = Router::new().route("/v1/rerank", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
+            assert_eq!(body, json!({"model":"synthetic/reranker", "query":"deployment", "documents":["orchard", "service rollout"], "top_n":2}));
+            Json(json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":-2.0},{"index":1,"relevance_score":3.0}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/rerank", listener.local_addr().unwrap());
+        let _server = Server(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let client = LocalReranker::new(
+            &endpoint,
+            "synthetic/reranker",
+            REVISION,
+            TOKEN.into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let results = client
+            .rerank("deployment", &["orchard".into(), "service rollout".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            results,
+            [
+                RerankedDocument {
+                    index: 1,
+                    score: 3.0
+                },
+                RerankedDocument {
+                    index: 0,
+                    score: -2.0
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_nonlocal_or_ambiguous_endpoints_before_sending_any_text() {
+        for endpoint in [
+            "https://example.invalid/v1/rerank",
+            "http://localhost/v1/rerank",
+            "http://127.0.0.1/admin",
+            "http://user@127.0.0.1/v1/rerank",
+            "http://127.0.0.1/v1/rerank?token=fixture",
+        ] {
+            assert!(
+                LocalReranker::new(
+                    endpoint,
+                    "synthetic/reranker",
+                    REVISION,
+                    TOKEN.into(),
+                    Duration::from_secs(2)
+                )
+                .is_err(),
+                "{endpoint}"
+            );
+        }
+    }
+
+    async fn responder(body: Value) -> (LocalReranker, Server) {
+        let app = Router::new().route(
+            "/v1/rerank",
+            post(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/rerank", listener.local_addr().unwrap());
+        let server = Server(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        (
+            LocalReranker::new(
+                &endpoint,
+                "synthetic/reranker",
+                REVISION,
+                TOKEN.into(),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn invalid_model_counts_indices_scores_and_oversized_responses_are_rejected() {
+        for body in [
+            json!({"model":"wrong", "results":[{"index":0,"relevance_score":1},{"index":1,"relevance_score":2}]}),
+            json!({"model":"synthetic/reranker", "results":[]}),
+            json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":1},{"index":0,"relevance_score":2}]}),
+            json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":1},{"index":2,"relevance_score":2}]}),
+            json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":1},{"index":1,"relevance_score":1e300}]}),
+            json!({"model":"synthetic/reranker", "results":[{"index":false,"relevance_score":1},{"index":1,"relevance_score":2}]}),
+            json!({"model":"synthetic/reranker", "padding":"x".repeat(MAX_RESPONSE_BYTES), "results":[{"index":0,"relevance_score":1},{"index":1,"relevance_score":2}]}),
+        ] {
+            let (client, _server) = responder(body).await;
+            assert!(
+                client
+                    .rerank("query", &["one".into(), "two".into()])
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unbounded_input_before_connecting() {
+        let client = LocalReranker::new(
+            "http://127.0.0.1:1/v1/rerank",
+            "synthetic/reranker",
+            REVISION,
+            TOKEN.into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        for (query, documents) in [
+            ("".into(), vec!["one".into()]),
+            ("x".repeat(MAX_TEXT_BYTES + 1), vec!["one".into()]),
+            ("query".into(), vec![]),
+            ("query".into(), vec!["one".into(); MAX_DOCUMENTS + 1]),
+            ("query".into(), vec!["".into()]),
+            ("query".into(), vec!["x".repeat(MAX_TEXT_BYTES + 1)]),
+            ("query".into(), vec!["x".repeat(MAX_TEXT_BYTES); 33]),
+        ] {
+            let error = client.rerank(&query, &documents).await.unwrap_err();
+            assert!(error.to_string().contains("exceeds its limits"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_escaping_cannot_exceed_the_runtime_request_limit() {
+        let client = LocalReranker::new(
+            "http://127.0.0.1:1/v1/rerank",
+            "synthetic/reranker",
+            REVISION,
+            TOKEN.into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let error = client
+            .rerank("query", &vec!["\0".repeat(MAX_TEXT_BYTES); 31])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("request exceeds"), "{error}");
+    }
+
+    #[test]
+    fn fingerprint_tracks_model_revision_and_never_contains_the_private_token() {
+        let make = |revision| {
+            LocalReranker::new(
+                "http://127.0.0.1:8080/v1/rerank",
+                "synthetic/reranker",
+                revision,
+                TOKEN.into(),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        };
+        let one = make(REVISION).fingerprint();
+        assert_eq!(one, make(REVISION).fingerprint());
+        assert_ne!(one, make(&"2".repeat(40)).fingerprint());
+        assert!(!one.contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn request_deadline_includes_waiting_for_the_runtime() {
+        let app = Router::new().route("/v1/rerank", post(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Json(json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":1}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/rerank", listener.local_addr().unwrap());
+        let _server = Server(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let client = LocalReranker::new(
+            &endpoint,
+            "synthetic/reranker",
+            REVISION,
+            TOKEN.into(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(client.rerank("query", &["document".into()]).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn redirects_never_receive_query_text_or_credentials() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let redirect = format!("{origin}/must-not-receive-request");
+        let received = Arc::new(AtomicUsize::new(0));
+        let observed = received.clone();
+        let app = Router::new()
+            .route("/v1/rerank", post(move || { let redirect = redirect.clone(); async move {
+                (axum::http::StatusCode::TEMPORARY_REDIRECT, [("location", redirect)], Json(json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":1}]})))
+            }}))
+            .route("/must-not-receive-request", axum::routing::any(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"model":"synthetic/reranker", "results":[{"index":0,"relevance_score":1}]})) }
+            }));
+        let _server = Server(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let client = LocalReranker::new(
+            &format!("{origin}/v1/rerank"),
+            "synthetic/reranker",
+            REVISION,
+            TOKEN.into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            client
+                .rerank("private query", &["private document".into()])
+                .await
+                .is_err()
+        );
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+    }
+}
