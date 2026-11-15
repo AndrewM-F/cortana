@@ -112,7 +112,7 @@ struct ConnectorProcessGuard {
 /// Terminates a connector's Job Object and waits (up to 5 s) for it to
 /// empty, polling with an async sleep so the wait never blocks a runtime
 /// worker thread.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 async fn terminate_job(job: &JobObject) -> bool {
     if job.terminate_members().is_err() {
         return false;
@@ -256,12 +256,12 @@ impl ConnectorProcessGuard {
     async fn terminate(&mut self) {
         #[cfg(unix)]
         let group_cleaned = self.kill_owned_group();
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         let group_cleaned = match self.job.as_ref() {
             Some(job) => terminate_job(job).await,
             None => false,
         };
-        #[cfg(all(not(unix), not(windows)))]
+        #[cfg(any(all(windows, test), all(not(unix), not(windows))))]
         let group_cleaned = false;
 
         #[cfg(all(windows, not(test)))]
@@ -281,7 +281,7 @@ impl ConnectorProcessGuard {
         }
 
         if let Some(mut child) = self.child.take() {
-            #[cfg(all(not(unix), not(windows)))]
+            #[cfg(any(all(windows, test), all(not(unix), not(windows))))]
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
@@ -315,6 +315,39 @@ impl ConnectorProcessGuard {
         let _ = self.kill_owned_group();
         self.completed = true;
     }
+}
+
+#[cfg(all(windows, test))]
+#[tokio::test]
+async fn terminate_direct_windows_test_connector_reaps_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let spool = directory.path().join("connector.synthetic.jsonl");
+    let diagnostics = directory.path().join("connector.synthetic.stderr");
+    std::fs::write(&spool, b"").unwrap();
+    std::fs::write(&diagnostics, b"").unwrap();
+    let child = ProcessCommand::new("cmd.exe")
+        .args(["/D", "/C", "set /P cortana_synthetic=waiting"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut guard = ConnectorProcessGuard {
+        child: Some(child),
+        spool: spool.clone(),
+        diagnostics: diagnostics.clone(),
+        completed: false,
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(guard.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    tokio::time::timeout(Duration::from_secs(2), guard.terminate())
+        .await
+        .expect("direct test connector must be killed and reaped");
+    assert!(guard.child.is_none());
+    drop(guard);
+    assert!(!spool.exists());
+    assert!(!diagnostics.exists());
 }
 
 #[cfg(unix)]

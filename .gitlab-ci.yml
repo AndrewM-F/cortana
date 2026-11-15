@@ -8,6 +8,12 @@ include:
       - templates/rust.yml
       - templates/python.yml
 
+# Keep train builds from retaining full debug symbols and incremental compiler state.
+variables:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
 # A release merge request's pipeline runs only the template's release-mr job, so nothing else checks
 # that release-please's bump left every versioned manifest and release-bound fixture on the same version.
 release-consistency-guard:
