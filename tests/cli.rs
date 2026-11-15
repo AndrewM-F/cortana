@@ -8,6 +8,32 @@ use predicates::prelude::*;
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+// Compile into the test's temporary directory so the fixture is removed with it.
+fn connector_fixture(
+    directory: &std::path::Path,
+    mode: &str,
+    input: Option<&std::path::Path>,
+) -> String {
+    let executable = directory.join(format!("connector-fixture{}", std::env::consts::EXE_SUFFIX));
+    if !executable.exists() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/connector_fixture.rs");
+        let status =
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .args(["--edition=2021", "-o"])
+                .arg(&executable)
+                .arg(source)
+                .status()
+                .expect("compile connector fixture");
+        assert!(status.success(), "connector fixture compilation failed");
+    }
+    let mut args = vec![executable.to_str().expect("fixture path"), mode];
+    if let Some(path) = input {
+        args.push(path.to_str().expect("input path"));
+    }
+    serde_json::to_string(&args).expect("serialize connector command")
+}
+
 #[cfg(unix)]
 #[test]
 fn forced_hermes_migration_reports_private_recovery_directories() {
@@ -1586,12 +1612,13 @@ fn configured_external_source_sync_is_incremental() {
     let input = directory.path().join("external.jsonl");
     let document = r#"{"source":"upstream","source_id":"one","title":"External","content":"Reusable context from an external connector.","project":"demo"}"#;
     fs::write(&input, document).expect("write external source");
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [[sources]]\nname = \"external-demo\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/cat\", {input:?}]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
@@ -1649,12 +1676,13 @@ fn external_source_sync_reconciliation_deletes_and_preserves_records_with_no_rec
 "#;
 
     fs::write(&input, two_records).expect("write initial external fixture");
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [[sources]]\nname = \"external-demo\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/cat\", {input:?}]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
@@ -1779,14 +1807,16 @@ fn source_failure_does_not_block_later_sources() {
         r#"{"source":"upstream","source_id":"one","title":"Healthy","content":"Indexed after a failed source.","project":"demo"}"#,
     )
     .expect("write healthy source");
+    let failure_command = connector_fixture(directory.path(), "fail", None);
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [[sources]]\nname = \"broken\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/usr/bin/false\"]\n\
+             command = {failure_command}\n\
              [[sources]]\nname = \"healthy\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/cat\", {input:?}]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
@@ -1818,13 +1848,14 @@ fn connector_wall_clock_timeout_is_enforced() {
     let directory = tempdir().expect("temporary directory");
     let config = directory.path().join("config.toml");
     let data = directory.path().join("data");
+    let command = connector_fixture(directory.path(), "sleep", None);
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [connectors]\ntimeout_seconds = 1\n\
              [[sources]]\nname = \"wedged\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/sleep\", \"30\"]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
@@ -1886,12 +1917,13 @@ fn source_validation_fetches_one_disabled_source_without_initializing_the_index(
         r#"{"source":"upstream","source_id":"one","title":"External","content":"Synthetic validation document.","project":"demo"}"#,
     )
     .expect("write external source");
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n\
              [[sources]]\nname = \"external-demo\"\nkind = \"external\"\nenabled = false\n\
-             project = \"demo\"\ncommand = [\"/bin/cat\", {input:?}]\n"
+             project = \"demo\"\ncommand = {command}\n"
         ),
     )
     .expect("write config");
@@ -1949,12 +1981,13 @@ fn connector_live_output_bound_stops_oversized_validation() {
     let data = directory.path().join("data");
     let input = directory.path().join("oversized.jsonl");
     fs::write(&input, "x".repeat(100_000)).expect("write oversized source");
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n\
              [[sources]]\nname = \"oversized\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/cat\", {input:?}]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
@@ -2070,13 +2103,14 @@ fn source_budget_rejects_snapshot_before_partial_ingestion() {
         ),
     )
     .expect("write external source");
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [ingestion]\nmax_documents_per_source = 1\n\
              [[sources]]\nname = \"external-demo\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/cat\", {input:?}]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
@@ -2131,14 +2165,12 @@ fn bounded_connector_sync_accepts_its_permitted_one_document_scope() {
     // upstream document cap (without --no-cache) and then emits its whole
     // fixture; the cap is what keeps the spool inside the live output safety
     // bound and the sync inside its permitted one-document scope.
-    let connector = format!(
-        "case \" $* \" in *\" --max-documents 1 \"*) ;; *) exit 1 ;; esac; head -n 1 {input:?}\n"
-    );
+    let command = connector_fixture(directory.path(), "cap-one", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n[connectors]\n\
-             command = [\"/bin/sh\", \"-c\", {connector:?}]\n\
+             command = {command}\n\
              [[sources]]\nname = \"bounded-drive\"\nkind = \"google-drive\"\nproject = \"demo\"\n\
              token = \"/tmp/fake-google-token.json\"\n"
         ),
@@ -2213,14 +2245,12 @@ fn bounded_connector_sync_still_rejects_over_budget_content_bytes() {
         ),
     )
     .expect("write drive source");
-    let connector = format!(
-        "case \" $* \" in *\" --max-documents 1 \"*) ;; *) exit 1 ;; esac; cat {input:?}\n"
-    );
+    let command = connector_fixture(directory.path(), "require-cap", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n[connectors]\n\
-             command = [\"/bin/sh\", \"-c\", {connector:?}]\n\
+             command = {command}\n\
              [[sources]]\nname = \"bounded-drive\"\nkind = \"google-drive\"\nproject = \"demo\"\n\
              token = \"/tmp/fake-google-token.json\"\n"
         ),
@@ -2282,13 +2312,12 @@ fn reconcile_sync_fails_closed_when_builtin_snapshot_exceeds_document_budget() {
     // A reconciliation run must never receive the upstream cap: the full
     // snapshot is emitted and the fail-closed preflight rejects it instead of
     // truncating and then deleting the records outside the scope.
-    let connector =
-        format!("case \" $* \" in *\" --max-documents \"*) exit 1 ;; esac; cat {input:?}\n");
+    let command = connector_fixture(directory.path(), "no-cap", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n[connectors]\n\
-             command = [\"/bin/sh\", \"-c\", {connector:?}]\n\
+             command = {command}\n\
              [[sources]]\nname = \"bounded-drive\"\nkind = \"google-drive\"\nproject = \"demo\"\n\
              token = \"/tmp/fake-google-token.json\"\n"
         ),
@@ -2337,12 +2366,13 @@ fn sync_live_output_bound_stops_oversized_external_output() {
     let data = directory.path().join("data");
     let input = directory.path().join("oversized.jsonl");
     fs::write(&input, "x".repeat(100_000)).expect("write oversized source");
+    let command = connector_fixture(directory.path(), "copy", Some(&input));
     fs::write(
         &config,
         format!(
             "data_dir = {data:?}\n[embedding]\ndimension = 1024\n\
              [[sources]]\nname = \"oversized\"\nkind = \"external\"\nproject = \"demo\"\n\
-             command = [\"/bin/cat\", {input:?}]\n"
+             command = {command}\n"
         ),
     )
     .expect("write config");
