@@ -1,0 +1,22 @@
+[project]
+name = "cortana-model-runtime-cuda"
+version = "0.1.0"
+description = "Pinned CUDA Sentence Transformers environment for Cortana model runtime"
+requires-python = ">=3.11,<3.12"
+dependencies = ["sentence-transformers==6.1.0", "transformers==5.7.0", "torch==2.15.0"]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+
+[tool.uv]
+exclude-newer = "7 days"
+required-version = ">=0.13.7,<0.13.9"
+environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
