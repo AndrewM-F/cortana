@@ -18,6 +18,12 @@ pub(crate) struct SyncLock {
     _file: std::fs::File,
 }
 
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self._file);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SyncOverrides {
     pub(crate) max_documents: Option<usize>,
@@ -577,4 +583,20 @@ pub(crate) struct SyncScope {
     pub(crate) documents: usize,
     pub(crate) bytes: u64,
     pub(crate) secret_paths_skipped: usize,
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::SyncLock;
+
+    #[test]
+    fn dropping_a_sync_guard_unlocks_even_with_a_duplicate_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sync.lock");
+        let first = SyncLock::acquire(&path).unwrap();
+        let duplicate = first._file.try_clone().unwrap();
+        drop(first);
+        SyncLock::acquire(&path).expect("the completed operation must release its lock");
+        drop(duplicate);
+    }
 }
