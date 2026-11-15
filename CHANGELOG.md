@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.86.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.85.0...v0.86.0) (2026-11-15)
+
+
+### Features
+
+* **models:** bind installs to the approved catalog snapshot ([36b605b](https://gitlab.com/adea-ai/ade/cortana/commit/36b605bbc23366ec0417f1e822a9e01970556028))
+
 ## [0.85.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.84.0...v0.85.0) (2026-11-15)
 
 
