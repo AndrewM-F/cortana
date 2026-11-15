@@ -99,6 +99,7 @@ def test_container_is_removed_even_when_failure_log_collection_fails(
     sys.path.insert(0, str(Path(__file__).parents[2] / "scripts"))
     monkeypatch.setattr(module, "verify_model", lambda *args: None)
     monkeypatch.setattr(module, "architecture", lambda: "arm64")
+    monkeypatch.setattr(module, "host_container_user", lambda: "1234:5678")
     monkeypatch.setattr(module, "verified_cli", lambda *args: tmp_path / "cortana")
     calls = []
 
@@ -124,6 +125,8 @@ def test_container_is_removed_even_when_failure_log_collection_fails(
             {"runtime_images": {"arm64": "synthetic-image"}, "dimensions": 384}, tmp_path, "a" * 40
         )
     assert any(args[:3] == ["docker", "rm", "--force"] for args in calls)
+    create = next(args for args in calls if args[:2] == ["docker", "create"])
+    assert create[create.index("--user") + 1] == "1234:5678"
 
 
 def test_offline_kernel_can_have_inactive_tunnel_interfaces() -> None:

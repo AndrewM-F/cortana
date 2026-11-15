@@ -10,9 +10,12 @@ const rustToolchain = read('rust-toolchain.toml')
 
 function tomlString(source, key) {
   // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
-  const match = new RegExp(`^${key}\\s*=\\s*"([^"]+)"$`, 'm').exec(source)
+  const match = new RegExp(
+    `^${key}\\s*=\\s*(?:"([^"]+)"|\\{\\s*version\\s*=\\s*"([^"]+)"[^\\n]*\\})$`,
+    'm'
+  ).exec(source)
   assert.ok(match, `expected ${key} to be a quoted TOML value`)
-  return match[1]
+  return match[1] ?? match[2]
 }
 
 function workflowValues(key) {

@@ -242,6 +242,12 @@ def assert_network_isolated(
         raise ValueError("Offline acceptance has an external network route")
 
 
+def host_container_user() -> str:
+    if not hasattr(os, "getuid") or not hasattr(os, "getgid"):
+        raise ValueError("Offline acceptance requires a POSIX Docker host")
+    return f"{os.getuid()}:{os.getgid()}"
+
+
 def run_acceptance(manifest: dict[str, Any], cache: Path, source_sha: str) -> dict[str, Any]:
     import uuid
 
@@ -262,6 +268,7 @@ def run_acceptance(manifest: dict[str, Any], cache: Path, source_sha: str) -> di
     cli = verified_cli(cache, source_sha, architecture())
     name = f"cortana-offline-run-{uuid.uuid4().hex}"
     image = manifest["runtime_images"][architecture()]
+    container_user = host_container_user()
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="cortana-offline-work-") as temporary:
         work = Path(temporary)
@@ -300,6 +307,8 @@ def run_acceptance(manifest: dict[str, Any], cache: Path, source_sha: str) -> di
                     name,
                     "--pull=never",
                     "--network=none",
+                    "--user",
+                    container_user,
                     "--platform",
                     f"linux/{architecture()}",
                     "--cpus=2",
@@ -420,6 +429,7 @@ def run_acceptance(manifest: dict[str, Any], cache: Path, source_sha: str) -> di
                 "model_revision": manifest["revision"],
                 "runtime_image": image,
                 "architecture": architecture(),
+                "container_user": container_user,
                 "network": network,
                 "harness_sha256": file_digest(Path(__file__)),
                 "contract_sha256": file_digest(ROOT / "scripts/offline_acceptance_contract.py"),
