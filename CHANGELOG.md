@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.85.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.84.0...v0.85.0) (2026-11-15)
+
+
+### Features
+
+* **models:** expose a verified read-only setup snapshot ([9f2d5a4](https://gitlab.com/adea-ai/ade/cortana/commit/9f2d5a441df972f56448f027c47bb5e49b951b6f))
+
 ## [0.84.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.83.1...v0.84.0) (2026-11-15)
 
 
