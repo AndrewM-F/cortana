@@ -726,6 +726,7 @@ impl SettingsStore {
         let previous_secret_names = referenced_secret_names(&root);
         let retained_auth_tokens = retained_auth_token_names(&root);
         let mut next_secret_names = update_secret_names(&update);
+        next_secret_names.extend(local_reranker_secret_name(&root));
         next_secret_names.extend(retained_auth_tokens.iter().cloned());
         let removed_secret_names = previous_secret_names
             .difference(&next_secret_names)
@@ -1157,6 +1158,7 @@ fn snapshot(
     let mut secret_names = BTreeSet::new();
     secret_names.extend(embedding_api_key_env.iter().cloned());
     secret_names.extend(query_api_key_env.iter().cloned());
+    secret_names.extend(local_reranker_secret_name(root));
     secret_names.extend(
         sources
             .iter()
@@ -1471,8 +1473,14 @@ fn prioritized_workspace_projects(projects: BTreeSet<String>) -> Vec<WorkspaceSe
     result
 }
 
+fn local_reranker_secret_name(root: &Table) -> Option<String> {
+    nested_table(root, "query", "local_reranker")
+        .and_then(|profile| table_optional_string(profile, "api_key_env"))
+}
+
 fn referenced_secret_names(root: &Table) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    names.extend(local_reranker_secret_name(root));
     for (section, key) in [("embedding", "api_key_env"), ("query", "api_key_env")] {
         if let Some(name) = optional_string(root, section, key) {
             names.insert(name);
@@ -4144,6 +4152,61 @@ mod tests {
         let secrets = fs::read_to_string(secrets_path).expect("saved secrets");
         assert!(secrets.contains("CORTANA_DISABLED_TOKEN=disabled-test-secret"));
         assert!(!secrets.contains("CORTANA_WORK_AGENT_TOKEN="));
+    }
+
+    #[test]
+    fn source_removal_preserves_a_credential_still_used_by_the_model_reranker() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore {
+            config_path: temp.path().join("config/config.toml"),
+        };
+        let mut initial = valid_update(temp.path());
+        let mut source = source_settings("shared-slack", "slack");
+        source.token_env = Some("CORTANA_SHARED_RERANKER_TOKEN".into());
+        initial.sources.push(source);
+        let value = "s".repeat(48);
+        initial.secrets.push(SecretUpdate {
+            name: "CORTANA_SHARED_RERANKER_TOKEN".into(),
+            value: Some(value.clone()),
+            clear: false,
+        });
+        store.save(initial).unwrap();
+        let mut root = read_config(&store.config_path).unwrap();
+        let profile: Table = toml::from_str(
+            r#"endpoint = "http://127.0.0.1:8081/v1/rerank"
+model = "synthetic/reranker"
+revision = "1111111111111111111111111111111111111111"
+api_key_env = "CORTANA_SHARED_RERANKER_TOKEN"
+"#,
+        )
+        .unwrap();
+        root.get_mut("query")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .insert("local_reranker".into(), Value::Table(profile));
+        fs::write(&store.config_path, toml::to_string(&root).unwrap()).unwrap();
+        let saved = store.save(valid_update(temp.path())).unwrap();
+        assert!(
+            fs::read_to_string(temp.path().join("config/secrets.env"))
+                .unwrap()
+                .contains(&value)
+        );
+        assert!(
+            saved
+                .secrets
+                .iter()
+                .any(|secret| secret.name == "CORTANA_SHARED_RERANKER_TOKEN" && secret.configured)
+        );
+        assert!(!serde_json::to_string(&saved).unwrap().contains(&value));
+        assert!(
+            nested_table(
+                &read_config(&store.config_path).unwrap(),
+                "query",
+                "local_reranker"
+            )
+            .is_some()
+        );
     }
 
     #[test]

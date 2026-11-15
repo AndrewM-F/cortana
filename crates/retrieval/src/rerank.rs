@@ -1,6 +1,6 @@
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
@@ -45,6 +45,23 @@ struct Response {
 struct Score {
     index: usize,
     relevance_score: f32,
+}
+
+pub fn configured_reranker(
+    config: &crate::config::QueryConfig,
+    api_key: Option<String>,
+) -> Result<Option<Arc<dyn Reranker>>> {
+    let Some(profile) = &config.local_reranker else {
+        return Ok(None);
+    };
+    let client = LocalReranker::new(
+        &profile.endpoint,
+        &profile.model,
+        &profile.revision,
+        api_key.context("local reranker credential is not configured")?,
+        Duration::from_secs(profile.request_timeout_seconds),
+    )?;
+    Ok(Some(Arc::new(client)))
 }
 
 impl LocalReranker {
@@ -503,5 +520,22 @@ mod tests {
                 .is_err()
         );
         assert_eq!(received.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn configured_reranking_is_opt_in_and_never_stores_a_plaintext_credential() {
+        let legacy: crate::config::QueryConfig = serde_json::from_value(json!({})).unwrap();
+        assert!(configured_reranker(&legacy, None).unwrap().is_none());
+        let config: crate::config::QueryConfig = serde_json::from_value(json!({
+            "local_reranker": {"endpoint":"http://127.0.0.1:8081/v1/rerank", "model":"synthetic/reranker", "revision":REVISION, "api_key_env":"CORTANA_RERANKER_TOKEN"}
+        })).unwrap();
+        assert!(configured_reranker(&config, None).is_err());
+        let client = configured_reranker(&config, Some(TOKEN.into()))
+            .unwrap()
+            .unwrap();
+        assert!(!client.fingerprint().contains(TOKEN));
+        let serialized = serde_json::to_string(&config).unwrap();
+        assert!(serialized.contains("CORTANA_RERANKER_TOKEN"));
+        assert!(!serialized.contains(TOKEN));
     }
 }

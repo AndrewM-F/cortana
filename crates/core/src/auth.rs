@@ -802,6 +802,34 @@ fn generate_owner_token() -> Result<String> {
     Ok(token)
 }
 
+pub fn provider_secret(config: &Config, name: &str) -> Result<Option<String>> {
+    provider_secret_with_reader(config, name, keyring_token)
+}
+
+fn provider_secret_with_reader(
+    config: &Config,
+    name: &str,
+    read_native: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_'),
+        "provider credential reference is invalid"
+    );
+    match config.desktop.secret_storage.as_str() {
+        "native" => read_native(name),
+        "file" => Ok(config.environment_value(name)),
+        _ => anyhow::bail!("provider secret storage must be file or native"),
+    }
+}
+
 fn keyring_token(name: &str) -> Result<Option<String>> {
     let entry = Entry::new(KEYRING_SERVICE_NAME, name)
         .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?;
@@ -1463,6 +1491,51 @@ mod tests {
         assert_eq!(
             credentials.get(OWNER_TOKEN_ENV).map(String::as_str),
             Some(old_shared)
+        );
+    }
+
+    #[test]
+    fn provider_secrets_honor_native_storage_without_plaintext_fallback() {
+        let mut config = Config::default();
+        let name = format!("CORTANA_PROVIDER_TEST_{}", uuid::Uuid::new_v4().simple());
+        config
+            .environment
+            .insert(name.clone(), "stale-file-value".into());
+        config.desktop.secret_storage = "native".into();
+        assert_eq!(
+            provider_secret_with_reader(&config, &name, |_| Ok(None)).unwrap(),
+            None
+        );
+        assert!(
+            provider_secret_with_reader(&config, &name, |_| Err(anyhow!(
+                "synthetic unavailable vault"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            provider_secret_with_reader(&config, &name, |_| Ok(Some(
+                "current-native-value".into()
+            )))
+            .unwrap()
+            .as_deref(),
+            Some("current-native-value")
+        );
+        config.desktop.secret_storage = "file".into();
+        assert_eq!(
+            provider_secret_with_reader(&config, &name, |_| panic!(
+                "file-backed provider must not read the vault"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("stale-file-value")
+        );
+        assert!(
+            provider_secret_with_reader(&config, "INVALID=NAME", |_| panic!("invalid name"))
+                .is_err()
+        );
+        config.desktop.secret_storage = "unknown".into();
+        assert!(
+            provider_secret_with_reader(&config, &name, |_| panic!("invalid backend")).is_err()
         );
     }
 }
