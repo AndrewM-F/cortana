@@ -1,0 +1,40 @@
+{
+  "contract_version": "cortana.model-catalog.v1",
+  "models": [
+    {
+      "id": "Synthetic/Embed-Small",
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "task": "embed",
+      "quality_rank": 1,
+      "dimensions": 384,
+      "max_tokens": 8192,
+      "license": {
+        "id": "Synthetic-License-1.0",
+        "url": "https://models.example.invalid/license",
+        "requires_acceptance": true
+      },
+      "supported_runtimes": ["synthetic-runtime"],
+      "supported_backends": ["cpu", "metal"],
+      "quantizations": [
+        {
+          "name": "q4_k_m",
+          "size_bytes": 1048576,
+          "platforms": [
+            { "os": "macos", "architecture": "aarch64" },
+            { "os": "linux", "architecture": "x86_64" }
+          ],
+          "runtimes": ["synthetic-runtime"],
+          "backends": ["cpu", "metal"],
+          "files": [
+            {
+              "name": "weights.gguf",
+              "url": "https://models.example.invalid/synthetic/weights.gguf",
+              "size_bytes": 1048576,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

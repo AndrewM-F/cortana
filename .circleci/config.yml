@@ -14,7 +14,8 @@
 #   only test merge requests.
 #   Contexts: release-feed (CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, optional
 #   STABLE_PROMOTION_HELD=true) and cortana-desktop-release (DESKTOP_UPDATE_SIGNING_KEY_B64, key id
-#   cortana-desktop-2026b; CORTANA_ADDON_SIGNING_KEY_B64), each base64 of the key PEM.
+#   cortana-desktop-2026b; CORTANA_ADDON_SIGNING_KEY_B64), base64 of the Ed25519 key PEM used for
+#   both add-on and model-catalog signatures.
 version: 2.1
 
 parameters:

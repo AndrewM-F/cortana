@@ -46,6 +46,17 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a release-signed model catalog without starting services.
+    Models {
+        #[arg(
+            long,
+            value_name = "SIGNED_CATALOG",
+            help = "Path to a release-signed model catalog"
+        )]
+        catalog: PathBuf,
+        #[command(subcommand)]
+        action: ModelAction,
+    },
     /// Validate configuration, storage, and the embedding provider.
     Doctor,
     /// Remove configured sources; indexed evidence is retained unless --purge is set.
@@ -1112,4 +1123,55 @@ pub(crate) enum SourceAction {
         #[arg(long, requires = "purge")]
         expected_fingerprint: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ModelAction {
+    /// List model identities, variants, checksums and license requirements as JSON.
+    List,
+    /// Recommend embedding and reranker pairs that fit this machine, as JSON.
+    Recommend {
+        #[arg(
+            long,
+            help = "Existing directory on the destination disk; no files are created"
+        )]
+        data_dir: Option<PathBuf>,
+    },
+    /// Record explicit acceptance of the named model's signed license identity.
+    AcceptLicense {
+        model: String,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(
+            long,
+            required = true,
+            help = "Accept the license shown by models list"
+        )]
+        accept: bool,
+    },
+    /// Download or resume a signed variant; Ctrl-C retains resumable partial files.
+    Download {
+        #[command(flatten)]
+        selection: ModelSelection,
+    },
+    /// Inspect receipts and acceptance; this does not verify current file hashes.
+    Status {
+        model: String,
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Verify every installed file's current size and SHA-256 before use.
+    Verify {
+        #[command(flatten)]
+        selection: ModelSelection,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ModelSelection {
+    pub(crate) model: String,
+    #[arg(long)]
+    pub(crate) quantization: String,
+    #[arg(long, help = "Existing Cortana data directory")]
+    pub(crate) data_dir: PathBuf,
 }

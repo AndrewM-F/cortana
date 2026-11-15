@@ -114,6 +114,9 @@ fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Models { catalog, action }) = cli.command.as_ref() {
+        return manage_models(catalog, action).await;
+    }
     if let Some(Command::Hardware { json }) = cli.command.as_ref() {
         let directory = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
         let report = cortana::hardware::probe(&directory).await;
@@ -639,6 +642,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Doctor) => doctor(&store, embedder.as_ref()).await,
         Some(
             Command::Hardware { .. }
+            | Command::Models { .. }
             | Command::Backup { .. }
             | Command::Verify { .. }
             | Command::Restore { .. }

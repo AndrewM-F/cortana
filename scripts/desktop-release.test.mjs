@@ -128,8 +128,10 @@ test('the release hooks parse and never trace the add-on key', () => {
   assert.equal(spawnSync('bash', ['-n', path('scripts/desktop-release-hooks.sh')]).status, 0)
   const script = read('scripts/desktop-release-hooks.sh')
   assert.doesNotMatch(script, /set -[a-z]*x|set -o xtrace/)
-  // The key is decoded only into the environment of the process that signs with it.
+  assert.match(script, /sign-model-catalog\.mjs/)
+  assert.match(script, /model-catalog-v1\.json/)
+  // The key is decoded only into the environment of each signing process.
   const uses = script.split('\n').filter((line) => /\$[A-Z_]+_KEY_B64"/.test(line))
-  assert.equal(uses.length, 2)
+  assert.equal(uses.length, 4)
   for (const line of uses) assert.match(line, /^\s*[A-Z_]+="\$\(b64d "\$[A-Z_]+_KEY_B64"\)" /)
 })
