@@ -21,6 +21,23 @@ test('GitLab no longer runs desktop release jobs', () => {
   assert.ok(!read('.gitlab-ci.yml').includes('desktop-release'))
 })
 
+test('Windows restores a verified local bundle instead of attempting private SSH checkout', () => {
+  const source = config.jobs['windows-source']
+  const windows = config.jobs['windows-acceptance']
+  assert.deepEqual(source.steps[0], { checkout: { method: 'full' } })
+  assert.ok(!windows.steps.some((step) => step === 'checkout' || step.checkout))
+  assert.equal(windows.steps[0].attach_workspace.at, 'C:\\cortana-ci-source')
+  assert.deepEqual(config.workflows['windows-acceptance'].jobs, [
+    'windows-source',
+    { 'windows-acceptance': { requires: ['windows-source'] } },
+  ])
+  assert.ok(!source.context && !windows.context)
+  const restore = commands(windows)[0]
+  assert.match(restore, /\$receipt\.contract -cne 'cortana\.ci-source\.v1'/)
+  assert.ok(restore.indexOf('Get-FileHash') < restore.indexOf('& $helper'))
+  assert.match(commands(windows)[1], /restore-windows-source\.test\.ps1/)
+})
+
 test('desktop releases run only for release tags, one release job at a time', () => {
   assert.deepEqual(workflow.when, {
     matches: { pattern: '^v[0-9]+\\.[0-9]+\\.[0-9]+$', value: '<< pipeline.git.tag >>' },
