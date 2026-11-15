@@ -7,4 +7,5 @@ pub mod embed;
 pub mod evaluation;
 pub mod memory_evaluation;
 pub mod reflection;
+pub mod rerank;
 pub mod retrieval;

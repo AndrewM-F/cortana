@@ -739,7 +739,7 @@ export type AnswerResponse = {
   cached: boolean
   latency_ms: number
   warnings: string[]
-  retrieval_mode?: 'hybrid' | 'lexical-fallback' | 'incomplete'
+  retrieval_mode?: 'hybrid' | 'lexical-fallback' | 'rerank-fallback' | 'incomplete'
   retrieval_degraded?: boolean
   corpus_revision?: number
   memory_revision?: number | null

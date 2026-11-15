@@ -10,8 +10,9 @@ import {
   Sparkles,
   TerminalSquare,
 } from 'lucide-solid'
-import { For, Show } from 'solid-js'
+import { createMemo, For, Show } from 'solid-js'
 
+import { answerRetrievalStatus } from '../answerRetrievalStatus'
 import { codeRevisionLabel } from '../codeEvidence'
 import type { AnswerResponse, BrainStatus, ContextBundle, Evidence } from '../types'
 import { useClipboardCopy } from '../useClipboardCopy'
@@ -127,6 +128,7 @@ function ConversationsView(props: {
   error: string
   onSearchFocus: () => void
 }) {
+  const retrievalStatus = createMemo(() => answerRetrievalStatus(props.answer))
   return (
     <Show
       when={!props.loading}
@@ -186,13 +188,7 @@ function ConversationsView(props: {
                     <div class="flex flex-col gap-3">
                       <div class="flex flex-wrap gap-2">
                         <Badge variant="outline">{answer().mode}</Badge>
-                        <Badge variant="outline">
-                          {answer().retrieval_mode === 'incomplete'
-                            ? 'incomplete retrieval'
-                            : answer().retrieval_degraded
-                              ? 'lexical fallback'
-                              : answer().retrieval_mode || 'hybrid retrieval'}
-                        </Badge>
+                        <Badge variant="outline">{retrievalStatus().label}</Badge>
                         <Badge variant="outline">
                           {answer().cached ? 'cache hit' : `${answer().latency_ms} ms`}
                         </Badge>
@@ -203,10 +199,17 @@ function ConversationsView(props: {
                         <Badge variant="outline">{props.evidence.length} cited passages</Badge>
                       </div>
                       <Text class="whitespace-pre-wrap">{answer().answer}</Text>
-                      <For each={answer().warnings}>
+                      <For each={retrievalStatus().warnings}>
                         {(warning) => (
                           <Alert variant="warning">
                             <AlertDescription>{warning}</AlertDescription>
+                          </Alert>
+                        )}
+                      </For>
+                      <For each={retrievalStatus().statuses}>
+                        {(status) => (
+                          <Alert variant="warning" role="status">
+                            <AlertDescription>{status}</AlertDescription>
                           </Alert>
                         )}
                       </For>
