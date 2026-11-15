@@ -114,21 +114,56 @@ jobs:
           name: release-please
           command: NODE_PATH="$HOME/rp/node_modules" node "$HOME/release-please-gitlab.mjs"
 
+  windows-source:
+    docker:
+      - image: cimg/node:24.22.2
+    resource_class: small
+    steps:
+      - checkout:
+          method: full
+      - run:
+          name: Export credential-free source for Windows
+          command: |
+            node scripts/export-windows-source.mjs --root "$PWD" \
+              --output /tmp/windows-source --expected-sha "$CIRCLE_SHA1"
+      - persist_to_workspace:
+          root: /tmp/windows-source
+          paths: [source.bundle, restore.ps1, receipt.json]
+
   windows-acceptance:
     machine:
       image: windows-server-2022-gui:2026.10.2
       shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
     resource_class: windows.medium
+    working_directory: 'C:\cortana'
     environment:
       ADEA_CI_CPUS: '4'
       CORTANA_TEST_MAX_PARALLEL: '2'
     steps:
-      - checkout
+      - attach_workspace:
+          at: 'C:\cortana-ci-source'
+      - run:
+          name: Restore the verified GitLab source bundle
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $source = 'C:\cortana-ci-source'
+            $receiptPath = Join-Path $source 'receipt.json'
+            $receiptFile = Get-Item -LiteralPath $receiptPath
+            if ($receiptFile.PSIsContainer -or $receiptFile.Length -gt 4096 -or ($receiptFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid source receipt.' }
+            $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+            if ($receipt.contract -cne 'cortana.ci-source.v1' -or $receipt.source_sha -cne $env:CIRCLE_SHA1) { throw 'Source receipt does not match this pipeline.' }
+            $helper = Join-Path $source 'restore.ps1'
+            $helperFile = Get-Item -LiteralPath $helper
+            if ($helperFile.PSIsContainer -or $helperFile.Length -gt 131072 -or ($helperFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid source restore helper.' }
+            if ($receipt.restore_sha256 -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash.ToLowerInvariant() -cne $receipt.restore_sha256) { throw 'Source restore helper failed verification.' }
+            & $helper -SourceDirectory $source -Destination $env:CIRCLE_WORKING_DIRECTORY -ExpectedSha $env:CIRCLE_SHA1
       - run:
           name: Validate Windows runtime and stable desktop package
           no_output_timeout: 30m
           command: |
             $ErrorActionPreference = 'Stop'
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests\powershell\restore-windows-source.test.ps1
+            if ($LASTEXITCODE -ne 0) { throw 'Windows source restore helper tests failed.' }
             & .\scripts\setup-windows-ci.ps1
             & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests\powershell\setup-windows-ci.test.ps1
             if ($LASTEXITCODE -ne 0) { throw 'Windows bootstrap helper tests failed.' }
@@ -216,7 +251,9 @@ workflows:
     when:
       equal: [main, << pipeline.git.branch >>]
     jobs:
-      - windows-acceptance
+      - windows-source
+      - windows-acceptance:
+          requires: [windows-source]
 
   release:
     when:
