@@ -38,10 +38,8 @@ test('Windows restores a verified local bundle instead of attempting private SSH
   assert.match(commands(windows)[1], /restore-windows-source\.test\.ps1/)
 })
 
-test('desktop releases run only for release tags, one release job at a time', () => {
-  assert.deepEqual(workflow.when, {
-    matches: { pattern: '^v[0-9]+\\.[0-9]+\\.[0-9]+$', value: '<< pipeline.git.tag >>' },
-  })
+test('paused desktop release definitions retain serialized tag-only publication', () => {
+  assert.equal(workflow.when, false)
   // CircleCI takes serial-group only on workflow invocations, and one key at most once per
   // workflow, so the whole lane is a job group serialized as a unit.
   assert.deepEqual(workflow.jobs, [
@@ -134,4 +132,73 @@ test('the release hooks parse and never trace the add-on key', () => {
   const uses = script.split('\n').filter((line) => /\$[A-Z_]+_KEY_B64"/.test(line))
   assert.equal(uses.length, 4)
   for (const line of uses) assert.match(line, /^\s*[A-Z_]+="\$\(b64d "\$[A-Z_]+_KEY_B64"\)" /)
+})
+
+test('every CircleCI workflow is unconditionally paused, including release and publishing', () => {
+  assert.deepEqual(Object.keys(config.workflows).toSorted(), [
+    'desktop-release',
+    'model-offline-acceptance',
+    'release',
+    'windows-acceptance',
+  ])
+  for (const [name, definition] of Object.entries(config.workflows))
+    assert.equal(definition.when, false, name)
+})
+
+test('Cortana MR and train jobs disable test suites and retain Desktop static checks', () => {
+  const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
+  for (const name of ['unit', 'rust-test', 'desktop-core-test', 'hardware-linux-x64'])
+    assert.equal(ci[name].rules[0].when, 'never', name)
+  const desktop = ci['desktop-core-static']
+  assert.equal(desktop.stage, 'static')
+  assert.match(desktop.script.join('\n'), /cargo fmt/)
+  assert.match(desktop.script.join('\n'), /cargo clippy/)
+  assert.doesNotMatch(desktop.script.join('\n'), /cargo test|bun test|pytest|smoke/)
+  assert.ok(ci.include[0].file.includes('templates/security.yml'))
+})
+
+test('verification runs on the merge train and pre-train admission performs no checks', () => {
+  const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
+  assert.deepEqual(ci.workflow.rules, [
+    { if: '$CI_PIPELINE_SOURCE == "merge_request_event"' },
+    { when: 'never' },
+  ])
+  const onlyTrain =
+    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"'
+  for (const name of [
+    'static',
+    'build',
+    'rust-format',
+    'rust-lint',
+    'python-lint',
+    'desktop-core-static',
+  ])
+    assert.deepEqual(ci[name].rules[0], { if: onlyTrain, when: 'never' }, name)
+  for (const name of [
+    'static',
+    'build',
+    'rust-format',
+    'rust-lint',
+    'python-lint',
+    'desktop-core-static',
+  ])
+    assert.deepEqual(ci[name].rules[1], ['.adea-rules', 'not-draft'], name)
+  const train =
+    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
+  for (const name of ['secret-scan', 'semgrep', 'dependency-audit', 'commit-identity'])
+    assert.ok(
+      ci[name].rules.some((rule) => rule.if === train),
+      name
+    )
+  for (const name of ['secret-scan', 'semgrep', 'dependency-audit', 'commit-identity'])
+    assert.deepEqual(ci[name].rules[0], ['.adea-rules', 'not-draft'], name)
+  assert.deepEqual(ci['release-mr'].rules, [{ when: 'never' }])
+  assert.match(ci['release-consistency-guard'].rules.at(-1).if, /merge_train/)
+  const admission = ci['mr-admission']
+  assert.equal(admission.variables.GIT_STRATEGY, 'none')
+  assert.deepEqual(admission.before_script, [])
+  assert.deepEqual(admission.after_script, [])
+  assert.equal(admission.script.length, 1)
+  assert.match(admission.script[0], /^echo .*no code verification was performed/)
+  assert.equal(admission.rules.filter((rule) => rule.if?.includes('merge_train')).length, 0)
 })

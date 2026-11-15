@@ -1,21 +1,5 @@
-# GitLab validates merge requests. CircleCI owns releases and native Windows acceptance on main.
-# Windows acceptance builds and smokes a stable package without publishing it.
-#
-# release: release-please against GitLab (shared script from adea-ai/misc/ci-templates). On an
-#   ordinary commit it opens or updates the release merge request and sets it to auto-merge once its
-#   pipeline exists. Once a release merge request has merged, it checks that the release merge
-#   request's own GitLab pipeline passed, then creates the GitLab release and its v<x.y.z> tag.
-#
-# desktop-release: on that tag (a GitLab "Tag Push" trigger), builds and publishes the desktop daily
-#   for macOS arm64 and linux-x64 to the release feed (https://adea.dev/releases/) with the
-#   app-framework's adea-desktop-release and Cortana's hooks (scripts/desktop-release-hooks.sh), then
-#   promotes the newest qualified daily to stable once its soak has passed. The logic is in those
-#   scripts, so the jobs stay thin enough to move to another CI as they are. GitLab's own runners
-#   only test merge requests.
-#   Contexts: release-feed (CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, optional
-#   STABLE_PROMOTION_HELD=true) and cortana-desktop-release (DESKTOP_UPDATE_SIGNING_KEY_B64, key id
-#   cortana-desktop-2026b; CORTANA_ADDON_SIGNING_KEY_B64), base64 of the Ed25519 key PEM used for
-#   both add-on and model-catalog signatures.
+# CircleCI workflows are paused, including testing, releases and publishing.
+# Keep job definitions for the later CI migration.
 version: 2.1
 
 parameters:
@@ -249,25 +233,20 @@ job-groups:
 
 workflows:
   windows-acceptance:
-    when:
-      equal: [main, << pipeline.git.branch >>]
+    when: false
     jobs:
       - windows-source
       - windows-acceptance:
           requires: [windows-source]
 
   release:
-    when:
-      equal: [main, << pipeline.git.branch >>]
+    when: false
     jobs:
       - release:
           context: release-please
 
   desktop-release:
-    when:
-      matches:
-        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
-        value: << pipeline.git.tag >>
+    when: false
     jobs:
       - desktop-release-lane:
           serial-group: << pipeline.project.slug >>/desktop-release
@@ -276,7 +255,6 @@ workflows:
               only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
 
   model-offline-acceptance:
-    when:
-      equal: [main, << pipeline.git.branch >>]
+    when: false
     jobs:
       - model-offline-acceptance

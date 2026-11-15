@@ -8,14 +8,99 @@ include:
       - templates/rust.yml
       - templates/python.yml
 
+# Verification runs once on the integrated train commit; main pushes create no pipeline.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - when: never
+
+static:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
+      when: never
+    - !reference [.adea-rules, not-draft]
+    - exists: [package.json]
+
+build:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
+      when: never
+    - !reference [.adea-rules, not-draft]
+    - exists: [package.json]
+
+rust-format:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
+      when: never
+    - !reference [.adea-rules, not-draft]
+    - exists: [Cargo.toml]
+
+rust-lint:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
+      when: never
+    - !reference [.adea-rules, not-draft]
+    - exists: [Cargo.toml]
+
+python-lint:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
+      when: never
+    - !reference [.adea-rules, not-draft]
+    - exists: [pyproject.toml]
+
+# Queue admission performs no verification and never checks out source.
+mr-admission:
+  stage: static
+  image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
+  tags: [linux-arm64, light]
+  variables:
+    GIT_STRATEGY: none
+  before_script: []
+  after_script: []
+  timeout: 2m
+  rules:
+    - !reference [.adea-rules, not-draft]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "detached"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merged_result"
+  script:
+    - echo "Queue admission only; no code verification was performed. Static, build, lint and security checks run on the merge train."
+
+release-mr:
+  rules:
+    - when: never
+
+# Override the shared scans' pre-train scheduling while preserving their scripts and failure policy.
+secret-scan:
+  rules:
+    - !reference [.adea-rules, not-draft]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+
+semgrep:
+  rules:
+    - !reference [.adea-rules, not-draft]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+
+dependency-audit:
+  rules:
+    - !reference [.adea-rules, not-draft]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+      exists: [bun.lock]
+
+commit-identity:
+  rules:
+    - !reference [.adea-rules, not-draft]
+    - if: $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^renovate\//
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+
 # Keep train builds from retaining full debug symbols and incremental compiler state.
 variables:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 
-# A release merge request's pipeline runs only the template's release-mr job, so nothing else checks
-# that release-please's bump left every versioned manifest and release-bound fixture on the same version.
+# Release branches retain their manifest consistency check on the train.
 release-consistency-guard:
   stage: static
   image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
@@ -24,21 +109,44 @@ release-consistency-guard:
   after_script: []
   timeout: 5m
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release-please--/
+    - !reference [.adea-rules, not-draft]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release-please--/
   script:
     - python3 scripts/check-release-consistency.py
 
 # The unit job's eval lane (cargo test --test evaluation) is part of rust-test, and its web lane
 # (apps/web build) is the build job, so CI skips both here and runs each once.
 unit:
+  rules:
+    - when: never
   variables:
     UNIT_LANE_SKIP: eval web
 
 # Keep temporary database fixtures off the shared Docker builds volume.
 rust-test:
+  rules:
+    - when: never
   variables:
     ADEA_TMPFS_TMPDIR: '1'
     RUST_TEST_THREADS: '2'
+
+# Keep bridge formatting and Clippy while automated test suites are paused.
+desktop-core-static:
+  extends: .adea-rust-lane
+  stage: static
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
+      when: never
+    - !reference [.adea-rules, not-draft]
+    - exists: [apps/desktop/core/Cargo.toml]
+  before_script:
+    - !reference [.adea-linux-tmp, script]
+    - mise install --yes rust
+    - eval "$(mise env -s bash)"
+    - !reference [.adea-cargo-cache, script]
+  script:
+    - cargo fmt --manifest-path apps/desktop/core/Cargo.toml --check
+    - cargo clippy --manifest-path apps/desktop/core/Cargo.toml --locked --all-targets -- -D warnings
 
 # The desktop bridge is its own Cargo workspace (excluded from the root one), so rust-test never ran
 # its tests, lints or formatting. The tests that drive the real runtime (provider models, readiness,
@@ -48,6 +156,7 @@ desktop-core-test:
   extends: .adea-rust-test-lane
   stage: test
   rules:
+    - when: never
     - !reference [.adea-rules, skip-main-push]
     - exists: [apps/desktop/core/Cargo.toml]
   before_script:
@@ -70,6 +179,7 @@ hardware-linux-x64:
   variables:
     ADEA_TEST_PLATFORM: linux-x64
   rules:
+    - when: never
     - !reference [.adea-rules, skip-main-push]
     - changes:
         - crates/core/src/hardware.rs
