@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.83.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.83.0...v0.83.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* **sync:** release operation locks when guards end ([1406587](https://gitlab.com/adea-ai/ade/cortana/commit/14065870471ac8542ac1c6d87ba921ffb73705d7))
+
+
+### Tests
+
+* **connectors:** use portable CLI fixtures on Windows ([5f5820b](https://gitlab.com/adea-ai/ade/cortana/commit/5f5820b55dc9abff456aced2d90d8e275a91ccaf))
+
 ## [0.83.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.82.0...v0.83.0) (2026-11-15)
 
 
