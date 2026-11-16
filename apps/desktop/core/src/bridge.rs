@@ -103,6 +103,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_model_setup_plan",
     "desktop_model_license_accept",
     "desktop_model_license_status",
+    "desktop_model_verify",
     "desktop_runtime_environment_list",
     "desktop_runtime_environment_plan",
     "desktop_runtime_environment_install",
@@ -232,6 +233,16 @@ struct ModelLicenseArgs {
 struct ModelLicenseAcceptArgs {
     model_id: String,
     catalog_digest: String,
+    data_directory_fingerprint: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelVerificationArgs {
+    model_id: String,
+    catalog_digest: String,
+    quantization: String,
     data_directory_fingerprint: String,
     approved: bool,
 }
@@ -632,6 +643,26 @@ pub async fn dispatch(
                 catalog_digest,
             } = parse_args(&command, args)?;
             crate::model_license::status(cli, config_path, &model_id, &catalog_digest).await
+        }
+        "desktop_model_verify" => {
+            let ModelVerificationArgs {
+                model_id,
+                catalog_digest,
+                quantization,
+                data_directory_fingerprint,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(installer.start_model_verification(
+                cli,
+                config_path,
+                crate::model_verification::Selection {
+                    model_id,
+                    catalog_digest,
+                    quantization,
+                    data_directory_fingerprint,
+                },
+                approved,
+            )?)
         }
         "desktop_model_setup_plan" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -1908,6 +1939,37 @@ mod tests {
         assert_eq!(error(1), "vault export requires explicit approval");
         assert_eq!(error(2), "invalid vault export job id");
         assert_eq!(error(3), "vault export job was not found");
+    }
+
+    #[test]
+    fn model_verification_requires_approval_before_native_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = json!({"id":1,"command":"desktop_model_verify","args":{
+            "model_id":"Synthetic/Embed","quantization":"fp32","catalog_digest":"a".repeat(64),
+            "data_directory_fingerprint":"b".repeat(64),"approved":false
+        }})
+        .to_string()
+            + "\n";
+        let replies = run(&context(&directory), request.as_bytes());
+        assert_eq!(
+            replies[0]["error"],
+            "Model verification requires explicit approval."
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn model_verification_rejects_renderer_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = json!({"id":1,"command":"desktop_model_verify","args":{
+            "model_id":"Synthetic/Embed","quantization":"fp32","catalog_digest":"a".repeat(64),
+            "data_directory_fingerprint":"b".repeat(64),"approved":true,"data_dir":"/arbitrary"
+        }})
+        .to_string()
+            + "\n";
+        let replies = run(&context(&directory), request.as_bytes());
+        assert!(replies[0]["error"].as_str().unwrap().contains("data_dir"));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
