@@ -33,6 +33,9 @@ fn json_doctor_reports_generation_mismatch_without_exposing_or_changing_the_fing
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["store"]["embedding_generation"], "mismatch");
+    assert_eq!(report["runtimes"][0]["role"], "embedding");
+    assert_eq!(report["runtimes"][0]["code"], "runtime_environment_missing");
+    assert_eq!(report["runtimes"][0]["state"], "failed");
     assert!(
         report["checks"]
             .as_array()

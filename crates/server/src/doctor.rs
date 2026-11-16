@@ -7,8 +7,10 @@ use crate::{config::Config, hardware, store};
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 mod models;
+mod runtimes;
 mod services;
 pub use models::DoctorModelCheck;
+pub use runtimes::DoctorRuntimeCheck;
 pub use services::DoctorServiceCheck;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub struct DoctorReport {
     pub hardware: Option<hardware::HardwareReport>,
     pub store: Option<store::DoctorStoreReport>,
     pub models: Vec<DoctorModelCheck>,
+    pub runtimes: Vec<DoctorRuntimeCheck>,
     pub services: Vec<DoctorServiceCheck>,
 }
 
@@ -44,6 +47,7 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
         hardware: None,
         store: None,
         models: Vec::new(),
+        runtimes: Vec::new(),
         services: Vec::new(),
     };
     let config = match read_config(config_path) {
@@ -143,17 +147,7 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
             }
         };
         report.checks.push(DoctorCheck { code, state });
-        report.checks.push(DoctorCheck {
-            code: "managed_runtime_not_checked",
-            state: DoctorState::NotChecked,
-        });
     }
-    let (code, state) = match crate::supervisor::check_local_embedding(&config).await {
-        Some(true) => ("embedding_healthy", DoctorState::Passed),
-        Some(false) => ("embedding_unhealthy", DoctorState::Failed),
-        None => ("embedding_remote_not_checked", DoctorState::NotChecked),
-    };
-    report.checks.push(DoctorCheck { code, state });
     let source_config = config.clone();
     report.checks.push(
         tokio::task::spawn_blocking(move || source_validation_check(&source_config))
@@ -166,6 +160,29 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
     let (check, models) = models::inspect(&config).await;
     report.checks.push(check);
     report.models = models;
+    let (check, runtimes) = runtimes::inspect(&config).await;
+    report.checks.push(check);
+    let managed_embedding = config.embedding.service.managed.is_some();
+    let embedding_health = if managed_embedding {
+        runtimes
+            .iter()
+            .find(|runtime| runtime.role == "embedding")
+            .and_then(|runtime| match runtime.code {
+                "runtime_healthy" => Some(true),
+                "runtime_probe_failed" => Some(false),
+                _ => None,
+            })
+    } else {
+        crate::supervisor::check_local_embedding(&config).await
+    };
+    let (code, state) = match embedding_health {
+        Some(true) => ("embedding_healthy", DoctorState::Passed),
+        Some(false) => ("embedding_unhealthy", DoctorState::Failed),
+        None if managed_embedding => ("embedding_managed_not_checked", DoctorState::NotChecked),
+        None => ("embedding_remote_not_checked", DoctorState::NotChecked),
+    };
+    report.checks.push(DoctorCheck { code, state });
+    report.runtimes = runtimes;
     let (check, services) = services::inspect(&config).await;
     report.checks.push(check);
     report.services = services;

@@ -19,6 +19,7 @@ pub(super) struct ManagedRequest {
     port: u16,
     token: String,
     alias: String,
+    binding: String,
     dimensions: Option<usize>,
     revision: Option<String>,
 }
@@ -32,6 +33,19 @@ pub(super) struct ManagedLaunch {
 }
 
 impl ManagedRequest {
+    pub(super) fn model_alias(&self) -> Option<&str> {
+        let digest = self.alias.strip_prefix("cortana-managed/")?;
+        (digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then_some(self.alias.as_str())
+    }
+
+    pub(super) fn runtime_binding(&self) -> &str {
+        &self.binding
+    }
+
     pub(super) fn from_config(config: &Config, task: ModelTask) -> Result<Self> {
         let command = match task {
             ModelTask::Embed => &config.embedding.service.command,
@@ -102,8 +116,10 @@ impl ManagedRequest {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
             "managed_runtime_token_invalid"
         );
+        let binding = binding_digest(&managed, &alias, endpoint)?;
         Ok(Self {
             config: managed,
+            binding,
             data: config.data_dir.clone(),
             task,
             host: host.into(),
@@ -128,15 +144,8 @@ impl ManagedRequest {
         keys: &[cortana_core::addon::TrustedAddonKey],
         cancellation: &DownloadCancellation,
     ) -> Result<ManagedLaunch> {
-        let (profile, device) = match self.config.selection.backend {
-            ModelBackend::Cpu => ("cpu", "cpu".to_string()),
-            ModelBackend::Metal if cfg!(target_os = "macos") => ("cpu", "mps".to_string()),
-            ModelBackend::Cuda => ("cuda", device(self.config.device_index)),
-            ModelBackend::Rocm if cfg!(target_os = "linux") => {
-                ("rocm", device(self.config.device_index))
-            }
-            _ => anyhow::bail!("managed_runtime_backend_unavailable"),
-        };
+        let (profile, device) =
+            python_backend(self.config.selection.backend, self.config.device_index)?;
         ensure!(
             self.config.selection.runtime == "sentence-transformers",
             "managed_runtime_engine_unavailable"
@@ -242,6 +251,30 @@ impl ManagedRequest {
             binding,
             worker,
         })
+    }
+}
+
+pub(crate) fn binding_digest(
+    managed: &ManagedRuntimeConfig,
+    alias: &str,
+    endpoint: &str,
+) -> Result<String> {
+    managed.validate()?;
+    Ok(cortana_core::util::sha256_hex(serde_json::to_vec(&(
+        managed, alias, endpoint,
+    ))?))
+}
+
+pub(crate) fn python_backend(
+    backend: ModelBackend,
+    index: Option<u16>,
+) -> Result<(&'static str, String)> {
+    match backend {
+        ModelBackend::Cpu => Ok(("cpu", "cpu".into())),
+        ModelBackend::Metal if cfg!(target_os = "macos") => Ok(("cpu", "mps".into())),
+        ModelBackend::Cuda => Ok(("cuda", device(index))),
+        ModelBackend::Rocm if cfg!(target_os = "linux") => Ok(("rocm", device(index))),
+        _ => anyhow::bail!("managed_runtime_backend_unavailable"),
     }
 }
 
