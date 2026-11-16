@@ -2645,6 +2645,8 @@ async fn context_bundle_output_is_stable_cited_json() {
         None,
         10,
         2_000,
+        cortana::retrieval::RetrievalTuning::default(),
+        None,
     )
     .await
     .expect("context bundle");

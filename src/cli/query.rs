@@ -1,21 +1,39 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn search(
     store: &Store,
-    embedder: &dyn Embedder,
+    embedder: &Arc<dyn Embedder>,
     query: &str,
     project: Option<&str>,
     source: Option<&str>,
     limit: usize,
+    tuning: retrieval::RetrievalTuning,
+    reranker: Option<&dyn cortana::rerank::Reranker>,
 ) -> Result<()> {
-    let embedding = embedder.embed(&[query.to_string()]).await?.remove(0);
-    let evidence = retrieval::search(store, query, &embedding, project, source, limit)?;
+    let retrieved = retrieval::retrieve_scoped_with_reranker(
+        store,
+        embedder,
+        query,
+        project,
+        source,
+        limit,
+        &["*".into()],
+        tuning,
+        reranker,
+    )
+    .await?;
+    if let Some(warning) = &retrieved.warning {
+        tracing::warn!(%warning, "CLI search uses degraded retrieval");
+    }
+    let evidence = retrieved.evidence;
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     serde_json::to_writer_pretty(&mut stdout, &evidence)?;
     writeln!(stdout)?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn context_bundle(
     store: &Store,
     embedder: &Arc<dyn Embedder>,
@@ -24,8 +42,21 @@ pub(crate) async fn context_bundle(
     source: Option<&str>,
     limit: usize,
     max_tokens: usize,
+    tuning: retrieval::RetrievalTuning,
+    reranker: Option<&dyn cortana::rerank::Reranker>,
 ) -> Result<ContextBundle> {
-    let evidence = retrieval::retrieve(store, embedder, query, project, source, limit).await?;
+    let retrieved = retrieval::retrieve_scoped_with_reranker(
+        store,
+        embedder,
+        query,
+        project,
+        source,
+        limit,
+        &["*".into()],
+        tuning,
+        reranker,
+    )
+    .await?;
     let memories = store
         .recall_memories(
             query,
@@ -39,7 +70,12 @@ pub(crate) async fn context_bundle(
             Vec::new()
         });
     Ok(context::build_with_retrieval_and_memory(
-        query, &evidence, &memories, max_tokens, "hybrid", None,
+        query,
+        &retrieved.evidence,
+        &memories,
+        max_tokens,
+        retrieved.mode.as_str(),
+        retrieved.warning.as_deref(),
     )
     .with_metadata(context::metadata(context::ContextMetadataInput {
         token_budget: max_tokens,
@@ -49,7 +85,7 @@ pub(crate) async fn context_bundle(
         project,
         source,
         acl: &["*".into()],
-        retrieval_warning: None,
+        retrieval_warning: retrieved.warning.as_deref(),
     })))
 }
 
