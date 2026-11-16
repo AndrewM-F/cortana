@@ -42,6 +42,7 @@ export const BRIDGE_COMMANDS = [
   'desktop_runtime_bootstrap_plan',
   'desktop_runtime_bootstrap_install',
   'desktop_hardware_probe',
+  'desktop_model_setup_plan',
   'desktop_runtime_environment_list',
   'desktop_runtime_environment_plan',
   'desktop_runtime_environment_install',
@@ -85,6 +86,7 @@ const MINUTE = 60_000
 const SERVICE_RUN_MS = 5 * MINUTE
 export const BRIDGE_CALL_TIMEOUT_MS: Readonly<Partial<Record<string, number>>> = {
   desktop_hardware_probe: 20_000,
+  desktop_model_setup_plan: 25_000,
   desktop_runtime_environment_list: 20_000,
   desktop_runtime_environment_plan: 45_000,
   desktop_runtime_environment_install: 45_000,
