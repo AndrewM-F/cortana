@@ -233,17 +233,37 @@ desktop-core-test:
     # This job sets its own before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    # node runs the JUnit converter (scripts/libtest-junit.mjs).
-    - mise install --yes rust node
+    # node runs the JUnit converter (scripts/libtest-junit.mjs); bun runs the desktop bridge suite.
+    - mise install --yes rust node bun
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
+    - bun install --frozen-lockfile
   # Clippy needs no runtime, so a lint failure stops the job before the root `cortana` build.
   script:
     - cargo fmt --manifest-path apps/desktop/core/Cargo.toml --check
     - cargo clippy --manifest-path apps/desktop/core/Cargo.toml --locked --all-targets -- -D warnings
     - cargo build --locked --bin cortana
     - export CORTANA_TEST_RUNTIME="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug/cortana"
-    - scripts/cargo-test-junit.sh desktop-core-test --manifest-path apps/desktop/core/Cargo.toml --locked
+    # Two suites report here, and each runs whatever the other did.
+    #
+    # apps/desktop-electrobun/tests/desktop-services.test.ts drives the real bridge and the real
+    # CLI when both exist at the in-checkout paths a local `cargo build` writes. CI builds into the
+    # shared cache folder instead, so in the unit job those two suites skip themselves and ran in no
+    # CI job. This job already builds the CLI; it builds the bridge too, puts both where the test
+    # looks, and runs that file.
+    - |
+      failed=""
+      scripts/cargo-test-junit.sh desktop-core-test --manifest-path apps/desktop/core/Cargo.toml --locked || failed="$failed desktop-core-test"
+      built="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug"
+      if cargo build --manifest-path apps/desktop/core/Cargo.toml --locked --bin cortana-desktop-bridge &&
+        mkdir -p apps/desktop/core/target/debug target/debug &&
+        cp "$built/cortana-desktop-bridge" apps/desktop/core/target/debug/ &&
+        { [ "$built" -ef target/debug ] || cp "$built/cortana" target/debug/; }; then
+        bun test apps/desktop-electrobun/tests/desktop-services.test.ts --reporter=junit --reporter-outfile="$CORTANA_JUNIT_DIR/desktop-services.xml" || failed="$failed desktop-services"
+      else
+        failed="$failed desktop-bridge-build"
+      fi
+      if [ -n "$failed" ]; then echo "Failed suites:$failed"; exit 1; fi
 
 # This runner executes amd64 containers through Rosetta; native-host acceptance is separate.
 hardware-linux-x64:
