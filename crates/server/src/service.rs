@@ -34,6 +34,238 @@ pub struct ServiceStatus {
     pub last_exit_status: Option<i32>,
 }
 
+pub(crate) type ServiceObservation = (&'static str, Option<ServiceStatus>);
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn regular_service_definition(path: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Some(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        _ => None,
+    }
+}
+
+async fn bounded_status_output(program: &str, arguments: &[&str]) -> Option<String> {
+    let bytes = crate::supervisor::bounded_command_output(
+        program,
+        arguments,
+        Duration::from_secs(2),
+        64 * 1024,
+        None,
+    )
+    .await?;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn bounded_runtime_status(local_embedding: bool) -> Vec<ServiceObservation> {
+    let directory = systemd_unit_directory().ok();
+    bounded_systemd_status(local_embedding, directory.as_deref()).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn bounded_systemd_status(
+    local_embedding: bool,
+    directory: Option<&Path>,
+) -> Vec<ServiceObservation> {
+    let mut names = vec![("server", LABELS[1])];
+    if local_embedding {
+        names.push(("embedding", LABELS[0]));
+    }
+    let definitions: Vec<_> = names
+        .into_iter()
+        .map(|(name, label)| {
+            let installed = directory.and_then(|directory| {
+                regular_service_definition(&directory.join(systemd_service_unit(name)))
+            });
+            (name, label, installed)
+        })
+        .collect();
+    let mut arguments = vec![
+        "--user",
+        "show",
+        "--no-pager",
+        "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStatus",
+    ];
+    arguments.extend(
+        definitions
+            .iter()
+            .filter(|(_, _, installed)| *installed == Some(true))
+            .map(|(name, _, _)| systemd_service_unit(name)),
+    );
+    let output = if definitions
+        .iter()
+        .any(|(_, _, installed)| *installed == Some(true))
+    {
+        bounded_status_output("systemctl", &arguments).await
+    } else {
+        None
+    };
+    let shows = output.as_deref().map(parse_systemd_show_units);
+    definitions
+        .into_iter()
+        .map(|(name, label, installed)| {
+            let status = match installed {
+                None => None,
+                Some(false) => Some(ServiceStatus {
+                    name,
+                    label,
+                    installed: false,
+                    loaded: false,
+                    state: None,
+                    pid: None,
+                    last_exit_status: None,
+                }),
+                Some(true) => shows.as_ref().and_then(|shows| {
+                    let body = shows.get(systemd_service_unit(name))?;
+                    parse_bounded_systemd_status(name, label, body)
+                }),
+            };
+            (name, status)
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_bounded_systemd_status(
+    name: &'static str,
+    label: &'static str,
+    body: &str,
+) -> Option<ServiceStatus> {
+    let mut load_states = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("LoadState="));
+    let loaded = match load_states.next()?.trim() {
+        "loaded" => true,
+        "error" | "masked" | "not-found" | "bad-setting" => false,
+        _ => return None,
+    };
+    if load_states.next().is_some() {
+        return None;
+    }
+    let (state, pid, last_exit_status) = parse_systemd_status(body);
+    Some(ServiceStatus {
+        name,
+        label,
+        installed: true,
+        loaded,
+        state,
+        pid,
+        last_exit_status,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) async fn bounded_runtime_status(local_embedding: bool) -> Vec<ServiceObservation> {
+    let (server, embedding) = tokio::join!(bounded_native_service("server", LABELS[1]), async {
+        if local_embedding {
+            bounded_native_service("embedding", LABELS[0]).await
+        } else {
+            None
+        }
+    },);
+    let mut observations = vec![("server", server)];
+    if local_embedding {
+        observations.push(("embedding", embedding));
+    }
+    observations
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) async fn bounded_runtime_status(local_embedding: bool) -> Vec<ServiceObservation> {
+    let mut observations = vec![("server", None)];
+    if local_embedding {
+        observations.push(("embedding", None));
+    }
+    observations
+}
+
+#[cfg(target_os = "macos")]
+async fn bounded_native_service(name: &'static str, label: &'static str) -> Option<ServiceStatus> {
+    let path = launch_agents_directory()
+        .ok()?
+        .join(format!("{label}.plist"));
+    let installed = regular_service_definition(&path)?;
+    let (loaded, state, pid, last_exit_status) = if installed {
+        let target = format!("{}/{label}", launch_domain().ok()?);
+        let output = bounded_status_output("launchctl", &["print", &target]).await?;
+        let (state, pid, exit) = parse_launchctl_status(&output);
+        (true, state, pid, exit)
+    } else {
+        (false, None, None, None)
+    };
+    Some(ServiceStatus {
+        name,
+        label,
+        installed,
+        loaded,
+        state,
+        pid,
+        last_exit_status,
+    })
+}
+
+#[cfg(target_os = "windows")]
+async fn bounded_native_service(name: &'static str, label: &'static str) -> Option<ServiceStatus> {
+    let task = windows_task_name(label).ok()?;
+    let script = include_str!("service/windows_task_status.ps1").replace("__CORTANA_TASK__", task);
+    let output = bounded_status_output(
+        "powershell",
+        &[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ],
+    )
+    .await?;
+    parse_bounded_windows_task_status(name, label, &output)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_bounded_windows_task_status(
+    name: &'static str,
+    label: &'static str,
+    body: &str,
+) -> Option<ServiceStatus> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Observation {
+        installed: bool,
+        state: Option<u8>,
+        last_exit_status: Option<i32>,
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("state")?;
+    value.get("last_exit_status")?;
+    let observation: Observation = serde_json::from_value(value).ok()?;
+    let state = if observation.installed {
+        match observation.state? {
+            0 => None,
+            1 => Some("disabled".into()),
+            2 => Some("queued".into()),
+            3 => Some("ready".into()),
+            4 => Some("running".into()),
+            _ => return None,
+        }
+    } else {
+        if observation.state.is_some() || observation.last_exit_status.is_some() {
+            return None;
+        }
+        None
+    };
+    Some(ServiceStatus {
+        name,
+        label,
+        installed: observation.installed,
+        loaded: observation.installed,
+        state,
+        pid: None,
+        last_exit_status: observation.last_exit_status,
+    })
+}
+
 pub struct InstallOptions<'a> {
     pub config: &'a Path,
     pub web_dir: Option<&'a Path>,
@@ -1636,6 +1868,88 @@ mod tests {
             parse_launchctl_status("state = running\n\tpid = 123\n\tlast exit code = 0\n"),
             (Some("running".into()), Some(123), Some(0))
         );
+    }
+
+    #[test]
+    fn windows_task_status_protocol_distinguishes_missing_tasks_from_unknown_results() {
+        let parse = |body| parse_bounded_windows_task_status("server", "ai.cortana.server", body);
+        let running = parse(r#"{"installed":true,"state":4,"last_exit_status":267009}"#).unwrap();
+        assert!(running.installed && running.loaded);
+        assert_eq!(running.state.as_deref(), Some("running"));
+        assert_eq!(running.pid, None);
+        let missing = parse(r#"{"installed":false,"state":null,"last_exit_status":null}"#).unwrap();
+        assert!(!missing.installed && !missing.loaded);
+        for unknown in [
+            "ERROR: Access is denied",
+            r#"{"installed":true,"state":99,"last_exit_status":0}"#,
+            r#"{"installed":false,"state":4,"last_exit_status":0}"#,
+            r#"{"installed":false}"#,
+        ] {
+            assert!(parse(unknown).is_none());
+        }
+    }
+
+    #[test]
+    fn bounded_systemd_status_keeps_unknown_load_states_unverified() {
+        for load in [
+            "",
+            "LoadState=",
+            "LoadState=synthetic-unknown",
+            "LoadState=stub",
+            "LoadState=merged",
+            "LoadState=loaded\nLoadState=masked",
+        ] {
+            let body = format!(
+                "Id=cortana.service\n{load}\nActiveState=active\nSubState=running\nMainPID=123\nExecMainStatus=0\n"
+            );
+            let blocks = parse_systemd_show_units(&body);
+            assert!(
+                parse_bounded_systemd_status("server", LABELS[1], &blocks["cortana.service"])
+                    .is_none(),
+                "unknown load state must remain unavailable: {load:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_systemd_status_recognizes_loaded_and_known_load_failures() {
+        for load in ["loaded", "error", "masked", "not-found", "bad-setting"] {
+            let body = format!(
+                "Id=cortana.service\nLoadState={load}\nActiveState=active\nSubState=running\nMainPID=123\nExecMainStatus=0\n"
+            );
+            let status = parse_bounded_systemd_status("server", LABELS[1], &body).unwrap();
+            assert_eq!(status.loaded, load == "loaded");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_systemd_probe_reports_missing_definitions_without_a_service_manager() {
+        let directory = tempfile::tempdir().unwrap();
+        for local_embedding in [false, true] {
+            let observations =
+                bounded_systemd_status(local_embedding, Some(directory.path())).await;
+            assert_eq!(observations.len(), if local_embedding { 2 } else { 1 });
+            for (_, status) in observations {
+                let status = status.expect("a missing owned definition is a known result");
+                assert!(!status.installed && !status.loaded);
+            }
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn bounded_service_definition_checks_do_not_follow_links_or_accept_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic-service");
+        assert_eq!(regular_service_definition(&path), Some(false));
+        std::fs::write(&path, b"synthetic definition").unwrap();
+        assert_eq!(regular_service_definition(&path), Some(true));
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic definition");
+        let link = directory.path().join("linked-definition");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(regular_service_definition(&link), None);
+        assert_eq!(regular_service_definition(directory.path()), None);
     }
 
     #[test]

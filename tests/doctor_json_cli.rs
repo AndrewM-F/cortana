@@ -70,6 +70,13 @@ fn json_doctor_does_not_create_a_missing_database_for_valid_configuration() {
             .any(|check| check["code"] == "store_missing")
     );
     assert_eq!(report["store"]["full_integrity"], "not_checked");
+    let services = report["services"].as_array().unwrap();
+    assert_eq!(
+        services.len(),
+        1,
+        "a remote embedding provider needs no local model job"
+    );
+    assert_eq!(services[0]["name"], "server");
     assert!(
         report["checks"]
             .as_array()
