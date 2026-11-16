@@ -11,7 +11,7 @@ mod tests {
     use std::{
         fs,
         io::{Read, Write},
-        os::windows::io::AsRawHandle,
+        os::windows::io::{AsHandle, AsRawHandle},
         process::{Command, Stdio},
         sync::{
             Arc,
@@ -22,7 +22,7 @@ mod tests {
     };
 
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
@@ -51,8 +51,11 @@ mod tests {
     fn wait_for_pid(path: &std::path::Path) -> u32 {
         let until = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Ok(value) = fs::read_to_string(path) {
-                return value.parse().expect("child process id");
+            if let Ok(value) = fs::read_to_string(path)
+                && let Ok(pid) = value.parse::<u32>()
+                && pid > 0
+            {
+                return pid;
             }
             assert!(
                 Instant::now() < until,
@@ -70,6 +73,16 @@ mod tests {
 
     fn wait(handle: HANDLE, timeout: Duration) -> u32 {
         unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) }
+    }
+
+    // Reap even if an assertion or job assignment fails before ownership.
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[test]
@@ -91,37 +104,45 @@ mod tests {
         fs::create_dir(&temp).expect("create test directory");
         let marker = temp.join("started.pid");
         let job = JobObject::new_with_memory_limit_mb(Some(512)).expect("create process job");
-        let mut child = Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "tests::suspended_child_runs_only_after_job_assignment_and_resume",
-                "--nocapture",
-            ])
-            .env(SUSPENDED_MODE, "child")
-            .env(PID_FILE, &marker)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(SUSPENDED_CREATION_FLAG)
-            .spawn()
-            .expect("spawn suspended child");
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::suspended_child_runs_only_after_job_assignment_and_resume",
+                    "--nocapture",
+                ])
+                .env(SUSPENDED_MODE, "child")
+                .env(PID_FILE, &marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(SUSPENDED_CREATION_FLAG)
+                .spawn()
+                .expect("spawn suspended child"),
+        );
 
         thread::sleep(Duration::from_millis(100));
         assert!(
             !marker.exists(),
             "suspended child ran before job assignment"
         );
-        job.assign_and_resume_suspended(child.as_raw_handle(), child.id())
+        let mismatch = job
+            .assign_and_resume_suspended(child.0.as_handle(), child.0.id() ^ 1)
+            .expect_err("a mismatched process id must be rejected");
+        assert_eq!(mismatch.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(job.active_processes().expect("job state"), 0);
+        assert!(!marker.exists(), "mismatched child must not start");
+        job.assign_and_resume_suspended(child.0.as_handle(), child.0.id())
             .expect("assign before resume");
         let pid = wait_for_pid(&marker);
         assert!(job.committed_memory_mb().is_ok());
         assert!(job.resident_memory_mb().is_ok());
         job.terminate().expect("terminate assigned child");
         assert_eq!(
-            wait(child.as_raw_handle(), Duration::from_secs(10)),
+            wait(child.0.as_raw_handle(), Duration::from_secs(10)),
             WAIT_OBJECT_0
         );
-        let _ = child.wait();
+        let _ = child.0.wait();
         let _ = pid;
         fs::remove_dir_all(temp).expect("remove test directory");
     }
@@ -136,7 +157,7 @@ mod tests {
         // assertion fails before its startup gate is closed.
         let cleanup_job = JobObject::new().expect("create test cleanup job");
         cleanup_job
-            .assign(child.as_raw_handle())
+            .assign(child.as_handle())
             .expect("assign gated test child to cleanup job");
         let job = JobObject::new().expect("create job");
 
@@ -152,8 +173,10 @@ mod tests {
         // production wrappers. On assignment failure the future is dropped
         // without polling, which closes the child gate as the callers' error
         // path does.
+        let non_process = fs::File::open(std::env::current_exe().expect("test executable"))
+            .expect("open non-process handle");
         assert!(
-            job.assign_before_release(INVALID_HANDLE_VALUE, release)
+            job.assign_before_release(non_process.as_handle(), release)
                 .is_err()
         );
         assert!(!release_polled.load(Ordering::SeqCst));
@@ -199,7 +222,7 @@ mod tests {
                 assert_eq!(gate, [1]);
                 let pid_path =
                     std::path::PathBuf::from(std::env::var_os(PID_FILE).expect("pid file path"));
-                let _grandchild = Command::new(std::env::current_exe().expect("test executable"))
+                let grandchild = Command::new(std::env::current_exe().expect("test executable"))
                     .args([
                         "--exact",
                         "tests::job_owns_only_assigned_descendant_trees",
@@ -212,6 +235,9 @@ mod tests {
                     .stderr(Stdio::null())
                     .spawn()
                     .expect("spawn grandchild");
+                // Close this parent's process handle; the kernel job retains the child.
+                let grandchild: std::os::windows::io::OwnedHandle = grandchild.into();
+                drop(grandchild);
                 // Return as soon as the grandchild has published its identity. The
                 // outer test then proves that the job retains the grandchild after
                 // this immediate parent exits.
@@ -230,10 +256,10 @@ mod tests {
         let mut first = gated_child(&first_pid);
         let mut second = gated_child(&second_pid);
         first_job
-            .assign(first.as_raw_handle())
+            .assign(first.as_handle())
             .expect("assign first process before gate");
         second_job
-            .assign(second.as_raw_handle())
+            .assign(second.as_handle())
             .expect("assign second process before gate");
         first
             .stdin

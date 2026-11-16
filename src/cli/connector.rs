@@ -168,6 +168,8 @@ impl ConnectorProcessGuard {
         let process = child
             .raw_handle()
             .context("connector supervisor exited before Job Object assignment")?;
+        // The retained child owns this handle until synchronous assignment returns.
+        let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
         let job = self.job.as_ref().context("connector has no Job Object")?;
         let gate = self
             .gate

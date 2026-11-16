@@ -11,9 +11,11 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
+
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
 use cortana_process_job::JobObject;
@@ -30,12 +32,14 @@ use tokio::{
 pub const PROCESS_GROUP_ENV: &str = "CORTANA_DESKTOP_PROCESS_GROUP";
 /// Private directory where the CLI registers independently owned connector
 /// process groups so its desktop wrapper can stop them during teardown.
+#[cfg(unix)]
 const CONNECTOR_GROUPS_ENV: &str = "CORTANA_CONNECTOR_GROUPS_DIR";
 #[cfg(unix)]
 const PARENT_LIVENESS_FD_ENV: &str = "CORTANA_DESKTOP_PARENT_LIVENESS_FD";
 #[cfg(windows)]
 const STARTUP_GATE_ENV: &str = "CORTANA_DESKTOP_STARTUP_GATE";
 
+#[cfg(unix)]
 static GROUP_REGISTRY_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 const GROUP_REGISTRY_PREFIX: &str = "cortana-groups-";
@@ -256,7 +260,9 @@ pub enum CliEvent {
 /// Control over a streaming command started with [`CortanaCli::spawn`].
 #[derive(Debug)]
 pub struct CliProcess {
+    #[cfg(unix)]
     pid: Option<u32>,
+    #[cfg(unix)]
     group_registry: PathBuf,
     kill: Option<oneshot::Sender<()>>,
 }
@@ -374,9 +380,11 @@ impl CortanaCli {
         S: AsRef<OsStr>,
         F: std::future::Future<Output = ()>,
     {
-        let (mut command, mut registry) = self
+        let (mut command, registry) = self
             .command(args)
             .map_err(|error| format!("prepare connector process registry: {error}"))?;
+        #[cfg(unix)]
+        let mut registry = registry;
         let mut child = command
             .spawn()
             .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
@@ -387,6 +395,8 @@ impl CortanaCli {
             let process = child.raw_handle().ok_or_else(|| {
                 "bundled Cortana runtime exited before job assignment".to_string()
             })?;
+            // The owned child remains alive through synchronous job assignment.
+            let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
             let release_gate = registry
                 .job
                 .assign_before_release(process, release_startup_gate(&mut child))
@@ -429,10 +439,13 @@ impl CortanaCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let (mut command, mut registry) = self
+        let (mut command, registry) = self
             .command(args)
             .map_err(|error| format!("prepare connector process registry: {error}"))?;
+        #[cfg(unix)]
         let group_registry = registry.path.clone();
+        #[cfg(unix)]
+        let mut registry = registry;
         let mut child = command
             .spawn()
             .map_err(|error| format!("run bundled Cortana runtime: {error}"))?;
@@ -443,12 +456,15 @@ impl CortanaCli {
             let process = child.raw_handle().ok_or_else(|| {
                 "bundled Cortana runtime exited before job assignment".to_string()
             })?;
+            // The owned child remains alive through synchronous job assignment.
+            let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
             let startup_gate = child.stdin.take();
             registry
                 .job
                 .assign_before_release(process, release_startup_gate_writer(startup_gate))
                 .map_err(|error| format!("assign bundled Cortana runtime to its job: {error}"))?
         };
+        #[cfg(unix)]
         let pid = child.id();
         let (sender, receiver) = mpsc::channel(64);
         let (kill, killed) = oneshot::channel();
@@ -513,7 +529,9 @@ impl CortanaCli {
         });
         Ok((
             CliProcess {
+                #[cfg(unix)]
                 pid,
+                #[cfg(unix)]
                 group_registry,
                 kill: Some(kill),
             },
@@ -622,6 +640,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(reader: Option<R>, maximum: usize) -
 }
 
 /// How long a timed-out command gets to exit after SIGTERM before SIGKILL.
+#[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
 /// Ask the CLI's process group to stop (SIGTERM) so it can remove staging

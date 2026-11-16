@@ -956,7 +956,9 @@ async fn spawn_with_shutdown(
             .raw_handle()
             .ok_or_else(|| std::io::Error::other("runtime process handle unavailable"))
             .and_then(|handle| {
-                job.assign_and_resume_suspended(handle, child.id().unwrap_or_default())
+                // The child retains this handle until the synchronous assignment returns.
+                let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+                job.assign_and_resume_suspended(process, child.id().unwrap_or_default())
             });
         if let Err(error) = assignment {
             let _ = job.terminate_members();

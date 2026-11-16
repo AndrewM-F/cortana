@@ -2,6 +2,7 @@ use std::{
     future::Future,
     io,
     mem::size_of,
+    os::windows::io::{AsRawHandle, BorrowedHandle},
     thread,
     time::{Duration, Instant},
 };
@@ -21,8 +22,9 @@ use windows_sys::Win32::{
     },
     System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
     System::Threading::{
-        CREATE_SUSPENDED, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-        ResumeThread, THREAD_SUSPEND_RESUME,
+        CREATE_SUSPENDED, GetProcessId, GetProcessIdOfThread, OpenProcess, OpenThread,
+        PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SUSPEND_RESUME,
     },
 };
 
@@ -92,9 +94,24 @@ impl JobObject {
     /// Assigns a process created with `CREATE_SUSPENDED`, then resumes only
     /// its initial thread. The executable cannot create descendants before
     /// kernel job ownership is established.
-    pub fn assign_and_resume_suspended(&self, process: HANDLE, pid: u32) -> io::Result<()> {
+    pub fn assign_and_resume_suspended(
+        &self,
+        process: BorrowedHandle<'_>,
+        pid: u32,
+    ) -> io::Result<()> {
+        let raw_process = process.as_raw_handle();
+        let actual_pid = unsafe { GetProcessId(raw_process) };
+        if actual_pid == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if actual_pid != pid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "process id does not match handle",
+            ));
+        }
         if let Err(error) = self.assign(process) {
-            terminate_process(process);
+            terminate_process(raw_process);
             return Err(error);
         }
         if let Err(error) = resume_initial_thread(pid) {
@@ -105,7 +122,8 @@ impl JobObject {
     }
 
     /// Assigns a process before its startup gate is released.
-    pub fn assign(&self, process: HANDLE) -> io::Result<()> {
+    pub fn assign(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        let process = process.as_raw_handle();
         if process.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -123,7 +141,11 @@ impl JobObject {
     /// The future is not polled here: callers can only release the process after
     /// this method returns `Ok`, which makes the assignment/gate ordering directly
     /// testable without changing how the caller writes its platform-specific gate.
-    pub fn assign_before_release<F, T>(&self, process: HANDLE, release: F) -> io::Result<F>
+    pub fn assign_before_release<F, T>(
+        &self,
+        process: BorrowedHandle<'_>,
+        release: F,
+    ) -> io::Result<F>
     where
         F: Future<Output = T>,
     {
@@ -316,16 +338,34 @@ fn resume_initial_thread(pid: u32) -> io::Result<()> {
             "suspended process thread was not found",
         )
     })?;
-    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+    let handle = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            thread_id,
+        )
+    };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let resumed = unsafe { ResumeThread(handle) };
-    unsafe {
-        CloseHandle(handle);
+    let actual_pid = unsafe { GetProcessIdOfThread(handle) };
+    if actual_pid != pid {
+        let error = if actual_pid == 0 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "thread owner does not match process",
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        return Err(error);
     }
-    if resumed == u32::MAX {
-        return Err(io::Error::last_os_error());
+    let resumed = unsafe { ResumeThread(handle) };
+    let error = (resumed == u32::MAX).then(io::Error::last_os_error);
+    unsafe { CloseHandle(handle) };
+    if let Some(error) = error {
+        return Err(error);
     }
     Ok(())
 }
