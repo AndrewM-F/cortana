@@ -28,6 +28,6 @@
     // types in this file stay exported even when no module imports them.
     "apps/web/src/types.ts": ["types"],
   },
-  // The Python toolchain runner, invoked by package scripts.
-  "ignoreBinaries": ["uv"],
+  // External Python runner and macOS Swift compiler used by build scripts.
+  "ignoreBinaries": ["uv", "swift"],
 }

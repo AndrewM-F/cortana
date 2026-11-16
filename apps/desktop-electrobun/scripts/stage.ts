@@ -6,6 +6,7 @@
  *                      runtime it runs, built from the repository root; both
  *                      land at Resources/app/sidecars, where
  *                      packagedSidecarPath finds them
+ *   build/sidecars/mlx <- Apple Silicon release helper and its Metal resources
  *   build/cortana-connectors <- the connector workspace (pyproject.toml and
  *                      src/cortana), written by
  *                      scripts/prepare-desktop-resources.mjs; the bridge's
@@ -109,6 +110,16 @@ for (const built of binaries) {
   copyFileSync(built, staged)
   chmodSync(staged, 0o755)
 }
+await run(
+  [
+    'node',
+    join(repositoryRoot, 'scripts/stage-mlx-runtime.mjs'),
+    'build',
+    repositoryRoot,
+    sidecarDirectory,
+  ],
+  'MLX runtime preparation failed'
+)
 console.log(
   `Staged ${clientDirectory}, ${sidecarDirectory}, ${connectorDirectory} and ${updateHelper}`
 )
