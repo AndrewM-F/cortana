@@ -1,0 +1,16 @@
+{
+  "max_context_tokens": 32768,
+  "identity": {
+    "contract_version": "cortana.managed-model.v1",
+    "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_id": "synthetic/fixture-model",
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "quantization": "fp32",
+    "runtime": "sentence-transformers",
+    "backend": "cpu",
+    "task": "embed",
+    "dimensions": 2,
+    "max_tokens": 16
+  },
+  "model_alias": "cortana-managed/b2faf7a86406ac37501098cc14c9828c04ca21c4cefcd1558766435d616dc951"
+}

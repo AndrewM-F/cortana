@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import http.server
 import importlib
@@ -54,6 +55,88 @@ class Inference(Protocol):
 
 
 @dataclass(frozen=True)
+class ManagedModelIdentity:
+    contract_version: str
+    catalog_digest: str
+    model_id: str
+    source_revision: str
+    quantization: str
+    runtime: str
+    backend: str
+    task: str
+    dimensions: int | None
+    max_tokens: int
+
+    @classmethod
+    def from_json(cls, raw: str) -> ManagedModelIdentity:
+        if len(raw.encode("utf-8")) > 16 * 1024:
+            raise ValueError("managed model identity exceeds its limit")
+        value = json.loads(
+            raw, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant
+        )
+        if not isinstance(value, dict):
+            raise ValueError("managed model identity must be an object")
+        try:
+            return cls(**value)
+        except TypeError as error:
+            raise ValueError("managed model identity fields are invalid") from error
+
+    def __post_init__(self) -> None:
+        strings = (
+            self.contract_version,
+            self.catalog_digest,
+            self.model_id,
+            self.source_revision,
+            self.quantization,
+            self.runtime,
+            self.backend,
+            self.task,
+        )
+        if any(type(value) is not str for value in strings):
+            raise ValueError("managed model identity fields are invalid")
+        if (
+            self.contract_version != "cortana.managed-model.v1"
+            or not re.fullmatch(r"[0-9a-f]{64}", self.catalog_digest)
+            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", self.source_revision)
+            or len(self.model_id) > 128
+            or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*", self.model_id
+            )
+            or not re.fullmatch(r"[a-z0-9_-]{1,32}", self.quantization)
+            or not re.fullmatch(r"[a-z0-9._-]{1,64}", self.runtime)
+            or self.backend not in {"cpu", "metal", "cuda", "rocm", "vulkan", "openvino", "mlx"}
+            or self.task not in {"embed", "rerank"}
+            or type(self.max_tokens) is not int
+            or not 1 <= self.max_tokens <= MAX_CONTEXT_TOKENS
+            or (
+                self.task == "embed"
+                and (type(self.dimensions) is not int or not 1 <= self.dimensions <= 65_536)
+            )
+            or (self.task == "rerank" and self.dimensions is not None)
+        ):
+            raise ValueError("managed model identity is invalid")
+
+    @property
+    def model_alias(self) -> str:
+        fields = [
+            self.contract_version,
+            self.catalog_digest,
+            self.model_id,
+            self.source_revision,
+            self.quantization,
+            self.runtime,
+            self.backend,
+            self.task,
+            self.dimensions,
+            self.max_tokens,
+        ]
+        digest = hashlib.sha256(
+            json.dumps(fields, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return f"cortana-managed/{digest}"
+
+
+@dataclass(frozen=True)
 class RuntimeConfig:
     role: str
     model_id: str
@@ -64,6 +147,7 @@ class RuntimeConfig:
     device: str
     engine: str = "sentence-transformers"
     helper_path: Path | None = None
+    managed_identity: ManagedModelIdentity | None = None
 
     @classmethod
     def from_environment(cls) -> RuntimeConfig:
@@ -95,6 +179,7 @@ class RuntimeConfig:
         _validate_loopback_host(_required_environment("CORTANA_RUNTIME_HOST"))
         engine = os.environ.get("CORTANA_MODEL_ENGINE", "sentence-transformers")
         helper_path_raw = os.environ.get("CORTANA_MODEL_HELPER_PATH")
+        identity_raw = os.environ.get("CORTANA_MODEL_IDENTITY")
         return cls(
             role=role,
             model_id=_required_environment("CORTANA_MODEL_ID"),
@@ -105,6 +190,9 @@ class RuntimeConfig:
             device=_required_environment("CORTANA_RUNTIME_DEVICE"),
             engine=engine,
             helper_path=Path(helper_path_raw) if helper_path_raw is not None else None,
+            managed_identity=ManagedModelIdentity.from_json(identity_raw)
+            if identity_raw is not None
+            else None,
         )
 
     def __post_init__(self) -> None:
@@ -146,6 +234,30 @@ class RuntimeConfig:
                 raise ValueError("MLX helper path is only valid for the MLX engine")
             if not re.fullmatch(r"(?:cpu|mps|cuda(?::[0-9]+)?)", self.device):
                 raise ValueError("model device is invalid")
+        if self.managed_identity is not None:
+            identity = self.managed_identity
+            backends = (
+                {"mlx"}
+                if self.engine == "mlx"
+                else {"cpu"}
+                if self.device == "cpu"
+                else {"metal"}
+                if self.device == "mps"
+                else {"cuda", "rocm"}
+            )
+            if (
+                identity.model_id != self.model_id
+                or identity.task != self.role
+                or identity.dimensions != self.dimensions
+                or identity.max_tokens != self.max_context_tokens
+                or identity.runtime != self.engine
+                or identity.backend not in backends
+            ):
+                raise ValueError("managed identity does not match the model runtime")
+
+    @property
+    def served_model_id(self) -> str:
+        return self.model_id if self.managed_identity is None else self.managed_identity.model_alias
 
 
 class _SentenceTransformerInference:
@@ -642,7 +754,7 @@ class _RuntimeRequestHandler(http.server.BaseHTTPRequestHandler):
             raise _ModelMismatch
         if set(payload) - {"model", "input", "encoding_format"}:
             raise _InvalidRequest("request fields are invalid")
-        if payload.get("model") != self.runtime.config.model_id:
+        if payload.get("model") != self.runtime.config.served_model_id:
             raise _ModelMismatch
         if payload.get("encoding_format", "float") != "float":
             raise _InvalidRequest("encoding format is unsupported")
@@ -657,7 +769,7 @@ class _RuntimeRequestHandler(http.server.BaseHTTPRequestHandler):
                 {"object": "embedding", "index": index, "embedding": vector}
                 for index, vector in enumerate(vectors)
             ],
-            "model": self.runtime.config.model_id,
+            "model": self.runtime.config.served_model_id,
             "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
         }
 
@@ -666,7 +778,7 @@ class _RuntimeRequestHandler(http.server.BaseHTTPRequestHandler):
             raise _ModelMismatch
         if set(payload) - {"model", "query", "documents", "top_n"}:
             raise _InvalidRequest("request fields are invalid")
-        if payload.get("model") != self.runtime.config.model_id:
+        if payload.get("model") != self.runtime.config.served_model_id:
             raise _ModelMismatch
         query = payload.get("query")
         documents = payload.get("documents")
@@ -682,7 +794,7 @@ class _RuntimeRequestHandler(http.server.BaseHTTPRequestHandler):
         result, tokens = self.runtime._rerank_with_usage(query, documents, top_n)
         return {
             "id": f"rerank_{secrets.token_hex(12)}",
-            "model": self.runtime.config.model_id,
+            "model": self.runtime.config.served_model_id,
             "results": result,
             "usage": {"prompt_tokens": tokens},
         }
