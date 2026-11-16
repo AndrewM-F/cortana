@@ -41,6 +41,8 @@ export const BRIDGE_COMMANDS = [
   'desktop_installer_start',
   'desktop_runtime_bootstrap_plan',
   'desktop_runtime_bootstrap_install',
+  'desktop_runtime_environment_plan',
+  'desktop_runtime_environment_install',
   'desktop_installer_status',
   'desktop_installer_cancel',
   'desktop_source_validation_start',
@@ -78,6 +80,8 @@ const MINUTE = 60_000
  */
 const SERVICE_RUN_MS = 5 * MINUTE
 export const BRIDGE_CALL_TIMEOUT_MS: Readonly<Partial<Record<string, number>>> = {
+  desktop_runtime_environment_plan: 45_000,
+  desktop_runtime_environment_install: 45_000,
   desktop_services_status: SERVICE_RUN_MS + MINUTE,
   desktop_services_install: 2 * SERVICE_RUN_MS + MINUTE,
   desktop_services_install_sync: 2 * SERVICE_RUN_MS + MINUTE,

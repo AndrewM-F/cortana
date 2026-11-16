@@ -235,15 +235,16 @@ struct BootstrapInstalled {
     python: PathBuf,
 }
 
-async fn capture(
+pub(crate) async fn capture(
     cli: &CortanaCli,
     args: Vec<OsString>,
     cancelled: &Cancellation,
     seconds: u64,
     cancel_file: Option<&Path>,
+    cancellation_grace_seconds: u64,
 ) -> Result<Vec<u8>, String> {
     if cancelled.is_cancelled() {
-        return Err("bootstrap installation cancelled".into());
+        return Err("runtime command cancelled".into());
     }
     let marker_created = std::sync::atomic::AtomicBool::new(false);
     let cancellation = async {
@@ -259,8 +260,8 @@ async fn capture(
             if let Ok(file) = options.open(path) {
                 drop(file);
                 marker_created.store(true, std::sync::atomic::Ordering::Relaxed);
-                // Let the CLI unwind extraction on platforms without SIGTERM.
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                // Let the CLI settle its native children and roll back before forced teardown.
+                tokio::time::sleep(Duration::from_secs(cancellation_grace_seconds)).await;
             }
         }
     };
@@ -277,14 +278,14 @@ async fn capture(
         && let Err(error) = fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        return Err("cannot remove the bootstrap cancellation marker".into());
+        return Err("cannot remove the runtime cancellation marker".into());
     }
     let output = result?;
     if !output.success {
-        return Err("bundled Python bootstrap command failed".into());
+        return Err("runtime command failed".into());
     }
     if output.stdout.len() > MAX_RESPONSE_BYTES || output.stderr.len() > MAX_RESPONSE_BYTES {
-        return Err("bootstrap response exceeds its limit".into());
+        return Err("runtime response exceeds its limit".into());
     }
     Ok(output.stdout)
 }
@@ -334,7 +335,7 @@ pub(crate) async fn install(
         plan.data_directory.clone().into_os_string(),
     ];
     if decode_status(
-        &capture(cli, args.clone(), cancelled, 10, None).await?,
+        &capture(cli, args.clone(), cancelled, 10, None, 5).await?,
         plan,
     )? {
         return Ok("Bundled Python is already installed.".into());
@@ -358,7 +359,7 @@ pub(crate) async fn install(
         cancel_file.clone().into_os_string(),
     ]);
     let installed: BootstrapInstalled =
-        serde_json::from_slice(&capture(cli, args, cancelled, 120, Some(&cancel_file)).await?)
+        serde_json::from_slice(&capture(cli, args, cancelled, 120, Some(&cancel_file), 5).await?)
             .map_err(|_| "invalid bootstrap installation response")?;
     if installed.contract_version != plan.contract_version
         || installed.kind != "installed"
@@ -601,7 +602,8 @@ mod tests {
                 vec!["-c".into(), script.into()],
                 &cancellation,
                 10,
-                Some(&marker)
+                Some(&marker),
+                5
             ),
             trigger
         );
