@@ -46,6 +46,7 @@ export const BRIDGE_COMMANDS = [
   'desktop_model_license_accept',
   'desktop_model_license_status',
   'desktop_model_verify',
+  'desktop_model_download',
   'desktop_runtime_environment_list',
   'desktop_runtime_environment_plan',
   'desktop_runtime_environment_install',
