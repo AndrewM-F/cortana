@@ -807,7 +807,7 @@ impl ModelDownloadStore {
         oauth_common::set_owner_only(&path)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(StoreLock { _file: file }),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) if is_lock_contention(&error) => {
                 anyhow::bail!("model_download_store_busy")
             }
             Err(_) => anyhow::bail!("model_download_store_io"),
@@ -2151,6 +2151,13 @@ fn is_public_ip(address: IpAddr) -> bool {
     }
 }
 
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
+}
+
 fn now_unix_ms() -> Result<u64> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2186,6 +2193,34 @@ mod tests {
         },
         util::sha256_hex,
     };
+
+    #[test]
+    fn native_lock_contention_has_a_stable_busy_classification() {
+        assert!(super::is_lock_contention(&fs2::lock_contended_error()));
+        assert!(super::is_lock_contention(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(!super::is_lock_contention(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn partial_progress_observes_growth_after_capturing_a_directory_entry() {
+        use std::io::Write;
+        let root = tempdir().unwrap();
+        let path = root.path().join("synthetic.part");
+        let mut writer = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let entry = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.metadata().unwrap().len(), 0);
+        writer.write_all(b"he").unwrap();
+        writer.sync_data().unwrap();
+        assert_eq!(partial_entry_length(&entry).unwrap(), 2);
+    }
 
     use super::{
         DownloadCancellation, IntegrityFileOutcome, ModelDownloadStore, ModelIntegrityBudget,
@@ -2423,6 +2458,12 @@ mod tests {
         captured
     }
 
+    fn partial_entry_length(entry: &fs::DirEntry) -> std::io::Result<u64> {
+        super::open_regular_readonly(&entry.path())?
+            .metadata()
+            .map(|metadata| metadata.len())
+    }
+
     async fn wait_for_partial(directory: &Path, minimum_length: u64) -> bool {
         let partials = directory.join("models/.cortana-state/partials");
         for _ in 0..250 {
@@ -2432,9 +2473,7 @@ mod tests {
                         .path()
                         .extension()
                         .is_some_and(|extension| extension == "part")
-                        && entry
-                            .metadata()
-                            .is_ok_and(|metadata| metadata.len() >= minimum_length)
+                        && partial_entry_length(&entry).is_ok_and(|length| length >= minimum_length)
                     {
                         return true;
                     }
