@@ -348,6 +348,9 @@ impl ModelDownloadStore {
             "model_download_platform_unsupported"
         );
         validate_bearer_token(bearer_token)?;
+        if !model.license.requires_acceptance {
+            self.initialize_data_directory()?;
+        }
 
         let lock = self.lock_store()?;
         let mut state = self.read_state()?;
@@ -379,6 +382,7 @@ impl ModelDownloadStore {
     /// Persist the user's explicit acceptance for this exact signed license identity.
     pub fn accept_license(&self, catalog: &VerifiedModelCatalog, model_id: &str) -> Result<u64> {
         let model = find_model(catalog, model_id)?;
+        self.initialize_data_directory()?;
         let lock = self.lock_store()?;
         let mut state = self.read_state()?;
         self.cache_catalog(catalog)?;
@@ -788,6 +792,63 @@ impl ModelDownloadStore {
         }
         drop(lock);
         result
+    }
+
+    fn initialize_data_directory(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.data_dir.components().count() <= 64,
+            "model_download_store_path_invalid"
+        );
+        oauth_common::reject_symlink_components(&self.data_dir)
+            .map_err(|_| anyhow::anyhow!("model_download_store_path_invalid"))?;
+        let mut missing = Vec::new();
+        let mut current = self.data_dir.as_path();
+        loop {
+            match fs::symlink_metadata(current) {
+                Ok(metadata) => {
+                    anyhow::ensure!(
+                        metadata.is_dir() && !metadata.file_type().is_symlink(),
+                        "model_download_store_path_invalid"
+                    );
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(current.to_path_buf());
+                    current = current
+                        .parent()
+                        .ok_or_else(|| anyhow::anyhow!("model_download_store_path_invalid"))?;
+                }
+                Err(_) => anyhow::bail!("model_download_store_io"),
+            }
+        }
+        for directory in missing.into_iter().rev() {
+            oauth_common::reject_symlink_components(&directory)
+                .map_err(|_| anyhow::anyhow!("model_download_store_path_invalid"))?;
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            let created = match builder.create(&directory) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(_) => anyhow::bail!("model_download_store_io"),
+            };
+            let metadata = fs::symlink_metadata(&directory)
+                .map_err(|_| anyhow::anyhow!("model_download_store_io"))?;
+            anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "model_download_store_path_invalid"
+            );
+            if created {
+                oauth_common::set_directory_owner_only(&directory)?;
+            }
+        }
+        Ok(())
     }
 
     fn lock_store(&self) -> Result<StoreLock> {
@@ -3142,6 +3203,112 @@ mod tests {
         assert_eq!(state["audit"][0]["action"], "license_accepted");
         assert_eq!(state["acceptances"][0]["source_revision"], MODEL_REVISION);
         assert_eq!(state["acceptances"][0]["license_id"], LICENSE_REQUIRED);
+    }
+
+    #[test]
+    fn license_acceptance_initializes_absent_data_directory_after_validation() {
+        let root = tempdir().unwrap();
+        let data = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("new-parent")
+            .join("model-data");
+        let store = ModelDownloadStore::open(&data, 0).unwrap();
+        let catalog = verified_catalog();
+        store.status(&catalog, MODEL_ID).unwrap();
+        assert!(!data.exists());
+        assert!(store.accept_license(&catalog, "Synthetic/Missing").is_err());
+        assert!(!data.exists());
+        let accepted = store.accept_license(&catalog, MODEL_ID).unwrap();
+        assert_eq!(
+            store
+                .status(&catalog, MODEL_ID)
+                .unwrap()
+                .license_accepted_at_unix_ms,
+            Some(accepted)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gated_download_does_not_initialize_a_missing_unapproved_store() {
+        let root = tempdir().unwrap();
+        let data = root.path().canonicalize().unwrap().join("unapproved-store");
+        let store = ModelDownloadStore::open(&data, 0).unwrap();
+        assert!(
+            store
+                .download(
+                    &verified_catalog(),
+                    MODEL_ID,
+                    QUANTIZATION,
+                    platform(),
+                    &DownloadCancellation::new(),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(!data.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_run_initialization_rejects_linked_parents() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.join("link")).unwrap();
+        let store = ModelDownloadStore::open(base.join("link").join("data"), 0).unwrap();
+        assert!(store.accept_license(&verified_catalog(), MODEL_ID).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn first_run_initialization_bounds_directory_depth() {
+        let root = tempdir().unwrap();
+        let mut data = root.path().canonicalize().unwrap();
+        for _ in 0..65 {
+            data.push("new-parent");
+        }
+        let store = ModelDownloadStore::open(data, 0).unwrap();
+        assert!(store.accept_license(&verified_catalog(), MODEL_ID).is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ungated_download_initializes_absent_data_directory() {
+        let root = tempdir().unwrap();
+        let data = root.path().canonicalize().unwrap().join("model-data");
+        let catalog = verified_catalog_with_acceptance(false);
+        let server = FixtureServer::start(
+            "ungated_first_directory",
+            vec![FixtureReply::ok(MODEL_BYTES)],
+        )
+        .await;
+        let store = ModelDownloadStore::open(&data, 0)
+            .unwrap()
+            .with_test_origin(server.origin());
+        let result = store
+            .download(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                &DownloadCancellation::new(),
+                None,
+            )
+            .await;
+        server.stop().await;
+        assert!(result.unwrap().installed);
     }
 
     #[tokio::test]
