@@ -39,6 +39,8 @@ export const BRIDGE_COMMANDS = [
   'desktop_vault_export_status',
   'desktop_vault_export_cancel',
   'desktop_installer_start',
+  'desktop_runtime_bootstrap_plan',
+  'desktop_runtime_bootstrap_install',
   'desktop_installer_status',
   'desktop_installer_cancel',
   'desktop_source_validation_start',

@@ -97,6 +97,8 @@ pub const COMMANDS: &[&str] = &[
     "desktop_vault_export_status",
     "desktop_vault_export_cancel",
     "desktop_installer_start",
+    "desktop_runtime_bootstrap_plan",
+    "desktop_runtime_bootstrap_install",
     "desktop_installer_status",
     "desktop_installer_cancel",
     "desktop_source_validation_start",
@@ -276,6 +278,13 @@ struct VaultExportArgs {
 #[serde(deny_unknown_fields)]
 struct InstallArgs {
     tool: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapInstallArgs {
+    accept_plan: String,
     approved: bool,
 }
 
@@ -522,6 +531,29 @@ pub async fn dispatch(
         "desktop_services_action_all" => {
             let ApprovedActionArgs { action, approved } = parse_args(&command, args)?;
             to_value(services::action_all(cli, config_path, &action, approved).await?)
+        }
+        "desktop_runtime_bootstrap_plan" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            to_value(
+                crate::bootstrap::prepare(cli, config_path, connector_workspace.as_deref()).await?,
+            )
+        }
+        "desktop_runtime_bootstrap_install" => {
+            let BootstrapInstallArgs {
+                accept_plan,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(
+                installer
+                    .start_bootstrap(
+                        cli,
+                        config_path,
+                        connector_workspace.as_deref(),
+                        &accept_plan,
+                        approved,
+                    )
+                    .await?,
+            )
         }
         "desktop_installer_start" => {
             let InstallArgs { tool, approved } = parse_args(&command, args)?;
@@ -1732,6 +1764,28 @@ mod tests {
         assert_eq!(error(1), "vault export requires explicit approval");
         assert_eq!(error(2), "invalid vault export job id");
         assert_eq!(error(3), "vault export job was not found");
+    }
+
+    #[test]
+    fn bootstrap_commands_bind_paths_to_the_host_and_require_current_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let replies = run(&context(&directory), concat!(
+            "{\"id\":1,\"command\":\"desktop_runtime_bootstrap_install\",\"args\":{\"approved\":false,\"accept_plan\":\"unapproved\"}}\n",
+            "{\"id\":2,\"command\":\"desktop_runtime_bootstrap_install\",\"args\":{\"approved\":true,\"accept_plan\":\"unapproved\",\"archive\":\"/arbitrary\"}}\n",
+            "{\"id\":3,\"command\":\"desktop_runtime_bootstrap_plan\",\"args\":{\"data_dir\":\"/arbitrary\"}}\n",
+            "{\"id\":4,\"command\":\"desktop_runtime_bootstrap_plan\",\"args\":{}}\n",
+        ).as_bytes());
+        let error = |id: u64| {
+            replies.iter().find(|r| r["id"] == id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(error(1), "installation requires explicit approval");
+        assert!(error(2).contains("archive"));
+        assert!(error(3).contains("data_dir"));
+        assert_eq!(error(4), "bundled runtime resources are unavailable");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
