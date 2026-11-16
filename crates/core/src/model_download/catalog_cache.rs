@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     addon::{TrustedAddonKey, write_json_atomic},
-    model_catalog::{VerifiedModelCatalog, read_signed_model_catalog},
+    model_catalog::{VerifiedModelCatalog, read_signed_model_catalog_checked},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -95,10 +95,21 @@ impl ModelDownloadStore {
         digest: &str,
         trusted_keys: &[TrustedAddonKey],
     ) -> Result<VerifiedModelCatalog> {
+        self.cached_catalog_checked(digest, trusted_keys, || true)
+    }
+
+    /// Recheck the caller's cancellation or deadline between bounded reads and verification steps.
+    pub fn cached_catalog_checked(
+        &self,
+        digest: &str,
+        trusted_keys: &[TrustedAddonKey],
+        mut allowed: impl FnMut() -> bool,
+    ) -> Result<VerifiedModelCatalog> {
+        ensure!(allowed(), "model_catalog_cache_invalid");
         let path = self.cached_catalog_path(digest)?;
         let file = open_cached_catalog(&path)
             .map_err(|_| anyhow::anyhow!("model_catalog_cache_invalid"))?;
-        let catalog = read_signed_model_catalog(file, trusted_keys)
+        let catalog = read_signed_model_catalog_checked(file, trusted_keys, &mut allowed)
             .map_err(|_| anyhow::anyhow!("model_catalog_cache_invalid"))?;
         ensure!(
             catalog.digest() == digest,
@@ -152,6 +163,42 @@ mod tests {
         let keys = [key.trusted_key().unwrap()];
         let catalog = verify_signed_model_catalog(&signed, &keys).unwrap();
         (signed, catalog, keys)
+    }
+
+    #[test]
+    fn checked_catalog_read_observes_cancellation_after_work_begins_without_writes() {
+        let (_, catalog, keys) = fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let store = ModelDownloadStore::open(&data, 0).unwrap();
+        store
+            .accept_license(&catalog, &catalog.catalog().models[0].id)
+            .unwrap();
+        let path = store.cached_catalog_path(catalog.digest()).unwrap();
+        let mut bytes = vec![b' '; 128 * 1024];
+        bytes.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            store.cached_catalog(catalog.digest(), &keys).unwrap(),
+            catalog
+        );
+        let state_path = store.state_dir().join("store.json");
+        let state = std::fs::read(&state_path).unwrap();
+        let mut checks = 0;
+        assert!(
+            store
+                .cached_catalog_checked(catalog.digest(), &keys, || {
+                    checks += 1;
+                    checks < 4
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&state_path).unwrap(), state);
+        assert_eq!(
+            store.cached_catalog(catalog.digest(), &keys).unwrap(),
+            catalog
+        );
     }
 
     #[test]

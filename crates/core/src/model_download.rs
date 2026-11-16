@@ -72,7 +72,7 @@ impl DownloadCancellation {
         self.sender.send_replace(true);
     }
 
-    async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         let mut receiver = self.sender.subscribe();
         while !*receiver.borrow() {
             if receiver.changed().await.is_err() {
@@ -81,7 +81,7 @@ impl DownloadCancellation {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
 }
@@ -580,11 +580,15 @@ impl ModelDownloadStore {
         let store = self.clone();
         let flag = Arc::clone(&cancellation.flag);
         let state = tokio::task::spawn_blocking(move || {
-            store.read_state_checked(|| {
+            let mut check = || {
                 anyhow::ensure!(!flag.load(Ordering::SeqCst), "model_integrity_cancelled");
                 anyhow::ensure!(Instant::now() < deadline, "model_integrity_timed_out");
                 Ok(())
-            })
+            };
+            check()?;
+            let lease = store.lock_store_shared()?;
+            let state = store.read_state_checked(&mut check)?;
+            anyhow::Ok((state, Arc::new(lease)))
         })
         .await;
         if cancellation.is_cancelled() {
@@ -593,7 +597,7 @@ impl ModelDownloadStore {
         if Instant::now() >= deadline {
             return report(ModelIntegrityCode::TimedOut, 0, 0);
         }
-        let state = match state {
+        let (state, lease) = match state {
             Ok(Ok(state)) => state,
             _ => return report(ModelIntegrityCode::IoUnknown, 0, 0),
         };
@@ -667,7 +671,9 @@ impl ModelDownloadStore {
             let path_for_worker = path.clone();
             let expected_size = file.size_bytes;
             let expected_sha256 = file.sha256.clone();
+            let worker_lease = Arc::clone(&lease);
             let outcome = match tokio::task::spawn_blocking(move || {
+                let _lease = worker_lease;
                 inspect_integrity_file(
                     &path_for_worker,
                     expected_size,
@@ -2489,7 +2495,7 @@ mod tests {
             .artifact_path(model, variant, &variant.files[0])
             .expect("synthetic artifact path");
         let state_path = store.state_dir().join(super::STATE_FILE);
-        fs::create_dir_all(store.state_dir()).expect("create synthetic state directory");
+        drop(store.lock_store().expect("initialize synthetic store lock"));
         let state = super::StoreState {
             version: super::STATE_VERSION,
             acceptances: vec![super::LicenseAcceptance {
@@ -2848,6 +2854,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_integrity_probe_does_not_classify_an_active_writer_as_corruption() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (store, catalog, artifact, state_path) = integrity_fixture(&root, true, true);
+        let writer = store.lock_store().unwrap();
+        fs::write(&artifact, b"jello").unwrap();
+        let state_before = fs::read(&state_path).unwrap();
+        let budget = ModelIntegrityBudget {
+            max_bytes: 1024,
+            max_duration: Duration::from_secs(2),
+        };
+        let report = store
+            .inspect_integrity(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                budget,
+                &DownloadCancellation::new(),
+            )
+            .await;
+        assert_eq!(report.code, ModelIntegrityCode::IoUnknown);
+        assert_eq!(report.bytes_inspected, 0);
+        assert_eq!(report.files_checked, 0);
+        assert_eq!(fs::read(&state_path).unwrap(), state_before);
+        assert_eq!(fs::read(&artifact).unwrap(), b"jello");
+        drop(writer);
+        let report = store
+            .inspect_integrity(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                budget,
+                &DownloadCancellation::new(),
+            )
+            .await;
+        assert_eq!(report.code, ModelIntegrityCode::HashMismatch);
+    }
+
+    #[tokio::test]
     async fn bounded_integrity_probe_verifies_synthetic_artifact_without_writes() {
         let directory = tempdir().expect("temporary directory");
         let (store, catalog, artifact, state_path) =
@@ -3067,7 +3114,7 @@ mod tests {
                 &DownloadCancellation::new(),
             )
             .await;
-        assert_eq!(missing_license.code, ModelIntegrityCode::LicenseMissing);
+        assert_eq!(missing_license.code, ModelIntegrityCode::IoUnknown);
         assert!(!directory.path().join("models").exists());
 
         let receipt_directory = tempdir().expect("receipt fixture directory");

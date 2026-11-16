@@ -58,6 +58,50 @@ impl ManagedModelIdentity {
     }
 }
 
+impl ManagedModelSelection {
+    /// Validate the signed declaration without proving installed files or runtime health.
+    pub fn declared_identity(
+        &self,
+        catalog: &VerifiedModelCatalog,
+    ) -> Result<ManagedModelIdentity> {
+        anyhow::ensure!(
+            self.catalog_digest == catalog.digest(),
+            "model_runtime_catalog_mismatch"
+        );
+        let model = catalog
+            .catalog()
+            .models
+            .iter()
+            .find(|model| model.id == self.model_id)
+            .ok_or_else(|| anyhow::anyhow!("model_runtime_model_missing"))?;
+        let variant = model
+            .quantizations
+            .iter()
+            .find(|variant| variant.name == self.quantization)
+            .ok_or_else(|| anyhow::anyhow!("model_runtime_variant_missing"))?;
+        anyhow::ensure!(
+            model.task == self.task
+                && variant.runtimes.contains(&self.runtime)
+                && variant.backends.contains(&self.backend)
+                && (1..=model.max_tokens.min(MAX_MANAGED_CONTEXT_TOKENS))
+                    .contains(&self.context_tokens),
+            "model_runtime_selection_mismatch"
+        );
+        Ok(ManagedModelIdentity {
+            contract_version: IDENTITY_CONTRACT.into(),
+            catalog_digest: catalog.digest().into(),
+            model_id: model.id.clone(),
+            source_revision: model.source_revision.clone(),
+            quantization: variant.name.clone(),
+            runtime: self.runtime.clone(),
+            backend: self.backend,
+            task: model.task,
+            dimensions: model.dimensions,
+            max_tokens: self.context_tokens,
+        })
+    }
+}
+
 #[must_use = "retain this binding throughout runtime model use"]
 pub struct VerifiedRuntimeBinding {
     identity: ManagedModelIdentity,
@@ -90,29 +134,7 @@ pub async fn resolve(
     platform: ModelPlatform,
     cancellation: &DownloadCancellation,
 ) -> Result<VerifiedRuntimeBinding> {
-    anyhow::ensure!(
-        selection.catalog_digest == catalog.digest(),
-        "model_runtime_catalog_mismatch"
-    );
-    let model = catalog
-        .catalog()
-        .models
-        .iter()
-        .find(|model| model.id == selection.model_id)
-        .ok_or_else(|| anyhow::anyhow!("model_runtime_model_missing"))?;
-    let variant = model
-        .quantizations
-        .iter()
-        .find(|variant| variant.name == selection.quantization)
-        .ok_or_else(|| anyhow::anyhow!("model_runtime_variant_missing"))?;
-    anyhow::ensure!(
-        model.task == selection.task
-            && variant.runtimes.contains(&selection.runtime)
-            && variant.backends.contains(&selection.backend)
-            && (1..=model.max_tokens.min(MAX_MANAGED_CONTEXT_TOKENS))
-                .contains(&selection.context_tokens),
-        "model_runtime_selection_mismatch"
-    );
+    let identity = selection.declared_identity(catalog)?;
     let verified = store
         .verify_for_runtime(
             catalog,
@@ -122,18 +144,6 @@ pub async fn resolve(
             cancellation,
         )
         .await?;
-    let identity = ManagedModelIdentity {
-        contract_version: IDENTITY_CONTRACT.into(),
-        catalog_digest: catalog.digest().into(),
-        model_id: model.id.clone(),
-        source_revision: model.source_revision.clone(),
-        quantization: variant.name.clone(),
-        runtime: selection.runtime.clone(),
-        backend: selection.backend,
-        task: model.task,
-        dimensions: model.dimensions,
-        max_tokens: selection.context_tokens,
-    };
     let alias = identity.model_alias()?;
     Ok(VerifiedRuntimeBinding {
         identity,
@@ -145,6 +155,50 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_identity_checks_the_signed_selection_without_touching_storage() {
+        let signed = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/managed-launch-catalog.synthetic.json"
+        ))
+        .unwrap();
+        let key: crate::addon::AddonSigningKeyConfig = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/managed-launch-key.synthetic.json"
+        ))
+        .unwrap();
+        let catalog = crate::model_catalog::verify_signed_model_catalog(
+            &signed,
+            &[key.trusted_key().unwrap()],
+        )
+        .unwrap();
+        let model = &catalog.catalog().models[0];
+        let selection = ManagedModelSelection {
+            catalog_digest: catalog.digest().into(),
+            model_id: model.id.clone(),
+            quantization: "fp32".into(),
+            runtime: "sentence-transformers".into(),
+            backend: ModelBackend::Cpu,
+            task: ModelTask::Embed,
+            context_tokens: 32,
+        };
+        let identity = selection.declared_identity(&catalog).unwrap();
+        assert_eq!(identity.source_revision, model.source_revision);
+        assert_eq!(identity.dimensions, Some(2));
+        assert_eq!(identity.max_tokens, 32);
+        for scenario in 0..7 {
+            let mut invalid = selection.clone();
+            match scenario {
+                0 => invalid.catalog_digest = "f".repeat(64),
+                1 => invalid.model_id = "synthetic/missing".into(),
+                2 => invalid.quantization = "missing".into(),
+                3 => invalid.runtime = "llama-cpp".into(),
+                4 => invalid.backend = ModelBackend::Cuda,
+                5 => invalid.task = ModelTask::Rerank,
+                _ => invalid.context_tokens = MAX_MANAGED_CONTEXT_TOKENS + 1,
+            }
+            assert!(invalid.declared_identity(&catalog).is_err(), "{scenario}");
+        }
+    }
 
     #[test]
     fn managed_alias_matches_the_cross_language_vector_and_changes_with_model_identity() {

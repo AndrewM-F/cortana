@@ -1,0 +1,123 @@
+{
+  "catalog": {
+    "contract_version": "cortana.model-catalog.v1",
+    "models": [
+      {
+        "id": "Synthetic/Embed-Small",
+        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+        "task": "embed",
+        "quality_rank": 1,
+        "dimensions": 2,
+        "max_tokens": 32,
+        "license": {
+          "id": "Synthetic-License-1.0",
+          "url": "https://models.example.invalid/license",
+          "requires_acceptance": true
+        },
+        "supported_runtimes": ["sentence-transformers"],
+        "supported_backends": ["cpu"],
+        "quantizations": [
+          {
+            "name": "fp32",
+            "size_bytes": 21,
+            "platforms": [
+              {
+                "os": "macos",
+                "architecture": "aarch64"
+              },
+              {
+                "os": "macos",
+                "architecture": "x86_64"
+              },
+              {
+                "os": "linux",
+                "architecture": "aarch64"
+              },
+              {
+                "os": "linux",
+                "architecture": "x86_64"
+              },
+              {
+                "os": "windows",
+                "architecture": "aarch64"
+              },
+              {
+                "os": "windows",
+                "architecture": "x86_64"
+              }
+            ],
+            "runtimes": ["sentence-transformers"],
+            "backends": ["cpu"],
+            "files": [
+              {
+                "name": "weights.synthetic",
+                "url": "https://models.example.invalid/weights.synthetic",
+                "size_bytes": 21,
+                "sha256": "daa8eac9dcb9959a436b35d5dedd9a516690af96a3db00ca8125c52ef9652358"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "Synthetic/Rerank-Small",
+        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+        "task": "rerank",
+        "quality_rank": 1,
+        "dimensions": null,
+        "max_tokens": 32,
+        "license": {
+          "id": "Synthetic-License-1.0",
+          "url": "https://models.example.invalid/license",
+          "requires_acceptance": true
+        },
+        "supported_runtimes": ["sentence-transformers"],
+        "supported_backends": ["cpu"],
+        "quantizations": [
+          {
+            "name": "fp32",
+            "size_bytes": 21,
+            "platforms": [
+              {
+                "os": "macos",
+                "architecture": "aarch64"
+              },
+              {
+                "os": "macos",
+                "architecture": "x86_64"
+              },
+              {
+                "os": "linux",
+                "architecture": "aarch64"
+              },
+              {
+                "os": "linux",
+                "architecture": "x86_64"
+              },
+              {
+                "os": "windows",
+                "architecture": "aarch64"
+              },
+              {
+                "os": "windows",
+                "architecture": "x86_64"
+              }
+            ],
+            "runtimes": ["sentence-transformers"],
+            "backends": ["cpu"],
+            "files": [
+              {
+                "name": "weights.synthetic",
+                "url": "https://models.example.invalid/weights.synthetic",
+                "size_bytes": 21,
+                "sha256": "daa8eac9dcb9959a436b35d5dedd9a516690af96a3db00ca8125c52ef9652358"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "key_id": "synthetic-doctor-models-v1",
+  "signature": "CTiMILxiOdj58IKVNV4kJr8So0lbQ6V/0hYu2/m96sAH8u/9ZVPpfMktcNTg/ZuCKvGFn8Y7UHxF3KRE8iivBQ=="
+}

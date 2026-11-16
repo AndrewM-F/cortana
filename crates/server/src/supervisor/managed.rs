@@ -249,7 +249,7 @@ fn device(index: Option<u16>) -> String {
     index.map_or_else(|| "cuda".into(), |index| format!("cuda:{index}"))
 }
 
-fn platform() -> Result<ModelPlatform> {
+pub(crate) fn platform() -> Result<ModelPlatform> {
     let os = match std::env::consts::OS {
         "macos" => ModelOperatingSystem::Macos,
         "linux" => ModelOperatingSystem::Linux,
