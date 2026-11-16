@@ -275,6 +275,33 @@ impl Installer {
         Ok(snapshot)
     }
 
+    pub(crate) fn start_model_download(
+        &self,
+        cli: &crate::cli::CortanaCli,
+        config_path: &Path,
+        selection: crate::model_verification::Selection,
+        approved: bool,
+    ) -> Result<InstallJobSnapshot, String> {
+        let plan = crate::model_download::prepare(config_path, selection, approved)?;
+        let (snapshot, cancelled) = self.reserve(
+            "model-download",
+            "Download and verify model files".into(),
+            true,
+        )?;
+        let state = self.clone();
+        let id = snapshot.id.clone();
+        let cli = cli.clone();
+        let config = config_path.to_path_buf();
+        tokio::spawn(async move {
+            let result = crate::model_download::download(&cli, &plan, &cancelled)
+                .await
+                .map(|summary| (Some(0), summary));
+            state.complete(&config, &id, result, cancelled.is_cancelled());
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
     fn reserve(
         &self,
         tool: &str,

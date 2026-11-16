@@ -104,6 +104,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_model_license_accept",
     "desktop_model_license_status",
     "desktop_model_verify",
+    "desktop_model_download",
     "desktop_runtime_environment_list",
     "desktop_runtime_environment_plan",
     "desktop_runtime_environment_install",
@@ -239,7 +240,7 @@ struct ModelLicenseAcceptArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelVerificationArgs {
+struct ModelFilesArgs {
     model_id: String,
     catalog_digest: String,
     quantization: String,
@@ -644,25 +645,25 @@ pub async fn dispatch(
             } = parse_args(&command, args)?;
             crate::model_license::status(cli, config_path, &model_id, &catalog_digest).await
         }
-        "desktop_model_verify" => {
-            let ModelVerificationArgs {
+        "desktop_model_verify" | "desktop_model_download" => {
+            let ModelFilesArgs {
                 model_id,
                 catalog_digest,
                 quantization,
                 data_directory_fingerprint,
                 approved,
             } = parse_args(&command, args)?;
-            to_value(installer.start_model_verification(
-                cli,
-                config_path,
-                crate::model_verification::Selection {
-                    model_id,
-                    catalog_digest,
-                    quantization,
-                    data_directory_fingerprint,
-                },
-                approved,
-            )?)
+            let selection = crate::model_verification::Selection {
+                model_id,
+                catalog_digest,
+                quantization,
+                data_directory_fingerprint,
+            };
+            to_value(if command == "desktop_model_download" {
+                installer.start_model_download(cli, config_path, selection, approved)?
+            } else {
+                installer.start_model_verification(cli, config_path, selection, approved)?
+            })
         }
         "desktop_model_setup_plan" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -1942,6 +1943,23 @@ mod tests {
     }
 
     #[test]
+    fn model_download_requires_approval_before_native_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = json!({"id":1,"command":"desktop_model_download","args":{
+            "model_id":"Synthetic/Embed","quantization":"fp32","catalog_digest":"a".repeat(64),
+            "data_directory_fingerprint":"b".repeat(64),"approved":false
+        }})
+        .to_string()
+            + "\n";
+        let replies = run(&context(&directory), request.as_bytes());
+        assert_eq!(
+            replies[0]["error"],
+            "Model download requires explicit approval."
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn model_verification_requires_approval_before_native_work() {
         let directory = tempfile::tempdir().unwrap();
         let request = json!({"id":1,"command":"desktop_model_verify","args":{
@@ -1959,16 +1977,18 @@ mod tests {
     }
 
     #[test]
-    fn model_verification_rejects_renderer_paths() {
+    fn model_file_jobs_reject_renderer_paths() {
         let directory = tempfile::tempdir().unwrap();
-        let request = json!({"id":1,"command":"desktop_model_verify","args":{
-            "model_id":"Synthetic/Embed","quantization":"fp32","catalog_digest":"a".repeat(64),
-            "data_directory_fingerprint":"b".repeat(64),"approved":true,"data_dir":"/arbitrary"
-        }})
-        .to_string()
-            + "\n";
-        let replies = run(&context(&directory), request.as_bytes());
-        assert!(replies[0]["error"].as_str().unwrap().contains("data_dir"));
+        for command in ["desktop_model_verify", "desktop_model_download"] {
+            let request = json!({"id":1,"command":command,"args":{
+                "model_id":"Synthetic/Embed","quantization":"fp32","catalog_digest":"a".repeat(64),
+                "data_directory_fingerprint":"b".repeat(64),"approved":true,"data_dir":"/arbitrary"
+            }})
+            .to_string()
+                + "\n";
+            let replies = run(&context(&directory), request.as_bytes());
+            assert!(replies[0]["error"].as_str().unwrap().contains("data_dir"));
+        }
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 

@@ -20,26 +20,34 @@ pub(crate) struct Selection {
 }
 
 pub(crate) struct Plan {
-    selection: Selection,
-    data: PathBuf,
+    pub(crate) selection: Selection,
+    pub(crate) data: PathBuf,
 }
 
 pub(crate) fn prepare(config: &Path, selection: Selection, approved: bool) -> Result<Plan, String> {
     if !approved {
         return Err("Model verification requires explicit approval.".into());
     }
-    model_license::validate_selection(&selection.model_id, &selection.catalog_digest)?;
-    if selection.quantization.is_empty()
-        || selection.quantization.len() > 32
-        || !selection
-            .quantization
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
-    {
-        return Err("Invalid model quantization.".into());
+    selection.resolve(config)
+}
+
+impl Selection {
+    pub(crate) fn resolve(self, config: &Path) -> Result<Plan, String> {
+        model_license::validate_selection(&self.model_id, &self.catalog_digest)?;
+        if self.quantization.is_empty()
+            || self.quantization.len() > 32
+            || !self.quantization.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte)
+            })
+        {
+            return Err("Invalid model quantization.".into());
+        }
+        let data = model_license::approved_directory(config, &self.data_directory_fingerprint)?;
+        Ok(Plan {
+            selection: self,
+            data,
+        })
     }
-    let data = model_license::approved_directory(config, &selection.data_directory_fingerprint)?;
-    Ok(Plan { selection, data })
 }
 
 #[derive(Deserialize)]
