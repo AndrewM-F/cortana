@@ -184,6 +184,11 @@ hardware-linux-x64:
     - changes:
         - crates/core/src/hardware.rs
         - tests/hardware_cli.rs
+        - crates/core/src/runtime_install.rs
+        - tests/runtime_bootstrap_cli.rs
+        - src/cli/runtime.rs
+        - src/cli/mod.rs
+        - packaging/runtimes/python/**/*
         - src/main.rs
         - src/cli/args.rs
         - Cargo.lock
@@ -199,3 +204,4 @@ hardware-linux-x64:
     - test "$(uname -m)" = x86_64
     - cargo test -p cortana-core hardware::tests --lib --locked
     - cargo test -p cortana --test hardware_cli --locked
+    - cargo test -p cortana --test runtime_bootstrap_cli --locked

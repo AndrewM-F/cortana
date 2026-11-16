@@ -131,9 +131,11 @@ pub struct RuntimeHostProfile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeInstallPlan {
     package: RuntimePackage,
+    required_executable: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeArchivePin {
     pub name: String,
     pub url: String,
@@ -141,7 +143,118 @@ pub struct RuntimeArchivePin {
     pub sha256: String,
 }
 
+#[derive(Deserialize)]
+struct PythonBootstrapRegistry {
+    contract_version: String,
+    python: PythonBootstrapDistribution,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PythonBootstrapDistribution {
+    version: String,
+    publisher: String,
+    release_url: String,
+    distributions: BTreeMap<String, RuntimeArchivePin>,
+}
+
 impl RuntimeInstallPlan {
+    /// Resolve the bundled interpreter pin without running a host interpreter.
+    pub fn python_bootstrap(
+        os: RuntimeOperatingSystem,
+        architecture: RuntimeArchitecture,
+    ) -> Result<Self> {
+        let (platform_key, triple, executable) = match (os, architecture) {
+            (RuntimeOperatingSystem::Macos, RuntimeArchitecture::Aarch64) => (
+                "macos-aarch64",
+                "aarch64-apple-darwin",
+                "python/bin/python3.11",
+            ),
+            (RuntimeOperatingSystem::Linux, RuntimeArchitecture::X86_64) => (
+                "linux-x86_64",
+                "x86_64-unknown-linux-gnu",
+                "python/bin/python3.11",
+            ),
+            (RuntimeOperatingSystem::Windows, RuntimeArchitecture::X86_64) => (
+                "windows-x86_64",
+                "x86_64-pc-windows-msvc",
+                "python/python.exe",
+            ),
+            _ => bail!("no pinned Python bootstrap is published for this host"),
+        };
+        let registry: PythonBootstrapRegistry = serde_json::from_str(include_str!(
+            "../../../packaging/runtimes/python/distributions-v1.json"
+        ))
+        .context("invalid bundled Python bootstrap registry")?;
+        ensure!(
+            registry.contract_version == "cortana.python-runtime-distributions.v1",
+            "unknown Python bootstrap registry contract"
+        );
+        let distribution = registry.python;
+        let (python_version, release) = distribution
+            .version
+            .split_once('+')
+            .context("Python bootstrap version has no pinned release")?;
+        ensure!(
+            python_version.starts_with("3.11.")
+                && is_safe_version(python_version)
+                && release.len() == 8
+                && release.bytes().all(|byte| byte.is_ascii_digit())
+                && distribution.publisher == "astral-sh/python-build-standalone"
+                && distribution.release_url
+                    == format!(
+                        "https://github.com/astral-sh/python-build-standalone/releases/tag/{release}"
+                    ),
+            "invalid Python bootstrap publisher or release"
+        );
+        let archive = distribution
+            .distributions
+            .get(platform_key)
+            .context("Python bootstrap has no archive for this host")?;
+        let expected_name = format!(
+            "cpython-{}-{triple}-install_only.tar.gz",
+            distribution.version
+        );
+        let expected_url = format!(
+            "https://github.com/astral-sh/python-build-standalone/releases/download/{release}/{}",
+            expected_name.replace('+', "%2B")
+        );
+        ensure!(
+            archive.name == expected_name
+                && archive.url == expected_url
+                && archive.size_bytes > 0
+                && archive.size_bytes <= MAX_ARCHIVE_BYTES
+                && is_sha256(&archive.sha256),
+            "invalid Python bootstrap archive pin"
+        );
+        Ok(Self {
+            package: RuntimePackage {
+                id: format!("cpython-bootstrap-{platform_key}"),
+                version: format!("{python_version}-{release}"),
+                release_channel: "upstream-release".into(),
+                publisher: distribution.publisher,
+                platform: RuntimePlatform { os, architecture },
+                backend: RuntimeBackend::Cpu,
+                backend_abi: "cpu".into(),
+                minimum_driver_major: None,
+                installable: true,
+                unsupported_reason: None,
+                archives: vec![RuntimeArchive {
+                    name: archive.name.clone(),
+                    url: archive.url.clone(),
+                    size_bytes: archive.size_bytes,
+                    sha256: archive.sha256.clone(),
+                    format: ArchiveFormat::TarGz,
+                    role: ArchiveRole::Runtime,
+                }],
+            },
+            required_executable: Some(PathBuf::from(executable)),
+        })
+    }
+
+    pub fn required_executable(&self) -> Option<&Path> {
+        self.required_executable.as_deref()
+    }
     pub fn id(&self) -> &str {
         &self.package.id
     }
@@ -259,6 +372,7 @@ impl RuntimeRegistry {
 
         Ok(RuntimeInstallPlan {
             package: package.clone(),
+            required_executable: None,
         })
     }
 }
@@ -323,6 +437,25 @@ pub fn install_runtime(
         }
     }
     materialize_internal_links(&payload_dir, &mut extraction, &is_cancelled)?;
+    if let Some(relative) = &plan.required_executable {
+        validate_archive_path(
+            relative
+                .to_str()
+                .context("runtime entry point is invalid")?,
+            false,
+        )?;
+        let executable = payload_dir.join(relative);
+        ensure_regular_file_no_follow(&executable)
+            .context("runtime archive has no required interpreter entry point")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                fs::metadata(&executable)?.permissions().mode() & 0o100 != 0,
+                "runtime interpreter entry point is not executable"
+            );
+        }
+    }
     ensure!(
         !is_cancelled(),
         "runtime installation cancelled before publication"
@@ -377,6 +510,106 @@ pub fn install_runtime(
         version: plan.package.version.clone(),
         path: installed_path,
     })
+}
+
+/// Find an owned installation with matching archive pins and a usable entry point.
+/// This checks installation identity; it does not rehash the extracted payload.
+pub fn find_installed_runtime(
+    plan: &RuntimeInstallPlan,
+    data_dir: &Path,
+) -> Result<Option<InstalledRuntime>> {
+    ensure!(
+        !data_dir.as_os_str().is_empty()
+            && !data_dir
+                .components()
+                .any(|part| matches!(part, Component::ParentDir | Component::CurDir)),
+        "runtime data directory is invalid"
+    );
+    for ancestor in data_dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if !path_exists_no_follow(ancestor)? {
+            return Ok(None);
+        }
+        ensure_real_directory(ancestor)?;
+    }
+    let mut installed_path = data_dir.to_path_buf();
+    for component in [
+        None,
+        Some("runtimes"),
+        Some(plan.id()),
+        Some(plan.version()),
+    ] {
+        if let Some(component) = component {
+            installed_path.push(component);
+        }
+        if !path_exists_no_follow(&installed_path)? {
+            return Ok(None);
+        }
+        ensure_real_directory(&installed_path)?;
+    }
+    let receipt_path = installed_path.join(RECEIPT_FILE);
+    ensure_regular_file_no_follow(&receipt_path)?;
+    let input = open_read_nofollow(&receipt_path)?;
+    ensure!(
+        input.metadata()?.is_file() && input.metadata()?.len() <= 64 * 1024,
+        "runtime install receipt exceeds size limit or is not regular"
+    );
+    let mut bytes = Vec::new();
+    input.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 64 * 1024,
+        "runtime install receipt exceeds size limit"
+    );
+    let receipt: InstallReceipt =
+        serde_json::from_slice(&bytes).context("runtime install receipt is invalid")?;
+    let expected_archives = plan
+        .archives()
+        .map(|pin| ReceiptArchive {
+            name: pin.name,
+            size_bytes: pin.size_bytes,
+            sha256: pin.sha256,
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        receipt.contract_version == "cortana.runtime-install.v1"
+            && receipt.package_id == plan.id()
+            && receipt.version == plan.version()
+            && receipt.publisher == plan.package.publisher
+            && receipt.backend == plan.backend()
+            && receipt.archives == expected_archives,
+        "runtime install receipt does not match the pinned plan"
+    );
+    if let Some(relative) = plan.required_executable() {
+        let mut path = installed_path.clone();
+        for component in relative
+            .parent()
+            .context("runtime entry point has no parent")?
+            .components()
+        {
+            let Component::Normal(segment) = component else {
+                bail!("runtime entry point is invalid")
+            };
+            path.push(segment);
+            ensure_real_directory(&path)?;
+        }
+        let executable = installed_path.join(relative);
+        ensure_regular_file_no_follow(&executable)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                fs::metadata(&executable)?.permissions().mode() & 0o100 != 0,
+                "runtime interpreter entry point is not executable"
+            );
+        }
+    }
+    Ok(Some(InstalledRuntime {
+        id: plan.id().to_owned(),
+        version: plan.version().to_owned(),
+        path: installed_path,
+    }))
 }
 
 /// Remove only a version directory with a Cortana receipt matching the requested package.
@@ -1124,7 +1357,7 @@ fn validate_archive_path(path: &str, is_directory: bool) -> Result<PathBuf> {
                 && segment.is_ascii()
                 && segment
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._- ()".contains(&byte))
                 && !segment.ends_with('.')
                 && !segment.ends_with(' ')
                 && !is_windows_reserved_name(segment),
@@ -1145,6 +1378,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     matches!(basename.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (basename.len() == 4
@@ -1155,13 +1389,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
 
 fn create_archive_parent_directories(destination: &Path, relative: &Path) -> Result<()> {
     if let Some(parent) = relative.parent() {
-        for component in parent.components() {
-            let Component::Normal(segment) = component else {
-                bail!("runtime archive parent path is unsafe");
-            };
-            let path = destination.join(segment);
-            create_private_dir(&path)?;
-        }
+        create_archive_directory(destination, parent)?;
     }
     Ok(())
 }
@@ -1197,7 +1425,7 @@ fn open_read_nofollow(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options
         .open(path)
@@ -1302,8 +1530,213 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn python_bootstrap_pins_supported_hosts_without_an_interpreter() {
+        for (os, arch, expected_size, entrypoint) in [
+            (
+                RuntimeOperatingSystem::Macos,
+                RuntimeArchitecture::Aarch64,
+                27_111_938,
+                "python/bin/python3.11",
+            ),
+            (
+                RuntimeOperatingSystem::Linux,
+                RuntimeArchitecture::X86_64,
+                49_244_720,
+                "python/bin/python3.11",
+            ),
+            (
+                RuntimeOperatingSystem::Windows,
+                RuntimeArchitecture::X86_64,
+                49_079_288,
+                "python/python.exe",
+            ),
+        ] {
+            let plan = RuntimeInstallPlan::python_bootstrap(os, arch).expect("pinned bootstrap");
+            assert_eq!(plan.platform(), (os, arch));
+            assert_eq!(plan.version(), "3.11.18-20261110");
+            assert_eq!(plan.required_executable(), Some(Path::new(entrypoint)));
+            let pins = plan.archives().collect::<Vec<_>>();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].size_bytes, expected_size);
+            assert!(pins[0].url.starts_with(
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/"
+            ));
+            assert!(pins[0].url.contains("3.11.18%2B20261110"));
+        }
+        assert!(
+            RuntimeInstallPlan::python_bootstrap(
+                RuntimeOperatingSystem::Macos,
+                RuntimeArchitecture::X86_64
+            )
+            .is_err()
+        );
+        assert!(
+            RuntimeInstallPlan::python_bootstrap(
+                RuntimeOperatingSystem::Linux,
+                RuntimeArchitecture::Aarch64
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bootstrap_missing_interpreter_is_never_published() {
+        let bytes = tar_fixture(&[("python/README", b"synthetic incomplete archive")]);
+        let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        plan.required_executable = Some(PathBuf::from("python/bin/python3.11"));
+        let directory = tempfile::tempdir().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let data = directory.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let error = install_runtime(&plan, &[archive], &data, || false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("required interpreter entry point")
+        );
+        assert!(!data.join("runtimes").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_requires_interpreter_execute_permission_for_its_owner() {
+        for mode in [0o644, 0o010] {
+            let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            let mut tar = Builder::new(encoder);
+            let mut header = Header::new_gnu();
+            let content = b"synthetic non-executable interpreter";
+            header.set_size(content.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            tar.append_data(&mut header, "python/bin/python3.11", content.as_slice())
+                .unwrap();
+            let bytes = tar.into_inner().unwrap().finish().unwrap();
+            let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+            plan.required_executable = Some(PathBuf::from("python/bin/python3.11"));
+            let directory = tempfile::tempdir().unwrap();
+            let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+            let error = install_runtime(&plan, &[archive], directory.path(), || false).unwrap_err();
+            assert!(error.to_string().contains("not executable"));
+            assert!(!directory.path().join("runtimes").exists());
+        }
+    }
+
+    #[test]
+    fn bootstrap_materializes_verified_interpreter_and_uninstalls_without_residue() {
+        let bytes = tar_fixture(&[(
+            "python/bin/python3.11",
+            b"synthetic interpreter; never execute",
+        )]);
+        let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        plan.required_executable = Some(PathBuf::from("python/bin/python3.11"));
+        let directory = tempfile::tempdir().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let data = directory.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let installed = install_runtime(&plan, &[archive], &data, || false).unwrap();
+        assert_eq!(
+            fs::read(installed.path.join(plan.required_executable().unwrap())).unwrap(),
+            b"synthetic interpreter; never execute"
+        );
+        uninstall_runtime(&data, &installed.id, &installed.version).unwrap();
+        assert!(!data.join("runtimes").exists());
+    }
+
+    #[test]
+    fn installed_runtime_lookup_is_read_only_and_checks_receipt_pins() {
+        let bytes = tar_fixture(&[("python/bin/python3.11", b"synthetic interpreter")]);
+        let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        plan.required_executable = Some(PathBuf::from("python/bin/python3.11"));
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        assert!(find_installed_runtime(&plan, &data).unwrap().is_none());
+        assert!(!directory.path().join("runtimes").exists());
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let installed = install_runtime(&plan, &[archive], &data, || false).unwrap();
+        assert_eq!(
+            find_installed_runtime(&plan, &data).unwrap(),
+            Some(installed.clone())
+        );
+        let receipt_path = installed.path.join(RECEIPT_FILE);
+        let mut receipt: InstallReceipt =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        receipt.archives[0].sha256 = "0".repeat(64);
+        fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(find_installed_runtime(&plan, &data).is_err());
+        assert!(installed.path.exists());
+    }
+
+    #[test]
+    fn installed_runtime_lookup_rejects_missing_interpreter() {
+        let bytes = tar_fixture(&[("python/bin/python3.11", b"synthetic interpreter")]);
+        let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        plan.required_executable = Some(PathBuf::from("python/bin/python3.11"));
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let installed = install_runtime(&plan, &[archive], &data, || false).unwrap();
+        fs::remove_file(installed.path.join(plan.required_executable().unwrap())).unwrap();
+        assert!(find_installed_runtime(&plan, &data).is_err());
+        assert!(installed.path.join(RECEIPT_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_runtime_lookup_rejects_a_symlink_above_the_data_directory() {
+        use std::os::unix::fs::symlink;
+        let bytes = tar_fixture(&[("fixture", b"synthetic runtime")]);
+        let plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let actual = root.join("actual");
+        let data = actual.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        install_runtime(&plan, &[archive], &data, || false).unwrap();
+        let alias = root.join("alias");
+        symlink(&actual, &alias).unwrap();
+        assert!(find_installed_runtime(&plan, &alias.join("data")).is_err());
+        assert!(find_installed_runtime(&plan, &data).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_runtime_lookup_rejects_links_and_lost_execute_permission() {
+        use std::os::unix::{fs::PermissionsExt, fs::symlink};
+        let bytes = tar_fixture(&[("python/bin/python3.11", b"synthetic interpreter")]);
+        let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        plan.required_executable = Some(PathBuf::from("python/bin/python3.11"));
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let installed = install_runtime(&plan, &[archive], &data, || false).unwrap();
+        let receipt = installed.path.join(RECEIPT_FILE);
+        let saved_receipt = directory.path().join("saved-receipt");
+        fs::rename(&receipt, &saved_receipt).unwrap();
+        symlink(&saved_receipt, &receipt).unwrap();
+        assert!(find_installed_runtime(&plan, &data).is_err());
+        fs::remove_file(&receipt).unwrap();
+        fs::rename(&saved_receipt, &receipt).unwrap();
+        let python = installed.path.join("python");
+        let saved_python = directory.path().join("saved-python");
+        fs::rename(&python, &saved_python).unwrap();
+        symlink(&saved_python, &python).unwrap();
+        assert!(find_installed_runtime(&plan, &data).is_err());
+        fs::remove_file(&python).unwrap();
+        fs::rename(&saved_python, &python).unwrap();
+        fs::set_permissions(
+            installed.path.join(plan.required_executable().unwrap()),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(find_installed_runtime(&plan, &data).is_err());
+        assert!(receipt.exists());
+    }
+
     fn synthetic_plan(format: ArchiveFormat, bytes: &[u8]) -> RuntimeInstallPlan {
         RuntimeInstallPlan {
+            required_executable: None,
             package: RuntimePackage {
                 id: "synthetic-runtime".into(),
                 version: "1.0.0".into(),
@@ -1837,6 +2270,24 @@ mod tests {
     }
 
     #[test]
+    fn tar_install_preserves_python_data_filenames() {
+        let paths = [
+            "python/lib/site-packages/jaraco/text/Lorem ipsum.txt",
+            "python/lib/site-packages/setuptools/launcher manifest.xml",
+            "python/lib/site-packages/setuptools/script (dev).tmpl",
+        ];
+        let bytes = tar_fixture(&paths.map(|path| (path, b"synthetic data".as_slice())));
+        let plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let (_directory, installed) = install_temp_archive(plan, &bytes);
+        for path in paths {
+            assert_eq!(
+                fs::read(installed.path.join(path)).unwrap(),
+                b"synthetic data"
+            );
+        }
+    }
+
+    #[test]
     fn archive_paths_reject_platform_reserved_and_traversal_names() {
         for path in [
             "../escape",
@@ -1844,10 +2295,17 @@ mod tests {
             "C:/drive",
             "bin\\server",
             "CON.txt",
+            "CON .txt",
+            "COM1 .dll",
+            "lpt9 .log",
             "COM1.dll",
             "LPT9",
             "dir/../escape",
             "foo//bar",
+            "dir/trailing ",
+            "dir/trailing.",
+            "dir/file:stream",
+            "dir/tab\tname",
         ] {
             assert!(
                 validate_archive_path(path, false).is_err(),

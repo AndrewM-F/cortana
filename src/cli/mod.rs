@@ -14,6 +14,12 @@ mod maintenance;
 mod memory;
 mod models;
 mod query;
+mod runtime;
+mod runtime_environment;
+mod runtime_environment_inventory;
+mod runtime_environment_remove;
+mod runtime_environment_store;
+mod runtime_process;
 mod services;
 mod source_removal;
 mod sources;
@@ -23,7 +29,7 @@ mod team;
 
 pub(crate) use self::{
     acl::*, args::*, audit::*, connector::*, connector_supervisor::*, identity::*, ingest::*,
-    maintenance::*, memory::*, models::*, query::*, services::*, sources::*, sync::*,
+    maintenance::*, memory::*, models::*, query::*, runtime::*, services::*, sources::*, sync::*,
     sync_bundle::*, team::*,
 };
 pub(crate) use source_removal::*;

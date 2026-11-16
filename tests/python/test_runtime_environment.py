@@ -480,7 +480,7 @@ def test_cancellation_rolls_back_environment_and_allows_retry(tmp_path, monkeypa
     assert not list(root.glob(".runtime-pending-*"))
     assert sentinel.read_text() == "preserve another runtime"
     if phase == "download":
-        assert list((root / "archive-cache").iterdir()) == []
+        assert {path.name for path in (root / "archive-cache").iterdir()} == {".cortana-cache.json"}
     cancelled = False
     monkeypatch.setattr(tarfile.TarFile, "extractall", extract)
     installed = runtime.install_environment(
@@ -572,3 +572,48 @@ def test_retry_reclaims_matching_pending_stage_from_another_operation(tmp_path, 
     )
     assert result.python.is_file()
     assert not (partial / ".archive-download-interrupted").exists()
+
+
+def test_model_commands_confine_generated_caches_and_temporary_files(tmp_path, monkeypatch):
+    plan, execute, fetch, calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+    result = runtime.install_environment(
+        plan, root, accepted_digest=plan.approval_digest, execute=execute, fetch=fetch
+    )
+    for _args, options in calls:
+        env = options["env"]
+        for key in [
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "HF_HOME",
+            "TORCH_HOME",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "XDG_CACHE_HOME",
+        ]:
+            assert Path(env[key]).is_relative_to(result.directory), key
+        assert Path(env["TMPDIR"]).is_dir()
+    receipt = json.loads((result.directory / ".cortana-runtime.json").read_text())
+    assert receipt["contract_version"] == "cortana.python-runtime-install.v2"
+    assert len(receipt["installation_id"]) == 32
+    for name in ["archive-cache", "wheel-cache"]:
+        owner = json.loads((root / name / ".cortana-cache.json").read_text())
+        assert owner["contract_version"] == "cortana.python-runtime-cache.v1"
+        assert owner["kind"] == name
+        assert len(owner["cache_id"]) == 32
+
+
+def test_managed_cache_refuses_to_claim_an_existing_unmarked_directory(tmp_path, monkeypatch):
+    plan, execute, fetch, _calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+    cache = root / "archive-cache"
+    cache.mkdir(parents=True)
+    sentinel = cache / "unowned.txt"
+    sentinel.write_text("preserve unowned cache data")
+    with pytest.raises(ValueError, match="cache"):
+        runtime.install_environment(
+            plan, root, accepted_digest=plan.approval_digest, execute=execute, fetch=fetch
+        )
+    assert sentinel.read_text() == "preserve unowned cache data"
+    assert not (cache / ".cortana-cache.json").exists()
+    assert not (root / plan.approval_digest).exists()

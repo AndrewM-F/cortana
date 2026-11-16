@@ -124,8 +124,11 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Models { catalog, action }) = cli.command.as_ref() {
         return manage_models(catalog, action).await;
     }
-    if let Some(Command::Hardware { json }) = cli.command.as_ref() {
-        let directory = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+    if let Some(Command::Hardware { json, data_dir }) = cli.command.as_ref() {
+        let directory = data_dir
+            .clone()
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(std::env::temp_dir);
         let report = cortana::hardware::probe(&directory).await;
         if *json {
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -163,6 +166,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         return Ok(());
+    }
+    if let Some(Command::Runtime { action }) = cli.command.as_ref() {
+        return manage_runtime(action).await;
     }
     if let Some(Command::Init {
         connector_command,
@@ -1039,7 +1045,8 @@ async fn run(cli: Cli) -> Result<()> {
             | Command::Memory { .. }
             | Command::ExportVault { .. }
             | Command::Sync { plan: true, .. }
-            | Command::SyncFiles { plan: true, .. },
+            | Command::SyncFiles { plan: true, .. }
+            | Command::Runtime { .. },
         )
         | None => unreachable!(),
     }

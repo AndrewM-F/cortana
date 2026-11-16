@@ -45,6 +45,14 @@ pub(crate) enum Command {
     Hardware {
         #[arg(long)]
         json: bool,
+        /// Directory whose volume capacity should be reported.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Plan and manage the pinned standalone Python bootstrap.
+    Runtime {
+        #[command(subcommand)]
+        action: RuntimeAction,
     },
     /// Inspect a release-signed model catalog without starting services.
     Models {
@@ -1205,4 +1213,117 @@ pub(crate) struct ModelSelection {
     pub(crate) quantization: String,
     #[arg(long, help = "Existing Cortana data directory")]
     pub(crate) data_dir: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RuntimeAction {
+    /// List owned model environments without starting Python or checking model health.
+    #[command(name = "environment-list")]
+    EnvironmentList {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Preview removal of one owned model environment and its eligible caches.
+    #[command(name = "environment-uninstall-plan")]
+    EnvironmentUninstallPlan {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        environment: String,
+    },
+    /// Remove the model environment identified by a fresh removal approval.
+    #[command(name = "environment-uninstall")]
+    EnvironmentUninstall {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        accept_plan: String,
+    },
+    /// Install or reuse the exact managed model environment approved by its current plan.
+    #[command(name = "environment-install")]
+    EnvironmentInstall {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        resources: PathBuf,
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: RuntimeEnvironmentBackend,
+        #[arg(long)]
+        accept_plan: String,
+        #[arg(long, hide = true)]
+        cancel_file: Option<PathBuf>,
+    },
+    /// Preview a destination-bound model environment without installing it.
+    #[command(name = "environment-plan")]
+    EnvironmentPlan {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        resources: PathBuf,
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: RuntimeEnvironmentBackend,
+    },
+    /// Inspect an owned bootstrap installation without changing files.
+    #[command(name = "bootstrap-status")]
+    Status {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Inspect the interpreter archive and exact installation approval digest.
+    #[command(name = "bootstrap-plan")]
+    Plan {
+        #[arg(
+            long,
+            help = "Cortana data directory; it must exist before installation"
+        )]
+        data_dir: PathBuf,
+        #[arg(long, value_enum, default_value = "install")]
+        operation: RuntimeOperation,
+    },
+    /// Verify and install a downloaded interpreter archive using its approved plan.
+    #[command(name = "bootstrap-install")]
+    Install {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long, hide = true)]
+        cancel_file: Option<PathBuf>,
+        #[arg(long)]
+        accept_plan: String,
+    },
+    /// Remove only the bootstrap installation identified by an approved plan.
+    #[command(name = "bootstrap-uninstall")]
+    Uninstall {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        accept_plan: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum RuntimeOperation {
+    Install,
+    Uninstall,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RuntimeEnvironmentBackend {
+    Cpu,
+    Cuda,
+    Rocm,
+}
+
+impl RuntimeEnvironmentBackend {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+        }
+    }
 }

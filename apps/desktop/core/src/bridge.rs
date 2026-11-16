@@ -99,8 +99,12 @@ pub const COMMANDS: &[&str] = &[
     "desktop_installer_start",
     "desktop_runtime_bootstrap_plan",
     "desktop_runtime_bootstrap_install",
+    "desktop_hardware_probe",
+    "desktop_runtime_environment_list",
     "desktop_runtime_environment_plan",
     "desktop_runtime_environment_install",
+    "desktop_runtime_environment_uninstall_plan",
+    "desktop_runtime_environment_uninstall",
     "desktop_installer_status",
     "desktop_installer_cancel",
     "desktop_source_validation_start",
@@ -302,6 +306,20 @@ struct EnvironmentPlanArgs {
 struct EnvironmentInstallArgs {
     #[serde(default)]
     backend: crate::environment::Backend,
+    accept_plan: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentRemovalPlanArgs {
+    environment: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentRemovalArgs {
+    environment: String,
     accept_plan: String,
     approved: bool,
 }
@@ -549,6 +567,36 @@ pub async fn dispatch(
         "desktop_services_action_all" => {
             let ApprovedActionArgs { action, approved } = parse_args(&command, args)?;
             to_value(services::action_all(cli, config_path, &action, approved).await?)
+        }
+        "desktop_runtime_environment_uninstall_plan" => {
+            let EnvironmentRemovalPlanArgs { environment } = parse_args(&command, args)?;
+            to_value(crate::environment_removal::prepare(cli, config_path, &environment).await?)
+        }
+        "desktop_runtime_environment_uninstall" => {
+            let EnvironmentRemovalArgs {
+                environment,
+                accept_plan,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(
+                installer
+                    .start_environment_removal(
+                        cli,
+                        config_path,
+                        &environment,
+                        &accept_plan,
+                        approved,
+                    )
+                    .await?,
+            )
+        }
+        "desktop_hardware_probe" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            to_value(crate::hardware::load(cli, config_path).await?)
+        }
+        "desktop_runtime_environment_list" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            to_value(crate::environment_inventory::load(cli, config_path).await?)
         }
         "desktop_runtime_environment_plan" => {
             let EnvironmentPlanArgs { backend } = parse_args(&command, args)?;
@@ -1813,6 +1861,40 @@ mod tests {
         assert_eq!(error(1), "vault export requires explicit approval");
         assert_eq!(error(2), "invalid vault export job id");
         assert_eq!(error(3), "vault export job was not found");
+    }
+
+    #[test]
+    fn diagnostic_commands_reject_renderer_paths_before_any_native_request() {
+        for command in ["desktop_runtime_environment_list", "desktop_hardware_probe"] {
+            let directory = tempfile::tempdir().unwrap();
+            let request = json!({"id":1,"command":command,"args":{"data_dir":"/arbitrary"}})
+                .to_string()
+                + "\n";
+            let replies = run(&context(&directory), request.as_bytes());
+            assert!(replies[0]["error"].as_str().unwrap().contains("data_dir"));
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn removal_commands_reject_unapproved_requests_and_renderer_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = [
+            json!({"id":1,"command":"desktop_runtime_environment_uninstall","args":{"approved":false,"accept_plan":"unapproved","environment":"a".repeat(64)}}),
+            json!({"id":2,"command":"desktop_runtime_environment_uninstall","args":{"approved":true,"accept_plan":"unapproved","environment":"a".repeat(64),"data_dir":"/arbitrary"}}),
+            json!({"id":3,"command":"desktop_runtime_environment_uninstall_plan","args":{"environment":"../outside"}}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        let replies = run(&context(&directory), input.as_bytes());
+        let error = |id: u64| {
+            replies.iter().find(|reply| reply["id"] == id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(error(1), "runtime removal requires explicit approval");
+        assert!(error(2).contains("data_dir"));
+        assert_eq!(error(3), "invalid model environment identifier");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
