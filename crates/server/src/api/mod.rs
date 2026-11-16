@@ -48,6 +48,7 @@ use crate::{
     retrieval,
     source_status::{self, ConfiguredSourceStatus},
     store::{AuditEvent, DocumentCursor, DocumentPage, DocumentSummary, Store, StoreStats},
+    supervisor,
 };
 
 #[cfg(test)]
@@ -96,6 +97,7 @@ pub struct AppState {
     memory_defaults: crate::memory::MemoryDefaults,
     audit_max_events: usize,
     auth_config_path: Option<std::path::PathBuf>,
+    runtime_status_path: Option<std::path::PathBuf>,
     status_stats_cache: Arc<Mutex<HashMap<String, CachedStatusStats>>>,
     /// Present only when this server runs from an installed App Library
     /// add-on root; enables the loopback lane and proposal routes.
@@ -159,12 +161,14 @@ impl AppState {
             memory_defaults: crate::memory::MemoryDefaults::default(),
             audit_max_events: crate::config::AuthConfig::default().audit_max_events,
             auth_config_path: None,
+            runtime_status_path: None,
             status_stats_cache: Arc::new(Mutex::new(HashMap::new())),
             addon: None,
         }
     }
 
     pub fn with_config(mut self, config: &Config, scheduled: bool) -> Self {
+        self.runtime_status_path = Some(supervisor::status_path(&config.data_dir));
         self.ingestion = Arc::new(IngestionStatus::from_config(config, scheduled));
         self.workspaces = Arc::new(config.workspaces.clone());
         self.graph_edge_kinds = Arc::new(
@@ -847,6 +851,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
+        .route("/v1/runtime", get(runtime_status))
         .route("/v1/provider/capabilities", get(provider_capabilities))
         .route("/v1/documents", get(list_documents))
         .route("/v1/documents/{id}", get(document))
@@ -1010,7 +1015,7 @@ async fn authorize(
         return rate_limited_error(retry_after);
     }
     let required_scope = match path {
-        "/metrics" | "/v1/audit" | "/v1/auth/reload" => ADMIN_SCOPE,
+        "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/runtime" => ADMIN_SCOPE,
         path if path.starts_with("/v1/sync/") => ADMIN_SCOPE,
         "/v1/memory"
         | "/v1/memory/recall"

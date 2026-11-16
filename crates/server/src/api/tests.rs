@@ -328,6 +328,104 @@ async fn sync_endpoints_require_admin_and_surface_status() {
 }
 
 #[tokio::test]
+async fn runtime_status_and_logs_are_available_only_to_an_admin() {
+    let (directory, state) = test_state();
+    let status_path = crate::supervisor::status_path(directory.path());
+    std::fs::create_dir_all(status_path.parent().expect("status parent"))
+        .expect("create status directory");
+    std::fs::write(
+        &status_path,
+        serde_json::to_vec(&crate::supervisor::RuntimeStatus {
+            updated_at_unix_seconds: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_secs(),
+            children: vec![crate::supervisor::RuntimeChildStatus {
+                name: "embedding".into(),
+                state: "running".into(),
+                pid: Some(42),
+                restarts: 1,
+                restart_backoff_seconds: None,
+                last_exit_code: Some(1),
+                rss_mb: Some(256),
+                gpu_memory_mb: None,
+                last_error: None,
+                log: "fixture log".into(),
+                readiness_basis: "process_liveness".into(),
+                rss_state: "unknown".into(),
+                rss_reason: Some("fixture does not expose RSS".into()),
+                ..crate::supervisor::RuntimeChildStatus::default()
+            }],
+        })
+        .expect("serialize status"),
+    )
+    .expect("write status");
+
+    let mut config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    config
+        .environment
+        .insert("STATUS_TOKEN".into(), "status-secret".into());
+    config
+        .environment
+        .insert("ADMIN_TOKEN".into(), "admin-secret".into());
+    config.auth.tokens = vec![
+        AuthTokenConfig {
+            principal: "status-agent".into(),
+            token_env: "STATUS_TOKEN".into(),
+            scopes: vec![STATUS_SCOPE.into()],
+            acl: Vec::new(),
+        },
+        AuthTokenConfig {
+            principal: "owner".into(),
+            token_env: "ADMIN_TOKEN".into(),
+            scopes: vec![ADMIN_SCOPE.into()],
+            acl: Vec::new(),
+        },
+    ];
+    let policy = AuthPolicy::from_config(&config).expect("auth policy");
+    let app = router(state.with_config(&config, false).with_auth_policy(policy));
+    let request = |token: &str| {
+        request_builder()
+            .uri("/v1/runtime")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request")
+    };
+
+    let denied = app
+        .clone()
+        .oneshot(request("status-secret"))
+        .await
+        .expect("status-scope response");
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let allowed = app
+        .oneshot(request("admin-secret"))
+        .await
+        .expect("admin response");
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let body = to_bytes(allowed.into_body(), 64 * 1024)
+        .await
+        .expect("runtime status body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("runtime status JSON");
+    assert_eq!(value["children"][0]["rss_mb"], 256);
+    assert_eq!(
+        value["children"][0]["gpu_memory_mb"],
+        serde_json::Value::Null
+    );
+    assert_eq!(value["children"][0]["log"], "fixture log");
+    assert_eq!(value["children"][0]["readiness_basis"], "process_liveness");
+    assert_eq!(value["children"][0]["rss_state"], "unknown");
+    assert_eq!(
+        value["children"][0]["rss_reason"],
+        "fixture does not expose RSS"
+    );
+}
+
+#[tokio::test]
 async fn code_symbol_api_returns_revision_aware_exact_definitions() {
     let (_directory, state) = test_state();
     let store = state.store.clone();

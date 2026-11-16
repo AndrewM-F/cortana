@@ -1,160 +1,41 @@
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::{Client, StatusCode, Url};
-use tokio::process::{Child, Command};
 
 use crate::config::Config;
-use crate::shutdown::ShutdownSignal;
+
+mod runtime;
+
+pub use runtime::{RuntimeChildStatus, RuntimeStatus};
+
+pub fn status_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    runtime::status_path(data_dir)
+}
+
+pub fn read_status(path: &std::path::Path) -> anyhow::Result<RuntimeStatus> {
+    runtime::read_status(path)
+}
 
 const EMBEDDING_PROBE_TIMEOUT_SECONDS: u64 = 5;
+const MAX_EMBEDDING_PROBE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONSECUTIVE_PROBE_FAILURES: u32 = 3;
+const MIN_RESTART_BACKOFF_SECONDS: u64 = 1;
+const MAX_RESTART_BACKOFF_SECONDS: u64 = 60;
+
+// Runtime children remain supervised indefinitely; the delay is capped so a
+// transient local service failure can recover without exhausting resources.
+fn restart_backoff(failures: u32) -> Duration {
+    let multiplier = 1_u64.checked_shl(failures.min(6)).unwrap_or(u64::MAX);
+    Duration::from_secs(
+        MIN_RESTART_BACKOFF_SECONDS
+            .saturating_mul(multiplier)
+            .min(MAX_RESTART_BACKOFF_SECONDS),
+    )
+}
 
 pub async fn run_embedding(config: &Config) -> Result<()> {
-    let (program, arguments) = embedding_command(config)?;
-    let probe_url = embedding_probe_url(config)?;
-    let health_url = embedding_health_url(config)?;
-    let client = Client::builder()
-        .timeout(embedding_probe_timeout())
-        .build()?;
-    tracing::info!(
-        program,
-        model = config.embedding.model,
-        %probe_url,
-        "starting local embedding service"
-    );
-    // Install the signal listeners before the child exists and keep them for
-    // the whole loop, so a SIGTERM arriving mid-tick still stops the child
-    // instead of orphaning it.
-    let mut shutdown = ShutdownSignal::install().context("install shutdown signal handlers")?;
-    let limit = config.embedding.service.memory_limit_mb;
-    if limit > 0 && !RESIDENT_MEMORY_SUPPORTED {
-        tracing::warn!(
-            limit,
-            "embedding.service.memory_limit_mb is not enforced on this platform"
-        );
-    }
-    let mut child = spawn_embedding_service(&program, &arguments, config)?;
-
-    let startup = Duration::from_secs(config.embedding.service.startup_timeout_seconds);
-    if !wait_until_healthy(
-        &mut child,
-        &client,
-        &probe_url,
-        config,
-        startup,
-        &mut shutdown,
-    )
-    .await?
-    {
-        stop(&mut child).await;
-        return Ok(());
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(10));
-    // A restart can wait minutes for the child to become healthy; the default
-    // burst would then fire every missed tick back to back and probe a
-    // just-started service many times in a row.
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut consecutive_probe_failures = 0;
-    loop {
-        tokio::select! {
-            () = shutdown.recv() => {
-                stop(&mut child).await;
-                return Ok(());
-            }
-            _ = interval.tick() => {
-                if let Some(status) = child.try_wait()? {
-                    anyhow::bail!("embedding service exited: {status}");
-                }
-                if limit > 0
-                    && RESIDENT_MEMORY_SUPPORTED
-                    && resident_memory_mb(child.id()).await.is_some_and(|memory| memory > limit)
-                {
-                    stop(&mut child).await;
-                    anyhow::bail!("embedding service exceeded its {limit} MiB memory limit");
-                }
-                // Keep the recurring check lightweight. A real embedding request can
-                // legitimately queue behind a large ingestion batch and would make a
-                // healthy child look dead to the supervisor. Startup/restart still
-                // uses the vector probe below, while the steady-state check only
-                // verifies that the local service is responding.
-                if !liveness_healthy(&client, &health_url, &probe_url, config).await {
-                    consecutive_probe_failures += 1;
-                    tracing::warn!(
-                        consecutive_failures = consecutive_probe_failures,
-                        "real embedding probe failed"
-                    );
-                    if consecutive_probe_failures >= MAX_CONSECUTIVE_PROBE_FAILURES {
-                        tracing::warn!(
-                            consecutive_failures = consecutive_probe_failures,
-                            "restarting unresponsive embedding service"
-                        );
-                        stop(&mut child).await;
-                        child = spawn_embedding_service(&program, &arguments, config)?;
-                        if !wait_until_healthy(
-                            &mut child,
-                            &client,
-                            &probe_url,
-                            config,
-                            startup,
-                            &mut shutdown,
-                        )
-                        .await?
-                        {
-                            stop(&mut child).await;
-                            return Ok(());
-                        }
-                        consecutive_probe_failures = 0;
-                    }
-                } else {
-                    consecutive_probe_failures = 0;
-                }
-            }
-        }
-    }
-}
-
-fn spawn_embedding_service(program: &str, arguments: &[String], config: &Config) -> Result<Child> {
-    Command::new(program)
-        .args(arguments)
-        .envs(&config.environment)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("failed to start embedding service {program}"))
-}
-
-async fn wait_until_healthy(
-    child: &mut Child,
-    client: &Client,
-    probe_url: &Url,
-    config: &Config,
-    startup: Duration,
-    shutdown: &mut ShutdownSignal,
-) -> Result<bool> {
-    let started = tokio::time::Instant::now();
-    loop {
-        if healthy(client, probe_url, config).await {
-            tracing::info!(pid = child.id(), "embedding service is healthy");
-            return Ok(true);
-        }
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!("embedding service exited before becoming healthy: {status}");
-        }
-        anyhow::ensure!(
-            started.elapsed() < startup,
-            "embedding service did not become healthy within {} seconds",
-            startup.as_secs()
-        );
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
-            () = shutdown.recv() => return Ok(false),
-        }
-    }
+    runtime::run(config).await
 }
 
 fn embedding_probe_timeout() -> Duration {
@@ -239,22 +120,73 @@ fn embedding_health_url(config: &Config) -> Result<Url> {
 }
 
 async fn healthy(client: &Client, url: &Url, config: &Config) -> bool {
+    if config.embedding.dimension == 0 {
+        return false;
+    }
     let request = serde_json::json!({
         "model": config.embedding.model,
         "input": ["__cortana_probe__"],
     });
-    let Ok(response) = client.post(url.clone()).json(&request).send().await else {
+    let Some(request_builder) = authorized_probe_request(client.post(url.clone()), config) else {
+        return false;
+    };
+    let Ok(response) = request_builder.json(&request).send().await else {
         return false;
     };
     if !response.status().is_success() {
         return false;
     }
-    response
-        .json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|value| value["data"][0]["embedding"].as_array().map(Vec::len))
-        == Some(config.embedding.dimension)
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_EMBEDDING_PROBE_RESPONSE_BYTES as u64)
+    {
+        return false;
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return false,
+        };
+        if body.len().saturating_add(chunk.len()) > MAX_EMBEDDING_PROBE_RESPONSE_BYTES {
+            return false;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return false;
+    };
+    let Some(data) = value.get("data").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let [entry] = data.as_slice() else {
+        return false;
+    };
+    if entry.get("index").and_then(serde_json::Value::as_u64) != Some(0) {
+        return false;
+    }
+    let Some(vector) = entry.get("embedding").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    vector.len() == config.embedding.dimension
+        && vector
+            .iter()
+            .all(|value| value.as_f64().is_some_and(|value| value.is_finite()))
+}
+
+fn authorized_probe_request(
+    request: reqwest::RequestBuilder,
+    config: &Config,
+) -> Option<reqwest::RequestBuilder> {
+    match config.embedding.api_key_env.as_deref() {
+        None => Some(request),
+        Some(name) => config
+            .environment_value(name)
+            .filter(|token| !token.is_empty())
+            .map(|token| request.bearer_auth(token)),
+    }
 }
 
 async fn liveness_healthy(
@@ -263,7 +195,10 @@ async fn liveness_healthy(
     probe_url: &Url,
     config: &Config,
 ) -> bool {
-    match client.get(health_url.clone()).send().await {
+    let Some(request) = authorized_probe_request(client.get(health_url.clone()), config) else {
+        return false;
+    };
+    match request.send().await {
         Ok(response) if response.status().is_success() => true,
         // Custom local providers may not expose TEI's /health endpoint. Keep
         // them compatible by falling back to the validated vector probe only
@@ -275,39 +210,130 @@ async fn liveness_healthy(
     }
 }
 
-/// `resident_memory_mb` shells out to `ps`, which Windows does not have.
-const RESIDENT_MEMORY_SUPPORTED: bool = cfg!(unix);
-
-async fn resident_memory_mb(pid: Option<u32>) -> Option<u64> {
-    let output = Command::new("ps")
-        .args(["-p", &pid?.to_string(), "-o", "rss="])
-        .output()
-        .await
-        .ok()?;
-    let kib = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(kib.div_ceil(1024))
-}
-
-async fn stop(child: &mut Child) {
-    tracing::info!(pid = child.id(), "stopping embedding service");
-    let _ = child.kill().await;
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{net::SocketAddr, process::Command, sync::Arc, time::Duration};
 
     use axum::{
         Json, Router,
-        http::StatusCode,
+        body::Body,
+        http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION},
+        response::{IntoResponse, Response},
         routing::{get, post},
     };
+    use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
     use super::*;
+
+    struct ProbeFixture {
+        address: SocketAddr,
+        shutdown: Option<oneshot::Sender<()>>,
+        task: Option<JoinHandle<()>>,
+        directory: tempfile::TempDir,
+    }
+
+    async fn start_probe_fixture(app: Router, name: &str) -> ProbeFixture {
+        let directory = tempfile::tempdir().expect("fixture ledger directory");
+        let ledger_path = directory.path().join("listener-ledger.json");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&serde_json::json!({
+                "owner": "supervisor probe fixture",
+                "name": name,
+                "state": "planned",
+                "pid": std::process::id(),
+                "address": ["127.0.0.1", 0],
+            }))
+            .expect("serialize planned ledger"),
+        )
+        .expect("write planned ledger before listener bind");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe fixture");
+        let address = listener.local_addr().expect("probe fixture address");
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger_path).expect("read planned ledger"))
+                .expect("parse planned ledger");
+        ledger["state"] = serde_json::json!("listening");
+        ledger["address"] = serde_json::json!([address.ip().to_string(), address.port()]);
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&ledger).expect("serialize ledger"),
+        )
+        .expect("write bound ledger before serving");
+
+        let (shutdown, shutdown_receiver) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_receiver.await;
+                })
+                .await
+                .expect("serve probe fixture");
+        });
+        ProbeFixture {
+            address,
+            shutdown: Some(shutdown),
+            task: Some(task),
+            directory,
+        }
+    }
+
+    impl ProbeFixture {
+        async fn stop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(task) = self.task.take() {
+                tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("fixture server stops within bound")
+                    .expect("fixture server task joins");
+            }
+            let ledger_path = self.directory.path().join("listener-ledger.json");
+            let mut ledger: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&ledger_path).expect("read fixture ledger"))
+                    .expect("parse fixture ledger");
+            ledger["state"] = serde_json::json!("stopped");
+            std::fs::write(
+                &ledger_path,
+                serde_json::to_vec(&ledger).expect("serialize ledger"),
+            )
+            .expect("write stopped ledger");
+            // Joining the server proves its listener closed; another fixture may reuse the port.
+            assert_eq!(ledger["state"], "stopped");
+        }
+    }
+
+    impl Drop for ProbeFixture {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+        }
+    }
+
+    fn local_probe_config(address: SocketAddr, api_key_env: Option<String>) -> Config {
+        Config {
+            embedding: crate::config::EmbeddingConfig {
+                base_url: format!("http://{address}/v1"),
+                api_key_env,
+                dimension: 2,
+                ..crate::config::EmbeddingConfig::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn restart_backoff_is_exponential_and_capped() {
+        assert_eq!(restart_backoff(0), Duration::from_secs(1));
+        assert_eq!(restart_backoff(1), Duration::from_secs(2));
+        assert_eq!(restart_backoff(2), Duration::from_secs(4));
+        assert_eq!(restart_backoff(10), Duration::from_secs(60));
+    }
 
     #[test]
     fn derives_local_tei_command_and_probe_url() {
@@ -379,29 +405,15 @@ mod tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind liveness server");
-        let address = listener.local_addr().expect("liveness address");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve liveness server");
-        });
-
-        let config = Config {
-            embedding: crate::config::EmbeddingConfig {
-                base_url: format!("http://{address}/v1"),
-                ..crate::config::EmbeddingConfig::default()
-            },
-            ..Config::default()
-        };
-        let client = Client::new();
+        let mut fixture = start_probe_fixture(app, "steady-state-liveness").await;
+        let config = local_probe_config(fixture.address, None);
+        let client = Client::builder().no_proxy().build().expect("probe client");
         let health_url = embedding_health_url(&config).expect("health URL");
         let probe_url = embedding_probe_url(&config).expect("probe URL");
 
         assert!(liveness_healthy(&client, &health_url, &probe_url, &config).await);
         assert_eq!(vector_probes.load(Ordering::SeqCst), 0);
+        fixture.stop().await;
     }
 
     #[tokio::test]
@@ -417,34 +429,324 @@ mod tests {
                     async move {
                         vector_probes.fetch_add(1, Ordering::SeqCst);
                         Json(serde_json::json!({
-                            "data": [{"embedding": [0.5]}]
+                            "data": [{"index": 0, "embedding": [0.5]}]
                         }))
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind fallback server");
-        let address = listener.local_addr().expect("fallback address");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve fallback server");
-        });
-
-        let config = Config {
-            embedding: crate::config::EmbeddingConfig {
-                base_url: format!("http://{address}/v1"),
-                dimension: 1,
-                ..crate::config::EmbeddingConfig::default()
-            },
-            ..Config::default()
-        };
-        let client = Client::new();
+        let mut fixture = start_probe_fixture(app, "custom-health-fallback").await;
+        let mut config = local_probe_config(fixture.address, None);
+        config.embedding.dimension = 1;
+        let client = Client::builder().no_proxy().build().expect("probe client");
         let health_url = embedding_health_url(&config).expect("health URL");
         let probe_url = embedding_probe_url(&config).expect("probe URL");
 
         assert!(liveness_healthy(&client, &health_url, &probe_url, &config).await);
         assert_eq!(vector_probes.load(Ordering::SeqCst), 1);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn startup_vector_probe_sends_the_configured_bearer_token() {
+        let token = "synthetic-startup-probe-token".to_string();
+        let expected_token = token.clone();
+        let vector_requests = Arc::new(AtomicUsize::new(0));
+        let seen_vector_requests = vector_requests.clone();
+        let health_requests = Arc::new(AtomicUsize::new(0));
+        let seen_health_requests = health_requests.clone();
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(
+                    move |headers: HeaderMap, Json(payload): Json<serde_json::Value>| {
+                        let expected_token = expected_token.clone();
+                        let seen_vector_requests = seen_vector_requests.clone();
+                        async move {
+                            seen_vector_requests.fetch_add(1, Ordering::SeqCst);
+                            let expected =
+                                HeaderValue::from_str(&format!("Bearer {expected_token}"))
+                                    .expect("fixture authorization header");
+                            if headers.get(AUTHORIZATION) != Some(&expected)
+                                || payload["input"] != serde_json::json!(["__cortana_probe__"])
+                            {
+                                return Err(StatusCode::UNAUTHORIZED);
+                            }
+                            Ok(Json(serde_json::json!({
+                                "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+                            })))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/health",
+                get(move |headers: HeaderMap| {
+                    let expected_token = token.clone();
+                    let seen_health_requests = seen_health_requests.clone();
+                    async move {
+                        seen_health_requests.fetch_add(1, Ordering::SeqCst);
+                        let expected = HeaderValue::from_str(&format!("Bearer {expected_token}"))
+                            .expect("fixture authorization header");
+                        if headers.get(AUTHORIZATION) == Some(&expected) {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }),
+            );
+        let mut fixture = start_probe_fixture(app, "authenticated-probe").await;
+        let env_name = format!("CORTANA_TEST_PROBE_{}", uuid::Uuid::new_v4().simple());
+        let mut config = local_probe_config(fixture.address, Some(env_name.clone()));
+        config
+            .environment
+            .insert(env_name, "synthetic-startup-probe-token".into());
+        let client = Client::builder().no_proxy().build().expect("probe client");
+
+        let startup_healthy = healthy(
+            &client,
+            &embedding_probe_url(&config).expect("embedding URL"),
+            &config,
+        )
+        .await;
+        let liveness_healthy = liveness_healthy(
+            &client,
+            &embedding_health_url(&config).expect("health URL"),
+            &embedding_probe_url(&config).expect("embedding URL"),
+            &config,
+        )
+        .await;
+        fixture.stop().await;
+
+        assert!(startup_healthy);
+        assert!(liveness_healthy);
+        assert_eq!(vector_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(health_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn configured_probe_secret_must_exist_and_match_the_provider() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen_requests = requests.clone();
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move |headers: HeaderMap| {
+                let seen_requests = seen_requests.clone();
+                async move {
+                    seen_requests.fetch_add(1, Ordering::SeqCst);
+                    let expected = HeaderValue::from_static("Bearer expected-fixture-token");
+                    if headers.get(AUTHORIZATION) == Some(&expected) {
+                        Json(serde_json::json!({
+                            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+                        }))
+                        .into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            }),
+        );
+        let mut fixture = start_probe_fixture(app, "missing-or-wrong-secret").await;
+        let client = Client::builder().no_proxy().build().expect("probe client");
+        let missing_name = format!("CORTANA_TEST_MISSING_{}", uuid::Uuid::new_v4().simple());
+        let missing_config = local_probe_config(fixture.address, Some(missing_name));
+        let missing_secret_healthy = healthy(
+            &client,
+            &embedding_probe_url(&missing_config).expect("embedding URL"),
+            &missing_config,
+        )
+        .await;
+
+        let wrong_name = format!("CORTANA_TEST_WRONG_{}", uuid::Uuid::new_v4().simple());
+        let mut wrong_config = local_probe_config(fixture.address, Some(wrong_name.clone()));
+        wrong_config
+            .environment
+            .insert(wrong_name, "wrong-fixture-token".into());
+        let wrong_secret_healthy = healthy(
+            &client,
+            &embedding_probe_url(&wrong_config).expect("embedding URL"),
+            &wrong_config,
+        )
+        .await;
+        fixture.stop().await;
+
+        assert!(!missing_secret_healthy);
+        assert!(!wrong_secret_healthy);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_probe_rejects_malformed_or_nonfinite_embedding_vectors() {
+        let responses = [
+            r#"{"data":[{"index":0,"embedding":["0.1",0.2]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1e999,0.2]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[0.1]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[0.1,0.2]},{"index":1,"embedding":[0.3,0.4]}]}"#,
+            r#"{"data":[{"embedding":[0.1,0.2]}]}"#,
+            r#"{"data":[{"index":1,"embedding":[0.1,0.2]}]}"#,
+        ];
+        let counter = Arc::new(AtomicUsize::new(0));
+        let seen_counter = counter.clone();
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move || {
+                let index = seen_counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(responses[index].to_string()))
+                        .expect("fixture response")
+                }
+            }),
+        );
+        let mut fixture = start_probe_fixture(app, "malformed-vectors").await;
+        let config = local_probe_config(fixture.address, None);
+        let client = Client::builder().no_proxy().build().expect("probe client");
+        let mut results = Vec::new();
+        for _ in 0..responses.len() {
+            results.push(
+                healthy(
+                    &client,
+                    &embedding_probe_url(&config).expect("embedding URL"),
+                    &config,
+                )
+                .await,
+            );
+        }
+        fixture.stop().await;
+
+        assert!(results.iter().all(|is_healthy| !is_healthy));
+        assert_eq!(counter.load(Ordering::SeqCst), responses.len());
+    }
+
+    #[tokio::test]
+    async fn startup_probe_rejects_responses_over_eight_mebibytes() {
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|| async {
+                let padding = "x".repeat(8 * 1024 * 1024);
+                let body = format!(
+                    r#"{{"data":[{{"index":0,"embedding":[0.1,0.2]}}],"padding":"{padding}"}}"#
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-length", body.len().to_string())
+                    .body(Body::from(body))
+                    .expect("large fixture response")
+            }),
+        );
+        let mut fixture = start_probe_fixture(app, "oversized-response").await;
+        let config = local_probe_config(fixture.address, None);
+        let client = Client::builder().no_proxy().build().expect("probe client");
+        let result = healthy(
+            &client,
+            &embedding_probe_url(&config).expect("embedding URL"),
+            &config,
+        )
+        .await;
+        fixture.stop().await;
+
+        assert!(!result);
+    }
+
+    #[test]
+    fn runtime_probe_client_ignores_proxy_environment_in_an_isolated_process() {
+        let directory = tempfile::tempdir().expect("proxy fixture ledger directory");
+        let ledger_path = directory.path().join("proxy-subprocess-ledger.json");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&serde_json::json!({
+                "owner": "supervisor proxy bypass test",
+                "state": "planned",
+                "pid": null,
+                "proxy_address": null,
+            }))
+            .expect("serialize planned subprocess ledger"),
+        )
+        .expect("write planned subprocess ledger before sentinel bind");
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy sentinel");
+        let proxy_address = proxy.local_addr().expect("proxy sentinel address");
+        let mut ledger: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&ledger_path).expect("read planned subprocess ledger"),
+        )
+        .expect("parse planned subprocess ledger");
+        ledger["proxy_address"] = serde_json::json!(proxy_address.to_string());
+        ledger["state"] = serde_json::json!("proxy_sentinel_bound");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&ledger).expect("serialize ledger"),
+        )
+        .expect("record proxy sentinel address");
+        drop(proxy);
+        ledger["state"] = serde_json::json!("proxy_sentinel_closed");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&ledger).expect("serialize ledger"),
+        )
+        .expect("record closed proxy sentinel");
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "supervisor::tests::proxy_bypass_subprocess_child",
+                "--nocapture",
+            ])
+            .env("CORTANA_TEST_PROXY_CHILD", "1")
+            .env("HTTP_PROXY", format!("http://{proxy_address}"))
+            .env("http_proxy", format!("http://{proxy_address}"))
+            .env("HTTPS_PROXY", format!("http://{proxy_address}"))
+            .env("https_proxy", format!("http://{proxy_address}"))
+            .env("ALL_PROXY", format!("http://{proxy_address}"))
+            .env("all_proxy", format!("http://{proxy_address}"))
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .spawn()
+            .expect("run isolated proxy test process");
+        ledger["pid"] = serde_json::json!(child.id());
+        ledger["state"] = serde_json::json!("subprocess_running");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&ledger).expect("serialize ledger"),
+        )
+        .expect("record subprocess process id");
+        let output = child
+            .wait_with_output()
+            .expect("wait for isolated proxy test process");
+        ledger["state"] = serde_json::json!("subprocess_stopped");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&ledger).expect("serialize ledger"),
+        )
+        .expect("record stopped subprocess");
+        assert!(
+            output.status.success(),
+            "proxy-bypass child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_bypass_subprocess_child() {
+        if std::env::var_os("CORTANA_TEST_PROXY_CHILD").is_none() {
+            return;
+        }
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|| async {
+                Json(serde_json::json!({
+                    "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+                }))
+            }),
+        );
+        let mut fixture = start_probe_fixture(app, "proxy-bypass-child").await;
+        let config = local_probe_config(fixture.address, None);
+        let client = runtime::probe_client().expect("runtime probe client");
+        let result = healthy(
+            &client,
+            &embedding_probe_url(&config).expect("embedding URL"),
+            &config,
+        )
+        .await;
+        fixture.stop().await;
+        assert!(result);
     }
 }

@@ -67,6 +67,29 @@ pub struct Config {
 pub struct RuntimeConfig {
     #[serde(default)]
     pub env_file: Option<PathBuf>,
+    #[serde(default)]
+    pub supervision: RuntimeSupervisionConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct RuntimeSupervisionConfig {
+    #[serde(default)]
+    pub reranker: RerankerServiceConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct RerankerServiceConfig {
+    /// Optional fixed executable and arguments for a local reranker runtime.
+    /// An empty command leaves the existing in-process reranker behavior alone.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Optional local health endpoint. If omitted, process liveness is used.
+    #[serde(default)]
+    pub health_url: Option<String>,
+    #[serde(default = "default_reranker_startup_timeout")]
+    pub startup_timeout_seconds: u64,
+    #[serde(default = "default_reranker_memory_limit")]
+    pub memory_limit_mb: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -459,6 +482,17 @@ impl Default for EmbeddingServiceConfig {
             command: Vec::new(),
             startup_timeout_seconds: default_embedding_startup_timeout(),
             memory_limit_mb: default_embedding_memory_limit(),
+        }
+    }
+}
+
+impl Default for RerankerServiceConfig {
+    fn default() -> Self {
+        Self {
+            command: Vec::new(),
+            health_url: None,
+            startup_timeout_seconds: default_reranker_startup_timeout(),
+            memory_limit_mb: default_reranker_memory_limit(),
         }
     }
 }
@@ -1213,6 +1247,14 @@ fn default_embedding_memory_limit() -> u64 {
     4_096
 }
 
+fn default_reranker_startup_timeout() -> u64 {
+    120
+}
+
+fn default_reranker_memory_limit() -> u64 {
+    2_048
+}
+
 fn default_ingestion_max_documents() -> usize {
     2_000
 }
@@ -1304,6 +1346,48 @@ fn default_project() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_supervision_config_is_additive_and_reranker_is_opt_in() {
+        let old_config: Config = toml::from_str("data_dir = \"/tmp/cortana\"").expect("old config");
+        assert!(old_config.runtime.supervision.reranker.command.is_empty());
+        assert_eq!(
+            old_config
+                .runtime
+                .supervision
+                .reranker
+                .startup_timeout_seconds,
+            120
+        );
+
+        let configured: Config = toml::from_str(
+            r#"
+            [runtime.supervision.reranker]
+            command = ["rerankd", "--port", "7410"]
+            health_url = "http://127.0.0.1:7410/health"
+            startup_timeout_seconds = 90
+            memory_limit_mb = 1536
+            "#,
+        )
+        .expect("reranker config");
+        assert_eq!(
+            configured.runtime.supervision.reranker.command,
+            ["rerankd", "--port", "7410"]
+        );
+        assert_eq!(
+            configured
+                .runtime
+                .supervision
+                .reranker
+                .health_url
+                .as_deref(),
+            Some("http://127.0.0.1:7410/health")
+        );
+        assert_eq!(
+            configured.runtime.supervision.reranker.memory_limit_mb,
+            1536
+        );
+    }
 
     #[test]
     fn graph_edge_derivations_can_be_disabled_without_changing_storage_config() {
@@ -1962,6 +2046,7 @@ mod tests {
         let mut config = Config {
             runtime: RuntimeConfig {
                 env_file: Some(path),
+                ..RuntimeConfig::default()
             },
             ..Config::default()
         };
@@ -1981,6 +2066,7 @@ mod tests {
         let mut config = Config {
             runtime: RuntimeConfig {
                 env_file: Some(path),
+                ..RuntimeConfig::default()
             },
             ..Config::default()
         };
@@ -2009,6 +2095,7 @@ mod tests {
         let mut config = Config {
             runtime: RuntimeConfig {
                 env_file: Some(path.clone()),
+                ..RuntimeConfig::default()
             },
             ..Config::default()
         };
@@ -2043,6 +2130,7 @@ mod tests {
         let mut config = Config {
             runtime: RuntimeConfig {
                 env_file: Some(linked),
+                ..RuntimeConfig::default()
             },
             ..Config::default()
         };
