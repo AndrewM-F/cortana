@@ -44,6 +44,8 @@ pub struct RuntimeStatus {
 #[serde(default)]
 pub struct RuntimeChildStatus {
     pub name: String,
+    pub model_alias: Option<String>,
+    pub runtime_binding: Option<String>,
     pub state: String,
     pub pid: Option<u32>,
     pub restarts: u32,
@@ -114,7 +116,10 @@ pub fn read_status(path: &Path) -> Result<RuntimeStatus> {
     );
     let mut status: RuntimeStatus =
         serde_json::from_slice(&bytes).context("parse supervisor status")?;
-    if unix_now().saturating_sub(status.updated_at_unix_seconds) > STATUS_STALE_AFTER_SECONDS {
+    let now = unix_now();
+    if status.updated_at_unix_seconds > now
+        || now.saturating_sub(status.updated_at_unix_seconds) > STATUS_STALE_AFTER_SECONDS
+    {
         for child in &mut status.children {
             child.state = "unknown".into();
             child.pid = None;
@@ -729,6 +734,15 @@ fn update_state(
 ) {
     status.update(RuntimeChildStatus {
         name: spec.name.into(),
+        model_alias: spec
+            .managed
+            .as_ref()
+            .and_then(|request| request.model_alias())
+            .map(String::from),
+        runtime_binding: spec
+            .managed
+            .as_ref()
+            .map(|request| request.runtime_binding().into()),
         state: state.into(),
         pid,
         restarts,
@@ -1322,28 +1336,7 @@ async fn probe(client: &reqwest::Client, spec: &ChildSpec, startup: bool) -> boo
             }
         }
         Probe::Http(None) => true,
-        Probe::Reranker(config) => {
-            let Some(profile) = config.query.local_reranker.as_ref() else {
-                return false;
-            };
-            let Ok(token) = cortana_core::auth::provider_secret(config, &profile.api_key_env)
-            else {
-                return false;
-            };
-            let Ok(Some(reranker)) = crate::rerank::configured_reranker(&config.query, token)
-            else {
-                return false;
-            };
-            reranker
-                .rerank(
-                    "synthetic readiness probe",
-                    &["synthetic readiness document".into()],
-                )
-                .await
-                .is_ok_and(|scores| {
-                    scores.len() == 1 && scores[0].index == 0 && scores[0].score.is_finite()
-                })
-        }
+        Probe::Reranker(config) => super::check_local_reranker(config).await == Some(true),
         Probe::Http(Some(url)) => client
             .get(url.clone())
             .send()
@@ -2407,6 +2400,131 @@ mod tests {
             status.children[0].last_error.as_deref(),
             Some("supervisor status heartbeat is stale")
         );
+    }
+
+    #[test]
+    fn future_status_cannot_claim_a_running_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.json");
+        write_status(
+            &path,
+            &RuntimeStatus {
+                updated_at_unix_seconds: unix_now().saturating_add(60),
+                children: vec![RuntimeChildStatus {
+                    name: "embedding".into(),
+                    state: "running".into(),
+                    pid: Some(42),
+                    ..RuntimeChildStatus::default()
+                }],
+            },
+        )
+        .unwrap();
+        let status = read_status(&path).unwrap();
+        assert_eq!(status.children[0].state, "unknown");
+        assert_eq!(status.children[0].pid, None);
+    }
+
+    #[test]
+    fn runtime_status_records_the_immutable_managed_alias_without_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.json");
+        let status = StatusStore::new(path.clone());
+        let mut config = Config::default();
+        config.embedding.base_url = "http://127.0.0.1:6999/v1".into();
+        config.embedding.model = format!("cortana-managed/{}", "a".repeat(64));
+        config.embedding.api_key_env = Some("CORTANA_SYNTHETIC_STATUS_TOKEN".into());
+        config
+            .environment
+            .insert("CORTANA_SYNTHETIC_STATUS_TOKEN".into(), "x".repeat(43));
+        config.embedding.service.managed = Some(serde_json::from_value(serde_json::json!({
+            "selection":{"catalog_digest":"a".repeat(64),"model_id":"synthetic/model","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"embed","context_tokens":2048},
+            "environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)
+        })).unwrap());
+        let mut spec = fixture_spec("embedding", "long", None);
+        spec.managed = Some(
+            super::super::managed::ManagedRequest::from_config(
+                &config,
+                cortana_core::model_catalog::ModelTask::Embed,
+            )
+            .unwrap(),
+        );
+        update_state(
+            &spec,
+            &status,
+            "starting",
+            Some(42),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let report = read_status(&path).unwrap();
+        assert_eq!(
+            report.children[0].model_alias.as_deref(),
+            Some(config.embedding.model.as_str())
+        );
+        assert_eq!(
+            report.children[0].runtime_binding.as_deref(),
+            Some(
+                super::super::managed::binding_digest(
+                    config.embedding.service.managed.as_ref().unwrap(),
+                    &config.embedding.model,
+                    &config.embedding.base_url
+                )
+                .unwrap()
+                .as_str()
+            )
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&"x".repeat(43)));
+        let old: RuntimeChildStatus =
+            serde_json::from_str(r#"{"name":"embedding","state":"running","pid":42}"#).unwrap();
+        assert_eq!(old.model_alias, None);
+        assert_eq!(old.runtime_binding, None);
+        config.embedding.model = "/private/synthetic-model-path".into();
+        spec.managed = Some(
+            super::super::managed::ManagedRequest::from_config(
+                &config,
+                cortana_core::model_catalog::ModelTask::Embed,
+            )
+            .unwrap(),
+        );
+        update_state(
+            &spec,
+            &status,
+            "restarting",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("synthetic-model-path")
+        );
+        spec.managed = None;
+        update_state(
+            &spec,
+            &status,
+            "starting",
+            Some(43),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(read_status(&path).unwrap().children[0].model_alias, None);
     }
 
     #[test]

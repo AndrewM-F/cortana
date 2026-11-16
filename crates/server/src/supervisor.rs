@@ -8,7 +8,10 @@ use crate::config::Config;
 mod managed;
 mod runtime;
 
-pub(crate) use managed::platform as current_model_platform;
+pub(crate) use managed::{
+    binding_digest as managed_binding_digest, platform as current_model_platform,
+    python_backend as managed_python_backend,
+};
 pub(crate) use runtime::bounded_command_output;
 pub use runtime::{RuntimeChildStatus, RuntimeStatus};
 
@@ -70,6 +73,31 @@ pub(crate) async fn check_local_embedding(config: &Config) -> Option<bool> {
         return Some(false);
     };
     Some(healthy(&client, &url, config).await)
+}
+
+pub(crate) async fn check_local_reranker(config: &Config) -> Option<bool> {
+    let profile = config.query.local_reranker.as_ref()?;
+    let Ok(token) = cortana_core::auth::provider_secret(config, &profile.api_key_env) else {
+        return Some(false);
+    };
+    let Ok(Some(reranker)) = crate::rerank::configured_reranker(&config.query, token) else {
+        return Some(false);
+    };
+    Some(
+        tokio::time::timeout(embedding_probe_timeout(), async {
+            reranker
+                .rerank(
+                    "synthetic readiness probe",
+                    &["synthetic readiness document".into()],
+                )
+                .await
+                .is_ok_and(|scores| {
+                    scores.len() == 1 && scores[0].index == 0 && scores[0].score.is_finite()
+                })
+        })
+        .await
+        .unwrap_or(false),
+    )
 }
 
 /// `host_str()` renders IPv6 hosts bracketed (`[::1]`), so loopback is
