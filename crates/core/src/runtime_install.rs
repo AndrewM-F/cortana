@@ -488,7 +488,7 @@ fn validate_registry(document: &RuntimeRegistryDocument) -> Result<()> {
         "runtime registry release metadata is invalid"
     );
     ensure!(
-        document.packages.len() == 11,
+        document.packages.len() == 12,
         "runtime registry does not contain the complete pinned llama.cpp asset set"
     );
     let mut package_ids = BTreeSet::new();
@@ -1471,16 +1471,41 @@ mod tests {
     }
 
     #[test]
+    fn apple_silicon_cpu_plan_needs_no_accelerator_abi() {
+        let registry = RuntimeRegistry::bundled().unwrap();
+        let plan = registry
+            .resolve(
+                &RuntimeHostProfile {
+                    os: RuntimeOperatingSystem::Macos,
+                    architecture: RuntimeArchitecture::Aarch64,
+                    verified_backend_abi: None,
+                    driver_major: None,
+                },
+                RuntimeBackend::Cpu,
+            )
+            .expect("Apple Silicon has a pinned CPU fallback");
+        assert_eq!(plan.id(), "llama.cpp-macos-aarch64-cpu");
+        assert_eq!(plan.backend(), RuntimeBackend::Cpu);
+        let archives = plan.archives().collect::<Vec<_>>();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].size_bytes, 16_914_602);
+        assert_eq!(
+            archives[0].sha256,
+            "952eeaf63ff612eec37a00f9bf2775a2de40c4f21724632c314fac12985781e8"
+        );
+    }
+
+    #[test]
     fn bundled_registry_resolves_only_host_compatible_pinned_packages() {
         let registry = RuntimeRegistry::bundled().expect("validate bundled registry");
-        assert_eq!(registry.packages.len(), 11);
+        assert_eq!(registry.packages.len(), 12);
         assert_eq!(
             registry
                 .packages
                 .iter()
                 .map(|package| package.archives.len())
                 .sum::<usize>(),
-            13
+            14
         );
         let cpu = registry
             .resolve(
