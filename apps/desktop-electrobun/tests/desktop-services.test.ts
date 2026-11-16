@@ -76,6 +76,21 @@ describe('bridge services', () => {
     )
     await services.dispatch('desktop_hardware_probe', {}, 'app-window')
     await services.dispatch('desktop_model_setup_plan', {}, 'app-window')
+    await services.dispatch(
+      'desktop_model_license_status',
+      { model_id: 'Synthetic/Embed', catalog_digest: 'a'.repeat(64) },
+      'app-window'
+    )
+    await services.dispatch(
+      'desktop_model_license_accept',
+      {
+        model_id: 'Synthetic/Embed',
+        catalog_digest: 'a'.repeat(64),
+        data_directory_fingerprint: 'b'.repeat(64),
+        approved: true,
+      },
+      'app-window'
+    )
     await services.dispatch('desktop_runtime_environment_list', {}, 'app-window')
     await services.dispatch('desktop_runtime_environment_plan', { backend: 'cpu' }, 'app-window')
     await services.dispatch(
@@ -102,6 +117,21 @@ describe('bridge services', () => {
       ],
       ['desktop_hardware_probe', {}, { timeoutMs: 20_000 }],
       ['desktop_model_setup_plan', {}, { timeoutMs: 25_000 }],
+      [
+        'desktop_model_license_status',
+        { model_id: 'Synthetic/Embed', catalog_digest: 'a'.repeat(64) },
+        { timeoutMs: 15_000 },
+      ],
+      [
+        'desktop_model_license_accept',
+        {
+          model_id: 'Synthetic/Embed',
+          catalog_digest: 'a'.repeat(64),
+          data_directory_fingerprint: 'b'.repeat(64),
+          approved: true,
+        },
+        { timeoutMs: 40_000 },
+      ],
       ['desktop_runtime_environment_list', {}, { timeoutMs: 20_000 }],
       ['desktop_runtime_environment_plan', { backend: 'cpu' }, { timeoutMs: 45_000 }],
       [

@@ -15,6 +15,7 @@ pub(crate) mod hardware;
 pub mod info;
 pub mod installer;
 pub mod links;
+pub(crate) mod model_license;
 pub(crate) mod model_setup;
 pub mod provider_models;
 pub mod readiness;

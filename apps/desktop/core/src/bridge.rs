@@ -101,6 +101,8 @@ pub const COMMANDS: &[&str] = &[
     "desktop_runtime_bootstrap_install",
     "desktop_hardware_probe",
     "desktop_model_setup_plan",
+    "desktop_model_license_accept",
+    "desktop_model_license_status",
     "desktop_runtime_environment_list",
     "desktop_runtime_environment_plan",
     "desktop_runtime_environment_install",
@@ -217,6 +219,22 @@ struct Request {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelLicenseArgs {
+    model_id: String,
+    catalog_digest: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelLicenseAcceptArgs {
+    model_id: String,
+    catalog_digest: String,
+    data_directory_fingerprint: String,
+    approved: bool,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -590,6 +608,30 @@ pub async fn dispatch(
                     )
                     .await?,
             )
+        }
+        "desktop_model_license_accept" => {
+            let ModelLicenseAcceptArgs {
+                model_id,
+                catalog_digest,
+                data_directory_fingerprint,
+                approved,
+            } = parse_args(&command, args)?;
+            crate::model_license::accept(
+                cli,
+                config_path,
+                &model_id,
+                &catalog_digest,
+                &data_directory_fingerprint,
+                approved,
+            )
+            .await
+        }
+        "desktop_model_license_status" => {
+            let ModelLicenseArgs {
+                model_id,
+                catalog_digest,
+            } = parse_args(&command, args)?;
+            crate::model_license::status(cli, config_path, &model_id, &catalog_digest).await
         }
         "desktop_model_setup_plan" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -1866,6 +1908,47 @@ mod tests {
         assert_eq!(error(1), "vault export requires explicit approval");
         assert_eq!(error(2), "invalid vault export job id");
         assert_eq!(error(3), "vault export job was not found");
+    }
+
+    #[test]
+    fn model_license_acceptance_requires_explicit_approval_before_native_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = json!({"id":1,"command":"desktop_model_license_accept","args":{
+            "model_id":"Synthetic/Embed","catalog_digest":"a".repeat(64),
+            "data_directory_fingerprint":"b".repeat(64),"approved":false
+        }})
+        .to_string()
+            + "\n";
+        let replies = run(&context(&directory), request.as_bytes());
+        assert_eq!(
+            replies[0]["error"],
+            "Model licence acceptance requires explicit approval."
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn model_license_commands_reject_renderer_paths_and_invalid_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let input=[
+            json!({"id":1,"command":"desktop_model_license_accept","args":{"model_id":"Synthetic/Embed","catalog_digest":"a".repeat(64),"data_directory_fingerprint":"b".repeat(64),"approved":true,"data_dir":"/arbitrary"}}),
+            json!({"id":2,"command":"desktop_model_license_status","args":{"model_id":"Synthetic/Embed","catalog_digest":"a".repeat(64),"data_dir":"/arbitrary"}}),
+            json!({"id":3,"command":"desktop_model_license_status","args":{"model_id":"Synthetic/Embed","catalog_digest":"stale"}}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")+"\n";
+        let replies = run(&context(&directory), input.as_bytes());
+        for id in [1, 2] {
+            assert!(
+                replies.iter().find(|r| r["id"] == id).unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("data_dir")
+            );
+        }
+        assert_eq!(
+            replies.iter().find(|r| r["id"] == 3).unwrap()["error"],
+            "Invalid model catalog digest."
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
