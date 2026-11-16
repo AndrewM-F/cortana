@@ -4,12 +4,14 @@ import http.client
 import json
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1121,3 +1123,198 @@ def test_model_result_materialization_stops_after_expected_size(
         else:
             runtime.embed(["fixture input"])
     assert inference.seen == maximum
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows ownership uses a native job")
+def test_parent_watch_refuses_to_signal_an_inherited_process_group(tmp_path: Path) -> None:
+    ledger = tmp_path / "parent-group-refusal-process.json"
+    ledger.write_text(json.dumps({"owner": "model parent-watch test", "state": "planned"}))
+    read_fd, write_fd = os.pipe()
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(Path(runtime_module.__file__).parents[1])
+    environment["CORTANA_MODEL_PARENT_LIVENESS_FD"] = str(read_fd)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from cortana.model_runtime import _watch_parent_liveness; _watch_parent_liveness()",
+            ],
+            env=environment,
+            pass_fds=(read_fd,),
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert b"requires its own process group" in result.stderr
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        ledger.write_text(json.dumps({"owner": "model parent-watch test", "state": "settled"}))
+
+
+def test_windows_child_acquires_both_owned_leases_before_model_use(
+    monkeypatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+
+    @contextmanager
+    def lease(path: Path):
+        events.append(f"locked:{path.name}")
+        try:
+            yield
+        finally:
+            events.append(f"released:{path.name}")
+
+    monkeypatch.setattr(runtime_module.sys, "platform", "win32")
+    monkeypatch.setattr(runtime_module, "_windows_shared_lease", lease, raising=False)
+    monkeypatch.setenv("CORTANA_MODEL_STORE_LOCK", str(tmp_path / "store.lock"))
+    monkeypatch.setenv("CORTANA_MODEL_ENVIRONMENT_LOCK", str(tmp_path / "environment.lock"))
+    with runtime_module._hold_runtime_leases():
+        assert events == ["locked:store.lock", "locked:environment.lock"]
+        events.append("model use finished")
+    assert events[-2:] == ["released:environment.lock", "released:store.lock"]
+    monkeypatch.setenv("CORTANA_MODEL_ENVIRONMENT_LOCK", str(tmp_path / "environment.lock"))
+    with pytest.raises(ValueError), runtime_module._hold_runtime_leases():
+        pytest.fail("a partially described lease must refuse model use")
+    environments = tmp_path / "python-environments"
+    environments.mkdir()
+    (environments / ".runtime-removal-synthetic.json").write_text("{}")
+    monkeypatch.setenv("CORTANA_MODEL_STORE_LOCK", str(tmp_path / "store.lock"))
+    monkeypatch.setenv("CORTANA_MODEL_ENVIRONMENT_LOCK", str(tmp_path / "environment.lock"))
+    with (
+        pytest.raises(ValueError, match="removal is pending"),
+        runtime_module._hold_runtime_leases(),
+    ):
+        pytest.fail("pending removal must refuse model use")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows file locks")
+def test_windows_child_leases_outlive_parent_bindings_until_child_exit(tmp_path: Path) -> None:
+    import msvcrt
+
+    (tmp_path / "python-environments").mkdir()
+    paths = [tmp_path / "store.lock", tmp_path / ".cortana-python-runtime.lock"]
+    for path in paths:
+        path.write_bytes(b"0")
+    marker = tmp_path / "child-lease-ready"
+    ledger = tmp_path / "windows-child-lease-process.json"
+    ledger.write_text(json.dumps({"owner": "Windows child lease test", "state": "planned"}))
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(Path(runtime_module.__file__).parents[1])
+    environment["CORTANA_MODEL_STORE_LOCK"] = str(paths[0])
+    environment["CORTANA_MODEL_ENVIRONMENT_LOCK"] = str(paths[1])
+    child = None
+    try:
+        with ExitStack() as parent:
+            for path in paths:
+                parent.enter_context(runtime_module._windows_shared_lease(path))
+            child = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "from cortana.model_runtime import _hold_runtime_leases; from pathlib import Path; import sys,time\nwith _hold_runtime_leases():\n Path(sys.argv[1]).touch()\n time.sleep(30)",
+                    str(marker),
+                ],
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            ledger.write_text(
+                json.dumps(
+                    {"owner": "Windows child lease test", "state": "running", "pid": child.pid}
+                )
+            )
+            deadline = time.monotonic() + 10
+            while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert marker.exists(), "child did not acquire both leases"
+        for path in paths:
+            with path.open("r+b") as removal, pytest.raises(OSError):
+                msvcrt.locking(removal.fileno(), msvcrt.LK_NBLCK, 1)
+        child.terminate()
+        child.wait(timeout=10)
+        for path in paths:
+            with path.open("r+b") as removal:
+                msvcrt.locking(removal.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(removal.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=10)
+            ledger.write_text(
+                json.dumps(
+                    {
+                        "owner": "Windows child lease test",
+                        "state": "settled",
+                        "pid": child.pid,
+                        "returncode": child.returncode,
+                    }
+                )
+            )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows ownership uses a native job")
+def test_parent_liveness_eof_terminates_the_owned_model_group(tmp_path: Path) -> None:
+    ledger = tmp_path / "parent-liveness-process.json"
+    ledger.write_text(json.dumps({"owner": "model parent-watch test", "state": "planned"}))
+    read_fd, write_fd = os.pipe()
+    marker = tmp_path / "parent-watch-ready"
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(Path(runtime_module.__file__).parents[1])
+    environment["CORTANA_MODEL_PARENT_LIVENESS_FD"] = str(read_fd)
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from cortana.model_runtime import _watch_parent_liveness; from pathlib import Path; import sys,time; _watch_parent_liveness(); Path(sys.argv[1]).touch(); time.sleep(30)",
+            str(marker),
+        ],
+        env=environment,
+        pass_fds=(read_fd,),
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        ledger.write_text(
+            json.dumps(
+                {
+                    "owner": "model parent-watch test",
+                    "state": "running",
+                    "pid": child.pid,
+                    "process_group": child.pid,
+                }
+            )
+        )
+        os.close(read_fd)
+        read_fd = -1
+        deadline = time.monotonic() + 5
+        while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists(), (
+            child.communicate(timeout=1)[1] if child.poll() is not None else "watcher did not start"
+        )
+        os.close(write_fd)
+        write_fd = -1
+        assert child.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+        child.communicate(timeout=5)
+        if read_fd >= 0:
+            os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+        ledger.write_text(
+            json.dumps(
+                {
+                    "owner": "model parent-watch test",
+                    "state": "settled",
+                    "pid": child.pid,
+                    "returncode": child.returncode,
+                }
+            )
+        )

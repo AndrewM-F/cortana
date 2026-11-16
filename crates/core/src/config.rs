@@ -80,9 +80,11 @@ pub struct RuntimeSupervisionConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RerankerServiceConfig {
     /// Optional fixed executable and arguments for a local reranker runtime.
-    /// An empty command leaves the existing in-process reranker behavior alone.
+    /// Without a managed selection, an empty command leaves supervision disabled.
     #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedRuntimeConfig>,
     /// Optional local health endpoint. If omitted, process liveness is used.
     #[serde(default)]
     pub health_url: Option<String>,
@@ -126,10 +128,56 @@ pub struct EmbeddingConfig {
 pub struct EmbeddingServiceConfig {
     #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedRuntimeConfig>,
     #[serde(default = "default_embedding_startup_timeout")]
     pub startup_timeout_seconds: u64,
     #[serde(default = "default_embedding_memory_limit")]
     pub memory_limit_mb: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedRuntimeConfig {
+    pub selection: crate::model_runtime::ManagedModelSelection,
+    pub environment: String,
+    pub adapter_sha256: String,
+    #[serde(default)]
+    pub device_index: Option<u16>,
+}
+
+impl ManagedRuntimeConfig {
+    pub fn validate(&self) -> Result<()> {
+        for digest in [
+            &self.environment,
+            &self.adapter_sha256,
+            &self.selection.catalog_digest,
+        ] {
+            anyhow::ensure!(
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "managed runtime digest is invalid"
+            );
+        }
+        anyhow::ensure!(
+            (1..=crate::model_runtime::MAX_MANAGED_CONTEXT_TOKENS)
+                .contains(&self.selection.context_tokens),
+            "managed runtime context limit is invalid"
+        );
+        anyhow::ensure!(
+            self.device_index.is_none_or(|value| value < 64)
+                && (self.device_index.is_none()
+                    || matches!(
+                        self.selection.backend,
+                        crate::model_catalog::ModelBackend::Cuda
+                            | crate::model_catalog::ModelBackend::Rocm
+                    )),
+            "managed runtime device index is invalid"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -480,6 +528,7 @@ impl Default for EmbeddingServiceConfig {
     fn default() -> Self {
         Self {
             command: Vec::new(),
+            managed: None,
             startup_timeout_seconds: default_embedding_startup_timeout(),
             memory_limit_mb: default_embedding_memory_limit(),
         }
@@ -490,6 +539,7 @@ impl Default for RerankerServiceConfig {
     fn default() -> Self {
         Self {
             command: Vec::new(),
+            managed: None,
             health_url: None,
             startup_timeout_seconds: default_reranker_startup_timeout(),
             memory_limit_mb: default_reranker_memory_limit(),
@@ -777,6 +827,30 @@ impl Config {
 }
 
 fn validate_source_definitions(config: &Config) -> Result<()> {
+    for (managed, command, task) in [
+        (
+            config.embedding.service.managed.as_ref(),
+            &config.embedding.service.command,
+            crate::model_catalog::ModelTask::Embed,
+        ),
+        (
+            config.runtime.supervision.reranker.managed.as_ref(),
+            &config.runtime.supervision.reranker.command,
+            crate::model_catalog::ModelTask::Rerank,
+        ),
+    ] {
+        if let Some(managed) = managed {
+            anyhow::ensure!(
+                command.is_empty(),
+                "managed runtime cannot also use an arbitrary command"
+            );
+            managed.validate()?;
+            anyhow::ensure!(
+                managed.selection.task == task,
+                "managed runtime task does not match its service"
+            );
+        }
+    }
     let enabled_graph_edges = config
         .knowledge_graph
         .enabled_edge_kinds
@@ -1382,6 +1456,46 @@ fn default_project() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_runtime_selection_round_trips_without_replacing_legacy_commands() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        value["embedding"]["service"]["managed"] = serde_json::json!({"selection":{"catalog_digest":"a".repeat(64),"model_id":"synthetic/model","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"embed","context_tokens":2048},"environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)});
+        let config: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            config
+                .embedding
+                .service
+                .managed
+                .as_ref()
+                .unwrap()
+                .selection
+                .context_tokens,
+            2048
+        );
+        assert!(config.embedding.service.command.is_empty());
+        let encoded = toml::to_string(&config).unwrap();
+        let reloaded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            reloaded
+                .embedding
+                .service
+                .managed
+                .as_ref()
+                .unwrap()
+                .environment,
+            "b".repeat(64)
+        );
+        assert!(Config::default().embedding.service.managed.is_none());
+        assert!(
+            Config::default()
+                .runtime
+                .supervision
+                .reranker
+                .managed
+                .is_none()
+        );
+    }
 
     #[test]
     fn runtime_supervision_config_is_additive_and_reranker_is_opt_in() {

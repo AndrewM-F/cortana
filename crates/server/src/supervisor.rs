@@ -5,6 +5,7 @@ use reqwest::{Client, StatusCode, Url};
 
 use crate::config::Config;
 
+mod managed;
 mod runtime;
 
 pub use runtime::{RuntimeChildStatus, RuntimeStatus};
@@ -43,7 +44,8 @@ fn embedding_probe_timeout() -> Duration {
 }
 
 pub fn uses_local_service(config: &Config) -> bool {
-    !config.embedding.service.command.is_empty()
+    config.embedding.service.managed.is_some()
+        || !config.embedding.service.command.is_empty()
         || Url::parse(&config.embedding.base_url)
             .ok()
             .is_some_and(|url| is_loopback_host(&url))
@@ -199,10 +201,19 @@ fn authorized_probe_request(
     request: reqwest::RequestBuilder,
     config: &Config,
 ) -> Option<reqwest::RequestBuilder> {
+    authorized_probe_request_with(request, config, cortana_core::auth::provider_secret)
+}
+
+fn authorized_probe_request_with(
+    request: reqwest::RequestBuilder,
+    config: &Config,
+    read_secret: impl FnOnce(&Config, &str) -> Result<Option<String>>,
+) -> Option<reqwest::RequestBuilder> {
     match config.embedding.api_key_env.as_deref() {
         None => Some(request),
-        Some(name) => config
-            .environment_value(name)
+        Some(name) => read_secret(config, name)
+            .ok()
+            .flatten()
             .filter(|token| !token.is_empty())
             .map(|token| request.bearer_auth(token)),
     }
@@ -344,6 +355,55 @@ mod tests {
             },
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn probe_credentials_reject_invalid_storage_without_plaintext_fallback() {
+        let name = "CORTANA_SYNTHETIC_PROBE_TOKEN";
+        let mut config = local_probe_config("127.0.0.1:6999".parse().unwrap(), Some(name.into()));
+        config.desktop.secret_storage = "unsupported-storage".into();
+        config
+            .environment
+            .insert(name.into(), "synthetic-plaintext-token".into());
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert!(
+            authorized_probe_request(client.get("http://127.0.0.1:6999/health"), &config).is_none()
+        );
+    }
+
+    #[test]
+    fn probe_credentials_use_the_native_reader_and_fail_closed() {
+        let name = "CORTANA_SYNTHETIC_PROBE_TOKEN";
+        let mut config = local_probe_config("127.0.0.1:6999".parse().unwrap(), Some(name.into()));
+        config.desktop.secret_storage = "native".into();
+        config
+            .environment
+            .insert(name.into(), "synthetic-stale-plaintext".into());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let request = || client.get("http://127.0.0.1:6999/health");
+        let authorized = authorized_probe_request_with(request(), &config, |actual, reference| {
+            assert_eq!(actual.desktop.secret_storage, "native");
+            assert_eq!(reference, name);
+            Ok(Some("synthetic-native-token".into()))
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(
+            authorized.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer synthetic-native-token"
+        );
+        assert!(authorized_probe_request_with(request(), &config, |_, _| Ok(None)).is_none());
+        assert!(
+            authorized_probe_request_with(request(), &config, |_, _| Ok(Some(String::new())))
+                .is_none()
+        );
+        assert!(
+            authorized_probe_request_with(request(), &config, |_, _| Err(anyhow::anyhow!(
+                "synthetic native failure"
+            )))
+            .is_none()
+        );
     }
 
     #[test]

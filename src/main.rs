@@ -262,9 +262,8 @@ async fn run(cli: Cli) -> Result<()> {
             .api_key_env
             .as_deref()
             .map(|name| {
-                config.environment_value(name).with_context(|| {
-                    format!("query API key environment variable {name} is not set")
-                })
+                cortana::auth::provider_secret(&config, name)?
+                    .with_context(|| format!("query credential reference {name} is not configured"))
             })
             .transpose()?;
         // `eval --model` is itself the opt-in quality gate for the real
@@ -598,9 +597,9 @@ async fn run(cli: Cli) -> Result<()> {
             .api_key_env
             .as_deref()
             .map(|name| {
-                config
-                    .environment_value(name)
-                    .with_context(|| format!("{name} is not set"))
+                cortana::auth::provider_secret(&config, name)?.with_context(|| {
+                    format!("embedding credential reference {name} is not configured")
+                })
             })
             .transpose()?;
         Arc::new(OpenAiEmbedder::new(config.embedding.clone(), api_key)?)
@@ -644,7 +643,12 @@ async fn run(cli: Cli) -> Result<()> {
         )
         .await;
     }
-    store.ensure_fingerprint(&base_embedder.fingerprint())?;
+    let fingerprint = base_embedder.fingerprint();
+    if config.embedding.service.managed.is_some() {
+        store.ensure_managed_fingerprint(&fingerprint)?;
+    } else {
+        store.ensure_fingerprint(&fingerprint)?;
+    }
     let embedder: Arc<dyn Embedder> = Arc::new(CachedEmbedder::with_limit(
         store.clone(),
         base_embedder,
@@ -943,8 +947,8 @@ async fn run(cli: Cli) -> Result<()> {
                 .api_key_env
                 .as_deref()
                 .map(|name| {
-                    config.environment_value(name).with_context(|| {
-                        format!("query API key environment variable {name} is not set")
+                    cortana::auth::provider_secret(&config, name)?.with_context(|| {
+                        format!("query credential reference {name} is not configured")
                     })
                 })
                 .transpose()?;

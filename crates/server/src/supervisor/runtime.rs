@@ -281,6 +281,7 @@ fn write_status(path: &Path, status: &RuntimeStatus) -> Result<()> {
 #[derive(Clone)]
 enum Probe {
     Embedding(Box<Config>),
+    Reranker(Box<Config>),
     Http(Option<reqwest::Url>),
 }
 
@@ -288,6 +289,7 @@ impl Probe {
     fn readiness_basis(&self) -> &'static str {
         match self {
             Self::Embedding(_) => "vector_probe",
+            Self::Reranker(_) => "score_probe",
             Self::Http(Some(_)) => "health_endpoint",
             // Without a configured health endpoint, reranker readiness means
             // only that its process stayed alive; no model readiness is implied.
@@ -305,10 +307,27 @@ struct ChildSpec {
     startup_timeout: Duration,
     memory_limit_mb: u64,
     probe: Probe,
+    managed: Option<super::managed::ManagedRequest>,
 }
 
 pub async fn run(config: &Config) -> Result<()> {
-    let (embedding_program, embedding_arguments) = super::embedding_command(config)?;
+    let managed_embedding = config
+        .embedding
+        .service
+        .managed
+        .as_ref()
+        .map(|_| {
+            super::managed::ManagedRequest::from_config(
+                config,
+                cortana_core::model_catalog::ModelTask::Embed,
+            )
+        })
+        .transpose()?;
+    let (embedding_program, embedding_arguments) = if managed_embedding.is_some() {
+        (String::new(), Vec::new())
+    } else {
+        super::embedding_command(config)?
+    };
     let embedding = ChildSpec {
         name: "embedding",
         program: embedding_program,
@@ -317,10 +336,26 @@ pub async fn run(config: &Config) -> Result<()> {
         startup_timeout: Duration::from_secs(config.embedding.service.startup_timeout_seconds),
         memory_limit_mb: config.embedding.service.memory_limit_mb,
         probe: Probe::Embedding(Box::new(config.clone())),
+        managed: managed_embedding,
     };
     let mut specs = vec![embedding];
     let reranker = &config.runtime.supervision.reranker;
-    if let Some((program, arguments)) = reranker.command.split_first() {
+    if reranker.managed.is_some() {
+        let managed = super::managed::ManagedRequest::from_config(
+            config,
+            cortana_core::model_catalog::ModelTask::Rerank,
+        )?;
+        specs.push(ChildSpec {
+            name: "reranker",
+            program: String::new(),
+            arguments: Vec::new(),
+            environment: std::collections::HashMap::new(),
+            startup_timeout: Duration::from_secs(reranker.startup_timeout_seconds),
+            memory_limit_mb: reranker.memory_limit_mb,
+            probe: Probe::Reranker(Box::new(config.clone())),
+            managed: Some(managed),
+        });
+    } else if let Some((program, arguments)) = reranker.command.split_first() {
         let health_url = reranker
             .health_url
             .as_deref()
@@ -345,6 +380,7 @@ pub async fn run(config: &Config) -> Result<()> {
             startup_timeout: Duration::from_secs(reranker.startup_timeout_seconds),
             memory_limit_mb: reranker.memory_limit_mb,
             probe: Probe::Http(health_url),
+            managed: None,
         });
     }
 
@@ -420,29 +456,44 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
             None,
             Some(&log),
         );
-        let (mut child, mut process_owner) = match spawn(&spec).await {
+        let (mut child, mut process_owner) = match spawn_with_shutdown(&spec, &mut shutdown).await {
             Ok(child) => child,
             Err(_error) => {
-                log.record("runtime process could not be started");
-                let delay = super::restart_backoff(restarts);
-                log.record("restart scheduled with bounded backoff");
+                if !*shutdown.borrow() {
+                    log.record("runtime process could not be started");
+                    let delay = super::restart_backoff(restarts);
+                    log.record("restart scheduled with bounded backoff");
+                    update_state(
+                        &spec,
+                        &status,
+                        "restarting",
+                        None,
+                        restarts,
+                        Some(delay.as_secs()),
+                        last_exit_code,
+                        None,
+                        None,
+                        Some("runtime process could not be started".into()),
+                        Some(&log),
+                    );
+                    restarts = restarts.saturating_add(1);
+                    if sleep_or_shutdown(delay, &mut shutdown).await {
+                        continue;
+                    }
+                }
                 update_state(
                     &spec,
                     &status,
-                    "restarting",
+                    "stopped",
                     None,
                     restarts,
-                    Some(delay.as_secs()),
+                    None,
                     last_exit_code,
                     None,
                     None,
-                    Some("runtime process could not be started".into()),
+                    None,
                     Some(&log),
                 );
-                restarts = restarts.saturating_add(1);
-                if sleep_or_shutdown(delay, &mut shutdown).await {
-                    continue;
-                }
                 return;
             }
         };
@@ -734,15 +785,83 @@ impl OperationalLog {
     }
 }
 
+#[cfg(test)]
 async fn spawn(spec: &ChildSpec) -> Result<(Child, ProcessOwner)> {
-    let environment_lease =
+    let (_sender, mut receiver) = watch::channel(false);
+    spawn_with_shutdown(spec, &mut receiver).await
+}
+
+async fn await_managed_verification(
+    verification: impl Future<Output = Result<super::managed::ManagedLaunch>>,
+    cancellation: &cortana_core::model_download::DownloadCancellation,
+    timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<super::managed::ManagedLaunch> {
+    tokio::pin!(verification);
+    let launch = tokio::select! {
+        biased;
+        _ = async {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            cancellation.cancel();
+            let _ = verification.await;
+            anyhow::bail!("managed_runtime_start_cancelled");
+        }
+        _ = tokio::time::sleep(timeout) => {
+            cancellation.cancel();
+            let _ = verification.await;
+            anyhow::bail!("managed_runtime_verification_timed_out");
+        }
+        result = &mut verification => result?,
+    };
+    anyhow::ensure!(!*shutdown.borrow(), "managed_runtime_start_cancelled");
+    Ok(launch)
+}
+
+async fn spawn_with_shutdown(
+    spec: &ChildSpec,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(Child, ProcessOwner)> {
+    let managed_launch = match &spec.managed {
+        Some(request) => {
+            let cancellation = cortana_core::model_download::DownloadCancellation::default();
+            let launch = await_managed_verification(
+                request.resolve(&cancellation),
+                &cancellation,
+                spec.startup_timeout,
+                shutdown,
+            )
+            .await?;
+            Some(launch)
+        }
+        None => None,
+    };
+    #[cfg(unix)]
+    let mut managed_launch = managed_launch;
+    let environment_lease = if managed_launch.is_none() {
         cortana_core::runtime_environment::ManagedEnvironmentLease::for_program(Path::new(
             &spec.program,
-        ))?;
-    let mut command = Command::new(&spec.program);
+        ))?
+    } else {
+        None
+    };
+    let mut command = if let Some(launch) = &managed_launch {
+        let mut command = Command::new(&launch.program);
+        command
+            .args(&launch.arguments)
+            .env_clear()
+            .envs(&launch.environment);
+        command
+    } else {
+        let mut command = Command::new(&spec.program);
+        command.args(&spec.arguments).envs(&spec.environment);
+        command
+    };
     command
-        .args(&spec.arguments)
-        .envs(&spec.environment)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -751,9 +870,45 @@ async fn spawn(spec: &ChildSpec) -> Result<(Child, ProcessOwner)> {
         command.envs(lease.command_environment()?);
     }
     #[cfg(unix)]
+    let liveness = managed_launch
+        .as_ref()
+        .map(|_| std::os::unix::net::UnixStream::pair())
+        .transpose()?;
+    #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         command.process_group(0);
+        if let Some(launch) = &mut managed_launch {
+            let mut descriptors = vec![
+                launch.binding.inherited_lease_fd(),
+                launch.worker.as_raw_fd(),
+            ];
+            if let Some((_, inherited)) = &liveness {
+                let descriptor = inherited.as_raw_fd();
+                anyhow::ensure!(
+                    descriptor >= 3,
+                    "managed_runtime_liveness_descriptor_invalid"
+                );
+                command.env("CORTANA_MODEL_PARENT_LIVENESS_FD", descriptor.to_string());
+                descriptors.push(descriptor);
+            }
+            // SAFETY: only async-signal-safe fcntl runs after fork; all descriptors
+            // are held until spawn completes and remain owned by the running child.
+            unsafe {
+                command.pre_exec(move || {
+                    for descriptor in &descriptors {
+                        let flags = libc::fcntl(*descriptor, libc::F_GETFD);
+                        if flags == -1
+                            || libc::fcntl(*descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC)
+                                == -1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
         if let Some(lease) = &environment_lease {
             let descriptor = lease.as_raw_fd();
             // SAFETY: only async-signal-safe fcntl runs after fork. The child inherits
@@ -798,6 +953,7 @@ async fn spawn(spec: &ChildSpec) -> Result<(Child, ProcessOwner)> {
         ProcessOwner {
             job,
             _environment_lease: environment_lease,
+            _managed_launch: managed_launch,
         }
     };
     #[cfg(unix)]
@@ -805,10 +961,13 @@ async fn spawn(spec: &ChildSpec) -> Result<(Child, ProcessOwner)> {
         process_group: child.id(),
         leader_reaped: false,
         _environment_lease: environment_lease,
+        _managed_launch: managed_launch,
+        _parent_liveness: liveness.map(|(parent, _)| parent),
     };
     #[cfg(not(any(unix, windows)))]
     let owner = ProcessOwner {
         _environment_lease: environment_lease,
+        _managed_launch: managed_launch,
     };
     Ok((child, owner))
 }
@@ -817,16 +976,20 @@ async fn spawn(spec: &ChildSpec) -> Result<(Child, ProcessOwner)> {
 struct ProcessOwner {
     job: cortana_process_job::JobObject,
     _environment_lease: Option<cortana_core::runtime_environment::ManagedEnvironmentLease>,
+    _managed_launch: Option<super::managed::ManagedLaunch>,
 }
 #[cfg(unix)]
 struct ProcessOwner {
     process_group: Option<u32>,
     leader_reaped: bool,
     _environment_lease: Option<cortana_core::runtime_environment::ManagedEnvironmentLease>,
+    _managed_launch: Option<super::managed::ManagedLaunch>,
+    _parent_liveness: Option<std::os::unix::net::UnixStream>,
 }
 #[cfg(not(any(unix, windows)))]
 struct ProcessOwner {
     _environment_lease: Option<cortana_core::runtime_environment::ManagedEnvironmentLease>,
+    _managed_launch: Option<super::managed::ManagedLaunch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1159,6 +1322,28 @@ async fn probe(client: &reqwest::Client, spec: &ChildSpec, startup: bool) -> boo
             }
         }
         Probe::Http(None) => true,
+        Probe::Reranker(config) => {
+            let Some(profile) = config.query.local_reranker.as_ref() else {
+                return false;
+            };
+            let Ok(token) = cortana_core::auth::provider_secret(config, &profile.api_key_env)
+            else {
+                return false;
+            };
+            let Ok(Some(reranker)) = crate::rerank::configured_reranker(&config.query, token)
+            else {
+                return false;
+            };
+            reranker
+                .rerank(
+                    "synthetic readiness probe",
+                    &["synthetic readiness document".into()],
+                )
+                .await
+                .is_ok_and(|scores| {
+                    scores.len() == 1 && scores[0].index == 0 && scores[0].score.is_finite()
+                })
+        }
         Probe::Http(Some(url)) => client
             .get(url.clone())
             .send()
@@ -1481,6 +1666,9 @@ async fn bounded_command_output(
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
     tokio::select! {
         _ = tokio::time::sleep(delay) => true,
         _ = shutdown.changed() => !*shutdown.borrow(),
@@ -1497,6 +1685,91 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn consumed_shutdown_does_not_wait_through_restart_backoff() {
+        let (sender, mut receiver) = watch::channel(false);
+        sender.send(true).unwrap();
+        receiver.changed().await.unwrap();
+        let restart = tokio::time::timeout(
+            Duration::from_millis(1),
+            sleep_or_shutdown(Duration::from_secs(60), &mut receiver),
+        )
+        .await
+        .expect("an observed shutdown must bypass the restart delay");
+        assert!(!restart);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_managed_verification_settles_before_start_returns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for timed_out in [false, true] {
+            let settled = Arc::new(AtomicBool::new(false));
+            let completed = settled.clone();
+            let verification = async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                completed.store(true, Ordering::SeqCst);
+                Err(anyhow::anyhow!("synthetic verifier stopped"))
+            };
+            let cancellation = cortana_core::model_download::DownloadCancellation::default();
+            let (sender, mut receiver) = watch::channel(false);
+            let shutdown = async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if !timed_out {
+                    sender.send(true).unwrap();
+                }
+            };
+            let timeout = if timed_out {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_secs(60)
+            };
+            let (result, ()) = tokio::join!(
+                await_managed_verification(verification, &cancellation, timeout, &mut receiver),
+                shutdown
+            );
+            assert!(
+                settled.load(Ordering::SeqCst),
+                "verification cleanup must finish before returning"
+            );
+            let expected = if timed_out {
+                "managed_runtime_verification_timed_out"
+            } else {
+                "managed_runtime_start_cancelled"
+            };
+            assert_eq!(result.err().unwrap().to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_a_failed_start_publishes_stopped_status() {
+        let data = tempfile::tempdir().unwrap();
+        let path = status_path(data.path());
+        let status = StatusStore::new(path.clone());
+        let mut spec = fixture_spec("embedding", "long", None);
+        spec.program = data
+            .path()
+            .join("absent-owned-program")
+            .display()
+            .to_string();
+        let (sender, receiver) = watch::channel(false);
+        let running = tokio::spawn(run_child(spec, status, receiver));
+        wait_for_status(&path, |status| {
+            status
+                .children
+                .iter()
+                .any(|child| child.state == "restarting")
+        })
+        .await;
+        sender.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = read_status(&path).unwrap();
+        assert_eq!(status.children[0].state, "stopped");
+        assert_eq!(status.children[0].restart_backoff_seconds, None);
+    }
 
     #[test]
     fn status_reader_rejects_directory_files() {
@@ -1527,6 +1800,8 @@ mod tests {
             process_group: None,
             leader_reaped: true,
             _environment_lease: None,
+            _managed_launch: None,
+            _parent_liveness: None,
         };
         let error = owner
             .signal_group(libc::SIGKILL)
@@ -1682,7 +1957,76 @@ mod tests {
             startup_timeout: Duration::from_secs(3),
             memory_limit_mb: 0,
             probe: Probe::Http(None),
+            managed: None,
         }
+    }
+
+    #[tokio::test]
+    async fn managed_reranker_readiness_requires_an_authenticated_identity_bound_score() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let data = tempfile::tempdir().unwrap();
+        let ledger = data.path().join("reranker-readiness-listener.json");
+        std::fs::write(
+            &ledger,
+            br#"{"owner":"managed reranker readiness test","state":"planned"}"#,
+        )
+        .unwrap();
+        let correct_identity = Arc::new(AtomicBool::new(false));
+        let selected = correct_identity.clone();
+        let token = "x".repeat(43);
+        let expected_token = format!("Bearer {token}");
+        let app = Router::new().route("/v1/rerank", post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+            let selected = selected.clone(); let expected_token = expected_token.clone();
+            async move {
+                assert_eq!(headers.get("authorization").unwrap(), expected_token.as_str());
+                assert_eq!(body["model"], "cortana-managed/synthetic");
+                Json(serde_json::json!({"model":if selected.load(Ordering::SeqCst) { "cortana-managed/synthetic" } else { "wrong/model" },"results":[{"index":0,"relevance_score":0.5}]}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        std::fs::write(&ledger, serde_json::to_vec(&serde_json::json!({"owner":"managed reranker readiness test","state":"listening","address":address.to_string()})).unwrap()).unwrap();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let mut config = Config::default();
+        config
+            .environment
+            .insert("CORTANA_SYNTHETIC_RERANK_TOKEN".into(), token);
+        config.query.local_reranker = Some(cortana_core::config::LocalRerankerConfig {
+            endpoint: format!("http://{address}/v1/rerank"),
+            model: "cortana-managed/synthetic".into(),
+            revision: "a".repeat(40),
+            api_key_env: "CORTANA_SYNTHETIC_RERANK_TOKEN".into(),
+            request_timeout_seconds: 2,
+        });
+        let mut spec = fixture_spec("reranker", "long", None);
+        spec.probe = Probe::Reranker(Box::new(config));
+        let client = probe_client().unwrap();
+        let wrong = probe(&client, &spec, true).await;
+        correct_identity.store(true, Ordering::SeqCst);
+        let ready = probe(&client, &spec, true).await;
+        let _ = shutdown.send(());
+        server.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fixture listener did not close"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(&ledger, br#"{"owner":"managed reranker readiness test","state":"stopped_task_joined_port_closed"}"#).unwrap();
+        assert!(!wrong);
+        assert!(ready);
+        assert_eq!(spec.probe.readiness_basis(), "score_probe");
     }
 
     #[cfg(unix)]
