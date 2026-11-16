@@ -75,6 +75,7 @@ describe('bridge services', () => {
       'app-window'
     )
     await services.dispatch('desktop_hardware_probe', {}, 'app-window')
+    await services.dispatch('desktop_model_setup_plan', {}, 'app-window')
     await services.dispatch('desktop_runtime_environment_list', {}, 'app-window')
     await services.dispatch('desktop_runtime_environment_plan', { backend: 'cpu' }, 'app-window')
     await services.dispatch(
@@ -100,6 +101,7 @@ describe('bridge services', () => {
         { timeoutMs: 16 * 60_000 },
       ],
       ['desktop_hardware_probe', {}, { timeoutMs: 20_000 }],
+      ['desktop_model_setup_plan', {}, { timeoutMs: 25_000 }],
       ['desktop_runtime_environment_list', {}, { timeoutMs: 20_000 }],
       ['desktop_runtime_environment_plan', { backend: 'cpu' }, { timeoutMs: 45_000 }],
       [

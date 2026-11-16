@@ -76,7 +76,7 @@ fn valid_capacity(total: Option<u64>, available: Option<u64>) -> bool {
         }
 }
 
-fn decode(bytes: &[u8]) -> Result<HardwareReport, String> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<HardwareReport, String> {
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(UNAVAILABLE.into());
     }

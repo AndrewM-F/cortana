@@ -100,6 +100,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_runtime_bootstrap_plan",
     "desktop_runtime_bootstrap_install",
     "desktop_hardware_probe",
+    "desktop_model_setup_plan",
     "desktop_runtime_environment_list",
     "desktop_runtime_environment_plan",
     "desktop_runtime_environment_install",
@@ -589,6 +590,10 @@ pub async fn dispatch(
                     )
                     .await?,
             )
+        }
+        "desktop_model_setup_plan" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            crate::model_setup::load(cli, config_path).await
         }
         "desktop_hardware_probe" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -1865,7 +1870,11 @@ mod tests {
 
     #[test]
     fn diagnostic_commands_reject_renderer_paths_before_any_native_request() {
-        for command in ["desktop_runtime_environment_list", "desktop_hardware_probe"] {
+        for command in [
+            "desktop_runtime_environment_list",
+            "desktop_hardware_probe",
+            "desktop_model_setup_plan",
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let request = json!({"id":1,"command":command,"args":{"data_dir":"/arbitrary"}})
                 .to_string()
