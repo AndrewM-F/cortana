@@ -7,7 +7,9 @@ use crate::{config::Config, hardware, store};
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 mod models;
+mod services;
 pub use models::DoctorModelCheck;
+pub use services::DoctorServiceCheck;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +33,7 @@ pub struct DoctorReport {
     pub hardware: Option<hardware::HardwareReport>,
     pub store: Option<store::DoctorStoreReport>,
     pub models: Vec<DoctorModelCheck>,
+    pub services: Vec<DoctorServiceCheck>,
 }
 
 pub async fn inspect(config_path: &Path) -> DoctorReport {
@@ -41,6 +44,7 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
         hardware: None,
         store: None,
         models: Vec::new(),
+        services: Vec::new(),
     };
     let config = match read_config(config_path) {
         Ok(config) => config,
@@ -124,10 +128,15 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
     let (check, models) = models::inspect(&config).await;
     report.checks.push(check);
     report.models = models;
-    report.checks.push(DoctorCheck {
-        code: "services_not_checked",
-        state: DoctorState::NotChecked,
-    });
+    let (check, services) = services::inspect(&config).await;
+    report.checks.push(check);
+    report.services = services;
+    if config.embedding.service.managed.is_some() {
+        report.checks.push(DoctorCheck {
+            code: "embedding_generation_not_checked",
+            state: DoctorState::NotChecked,
+        });
+    }
     report.passed = report
         .checks
         .iter()
@@ -330,6 +339,36 @@ mod tests {
         let path = directory.path().join("config.toml");
         std::fs::write(&path, toml::to_string(config).unwrap()).unwrap();
         inspect(&path).await
+    }
+
+    #[tokio::test]
+    async fn doctor_cannot_pass_an_unverified_managed_generation_with_matching_dimensions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: directory.path().to_path_buf(),
+            sources: Vec::new(),
+            ..Default::default()
+        };
+        config.embedding.dimension = 16;
+        config.embedding.model = "new-synthetic-alias".into();
+        config.embedding.base_url = "https://synthetic.invalid/v1".into();
+        config.embedding.service.managed = Some(serde_json::from_value(serde_json::json!({
+            "selection":{"catalog_digest":"a".repeat(64),"model_id":"Synthetic/Embed","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"embed","context_tokens":32},
+            "environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)
+        })).unwrap());
+        let store = store::Store::open(&config.database_path()).unwrap();
+        store
+            .ensure_fingerprint("openai:synthetic:legacy-alias:16")
+            .unwrap();
+        drop(store);
+        let report = report_for(&config).await;
+        let generation = report
+            .checks
+            .iter()
+            .find(|check| check.code.starts_with("embedding_generation_"))
+            .expect("matching dimensions alone cannot prove the managed generation");
+        assert_ne!(generation.state, DoctorState::Passed);
+        assert!(!report.passed);
     }
 
     #[tokio::test]

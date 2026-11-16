@@ -9,6 +9,7 @@ mod managed;
 mod runtime;
 
 pub(crate) use managed::platform as current_model_platform;
+pub(crate) use runtime::bounded_command_output;
 pub use runtime::{RuntimeChildStatus, RuntimeStatus};
 
 pub fn status_path(data_dir: &std::path::Path) -> std::path::PathBuf {

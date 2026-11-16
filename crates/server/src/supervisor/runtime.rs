@@ -1628,7 +1628,7 @@ async fn resident_memory_mb(_pid: Option<u32>) -> Option<u64> {
     None
 }
 
-async fn bounded_command_output(
+pub(crate) async fn bounded_command_output(
     program: &str,
     arguments: &[&str],
     timeout: Duration,
