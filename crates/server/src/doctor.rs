@@ -6,6 +6,9 @@ use crate::{config::Config, hardware, store};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+mod models;
+pub use models::DoctorModelCheck;
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DoctorState {
@@ -27,6 +30,7 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
     pub hardware: Option<hardware::HardwareReport>,
     pub store: Option<store::DoctorStoreReport>,
+    pub models: Vec<DoctorModelCheck>,
 }
 
 pub async fn inspect(config_path: &Path) -> DoctorReport {
@@ -36,6 +40,7 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
         checks: Vec::new(),
         hardware: None,
         store: None,
+        models: Vec::new(),
     };
     let config = match read_config(config_path) {
         Ok(config) => config,
@@ -116,12 +121,13 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
                 state: DoctorState::Failed,
             }),
     );
-    for code in ["model_hashes_not_checked", "services_not_checked"] {
-        report.checks.push(DoctorCheck {
-            code,
-            state: DoctorState::NotChecked,
-        });
-    }
+    let (check, models) = models::inspect(&config).await;
+    report.checks.push(check);
+    report.models = models;
+    report.checks.push(DoctorCheck {
+        code: "services_not_checked",
+        state: DoctorState::NotChecked,
+    });
     report.passed = report
         .checks
         .iter()

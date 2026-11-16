@@ -308,7 +308,18 @@ pub(crate) fn read_signed_model_catalog(
     file: std::fs::File,
     trusted_keys: &[TrustedAddonKey],
 ) -> Result<VerifiedModelCatalog, ModelCatalogError> {
+    read_signed_model_catalog_checked(file, trusted_keys, &mut || true)
+}
+
+pub(crate) fn read_signed_model_catalog_checked(
+    file: std::fs::File,
+    trusted_keys: &[TrustedAddonKey],
+    allowed: &mut impl FnMut() -> bool,
+) -> Result<VerifiedModelCatalog, ModelCatalogError> {
     use std::io::Read;
+    if !allowed() {
+        return Err(ModelCatalogError::CatalogInvalid);
+    }
     let metadata = file
         .metadata()
         .map_err(|_| ModelCatalogError::CatalogInvalid)?;
@@ -319,15 +330,35 @@ pub(crate) fn read_signed_model_catalog(
         return Err(ModelCatalogError::CatalogInvalid);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CATALOG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ModelCatalogError::CatalogInvalid)?;
-    if bytes.len() as u64 > MAX_CATALOG_BYTES {
+    let mut reader = file.take(MAX_CATALOG_BYTES + 1);
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        if !allowed() {
+            return Err(ModelCatalogError::CatalogInvalid);
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ModelCatalogError::CatalogInvalid),
+        };
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    if bytes.len() as u64 > MAX_CATALOG_BYTES || !allowed() {
         return Err(ModelCatalogError::CatalogInvalid);
     }
     let signed: SignedModelCatalog =
         serde_json::from_slice(&bytes).map_err(|_| ModelCatalogError::CatalogInvalid)?;
-    verify_signed_model_catalog(&signed, trusted_keys)
+    if !allowed() {
+        return Err(ModelCatalogError::CatalogInvalid);
+    }
+    let verified = verify_signed_model_catalog(&signed, trusted_keys)?;
+    if !allowed() {
+        return Err(ModelCatalogError::CatalogInvalid);
+    }
+    Ok(verified)
 }
 
 pub fn verify_signed_model_catalog(
