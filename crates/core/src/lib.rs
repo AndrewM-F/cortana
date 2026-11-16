@@ -26,6 +26,7 @@ pub mod model;
 pub mod model_catalog;
 pub mod model_download;
 pub mod model_recommendation;
+pub mod model_runtime;
 pub mod oauth_common;
 pub mod observation;
 pub mod provider;

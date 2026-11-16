@@ -227,6 +227,18 @@ impl VerifiedInstalledModel {
     }
 }
 
+#[must_use = "retain this guard throughout runtime model use"]
+pub struct VerifiedModelUse {
+    model: VerifiedInstalledModel,
+    _lease: StoreLock,
+}
+
+impl VerifiedModelUse {
+    pub fn model(&self) -> &VerifiedInstalledModel {
+        &self.model
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuantizationDownloadStatus {
@@ -735,6 +747,48 @@ impl ModelDownloadStore {
         platform: ModelPlatform,
         cancellation: &DownloadCancellation,
     ) -> Result<VerifiedInstalledModel> {
+        self.verify_with_lock(
+            catalog,
+            model_id,
+            quantization,
+            platform,
+            cancellation,
+            false,
+        )
+        .await
+        .map(|(model, _lease)| model)
+    }
+
+    /// Keep a shared model-store lease until the runtime owner drops the result.
+    pub async fn verify_for_runtime(
+        &self,
+        catalog: &VerifiedModelCatalog,
+        model_id: &str,
+        quantization: &str,
+        platform: ModelPlatform,
+        cancellation: &DownloadCancellation,
+    ) -> Result<VerifiedModelUse> {
+        self.verify_with_lock(
+            catalog,
+            model_id,
+            quantization,
+            platform,
+            cancellation,
+            true,
+        )
+        .await
+        .map(|(model, _lease)| VerifiedModelUse { model, _lease })
+    }
+
+    async fn verify_with_lock(
+        &self,
+        catalog: &VerifiedModelCatalog,
+        model_id: &str,
+        quantization: &str,
+        platform: ModelPlatform,
+        cancellation: &DownloadCancellation,
+        shared: bool,
+    ) -> Result<(VerifiedInstalledModel, StoreLock)> {
         let model = find_model(catalog, model_id)?;
         let variant = find_quantization(model, quantization)?;
         anyhow::ensure!(
@@ -742,7 +796,11 @@ impl ModelDownloadStore {
             "model_download_platform_unsupported"
         );
 
-        let lock = self.lock_store()?;
+        let lock = if shared {
+            self.lock_store_shared()?
+        } else {
+            self.lock_store()?
+        };
         let mut state = self.read_state()?;
         let result = async {
             if cancellation.is_cancelled() {
@@ -786,12 +844,13 @@ impl ModelDownloadStore {
             })
         }
         .await;
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !shared
+        {
             record_verification_failure(&mut state, catalog, model, quantization, error)?;
             self.write_state(&state)?;
         }
-        drop(lock);
-        result
+        result.map(|model| (model, lock))
     }
 
     fn initialize_data_directory(&self) -> Result<()> {
@@ -851,8 +910,23 @@ impl ModelDownloadStore {
         Ok(())
     }
 
+    fn lock_store_shared(&self) -> Result<StoreLock> {
+        let path = self.state_dir().join(LOCK_FILE);
+        reject_store_path(&self.data_dir, &path)?;
+        let file =
+            open_regular_readonly(&path).map_err(|_| anyhow::anyhow!("model_download_store_io"))?;
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(StoreLock { _file: file }),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                anyhow::bail!("model_download_store_busy")
+            }
+            Err(_) => anyhow::bail!("model_download_store_io"),
+        }
+    }
+
     fn lock_store(&self) -> Result<StoreLock> {
-        self.ensure_store_directories()?;
+        create_private_directory(&self.data_dir, &self.models_dir)?;
+        create_private_directory(&self.data_dir, &self.state_dir())?;
         let path = self.state_dir().join(LOCK_FILE);
         reject_store_path(&self.data_dir, &path)?;
         let mut options = OpenOptions::new();
@@ -860,14 +934,32 @@ impl ModelDownloadStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options
             .open(&path)
             .map_err(|_| anyhow::anyhow!("model_download_store_io"))?;
-        oauth_common::set_owner_only(&path)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| anyhow::anyhow!("model_download_store_io"))?;
+        anyhow::ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "model_download_store_path_invalid"
+        );
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(StoreLock { _file: file }),
+            Ok(()) => {
+                let guard = StoreLock { _file: file };
+                self.ensure_store_directories()?;
+                oauth_common::set_owner_only(&path)?;
+                Ok(guard)
+            }
             Err(error) if is_lock_contention(&error) => {
                 anyhow::bail!("model_download_store_busy")
             }
@@ -1628,8 +1720,21 @@ impl ModelDownloadStore {
 }
 
 fn ensure_private_directory(data_dir: &Path, path: &Path) -> Result<()> {
+    create_private_directory(data_dir, path)?;
+    oauth_common::set_directory_owner_only(path)?;
+    Ok(())
+}
+
+fn create_private_directory(data_dir: &Path, path: &Path) -> Result<()> {
     reject_store_path(data_dir, path)?;
-    match fs::create_dir(path) {
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    };
+    #[cfg(not(unix))]
+    let result = fs::create_dir(path);
+    match result {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => anyhow::bail!("model_download_store_io"),
@@ -1640,7 +1745,6 @@ fn ensure_private_directory(data_dir: &Path, path: &Path) -> Result<()> {
         metadata.is_dir() && !metadata.file_type().is_symlink(),
         "model_download_store_path_invalid"
     );
-    oauth_common::set_directory_owner_only(path)?;
     Ok(())
 }
 
@@ -2314,9 +2418,17 @@ mod tests {
     fn verified_catalog_with_acceptance(
         requires_acceptance: bool,
     ) -> crate::model_catalog::VerifiedModelCatalog {
+        verified_catalog_with_context(requires_acceptance, 8192)
+    }
+
+    fn verified_catalog_with_context(
+        requires_acceptance: bool,
+        max_tokens: usize,
+    ) -> crate::model_catalog::VerifiedModelCatalog {
         let mut catalog: ModelCatalog =
             serde_json::from_str(SYNTHETIC_CATALOG).expect("synthetic catalog parses");
         catalog.models[0].license.requires_acceptance = requires_acceptance;
+        catalog.models[0].max_tokens = max_tokens;
         let file = &mut catalog.models[0].quantizations[0].files[0];
         file.size_bytes = MODEL_BYTES.len() as u64;
         file.sha256 = sha256_hex(MODEL_BYTES);
@@ -3376,6 +3488,265 @@ mod tests {
         assert!(status.license_accepted_at_unix_ms.is_none());
         assert!(!status.quantizations[0].installed);
         assert!(!store.state_dir().join("catalogs").exists());
+    }
+
+    #[tokio::test]
+    async fn managed_runtime_binding_requires_current_file_hashes_and_signed_runtime_choices() {
+        use crate::{
+            model_catalog::{ModelBackend, ModelTask},
+            model_runtime::{ManagedModelSelection, resolve},
+        };
+        let directory = tempdir().unwrap();
+        let (store, catalog, artifact, _) = integrity_fixture(directory.path(), true, true);
+        drop(store.lock_store().unwrap());
+        let selection = ManagedModelSelection {
+            catalog_digest: catalog.digest().into(),
+            model_id: MODEL_ID.into(),
+            quantization: QUANTIZATION.into(),
+            runtime: "synthetic-runtime".into(),
+            backend: ModelBackend::Cpu,
+            task: ModelTask::Embed,
+            context_tokens: 4096,
+        };
+        let binding = resolve(
+            &store,
+            &catalog,
+            &selection,
+            platform(),
+            &DownloadCancellation::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(binding.identity().model_id, MODEL_ID);
+        assert_eq!(binding.identity().source_revision, MODEL_REVISION);
+        assert_eq!(binding.identity().dimensions, Some(384));
+        assert_eq!(binding.identity().max_tokens, 4096);
+        assert_eq!(
+            binding.model().artifact_directory(),
+            artifact.parent().unwrap()
+        );
+        assert!(binding.model_alias().starts_with("cortana-managed/"));
+        assert_eq!(
+            store
+                .accept_license(&catalog, MODEL_ID)
+                .unwrap_err()
+                .to_string(),
+            "model_download_store_busy"
+        );
+        let second = resolve(
+            &store,
+            &catalog,
+            &selection,
+            platform(),
+            &DownloadCancellation::new(),
+        )
+        .await
+        .unwrap();
+        for altered in [
+            ManagedModelSelection {
+                runtime: "other-runtime".into(),
+                ..selection.clone()
+            },
+            ManagedModelSelection {
+                backend: ModelBackend::Cuda,
+                ..selection.clone()
+            },
+            ManagedModelSelection {
+                task: ModelTask::Rerank,
+                ..selection.clone()
+            },
+            ManagedModelSelection {
+                catalog_digest: "f".repeat(64),
+                ..selection.clone()
+            },
+            ManagedModelSelection {
+                context_tokens: 0,
+                ..selection.clone()
+            },
+            ManagedModelSelection {
+                context_tokens: 8193,
+                ..selection.clone()
+            },
+        ] {
+            assert!(
+                resolve(
+                    &store,
+                    &catalog,
+                    &altered,
+                    platform(),
+                    &DownloadCancellation::new()
+                )
+                .await
+                .is_err()
+            );
+        }
+        fs::write(artifact, b"other").unwrap();
+        assert!(
+            resolve(
+                &store,
+                &catalog,
+                &selection,
+                platform(),
+                &DownloadCancellation::new()
+            )
+            .await
+            .is_err()
+        );
+        drop(binding);
+        assert!(store.accept_license(&catalog, MODEL_ID).is_err());
+        drop(second);
+        store.accept_license(&catalog, MODEL_ID).unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_runtime_context_limit_matches_the_adapter_before_storage_access() {
+        use crate::{
+            model_catalog::{ModelBackend, ModelTask},
+            model_runtime::{ManagedModelSelection, resolve},
+        };
+        let directory = tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        let store = ModelDownloadStore::open(&missing, 0).unwrap();
+        let catalog = verified_catalog_with_context(true, 1_000_000);
+        let selection = ManagedModelSelection {
+            catalog_digest: catalog.digest().into(),
+            model_id: MODEL_ID.into(),
+            quantization: QUANTIZATION.into(),
+            runtime: "synthetic-runtime".into(),
+            backend: ModelBackend::Cpu,
+            task: ModelTask::Embed,
+            context_tokens: 32_768,
+        };
+        let at_limit = resolve(
+            &store,
+            &catalog,
+            &selection,
+            platform(),
+            &DownloadCancellation::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(at_limit.to_string(), "model_download_store_io");
+        let over_limit = ManagedModelSelection {
+            context_tokens: 32_769,
+            ..selection
+        };
+        let rejected = resolve(
+            &store,
+            &catalog,
+            &over_limit,
+            platform(),
+            &DownloadCancellation::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(rejected.to_string(), "model_runtime_selection_mismatch");
+        assert!(!missing.exists());
+    }
+
+    #[tokio::test]
+    async fn runtime_verification_is_read_only_and_releases_failed_leases() {
+        let absent = tempdir().unwrap();
+        let missing = absent.path().join("missing");
+        let store = ModelDownloadStore::open(&missing, 0).unwrap();
+        assert!(
+            store
+                .verify_for_runtime(
+                    &verified_catalog(),
+                    MODEL_ID,
+                    QUANTIZATION,
+                    platform(),
+                    &DownloadCancellation::new()
+                )
+                .await
+                .is_err()
+        );
+        assert!(!missing.exists());
+        for include_receipt in [false, true] {
+            let root = tempdir().unwrap();
+            let (store, catalog, _, state_path) =
+                integrity_fixture(root.path(), include_receipt, true);
+            drop(store.lock_store().unwrap());
+            if include_receipt {
+                let mut state = store.read_state().unwrap();
+                state.acceptances.clear();
+                store.write_state(&state).unwrap();
+            }
+            let before = fs::read(&state_path).unwrap();
+            let result = store
+                .verify_for_runtime(
+                    &catalog,
+                    MODEL_ID,
+                    QUANTIZATION,
+                    platform(),
+                    &DownloadCancellation::new(),
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(fs::read(&state_path).unwrap(), before);
+            store.accept_license(&catalog, MODEL_ID).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn busy_model_writer_preserves_directory_and_lock_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir().unwrap();
+        let (store, catalog, _, _) = integrity_fixture(root.path(), true, true);
+        drop(store.lock_store().unwrap());
+        let directories = [
+            store.models_dir.clone(),
+            store.state_dir(),
+            store.partials_dir(),
+            store.artifacts_dir(),
+        ];
+        for path in &directories {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let lock = store.state_dir().join(super::LOCK_FILE);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o640)).unwrap();
+        let binding = store
+            .verify_for_runtime(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                &DownloadCancellation::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .accept_license(&catalog, MODEL_ID)
+                .unwrap_err()
+                .to_string(),
+            "model_download_store_busy"
+        );
+        for path in &directories {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        drop(binding);
+        store.accept_license(&catalog, MODEL_ID).unwrap();
+        for path in &directories {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(
+            fs::metadata(lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[tokio::test]

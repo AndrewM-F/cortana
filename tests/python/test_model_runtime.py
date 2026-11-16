@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -19,6 +20,151 @@ import pytest
 import cortana.model_runtime as runtime_module
 from cortana.mlx_runtime import MLXRuntimeError
 from cortana.model_runtime import ModelRuntime, RuntimeConfig, load_local_inference
+
+
+def test_managed_identity_matches_the_native_alias_vector(tmp_path: Path) -> None:
+    vector = json.loads(
+        (Path(__file__).parents[1] / "fixtures/managed-model-identity.synthetic.json").read_text()
+    )
+    identity = runtime_module.ManagedModelIdentity.from_json(json.dumps(vector["identity"]))
+    assert vector["max_context_tokens"] == runtime_module.MAX_CONTEXT_TOKENS
+    assert identity.model_alias == vector["model_alias"]
+    selected = replace(config(tmp_path), managed_identity=identity)
+    assert selected.served_model_id == vector["model_alias"]
+    for field, value in [
+        ("catalog_digest", "b" * 64),
+        ("source_revision", "c" * 40),
+        ("quantization", "int8"),
+        ("runtime", "mlx"),
+        ("backend", "metal"),
+        ("dimensions", 3),
+        ("max_tokens", 8),
+    ]:
+        changed = dict(vector["identity"])
+        changed[field] = value
+        assert (
+            runtime_module.ManagedModelIdentity.from_json(json.dumps(changed)).model_alias
+            != identity.model_alias
+        )
+
+
+def test_managed_runtime_rejects_identity_that_disagrees_with_loaded_model(tmp_path: Path) -> None:
+    vector = json.loads(
+        (Path(__file__).parents[1] / "fixtures/managed-model-identity.synthetic.json").read_text()
+    )
+    for field, value in [
+        ("model_id", "synthetic/other"),
+        ("task", "rerank"),
+        ("dimensions", 3),
+        ("max_tokens", 8),
+        ("runtime", "mlx"),
+        ("backend", "cuda"),
+    ]:
+        changed = dict(vector["identity"])
+        changed[field] = value
+        with pytest.raises(ValueError):
+            identity = runtime_module.ManagedModelIdentity.from_json(json.dumps(changed))
+            replace(config(tmp_path), managed_identity=identity)
+
+
+def test_managed_identity_is_loaded_from_the_native_environment(
+    monkeypatch, tmp_path: Path
+) -> None:
+    vector = json.loads(
+        (Path(__file__).parents[1] / "fixtures/managed-model-identity.synthetic.json").read_text()
+    )
+    settings = config(tmp_path)
+    for key, value in {
+        "CORTANA_MODEL_ROLE": "embed",
+        "CORTANA_MODEL_ID": settings.model_id,
+        "CORTANA_MODEL_ARTIFACT_DIR": str(settings.artifact_dir),
+        "CORTANA_MODEL_DIMENSIONS": "2",
+        "CORTANA_MODEL_MAX_TOKENS": "16",
+        "CORTANA_RUNTIME_HOST": "127.0.0.1",
+        "CORTANA_RUNTIME_PORT": "16222",
+        "CORTANA_RUNTIME_TOKEN": settings.auth_token,
+        "CORTANA_RUNTIME_DEVICE": "cpu",
+        "CORTANA_MODEL_ENGINE": "sentence-transformers",
+        "CORTANA_MODEL_IDENTITY": json.dumps(vector["identity"]),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("CORTANA_MODEL_HELPER_PATH", raising=False)
+    assert RuntimeConfig.from_environment().served_model_id == vector["model_alias"]
+    monkeypatch.setenv(
+        "CORTANA_MODEL_IDENTITY", json.dumps({**vector["identity"], "model_id": "synthetic/other"})
+    )
+    with pytest.raises(ValueError, match="managed identity does not match"):
+        RuntimeConfig.from_environment()
+
+
+@pytest.mark.parametrize("role", ["embed", "rerank"])
+def test_managed_transport_accepts_only_its_immutable_alias(tmp_path: Path, role: str) -> None:
+    vector = json.loads(
+        (Path(__file__).parents[1] / "fixtures/managed-model-identity.synthetic.json").read_text()
+    )
+    fields = vector["identity"]
+    fields["task"] = role
+    fields["dimensions"] = 2 if role == "embed" else None
+    identity = runtime_module.ManagedModelIdentity.from_json(json.dumps(fields))
+    selected = replace(
+        config(tmp_path, role=role, dimensions=fields["dimensions"]), managed_identity=identity
+    )
+    runtime = ModelRuntime(selected, inference=FixtureInference())
+    server = runtime.make_server("127.0.0.1", 0)
+    thread, address = start_server(server, tmp_path, "managed-model-identity-http-test")
+    try:
+        endpoint = "/v1/embeddings" if role == "embed" else "/v1/rerank"
+        body = (
+            {"input": ["synthetic input"]}
+            if role == "embed"
+            else {"query": "synthetic", "documents": ["input"]}
+        )
+        for model in [selected.model_id, replace(identity, source_revision="c" * 40).model_alias]:
+            assert (
+                request(
+                    address, "POST", endpoint, {**body, "model": model}, token=selected.auth_token
+                )[0]
+                == 409
+            )
+        status, response, _ = request(
+            address,
+            "POST",
+            endpoint,
+            {**body, "model": identity.model_alias},
+            token=selected.auth_token,
+        )
+        assert status == 200
+        assert isinstance(response, dict)
+        assert response["model"] == identity.model_alias
+    finally:
+        stop_server(server, thread, address, tmp_path)
+
+
+def test_managed_identity_rejects_malformed_duplicate_and_unbounded_metadata() -> None:
+    raw = (Path(__file__).parents[1] / "fixtures/managed-model-identity.synthetic.json").read_text()
+    fields = json.loads(raw)["identity"]
+    for key, value in [
+        ("contract_version", "unknown"),
+        ("catalog_digest", "not-a-digest"),
+        ("source_revision", "main"),
+        ("quantization", "../fp32"),
+        ("runtime", "../runtime"),
+        ("dimensions", True),
+        ("max_tokens", True),
+        ("backend", "remote"),
+    ]:
+        with pytest.raises(ValueError):
+            runtime_module.ManagedModelIdentity.from_json(json.dumps({**fields, key: value}))
+    for value in [
+        "[]",
+        "null",
+        "{",
+        " " * (16 * 1024 + 1),
+        '{"contract_version":"a","contract_version":"b"}',
+        json.dumps({**fields, "artifact_dir": "/arbitrary"}),
+    ]:
+        with pytest.raises(ValueError):
+            runtime_module.ManagedModelIdentity.from_json(value)
 
 
 class FixtureInference:
