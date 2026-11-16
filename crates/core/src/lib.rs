@@ -30,6 +30,7 @@ pub mod oauth_common;
 pub mod observation;
 pub mod provider;
 pub mod provider_models;
+pub mod runtime_environment;
 pub mod runtime_install;
 pub mod secret_scanning;
 pub mod slack_oauth;

@@ -741,6 +741,7 @@ dependencies = [
  "base64",
  "chrono",
  "cortana-core",
+ "cortana-process-job",
  "cortana-retrieval",
  "dirs",
  "libc",

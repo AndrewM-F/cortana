@@ -4,6 +4,37 @@ pub(super) async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     ready_with_probe_timeout(state, READY_EMBEDDING_PROBE_TIMEOUT).await
 }
 
+pub(super) async fn runtime_status(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<crate::supervisor::RuntimeStatus>, ApiError> {
+    if !principal.is_owner() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "administrator scope required".into(),
+        ));
+    }
+    let Some(path) = state.runtime_status_path else {
+        return Ok(Json(crate::supervisor::RuntimeStatus::default()));
+    };
+    let result = tokio::task::spawn_blocking(move || supervisor::read_status(&path))
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "runtime status reader failed");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runtime status unavailable".into(),
+            )
+        })?;
+    result.map(Json).map_err(|error| {
+        tracing::warn!(%error, "runtime status could not be read");
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime status unavailable".into(),
+        )
+    })
+}
+
 pub(super) async fn ready_with_probe_timeout(
     state: AppState,
     probe_timeout: Duration,

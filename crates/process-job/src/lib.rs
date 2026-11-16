@@ -4,7 +4,7 @@
 mod windows;
 
 #[cfg(windows)]
-pub use windows::JobObject;
+pub use windows::{JobObject, SUSPENDED_CREATION_FLAG};
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -26,10 +26,11 @@ mod tests {
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
-    use super::JobObject;
+    use super::{JobObject, SUSPENDED_CREATION_FLAG};
 
     const CHILD_MODE: &str = "CORTANA_PROCESS_JOB_TEST_CHILD";
     const PID_FILE: &str = "CORTANA_PROCESS_JOB_TEST_PID_FILE";
+    const SUSPENDED_MODE: &str = "CORTANA_PROCESS_JOB_SUSPENDED_TEST";
 
     fn gated_child(path: &std::path::Path) -> std::process::Child {
         Command::new(std::env::current_exe().expect("test executable"))
@@ -69,6 +70,60 @@ mod tests {
 
     fn wait(handle: HANDLE, timeout: Duration) -> u32 {
         unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) }
+    }
+
+    #[test]
+    fn suspended_child_runs_only_after_job_assignment_and_resume() {
+        if std::env::var(SUSPENDED_MODE).as_deref() == Ok("child") {
+            fs::write(
+                std::env::var_os(PID_FILE).expect("marker path"),
+                std::process::id().to_string(),
+            )
+            .expect("publish child startup");
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+
+        use std::os::windows::process::CommandExt;
+
+        let temp = std::env::temp_dir().join(format!("cortana-suspended-{}", std::process::id()));
+        fs::create_dir(&temp).expect("create test directory");
+        let marker = temp.join("started.pid");
+        let job = JobObject::new_with_memory_limit_mb(Some(512)).expect("create process job");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tests::suspended_child_runs_only_after_job_assignment_and_resume",
+                "--nocapture",
+            ])
+            .env(SUSPENDED_MODE, "child")
+            .env(PID_FILE, &marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(SUSPENDED_CREATION_FLAG)
+            .spawn()
+            .expect("spawn suspended child");
+
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !marker.exists(),
+            "suspended child ran before job assignment"
+        );
+        job.assign_and_resume_suspended(child.as_raw_handle(), child.id())
+            .expect("assign before resume");
+        let pid = wait_for_pid(&marker);
+        assert!(job.committed_memory_mb().is_ok());
+        assert!(job.resident_memory_mb().is_ok());
+        job.terminate().expect("terminate assigned child");
+        assert_eq!(
+            wait(child.as_raw_handle(), Duration::from_secs(10)),
+            WAIT_OBJECT_0
+        );
+        let _ = child.wait();
+        let _ = pid;
+        fs::remove_dir_all(temp).expect("remove test directory");
     }
 
     #[test]
