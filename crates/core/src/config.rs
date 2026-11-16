@@ -680,8 +680,13 @@ impl Config {
         }
         let body = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
+        Self::from_toml(&body, &path)
+    }
+
+    /// Parse configuration using its source path to resolve relative file references.
+    pub fn from_toml(body: &str, path: &Path) -> Result<Self> {
         let mut config: Self =
-            toml::from_str(&body).with_context(|| format!("invalid config {}", path.display()))?;
+            toml::from_str(body).with_context(|| format!("invalid config {}", path.display()))?;
         if let Some(env_file) = config.runtime.env_file.as_mut()
             && !env_file.is_absolute()
         {
@@ -706,12 +711,25 @@ impl Config {
     }
 
     pub fn load_environment(&mut self) -> Result<()> {
+        self.load_environment_bounded(u64::MAX)
+    }
+
+    pub fn load_environment_bounded(&mut self, maximum_bytes: u64) -> Result<()> {
+        use std::io::Read;
+
         let Some(path) = &self.runtime.env_file else {
             return Ok(());
         };
-        validate_secret_file(path)?;
+        let file = open_secret_file(path)?;
+        let mut body = String::new();
+        file.take(maximum_bytes.saturating_add(1))
+            .read_to_string(&mut body)?;
+        anyhow::ensure!(
+            body.len() as u64 <= maximum_bytes,
+            "environment file exceeds its byte limit"
+        );
         let mut names = HashSet::new();
-        for (line_number, raw) in std::fs::read_to_string(path)?.lines().enumerate() {
+        for (line_number, raw) in body.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -1059,13 +1077,31 @@ pub fn validate_provider_base_url(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_secret_file(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path).with_context(|| {
+fn open_secret_file(path: &Path) -> Result<std::fs::File> {
+    anyhow::ensure!(
+        !std::fs::symlink_metadata(path)?.file_type().is_symlink(),
+        "environment file must not be a symlink: {}",
+        path.display()
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).with_context(|| {
         format!(
             "environment file is missing or inaccessible: {}",
             path.display()
         )
     })?;
+    let metadata = file.metadata()?;
     anyhow::ensure!(
         !metadata.file_type().is_symlink(),
         "environment file must not be a symlink: {}",
@@ -1087,7 +1123,7 @@ fn validate_secret_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    Ok(())
+    Ok(file)
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -2051,6 +2087,21 @@ mod tests {
             ..Config::default()
         };
         assert!(config.load_environment().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_environment_loading_rejects_oversized_files_before_applying_values() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.env");
+        std::fs::write(&path, "SYNTHETIC_BOUNDED_VALUE=example\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = Config::default();
+        config.runtime.env_file = Some(path);
+        assert!(config.load_environment_bounded(8).is_err());
+        assert!(config.environment.is_empty());
     }
 
     #[cfg(unix)]

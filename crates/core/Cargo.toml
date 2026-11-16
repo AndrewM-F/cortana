@@ -22,7 +22,7 @@ ignore.workspace = true
 keyring.workspace = true
 open.workspace = true
 reqwest.workspace = true
-rusqlite = { workspace = true, features = ["functions"] }
+rusqlite = { workspace = true, features = ["functions", "hooks", "limits"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

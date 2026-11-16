@@ -54,7 +54,13 @@ pub(crate) enum Command {
         action: ModelAction,
     },
     /// Validate configuration, storage, and the embedding provider.
-    Doctor,
+    Doctor {
+        #[arg(
+            long,
+            help = "Report structured, bounded diagnostics without ordinary startup"
+        )]
+        json: bool,
+    },
     /// Remove configured sources; indexed evidence is retained unless --purge is set.
     Source {
         #[command(subcommand)]

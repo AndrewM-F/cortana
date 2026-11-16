@@ -448,7 +448,7 @@ fn set_owner_only(file: &File) -> Result<()> {
 #[cfg(unix)]
 fn configure_no_follow(options: &mut OpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
-    options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
 }
 
 #[cfg(not(unix))]
@@ -468,6 +468,36 @@ fn sanitize_error(error: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn validation_fifo_is_rejected_without_waiting_for_a_writer() {
+        use std::{ffi::CString, os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(super::STATE_FILE);
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let data = directory.path().to_owned();
+        let (send, receive) = mpsc::channel();
+        let reader = std::thread::spawn(move || send.send(super::load(&data)).unwrap());
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        if result.is_err() {
+            let rescue = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            let _ = receive.recv_timeout(Duration::from_secs(1));
+            drop(rescue);
+        }
+        reader.join().unwrap();
+        assert!(
+            result
+                .expect("FIFO inspection must not wait for a writer")
+                .is_err()
+        );
+    }
+
     use super::*;
 
     fn source() -> SourceConfig {

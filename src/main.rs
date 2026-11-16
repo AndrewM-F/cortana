@@ -114,6 +114,13 @@ fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Doctor { json: true }) = cli.command.as_ref() {
+        let path = cli.config.clone().unwrap_or_else(default_config_path);
+        let report = cortana::doctor::inspect(&path).await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        anyhow::ensure!(report.passed, "doctor_checks_failed");
+        return Ok(());
+    }
     if let Some(Command::Models { catalog, action }) = cli.command.as_ref() {
         return manage_models(catalog, action).await;
     }
@@ -639,7 +646,7 @@ async fn run(cli: Cli) -> Result<()> {
     ));
 
     match cli.command {
-        Some(Command::Doctor) => doctor(&store, embedder.as_ref()).await,
+        Some(Command::Doctor { .. }) => doctor(&store, embedder.as_ref()).await,
         Some(
             Command::Hardware { .. }
             | Command::Models { .. }

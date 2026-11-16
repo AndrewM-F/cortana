@@ -48,6 +48,10 @@ mod sync_state;
 mod vector_cache;
 
 pub use self::audit::DEFAULT_AUDIT_MAX_EVENTS;
+pub use self::doctor::{
+    DoctorIntegrityState, DoctorStoreCode, DoctorStoreReport, probe_database,
+    probe_database_integrity,
+};
 pub use self::locking::{RecoverAfterPanic, lock_recovering};
 pub use self::vector_cache::DEFAULT_VECTOR_CACHE_IDLE;
 
