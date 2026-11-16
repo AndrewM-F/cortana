@@ -18,7 +18,7 @@ import time
 import tomllib
 import urllib.request
 import zipfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
@@ -53,13 +53,14 @@ class RuntimePlan:
     project: bytes = field(repr=False)
     lock: bytes = field(repr=False)
     adapter: bytes = field(repr=False)
+    health_script: bytes = field(repr=False)
     minimum_os: str = ""
     minimum_glibc: str = ""
 
     @property
     def approval_digest(self) -> str:
         payload = asdict(self)
-        for name in ("project", "lock", "adapter"):
+        for name in ("project", "lock", "adapter", "health_script"):
             payload[name] = hashlib.sha256(payload[name]).hexdigest()
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -136,6 +137,7 @@ def load_plan(resources: Path, backend: str, host: RuntimeHost) -> RuntimePlan:
         project,
         lock,
         _adapter_payload(),
+        _read_file(Path(__file__).with_name("runtime_health.py"), 8192),
         requirements.get("minimum_os", ""),
         requirements.get("minimum_glibc", ""),
     )
@@ -158,8 +160,14 @@ def _adapter_payload() -> bytes:
 
 
 def _validate_profile(project_bytes: bytes, lock_bytes: bytes, profile: dict[str, Any]) -> None:
-    project = tomllib.loads(project_bytes.decode())["project"]
+    document = tomllib.loads(project_bytes.decode())
+    project = document["project"]
     lock = tomllib.loads(lock_bytes.decode())
+    if (
+        document.get("tool", {}).get("uv", {}).get("exclude-newer") != "7 days"
+        or lock.get("options", {}).get("exclude-newer-span") != "P7D"
+    ):
+        raise ValueError("Runtime profile must retain its seven-day dependency cooldown")
     dependencies = profile["direct_dependencies"]
     if set(project["dependencies"]) != {
         f"{name}=={version}" for name, version in dependencies.items()
@@ -204,7 +212,15 @@ def _validate_profile(project_bytes: bytes, lock_bytes: bytes, profile: dict[str
         raise ValueError("Runtime dependency graph omits a direct dependency")
 
 
-def _extract_archive(source: Path, pin: Archive, destination: Path) -> None:
+def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise RuntimeError("Runtime installation cancelled")
+
+
+def _extract_archive(
+    source: Path, pin: Archive, destination: Path, *, cancelled: Callable[[], bool] | None = None
+) -> None:
+    _check_cancelled(cancelled)
     payload = _read_file(source, pin.size_bytes)
     if len(payload) != pin.size_bytes or hashlib.sha256(payload).hexdigest() != pin.sha256:
         raise ValueError("Runtime archive verification failed")
@@ -213,6 +229,7 @@ def _extract_archive(source: Path, pin: Archive, destination: Path) -> None:
 
     def check(name: str, size: int) -> None:
         nonlocal expanded
+        _check_cancelled(cancelled)
         parts = PurePosixPath(name).parts
         expanded += size
         if (
@@ -243,7 +260,12 @@ def _extract_archive(source: Path, pin: Archive, destination: Path) -> None:
                     members.append(member)
                 destination.mkdir(mode=0o700)
                 created = True
-                archive.extractall(destination, members=members, filter="data")
+
+                def checked_filter(member: tarfile.TarInfo, target: str) -> tarfile.TarInfo | None:
+                    _check_cancelled(cancelled)
+                    return tarfile.data_filter(member, target)
+
+                archive.extractall(destination, members=members, filter=checked_filter)
         elif pin.name.endswith(".zip"):
             with zipfile.ZipFile(io.BytesIO(payload)) as zip_archive:
                 for item in zip_archive.infolist():
@@ -253,9 +275,12 @@ def _extract_archive(source: Path, pin: Archive, destination: Path) -> None:
                         raise ValueError("Runtime archive contains a special file")
                 destination.mkdir(mode=0o700)
                 created = True
-                zip_archive.extractall(destination)
+                for item in zip_archive.infolist():
+                    _check_cancelled(cancelled)
+                    zip_archive.extract(item, destination)
         else:
             raise ValueError("Unsupported runtime archive format")
+        _check_cancelled(cancelled)
     except BaseException:
         if created:
             shutil.rmtree(destination)
@@ -277,7 +302,15 @@ def _open_archive(url: str, *, timeout: int) -> Any:
     return urllib.request.build_opener(_HttpsRedirect()).open(url, timeout=timeout)
 
 
-def _download(pin: Archive, cache: Path, *, fetch: Any = _open_archive) -> Path:
+def _download(
+    pin: Archive,
+    cache: Path,
+    *,
+    fetch: Any = _open_archive,
+    cancelled: Callable[[], bool] | None = None,
+    temporary_directory: Path | None = None,
+) -> Path:
+    _check_cancelled(cancelled)
     if cache.is_symlink():
         raise ValueError("Runtime cache must not be a link")
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -286,16 +319,20 @@ def _download(pin: Archive, cache: Path, *, fetch: Any = _open_archive) -> Path:
         payload = _read_file(destination, pin.size_bytes)
         if len(payload) != pin.size_bytes or hashlib.sha256(payload).hexdigest() != pin.sha256:
             raise ValueError("Cached runtime archive verification failed")
+        _check_cancelled(cancelled)
         return destination
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
+        with tempfile.NamedTemporaryFile(
+            dir=temporary_directory or cache, prefix=".archive-download-", delete=False
+        ) as stream:
             temporary = Path(stream.name)
             size = 0
             digest = hashlib.sha256()
             deadline = time.monotonic() + 180
             with fetch(pin.url, timeout=30) as response:
                 while chunk := response.read(65_536):
+                    _check_cancelled(cancelled)
                     size += len(chunk)
                     if size > pin.size_bytes or time.monotonic() > deadline:
                         raise ValueError("Runtime archive download exceeded its limit")
@@ -303,6 +340,7 @@ def _download(pin: Archive, cache: Path, *, fetch: Any = _open_archive) -> Path:
                     stream.write(chunk)
             if size != pin.size_bytes or digest.hexdigest() != pin.sha256:
                 raise ValueError("Runtime archive download verification failed")
+        _check_cancelled(cancelled)
         os.replace(temporary, destination)
         return destination
     finally:
@@ -373,6 +411,32 @@ class _HostCommands:
         return result["stdout"]
 
 
+def _cancellation_check(root: Path | None, marker: Path | None) -> Callable[[], bool] | None:
+    if marker is None:
+        return None
+    if (
+        root is None
+        or not root.is_absolute()
+        or not marker.is_absolute()
+        or ".." in root.parts
+        or ".." in marker.parts
+        or marker.parent != root.parent
+        or re.fullmatch(r"\.runtime-cancel-[0-9a-f]{32}", marker.name) is None
+    ):
+        raise ValueError("Runtime cancellation marker is not owned by this operation")
+
+    def cancelled() -> bool:
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
+
+    return cancelled
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     """Internal native-owner protocol; this worker never launches commands itself."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -382,10 +446,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser.add_argument("--verified-backend-abi", default="")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--accept-plan")
+    parser.add_argument("--cancel-file", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args(arguments)
     if options.operation == "install" and (options.root is None or not options.accept_plan):
         parser.error("install requires --root and --accept-plan")
     try:
+        if options.operation == "plan" and options.cancel_file is not None:
+            raise ValueError("Runtime cancellation marker requires an install operation")
+        cancelled = _cancellation_check(options.root, options.cancel_file)
         host = current_host()
         host = RuntimeHost(
             host.platform, host.os_version, host.glibc_version, options.verified_backend_abi
@@ -400,6 +468,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 "platform": plan.platform,
                 "python_version": plan.python_version,
                 "uv_version": plan.uv_version,
+                "health_sha256": hashlib.sha256(plan.health_script).hexdigest(),
+                "adapter_sha256": hashlib.sha256(plan.adapter).hexdigest(),
                 "archive_download_bytes": plan.python_archive.size_bytes
                 + plan.uv_archive.size_bytes,
                 "archives": [asdict(plan.python_archive), asdict(plan.uv_archive)],
@@ -410,6 +480,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 options.root,
                 accepted_digest=options.accept_plan,
                 execute=_HostCommands(sys.stdin, sys.stdout),
+                cancelled=cancelled,
+                operation_id=(
+                    options.cancel_file.name.removeprefix(".runtime-cancel-")
+                    if options.cancel_file
+                    else None
+                ),
             )
             event = {
                 "kind": "installed",
@@ -434,11 +510,16 @@ def install_environment(
     accepted_digest: str,
     execute: Any = None,
     fetch: Any = _open_archive,
+    cancelled: Callable[[], bool] | None = None,
+    operation_id: str | None = None,
 ) -> InstalledEnvironment:
     if accepted_digest != plan.approval_digest:
         raise ValueError("Runtime installation requires approval for this exact plan")
     if execute is None:
         raise ValueError("Runtime installation requires an owned native command runner")
+    if operation_id is not None and re.fullmatch(r"[0-9a-f]{32}", operation_id) is None:
+        raise ValueError("Runtime operation identifier is invalid")
+    _check_cancelled(cancelled)
     host = current_host()
     if host.platform != plan.platform:
         raise ValueError("Runtime plan does not match the current host")
@@ -453,17 +534,25 @@ def install_environment(
     root = root.absolute()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _installation_lock(root):
-        return _install_locked(plan, root, execute, fetch)
+        _check_cancelled(cancelled)
+        return _install_locked(plan, root, execute, fetch, cancelled, operation_id)
 
 
 def _install_locked(
-    plan: RuntimePlan, root: Path, execute: Any, fetch: Any
+    plan: RuntimePlan,
+    root: Path,
+    execute: Any,
+    fetch: Any,
+    cancelled: Callable[[], bool] | None,
+    operation_id: str | None,
 ) -> InstalledEnvironment:
     destination = root / plan.approval_digest
     pending = {
         "contract_version": "cortana.python-runtime-pending.v1",
         "plan_digest": plan.approval_digest,
     }
+    if operation_id is not None:
+        pending["operation_id"] = operation_id
     if destination.exists() or destination.is_symlink():
         if destination.is_symlink() or not destination.is_dir():
             raise ValueError("Managed runtime destination must be a directory")
@@ -473,14 +562,32 @@ def _install_locked(
             previous = json.loads(_read_file(destination / ".install-pending.json"))
         except (OSError, ValueError):
             raise ValueError("Refusing to replace an unrecognized runtime directory") from None
-        if previous != pending:
+        if (
+            not isinstance(previous, dict)
+            or previous.get("contract_version") != pending["contract_version"]
+            or previous.get("plan_digest") != pending["plan_digest"]
+            or set(previous) - {"contract_version", "plan_digest", "operation_id"}
+            or (
+                "operation_id" in previous
+                and (
+                    not isinstance(previous["operation_id"], str)
+                    or re.fullmatch(r"[0-9a-f]{32}", previous["operation_id"]) is None
+                )
+            )
+        ):
             raise ValueError("Refusing to replace a different pending runtime installation")
         shutil.rmtree(destination)
     _create_pending_directory(root, destination, pending)
     try:
         for label, pin in (("python-dist", plan.python_archive), ("uv-dist", plan.uv_archive)):
-            archive = _download(pin, root / "archive-cache", fetch=fetch)
-            _extract_archive(archive, pin, destination / label)
+            archive = _download(
+                pin,
+                root / "archive-cache",
+                fetch=fetch,
+                cancelled=cancelled,
+                temporary_directory=destination,
+            )
+            _extract_archive(archive, pin, destination / label, cancelled=cancelled)
         windows = plan.platform.startswith("windows-")
         python = (
             destination / "python-dist/python" / ("python.exe" if windows else "bin/python3.11")
@@ -520,6 +627,7 @@ def _install_locked(
         venv = destination / "environment"
         environment.update(
             UV_NO_CONFIG="1",
+            UV_EXCLUDE_NEWER="7 days",
             UV_PYTHON_DOWNLOADS="never",
             UV_LINK_MODE="copy",
             UV_CACHE_DIR=str(root / "wheel-cache"),
@@ -531,7 +639,10 @@ def _install_locked(
         )
 
         def run(*arguments: Any, timeout: int = 600) -> str:
-            return str(execute(list(arguments), cwd=profile, env=environment, timeout=timeout))
+            _check_cancelled(cancelled)
+            result = str(execute(list(arguments), cwd=profile, env=environment, timeout=timeout))
+            _check_cancelled(cancelled)
+            return result
 
         if run(uv, "--version", timeout=10).split()[:2] != ["uv", plan.uv_version]:
             raise ValueError("Runtime uv version does not match its pin")
@@ -580,7 +691,7 @@ def _install_locked(
                 installed_python,
                 "-I",
                 "-c",
-                _HEALTH_SCRIPT,
+                plan.health_script.decode("utf-8"),
                 json.dumps(package_names),
                 str(adapter),
                 timeout=120,
@@ -599,10 +710,12 @@ def _install_locked(
             "python": str(installed_python.relative_to(destination)),
             "adapter": "adapter.pyz",
             "adapter_sha256": hashlib.sha256(plan.adapter).hexdigest(),
+            "health_sha256": hashlib.sha256(plan.health_script).hexdigest(),
             "health": health,
         }
         temporary = destination / ".receipt-pending.json"
         temporary.write_text(json.dumps(receipt, sort_keys=True) + "\n")
+        _check_cancelled(cancelled)
         os.replace(temporary, destination / ".cortana-runtime.json")
         (destination / ".install-pending.json").unlink()
         return InstalledEnvironment(destination, installed_python, adapter)
@@ -612,7 +725,12 @@ def _install_locked(
 
 
 def _create_pending_directory(root: Path, destination: Path, pending: dict[str, str]) -> None:
-    staging = Path(tempfile.mkdtemp(prefix=".runtime-pending-", dir=root))
+    prefix = (
+        f".runtime-pending-{pending['operation_id']}-"
+        if "operation_id" in pending
+        else ".runtime-pending-"
+    )
+    staging = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     published = False
     try:
         with (staging / ".install-pending.json").open("x") as marker:
@@ -624,13 +742,6 @@ def _create_pending_directory(root: Path, destination: Path, pending: dict[str, 
     finally:
         if not published:
             shutil.rmtree(staging)
-
-
-_HEALTH_SCRIPT = """import importlib.metadata, json, sys, torch, sentence_transformers
-sys.path.insert(0, sys.argv[2])
-import cortana.model_runtime, cortana.mlx_runtime
-print(json.dumps({"python": ".".join(map(str, sys.version_info[:3])), "packages": {name: importlib.metadata.version(name) for name in json.loads(sys.argv[1])}, "cuda_available": torch.cuda.is_available(), "cuda": torch.version.cuda, "hip": torch.version.hip}))
-"""
 
 
 def _validate_health(plan: RuntimePlan, health: dict[str, Any]) -> None:

@@ -55,6 +55,8 @@ def test_accelerator_plan_requires_the_matching_verified_abi() -> None:
         ("uv.lock", "https://files.pythonhosted.org/", "https://example.invalid/"),
         ("uv.lock", "sha256:", "md5:"),
         ("pyproject.toml", "torch==2.15.0", "torch==2.16.0"),
+        ("pyproject.toml", 'exclude-newer = "7 days"', 'exclude-newer = "0 days"'),
+        ("uv.lock", 'exclude-newer-span = "P7D"', 'exclude-newer-span = "P0D"'),
     ],
 )
 def test_plan_rejects_unpinned_or_unapproved_dependency_sources(
@@ -76,6 +78,13 @@ def test_plan_digest_changes_when_the_dependency_lock_changes(tmp_path: Path) ->
     path = tmp_path / "profiles/cpu/uv.lock"
     path.write_text(path.read_text() + "\n# different signed release input\n")
     assert load_plan(tmp_path / "profiles", "cpu", host).approval_digest != before.approval_digest
+
+
+def test_plan_approval_binds_the_exact_shared_health_check() -> None:
+    plan = load_plan(PROFILES, "cpu", RuntimeHost("macos-aarch64", os_version="14.0"))
+    health = Path(runtime.__file__).with_name("runtime_health.py").read_bytes()
+    assert plan.health_script == health
+    assert replace(plan, health_script=health + b"\n").approval_digest != plan.approval_digest
 
 
 def archive_fixture(tmp_path: Path, member: tarfile.TarInfo) -> tuple[Path, Archive]:
@@ -212,6 +221,7 @@ def test_install_publishes_only_after_frozen_wheel_sync_and_health_check(
 ) -> None:
     monkeypatch.setenv("PYTHONPATH", "/unapproved/imports")
     monkeypatch.setenv("UV_INDEX_URL", "https://example.invalid/simple")
+    monkeypatch.setenv("UV_EXCLUDE_NEWER", "0 days")
     monkeypatch.setenv("HF_TOKEN", "synthetic-user-credential")
     plan, execute, fetch, calls = install_fixture(tmp_path, monkeypatch)
     result = runtime.install_environment(
@@ -222,6 +232,7 @@ def test_install_publishes_only_after_frozen_wheel_sync_and_health_check(
         fetch=fetch,
     )
     assert result.python.is_file()
+    assert all(options["env"].get("UV_EXCLUDE_NEWER") == "7 days" for _, options in calls)
     assert (
         json.loads((result.directory / ".cortana-runtime.json").read_text())["plan_digest"]
         == plan.approval_digest
@@ -343,8 +354,10 @@ def test_approval_binds_adapter_code_and_installs_its_isolated_payload(
     receipt = json.loads((result.directory / ".cortana-runtime.json").read_text())
     assert receipt["adapter_sha256"] == hashlib.sha256(plan.adapter).hexdigest()
     assert receipt["adapter"] == "adapter.pyz"
+    assert receipt["health_sha256"] == hashlib.sha256(plan.health_script).hexdigest()
     health = next(args for args, _ in calls if "-c" in args)
     assert health[-1] == str(result.adapter)
+    assert health[3] == plan.health_script.decode("utf-8")
 
 
 def test_adapter_payload_imports_under_isolated_python_without_connector_install(
@@ -398,3 +411,164 @@ def test_changed_adapter_is_never_published_as_an_approved_install(
             plan, root, accepted_digest=plan.approval_digest, execute=change_adapter, fetch=fetch
         )
     assert not (root / plan.approval_digest).exists()
+
+
+def test_cancelled_install_does_not_create_root_or_fetch(tmp_path, monkeypatch):
+    plan, execute, fetch, calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runtime.install_environment(
+            plan,
+            root,
+            accepted_digest=plan.approval_digest,
+            execute=execute,
+            fetch=fetch,
+            cancelled=lambda: True,
+        )
+    assert not root.exists()
+    assert calls == []
+
+
+@pytest.mark.parametrize("phase", ["download", "extraction", "sync", "health"])
+def test_cancellation_rolls_back_environment_and_allows_retry(tmp_path, monkeypatch, phase):
+    plan, execute, fetch, _calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+    root.mkdir()
+    sentinel = root / "other-runtime.txt"
+    sentinel.write_text("preserve another runtime")
+    cancelled = False
+
+    class Download(io.BytesIO):
+        def read(self, size=-1):
+            nonlocal cancelled
+            result = super().read(size)
+            if result:
+                cancelled = True
+            return result
+
+    def download(*args, **kwargs):
+        response = fetch(*args, **kwargs)
+        return Download(response.getvalue()) if phase == "download" else response
+
+    extract = tarfile.TarFile.extractall
+
+    def extraction(archive, *args, **kwargs):
+        nonlocal cancelled
+        result = extract(archive, *args, **kwargs)
+        if phase == "extraction":
+            cancelled = True
+        return result
+
+    def command(arguments, **options):
+        nonlocal cancelled
+        result = execute(arguments, **options)
+        if (phase == "sync" and "sync" in arguments) or (phase == "health" and "-c" in arguments):
+            cancelled = True
+        return result
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", extraction)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runtime.install_environment(
+            plan,
+            root,
+            accepted_digest=plan.approval_digest,
+            execute=command,
+            fetch=download,
+            cancelled=lambda: cancelled,
+        )
+    assert not (root / plan.approval_digest).exists()
+    assert not list(root.glob(".runtime-pending-*"))
+    assert sentinel.read_text() == "preserve another runtime"
+    if phase == "download":
+        assert list((root / "archive-cache").iterdir()) == []
+    cancelled = False
+    monkeypatch.setattr(tarfile.TarFile, "extractall", extract)
+    installed = runtime.install_environment(
+        plan,
+        root,
+        accepted_digest=plan.approval_digest,
+        execute=execute,
+        fetch=fetch,
+        cancelled=lambda: cancelled,
+    )
+    assert installed.python.is_file()
+    assert (installed.directory / ".cortana-runtime.json").is_file()
+    assert sentinel.read_text() == "preserve another runtime"
+
+
+@pytest.mark.parametrize("kind", ["tar", "zip"])
+def test_cancelling_extraction_stops_between_members_and_removes_partial_files(tmp_path, kind):
+    import zipfile
+
+    path = tmp_path / ("runtime.tar.gz" if kind == "tar" else "runtime.zip")
+    if kind == "tar":
+        with tarfile.open(path, "w:gz") as archive:
+            for name in ("first", "second"):
+                member = tarfile.TarInfo(name)
+                member.size = 2
+                archive.addfile(member, io.BytesIO(b"ok"))
+    else:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in ("first", "second"):
+                archive.writestr(name, b"ok")
+    body = path.read_bytes()
+    pin = Archive(
+        path.name, "https://example.invalid/runtime", len(body), hashlib.sha256(body).hexdigest()
+    )
+    destination = tmp_path / "unpacked"
+    observed = []
+
+    def cancelled():
+        if (destination / "first").exists():
+            observed.append(not (destination / "second").exists())
+            return True
+        return False
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        _extract_archive(path, pin, destination, cancelled=cancelled)
+    assert observed == [True]
+    assert not destination.exists()
+
+
+def test_installer_downloads_into_its_owned_pending_directory(tmp_path, monkeypatch):
+    plan, execute, fetch, _calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+
+    def inspect_fetch(*args, **kwargs):
+        temporary = list(root.rglob(".archive-download-*"))
+        assert len(temporary) == 1
+        assert temporary[0].parent == root / plan.approval_digest
+        assert list((root / "archive-cache").glob(".archive-download-*")) == []
+        return fetch(*args, **kwargs)
+
+    runtime.install_environment(
+        plan, root, accepted_digest=plan.approval_digest, execute=execute, fetch=inspect_fetch
+    )
+    assert not list(root.rglob(".archive-download-*"))
+
+
+def test_retry_reclaims_matching_pending_stage_from_another_operation(tmp_path, monkeypatch):
+    plan, execute, fetch, _calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+    partial = root / plan.approval_digest
+    partial.mkdir(parents=True)
+    (partial / ".install-pending.json").write_text(
+        json.dumps(
+            {
+                "contract_version": "cortana.python-runtime-pending.v1",
+                "plan_digest": plan.approval_digest,
+                "operation_id": "a" * 32,
+            }
+        )
+    )
+    (partial / ".archive-download-interrupted").write_text("unfinished owned archive")
+    result = runtime.install_environment(
+        plan,
+        root,
+        accepted_digest=plan.approval_digest,
+        execute=execute,
+        fetch=fetch,
+        operation_id="b" * 32,
+    )
+    assert result.python.is_file()
+    assert not (partial / ".archive-download-interrupted").exists()

@@ -36,41 +36,102 @@ pub(crate) fn run_connector_supervisor() -> Result<()> {
         unsafe { libc::getpgrp() } == unsafe { libc::getpid() },
         "connector supervisor must lead a dedicated process group"
     );
+    let runtime_job =
+        std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--runtime-stdio"));
+    let runtime_fd = if runtime_job {
+        Some(
+            std::env::var("CORTANA_RUNTIME_PARENT_LIVENESS_FD")
+                .context("missing runtime parent-liveness descriptor")?
+                .parse::<libc::c_int>()
+                .context("invalid runtime parent-liveness descriptor")?,
+        )
+    } else {
+        None
+    };
+    let mut liveness: Box<dyn Read + Send> = if let Some(fd) = runtime_fd {
+        anyhow::ensure!(
+            fd >= 3,
+            "runtime parent-liveness descriptor must be private"
+        );
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        anyhow::ensure!(
+            flags != -1
+                && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != -1,
+            "protect runtime parent-liveness descriptor"
+        );
+        anyhow::ensure!(
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) } != libc::SIG_ERR,
+            "protect runtime group leader during graceful shutdown"
+        );
+        // The native owner transfers this descriptor only to the gated launcher.
+        Box::new(unsafe { std::fs::File::from_raw_fd(fd) })
+    } else {
+        Box::new(std::io::stdin())
+    };
     let mut gate = [0_u8; 1];
-    std::io::stdin()
+    liveness
         .read_exact(&mut gate)
         .context("wait for connector process-group registration")?;
     anyhow::ensure!(gate == [1], "connector startup gate was not released");
-    let mut arguments = std::env::args_os().skip(2);
+    let mut arguments = std::env::args_os().skip(if runtime_job { 3 } else { 2 });
     let status_path = arguments
         .next()
         .context("connector supervisor is missing its status file")?;
     let executable = arguments
         .next()
         .context("connector supervisor is missing its executable")?;
-    let parent_watch = std::thread::spawn(|| {
+    let parent_watch = std::thread::spawn(move || {
         let mut byte = [0_u8; 1];
         loop {
-            match std::io::stdin().read(&mut byte) {
+            match liveness.read(&mut byte) {
                 Ok(0) => {
-                    kill_owned_connector_process_group();
+                    if runtime_job {
+                        unsafe {
+                            libc::kill(0, libc::SIGKILL);
+                        }
+                    } else {
+                        kill_owned_connector_process_group();
+                    }
                     return;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    kill_owned_connector_process_group();
+                    if runtime_job {
+                        unsafe {
+                            libc::kill(0, libc::SIGKILL);
+                        }
+                    } else {
+                        kill_owned_connector_process_group();
+                    }
                     return;
                 }
             }
         }
     });
-    let status = std::process::Command::new(executable)
+    let mut command = std::process::Command::new(executable);
+    command
         .args(arguments)
-        .stdin(Stdio::null())
+        .stdin(if runtime_job {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
+        .stderr(Stdio::inherit());
+    if runtime_job {
+        use std::os::unix::process::CommandExt;
+        command.env_remove("CORTANA_RUNTIME_PARENT_LIVENESS_FD");
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let status = command.status();
     let code = match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
@@ -78,12 +139,22 @@ pub(crate) fn run_connector_supervisor() -> Result<()> {
             127
         }
     };
-    let mut result = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(status_path)
-        .context("open connector supervisor status file")?;
-    writeln!(result, "{code}").context("write connector supervisor status")?;
+    let write_status = (|| -> Result<()> {
+        let mut result = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(status_path)
+            .context("open connector supervisor status file")?;
+        writeln!(result, "{code}").context("write connector supervisor status")
+    })();
+    if let Err(error) = write_status {
+        if runtime_job {
+            unsafe {
+                libc::kill(0, libc::SIGKILL);
+            }
+        }
+        return Err(error);
+    }
     // Keep the process-group leader alive until the parent sees the status and
     // kills the group, preventing PGID reuse before descendant cleanup. If
     // the parent disappears first, the concurrent watcher kills this group.
