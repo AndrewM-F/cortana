@@ -40,6 +40,7 @@ pub struct InstallJobSnapshot {
     pub completed_at_unix_seconds: Option<u64>,
     pub exit_code: Option<i32>,
     pub retryable: bool,
+    pub cancellable: bool,
 }
 
 #[derive(Clone)]
@@ -119,7 +120,7 @@ impl Installer {
             return Err("installation requires explicit approval".into());
         }
         let plan = install_plan(tool, connector_workspace)?;
-        let (snapshot, cancelled) = self.reserve(tool, plan.summary.clone())?;
+        let (snapshot, cancelled) = self.reserve(tool, plan.summary.clone(), true)?;
         let id = snapshot.id.clone();
 
         let state = self.clone();
@@ -157,7 +158,7 @@ impl Installer {
             return Err("bootstrap installation requires approval for this exact plan".into());
         }
         let (snapshot, cancelled) =
-            self.reserve("python-bootstrap", "Set up bundled Python".into())?;
+            self.reserve("python-bootstrap", "Set up bundled Python".into(), true)?;
         let state = self.clone();
         let id = snapshot.id.clone();
         let cli = cli.clone();
@@ -196,6 +197,7 @@ impl Installer {
         let (snapshot, cancelled) = self.reserve(
             &format!("model-runtime-{}", backend.name()),
             "Set up local model runtime".into(),
+            true,
         )?;
         let state = self.clone();
         let id = snapshot.id.clone();
@@ -212,10 +214,45 @@ impl Installer {
         Ok(snapshot)
     }
 
+    pub(crate) async fn start_environment_removal(
+        &self,
+        cli: &crate::cli::CortanaCli,
+        config_path: &Path,
+        environment: &str,
+        accepted_digest: &str,
+        approved: bool,
+    ) -> Result<InstallJobSnapshot, String> {
+        if !approved {
+            return Err("runtime removal requires explicit approval".into());
+        }
+        let plan = crate::environment_removal::prepare(cli, config_path, environment).await?;
+        if accepted_digest != plan.plan_digest {
+            return Err("runtime removal requires approval for this exact plan".into());
+        }
+        let (snapshot, _) = self.reserve(
+            "model-runtime-removal",
+            "Remove local model runtime".into(),
+            false,
+        )?;
+        let state = self.clone();
+        let id = snapshot.id.clone();
+        let cli = cli.clone();
+        let config = config_path.to_path_buf();
+        tokio::spawn(async move {
+            let result = crate::environment_removal::remove(&cli, &plan)
+                .await
+                .map(|summary| (Some(0), summary));
+            state.complete(&config, &id, result, false);
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
     fn reserve(
         &self,
         tool: &str,
         summary: String,
+        cancellable: bool,
     ) -> Result<(InstallJobSnapshot, Arc<Cancellation>), String> {
         let mut jobs = self
             .jobs
@@ -251,6 +288,7 @@ impl Installer {
             completed_at_unix_seconds: None,
             exit_code: None,
             retryable: false,
+            cancellable,
         };
         jobs.insert(
             id.clone(),
@@ -284,6 +322,9 @@ impl Installer {
             .ok_or_else(|| "installation job was not found".to_string())?;
         if job.snapshot.status != "running" {
             return Ok(job.snapshot.clone());
+        }
+        if !job.snapshot.cancellable {
+            return Err("Runtime removal cannot be cancelled once it starts.".into());
         }
         job.cancelled.cancel();
         job.snapshot.status = "cancelling";
@@ -660,6 +701,27 @@ mod tests {
         assert!(!config.exists(), "nothing was recorded");
     }
 
+    #[test]
+    fn runtime_removal_cannot_be_cancelled_and_holds_the_shared_job_queue() {
+        let installer = Installer::default();
+        let (snapshot, cancellation) = installer
+            .reserve(
+                "model-runtime-removal",
+                "Remove local model runtime".into(),
+                false,
+            )
+            .unwrap();
+        assert!(!snapshot.cancellable);
+        assert!(installer.cancel(&snapshot.id).is_err());
+        assert!(!cancellation.is_cancelled());
+        assert_eq!(installer.status(&snapshot.id).unwrap().status, "running");
+        assert!(
+            installer
+                .reserve("python-bootstrap", "Set up bundled Python".into(), true)
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelling_job_still_holds_the_installation_slot() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -676,6 +738,7 @@ mod tests {
                 completed_at_unix_seconds: None,
                 exit_code: None,
                 retryable: false,
+                cancellable: true,
             },
             cancelled: Arc::new(Cancellation::default()),
         };

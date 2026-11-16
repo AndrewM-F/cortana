@@ -74,10 +74,22 @@ describe('bridge services', () => {
       { action: 'restart', approved: true },
       'app-window'
     )
+    await services.dispatch('desktop_hardware_probe', {}, 'app-window')
+    await services.dispatch('desktop_runtime_environment_list', {}, 'app-window')
     await services.dispatch('desktop_runtime_environment_plan', { backend: 'cpu' }, 'app-window')
     await services.dispatch(
       'desktop_runtime_environment_install',
       { backend: 'cpu', approved: true, accept_plan: 'a'.repeat(64) },
+      'app-window'
+    )
+    await services.dispatch(
+      'desktop_runtime_environment_uninstall_plan',
+      { environment: 'a'.repeat(64) },
+      'app-window'
+    )
+    await services.dispatch(
+      'desktop_runtime_environment_uninstall',
+      { environment: 'a'.repeat(64), approved: true, accept_plan: 'b'.repeat(64) },
       'app-window'
     )
     await services.dispatch('desktop_info', {}, 'app-window')
@@ -87,11 +99,23 @@ describe('bridge services', () => {
         { action: 'restart', approved: true },
         { timeoutMs: 16 * 60_000 },
       ],
+      ['desktop_hardware_probe', {}, { timeoutMs: 20_000 }],
+      ['desktop_runtime_environment_list', {}, { timeoutMs: 20_000 }],
       ['desktop_runtime_environment_plan', { backend: 'cpu' }, { timeoutMs: 45_000 }],
       [
         'desktop_runtime_environment_install',
         { backend: 'cpu', approved: true, accept_plan: 'a'.repeat(64) },
         { timeoutMs: 45_000 },
+      ],
+      [
+        'desktop_runtime_environment_uninstall_plan',
+        { environment: 'a'.repeat(64) },
+        { timeoutMs: 20_000 },
+      ],
+      [
+        'desktop_runtime_environment_uninstall',
+        { environment: 'a'.repeat(64), approved: true, accept_plan: 'b'.repeat(64) },
+        { timeoutMs: 20_000 },
       ],
       ['desktop_info', {}, { timeoutMs: undefined }],
     ])

@@ -25,6 +25,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
+ENVIRONMENT_LAYOUT = "cortana.python-environment.v2"
+ROOT_LOCK = ".cortana-python-runtime.lock"
+
 
 @dataclass(frozen=True)
 class RuntimeHost:
@@ -56,6 +59,7 @@ class RuntimePlan:
     health_script: bytes = field(repr=False)
     minimum_os: str = ""
     minimum_glibc: str = ""
+    environment_layout: str = ENVIRONMENT_LAYOUT
 
     @property
     def approval_digest(self) -> str:
@@ -517,6 +521,8 @@ def install_environment(
         raise ValueError("Runtime installation requires approval for this exact plan")
     if execute is None:
         raise ValueError("Runtime installation requires an owned native command runner")
+    if plan.environment_layout != ENVIRONMENT_LAYOUT:
+        raise ValueError("Runtime environment layout is unsupported")
     if operation_id is not None and re.fullmatch(r"[0-9a-f]{32}", operation_id) is None:
         raise ValueError("Runtime operation identifier is invalid")
     _check_cancelled(cancelled)
@@ -532,8 +538,10 @@ def install_environment(
     if root.is_symlink():
         raise ValueError("Managed runtime root must not be a link")
     root = root.absolute()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _installation_lock(root):
+        root.mkdir(mode=0o700, exist_ok=True)
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("Managed runtime root must be a directory")
         _check_cancelled(cancelled)
         return _install_locked(plan, root, execute, fetch, cancelled, operation_id)
 
@@ -546,6 +554,8 @@ def _install_locked(
     cancelled: Callable[[], bool] | None,
     operation_id: str | None,
 ) -> InstalledEnvironment:
+    if any(root.glob(".runtime-removal-*.json")):
+        raise RuntimeError("Finish the pending runtime removal before installing environments")
     destination = root / plan.approval_digest
     pending = {
         "contract_version": "cortana.python-runtime-pending.v1",
@@ -579,10 +589,12 @@ def _install_locked(
         shutil.rmtree(destination)
     _create_pending_directory(root, destination, pending)
     try:
+        archive_cache = _managed_cache(root, "archive-cache", operation_id)
+        wheel_cache = _managed_cache(root, "wheel-cache", operation_id)
         for label, pin in (("python-dist", plan.python_archive), ("uv-dist", plan.uv_archive)):
             archive = _download(
                 pin,
-                root / "archive-cache",
+                archive_cache,
                 fetch=fetch,
                 cancelled=cancelled,
                 temporary_directory=destination,
@@ -625,17 +637,26 @@ def _install_locked(
             }
         }
         venv = destination / "environment"
+        temporary = destination / "temporary"
+        temporary.mkdir(mode=0o700)
         environment.update(
             UV_NO_CONFIG="1",
             UV_EXCLUDE_NEWER="7 days",
             UV_PYTHON_DOWNLOADS="never",
             UV_LINK_MODE="copy",
-            UV_CACHE_DIR=str(root / "wheel-cache"),
+            UV_CACHE_DIR=str(wheel_cache),
             UV_PROJECT_ENVIRONMENT=str(venv),
             UV_HTTP_TIMEOUT="30",
             UV_CONCURRENT_DOWNLOADS="2",
             HF_HUB_OFFLINE="1",
             TRANSFORMERS_OFFLINE="1",
+            TMPDIR=str(temporary),
+            TMP=str(temporary),
+            TEMP=str(temporary),
+            HF_HOME=str(destination / "cache/huggingface"),
+            TORCH_HOME=str(destination / "cache/torch"),
+            TORCHINDUCTOR_CACHE_DIR=str(destination / "cache/torchinductor"),
+            XDG_CACHE_HOME=str(destination / "cache/xdg"),
         )
 
         def run(*arguments: Any, timeout: int = 600) -> str:
@@ -703,7 +724,8 @@ def _install_locked(
         if (profile / "uv.lock").read_bytes() != plan.lock:
             raise ValueError("Runtime installation changed its dependency lock")
         receipt = {
-            "contract_version": "cortana.python-runtime-install.v1",
+            "contract_version": "cortana.python-runtime-install.v2",
+            "installation_id": os.urandom(16).hex(),
             "plan_digest": plan.approval_digest,
             "backend": plan.backend,
             "platform": plan.platform,
@@ -730,11 +752,46 @@ def _create_pending_directory(root: Path, destination: Path, pending: dict[str, 
         if "operation_id" in pending
         else ".runtime-pending-"
     )
+    _create_owned_directory(root, destination, ".install-pending.json", pending, prefix)
+
+
+def _managed_cache(root: Path, kind: str, operation_id: str | None) -> Path:
+    destination = root / kind
+    if destination.exists() or destination.is_symlink():
+        if destination.is_symlink() or not destination.is_dir():
+            raise ValueError("Managed runtime cache must be a directory")
+        try:
+            owner = json.loads(_read_file(destination / ".cortana-cache.json", 4096))
+        except (OSError, ValueError):
+            raise ValueError("Managed runtime cache has no valid ownership record") from None
+        if (
+            not isinstance(owner, dict)
+            or set(owner) != {"contract_version", "kind", "cache_id"}
+            or owner["contract_version"] != "cortana.python-runtime-cache.v1"
+            or owner["kind"] != kind
+            or not isinstance(owner["cache_id"], str)
+            or re.fullmatch(r"[0-9a-f]{32}", owner["cache_id"]) is None
+        ):
+            raise ValueError("Managed runtime cache ownership does not match")
+    else:
+        owner = {
+            "contract_version": "cortana.python-runtime-cache.v1",
+            "kind": kind,
+            "cache_id": os.urandom(16).hex(),
+        }
+        prefix = f".runtime-pending-{operation_id}-" if operation_id else ".runtime-pending-"
+        _create_owned_directory(root, destination, ".cortana-cache.json", owner, prefix)
+    return destination
+
+
+def _create_owned_directory(
+    root: Path, destination: Path, marker_name: str, marker_value: dict[str, str], prefix: str
+) -> None:
     staging = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     published = False
     try:
-        with (staging / ".install-pending.json").open("x") as marker:
-            json.dump(pending, marker)
+        with (staging / marker_name).open("x") as marker:
+            json.dump(marker_value, marker)
             marker.flush()
             os.fsync(marker.fileno())
         os.rename(staging, destination)
@@ -775,7 +832,7 @@ def uninstall_environment(plan: RuntimePlan, root: Path, *, accepted_digest: str
     with _installation_lock(root):
         receipt = json.loads(_read_file(destination / ".cortana-runtime.json"))
         if (
-            receipt.get("contract_version") != "cortana.python-runtime-install.v1"
+            receipt.get("contract_version") != "cortana.python-runtime-install.v2"
             or receipt.get("plan_digest") != plan.approval_digest
         ):
             raise ValueError("Runtime removal requires a matching installation receipt")
@@ -784,8 +841,15 @@ def uninstall_environment(plan: RuntimePlan, root: Path, *, accepted_digest: str
 
 @contextmanager
 def _installation_lock(root: Path) -> Iterator[None]:
-    path = root / ".cortana-runtime.lock"
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    legacy = root / ".cortana-runtime.lock"
+    if legacy.exists() or legacy.is_symlink():
+        raise ValueError("Legacy runtime layout requires its original installer for cleanup")
+    path = root.parent / ROOT_LOCK
+    descriptor = os.open(
+        path,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        0o600,
+    )
     acquired = False
     try:
         metadata = os.fstat(descriptor)
