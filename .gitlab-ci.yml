@@ -8,6 +8,16 @@ include:
       - templates/rust.yml
       - templates/python.yml
 
+# Draft pipelines must not retain a blocking manual job after the MR becomes ready.
+# The shared ready queue creates admission; verification stays on the merge train.
+draft-guard:
+  rules:
+    - when: never
+
+update-from-main:
+  rules:
+    - when: never
+
 # Verification runs once on the integrated train commit; main pushes create no pipeline.
 workflow:
   rules:
