@@ -61,3 +61,46 @@ fn server_rejects_a_remote_reranker_without_disclosing_its_credential() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains(&token));
     assert!(!String::from_utf8_lossy(&output.stdout).contains(&token));
 }
+
+#[test]
+fn mcp_validates_the_reranker_profile_before_starting_stdio() {
+    for (endpoint, credential, error) in [
+        (
+            "http://127.0.0.1:1/v1/rerank",
+            None,
+            "reranker credential reference",
+        ),
+        (
+            "https://example.invalid/v1/rerank",
+            Some("t".repeat(48)),
+            "loopback endpoint",
+        ),
+    ] {
+        let directory = tempdir().unwrap();
+        let config = configured(endpoint, directory.path());
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let mut command = Command::cargo_bin("cortana").unwrap();
+        command
+            .args(["--offline", "--config"])
+            .arg(path)
+            .arg("mcp")
+            .env_remove("CORTANA_DESKTOP_PROCESS_GROUP")
+            .env_remove("CORTANA_TEST_RERANKER_CREDENTIAL")
+            .timeout(Duration::from_secs(5));
+        if let Some(token) = &credential {
+            command.env("CORTANA_TEST_RERANKER_CREDENTIAL", token);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(token) = credential {
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(&token));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(&token));
+        }
+    }
+}

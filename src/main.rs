@@ -926,22 +926,7 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .transpose()?;
             let query_model = cortana::answer::configured_model(&config.query, query_api_key)?;
-            let reranker_api_key = config
-                .query
-                .local_reranker
-                .as_ref()
-                .map(|profile| {
-                    cortana::auth::provider_secret(&config, &profile.api_key_env)?.with_context(
-                        || {
-                            format!(
-                                "reranker credential reference {} is not configured",
-                                profile.api_key_env
-                            )
-                        },
-                    )
-                })
-                .transpose()?;
-            let reranker = cortana::rerank::configured_reranker(&config.query, reranker_api_key)?;
+            let reranker = cortana::rerank::configured_reranker_from_config(&config)?;
             let answer = cortana::answer::AnswerEngine::new(
                 store.clone(),
                 embedder.clone(),
@@ -992,6 +977,7 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 cortana::auth::Principal::local("local-mcp")
             };
+            let reranker = cortana::rerank::configured_reranker_from_config(&config)?;
             let server = mcp::BrainServer::new(store, embedder)
                 .with_principal(principal)
                 .with_rate_limit(config.auth.rate_limit.clone())?
@@ -1001,6 +987,7 @@ async fn run(cli: Cli) -> Result<()> {
                     config.memory.default_importance,
                 )
                 .with_retrieval_tuning(config.query.retrieval_tuning())
+                .with_reranker(reranker)
                 .with_source_groups(code_sources, message_sources)
                 .with_configured_sources(configured_sources)
                 .with_validation_state(

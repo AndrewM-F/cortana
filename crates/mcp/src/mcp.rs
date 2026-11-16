@@ -247,6 +247,7 @@ struct BrainStatus {
 pub struct BrainServer {
     store: Store,
     embedder: Arc<dyn Embedder>,
+    reranker: Option<Arc<dyn crate::rerank::Reranker>>,
     tool_router: ToolRouter<Self>,
     audit_max_events: usize,
     principal: PrincipalSource,
@@ -409,6 +410,7 @@ impl BrainServer {
         Self {
             store,
             embedder,
+            reranker: None,
             tool_router: Self::tool_router(),
             audit_max_events: 10_000,
             principal: PrincipalSource::Static(Principal::local("local-mcp")),
@@ -434,6 +436,11 @@ impl BrainServer {
             confidence,
             importance,
         };
+        self
+    }
+
+    pub fn with_reranker(mut self, reranker: Option<Arc<dyn crate::rerank::Reranker>>) -> Self {
+        self.reranker = reranker;
         self
     }
 
@@ -577,7 +584,7 @@ impl BrainServer {
             return Err(format!("invalid request: {error}"));
         }
         let acl = principal.visible_acl();
-        match retrieval::retrieve_scoped_with_status_tuned(
+        match retrieval::retrieve_scoped_with_reranker(
             &self.store,
             &self.embedder,
             &params.query,
@@ -589,6 +596,7 @@ impl BrainServer {
                 .clamp(1, retrieval::MAX_RESULT_LIMIT),
             &acl,
             self.retrieval_tuning,
+            self.reranker.as_deref(),
         )
         .await
         {
@@ -710,7 +718,7 @@ impl BrainServer {
                 (memories, memory_revision, store.corpus_revision())
             })
         };
-        let retrieval_work = retrieval::retrieve_scoped_with_status_tuned(
+        let retrieval_work = retrieval::retrieve_scoped_with_reranker(
             &self.store,
             &self.embedder,
             &params.query,
@@ -722,6 +730,7 @@ impl BrainServer {
                 .clamp(1, retrieval::MAX_RESULT_LIMIT),
             &acl,
             self.retrieval_tuning,
+            self.reranker.as_deref(),
         );
         let (retrieval, (memories, memory_revision, corpus_revision)) =
             tokio::join!(retrieval_work, memory_work);
@@ -1205,7 +1214,7 @@ impl BrainServer {
     }
 
     #[tool(
-        description = "Search configured Buzz, Gmail, Slack, Discord, and other communication evidence without invoking a language model"
+        description = "Search configured Buzz, Gmail, Slack, Discord, and other communication evidence without generating an answer"
     )]
     async fn search_messages(
         &self,
@@ -2455,7 +2464,7 @@ impl BrainServer {
             return Err(format!("invalid request: {error}"));
         }
         let acl = principal.visible_acl();
-        match retrieval::retrieve_sources_scoped_with_status(
+        match retrieval::retrieve_sources_scoped_with_reranker(
             &self.store,
             &self.embedder,
             &params.query,
@@ -2464,6 +2473,7 @@ impl BrainServer {
             params.limit.unwrap_or(10).clamp(1, 50),
             &acl,
             self.retrieval_tuning,
+            self.reranker.as_deref(),
         )
         .await
         {
@@ -3998,5 +4008,232 @@ mod tests {
             bounded_code_json(&oversized).expect_err("oversized response"),
             "code index error: response budget exceeded"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_reranking_tests {
+    use super::*;
+    use crate::{
+        config::AuthTokenConfig, embed::DeterministicEmbedder, model::Document,
+        rerank::LocalReranker,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn every_mcp_retrieval_tool_uses_scoped_authenticated_reranking() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
+        let embedding = embedder
+            .embed(&["deployment guidance".into()])
+            .await
+            .unwrap()
+            .remove(0);
+        for (id, project, source, content, acl) in [
+            (
+                "lexical",
+                "work",
+                "notes",
+                "deployment guidance deployment guidance",
+                vec![],
+            ),
+            (
+                "semantic",
+                "work",
+                "notes",
+                "Use two service environments for releases.",
+                vec![],
+            ),
+            (
+                "other-project",
+                "personal",
+                "notes",
+                "private project two service environments",
+                vec![],
+            ),
+            (
+                "other-source",
+                "work",
+                "messages",
+                "private source two service environments",
+                vec![],
+            ),
+            (
+                "other-acl",
+                "work",
+                "notes",
+                "private ACL two service environments",
+                vec!["private-team".into()],
+            ),
+        ] {
+            store
+                .upsert(
+                    &Document {
+                        source: source.into(),
+                        source_id: id.into(),
+                        title: content.into(),
+                        content: content.into(),
+                        uri: Some(format!("https://example.invalid/{id}")),
+                        updated_at: chrono::Utc::now(),
+                        project: project.into(),
+                        acl,
+                        metadata: serde_json::json!({}),
+                    },
+                    &[(content.into(), embedding.clone())],
+                )
+                .unwrap();
+        }
+        let mut config = Config::default();
+        config.environment.insert(
+            "RERANK_TEST_ACCESS".into(),
+            "synthetic-rerank-access".into(),
+        );
+        config.auth.tokens = vec![AuthTokenConfig {
+            principal: "rerank-reader".into(),
+            token_env: "RERANK_TEST_ACCESS".into(),
+            scopes: vec![QUERY_SCOPE.into()],
+            acl: vec!["work".into()],
+        }];
+        let principal = AuthPolicy::from_config(&config)
+            .unwrap()
+            .authenticate("synthetic-rerank-access")
+            .unwrap();
+        for fail in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let provider = tokio::spawn(async move {
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let (body_start, content_length) = loop {
+                        let mut chunk = [0; 4096];
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                        assert!(bytes.len() < 1024 * 1024);
+                        if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&bytes[..index]).to_lowercase();
+                            assert!(
+                                headers
+                                    .contains(&format!("authorization: bearer {}", "t".repeat(48)))
+                            );
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .map(|value| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap();
+                            break (index + 4, length);
+                        }
+                    };
+                    while bytes.len() < body_start + content_length {
+                        let mut chunk = [0; 4096];
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&bytes[body_start..body_start + content_length])
+                            .unwrap();
+                    let documents = body["documents"].as_array().unwrap();
+                    assert_eq!(documents.len(), 2);
+                    assert!(
+                        documents
+                            .iter()
+                            .all(|text| !text.as_str().unwrap().contains("private"))
+                    );
+                    assert_eq!(body["query"], "deployment guidance");
+                    let result = if fail {
+                        serde_json::json!({"error":"synthetic private provider diagnostic"})
+                    } else {
+                        serde_json::json!({"model":"synthetic/reranker","results":documents.iter().enumerate().map(|(index,text)|serde_json::json!({"index":index,"relevance_score":if text.as_str().unwrap().contains("two service environments"){2.0}else{0.0}})).collect::<Vec<_>>()})
+                    };
+                    let body = serde_json::to_vec(&result).unwrap();
+                    let status = if fail {
+                        "503 Service Unavailable"
+                    } else {
+                        "200 OK"
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+                    stream.write_all(&body).await.unwrap();
+                }
+            });
+            let reranker = Arc::new(
+                LocalReranker::new(
+                    &format!("http://{address}/v1/rerank"),
+                    "synthetic/reranker",
+                    &"1".repeat(40),
+                    "t".repeat(48),
+                    Duration::from_secs(2),
+                )
+                .unwrap(),
+            );
+            let server = BrainServer::new(store.clone(), embedder.clone())
+                .with_principal(principal.clone())
+                .with_source_groups(vec!["notes".into()], vec!["notes".into()])
+                .with_reranker(Some(reranker));
+            for tool in ["search", "context", "code", "messages", "people"] {
+                let domain = || {
+                    Parameters(DomainSearchParams {
+                        query: "deployment guidance".into(),
+                        project: Some("work".into()),
+                        limit: Some(1),
+                    })
+                };
+                let output = match tool {
+                    "search" => {
+                        server
+                            .search(Parameters(SearchParams {
+                                query: "deployment guidance".into(),
+                                project: Some("work".into()),
+                                source: Some("notes".into()),
+                                limit: Some(1),
+                            }))
+                            .await
+                    }
+                    "context" => {
+                        server
+                            .context(Parameters(ContextParams {
+                                query: "deployment guidance".into(),
+                                project: Some("work".into()),
+                                source: Some("notes".into()),
+                                limit: Some(1),
+                                max_tokens: Some(2000),
+                            }))
+                            .await
+                    }
+                    "code" => server.search_code(domain()).await,
+                    "messages" => server.search_messages(domain()).await,
+                    _ => server.who_knows(domain()).await,
+                }
+                .unwrap();
+                assert!(!output.contains("synthetic private provider diagnostic"));
+                let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+                let evidence = if tool == "context" {
+                    assert_eq!(
+                        value["retrieval_mode"],
+                        if fail { "rerank-fallback" } else { "hybrid" }
+                    );
+                    &value["evidence"]
+                } else {
+                    &value
+                };
+                assert_eq!(evidence.as_array().unwrap().len(), 1);
+                assert_eq!(
+                    evidence[0]["source_id"],
+                    if fail { "lexical" } else { "semantic" }
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(3), provider)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                server.retrieval_fallbacks.load(Ordering::Relaxed),
+                if fail { 5 } else { 0 }
+            );
+        }
     }
 }
