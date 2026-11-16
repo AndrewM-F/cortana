@@ -78,8 +78,20 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
     report.hardware = Some(hardware);
     let database_path = config.database_path();
     let dimension = config.embedding.dimension;
-    let store_report = tokio::task::spawn_blocking(move || {
-        store::probe_database_integrity(&database_path, Some(dimension))
+    let expected_fingerprint = config
+        .embedding
+        .service
+        .managed
+        .as_ref()
+        .map(|_| crate::embed::OpenAiEmbedder::fingerprint_for_config(&config.embedding));
+    let generation_required = expected_fingerprint.is_some();
+    let store_report = tokio::task::spawn_blocking(move || match expected_fingerprint.as_deref() {
+        Some(expected) => store::probe_database_integrity_with_generation(
+            &database_path,
+            Some(dimension),
+            expected,
+        ),
+        None => store::probe_database_integrity(&database_path, Some(dimension)),
     })
     .await;
     match store_report {
@@ -110,6 +122,32 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
             state: DoctorState::Failed,
         }),
     }
+    if generation_required {
+        let generation = report
+            .store
+            .as_ref()
+            .map(|store| store.embedding_generation)
+            .unwrap_or_default();
+        let (code, state) = match generation {
+            store::DoctorGenerationState::Matching => {
+                ("embedding_generation_verified", DoctorState::Passed)
+            }
+            store::DoctorGenerationState::Mismatch => {
+                ("embedding_generation_mismatch", DoctorState::Failed)
+            }
+            store::DoctorGenerationState::Unrecorded => {
+                ("embedding_generation_unrecorded", DoctorState::Failed)
+            }
+            store::DoctorGenerationState::NotChecked => {
+                ("embedding_generation_not_checked", DoctorState::NotChecked)
+            }
+        };
+        report.checks.push(DoctorCheck { code, state });
+        report.checks.push(DoctorCheck {
+            code: "managed_runtime_not_checked",
+            state: DoctorState::NotChecked,
+        });
+    }
     let (code, state) = match crate::supervisor::check_local_embedding(&config).await {
         Some(true) => ("embedding_healthy", DoctorState::Passed),
         Some(false) => ("embedding_unhealthy", DoctorState::Failed),
@@ -131,12 +169,6 @@ pub async fn inspect(config_path: &Path) -> DoctorReport {
     let (check, services) = services::inspect(&config).await;
     report.checks.push(check);
     report.services = services;
-    if config.embedding.service.managed.is_some() {
-        report.checks.push(DoctorCheck {
-            code: "embedding_generation_not_checked",
-            state: DoctorState::NotChecked,
-        });
-    }
     report.passed = report
         .checks
         .iter()
@@ -341,11 +373,9 @@ mod tests {
         inspect(&path).await
     }
 
-    #[tokio::test]
-    async fn doctor_cannot_pass_an_unverified_managed_generation_with_matching_dimensions() {
-        let directory = tempfile::tempdir().unwrap();
+    fn managed_config(data: &Path) -> Config {
         let mut config = Config {
-            data_dir: directory.path().to_path_buf(),
+            data_dir: data.to_path_buf(),
             sources: Vec::new(),
             ..Default::default()
         };
@@ -356,6 +386,13 @@ mod tests {
             "selection":{"catalog_digest":"a".repeat(64),"model_id":"Synthetic/Embed","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"embed","context_tokens":32},
             "environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)
         })).unwrap());
+        config
+    }
+
+    #[tokio::test]
+    async fn doctor_cannot_pass_an_unverified_managed_generation_with_matching_dimensions() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = managed_config(directory.path());
         let store = store::Store::open(&config.database_path()).unwrap();
         store
             .ensure_fingerprint("openai:synthetic:legacy-alias:16")
@@ -367,8 +404,54 @@ mod tests {
             .iter()
             .find(|check| check.code.starts_with("embedding_generation_"))
             .expect("matching dimensions alone cannot prove the managed generation");
-        assert_ne!(generation.state, DoctorState::Passed);
+        assert_eq!(generation.code, "embedding_generation_mismatch");
+        assert_eq!(generation.state, DoctorState::Failed);
         assert!(!report.passed);
+    }
+
+    #[tokio::test]
+    async fn doctor_verifies_matching_generation_and_refuses_to_record_a_missing_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = managed_config(directory.path());
+        let store = store::Store::open(&config.database_path()).unwrap();
+        let fingerprint = crate::embed::OpenAiEmbedder::fingerprint_for_config(&config.embedding);
+        store.ensure_managed_fingerprint(&fingerprint).unwrap();
+        let report = report_for(&config).await;
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.code == "embedding_generation_verified"
+                    && check.state == DoctorState::Passed)
+        );
+        assert_eq!(
+            report.store.as_ref().unwrap().embedding_generation,
+            store::DoctorGenerationState::Matching
+        );
+        let runtime = report
+            .checks
+            .iter()
+            .find(|check| check.code.starts_with("managed_runtime_"))
+            .expect("matching index metadata cannot verify a missing managed runtime");
+        assert_ne!(runtime.state, DoctorState::Passed);
+        assert_eq!(
+            store.stats().unwrap().embedding_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        let connection = rusqlite::Connection::open(config.database_path()).unwrap();
+        connection
+            .execute("DELETE FROM meta WHERE key='embedding_fingerprint'", [])
+            .unwrap();
+        drop(connection);
+        let report = report_for(&config).await;
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.code == "embedding_generation_unrecorded"
+                    && check.state == DoctorState::Failed)
+        );
+        assert_eq!(store.stats().unwrap().embedding_fingerprint, None);
     }
 
     #[tokio::test]

@@ -69,6 +69,17 @@ pub enum DoctorIntegrityState {
     TimedOut,
 }
 
+/// Agreement with an expected fingerprint, without returning the fingerprint itself.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorGenerationState {
+    #[default]
+    NotChecked,
+    Matching,
+    Mismatch,
+    Unrecorded,
+}
+
 /// Safe summary of a read-only bounded SQLite store probe.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DoctorStoreReport {
@@ -79,6 +90,8 @@ pub struct DoctorStoreReport {
     pub indexed_dimension: Option<usize>,
     pub corpus_revision: Option<u64>,
     pub full_integrity: DoctorIntegrityState,
+    #[serde(default)]
+    pub embedding_generation: DoctorGenerationState,
 }
 
 /// Open an existing database read-only and validate only small metadata and a
@@ -92,6 +105,7 @@ pub fn probe_database(path: &Path, configured_dimension: Option<usize>) -> Docto
         Instant::now() + DOCTOR_SQLITE_EXECUTION_TIMEOUT,
         DOCTOR_SQLITE_PROGRESS_OPS,
         false,
+        None,
     )
 }
 
@@ -105,6 +119,23 @@ pub fn probe_database_integrity(
         Instant::now() + DOCTOR_SQLITE_EXECUTION_TIMEOUT,
         DOCTOR_SQLITE_PROGRESS_OPS,
         true,
+        None,
+    )
+}
+
+/// Compare generation metadata within the same bounded, read-only integrity snapshot.
+pub fn probe_database_integrity_with_generation(
+    path: &Path,
+    configured_dimension: Option<usize>,
+    expected_fingerprint: &str,
+) -> DoctorStoreReport {
+    probe_database_with_deadline(
+        path,
+        configured_dimension,
+        Instant::now() + DOCTOR_SQLITE_EXECUTION_TIMEOUT,
+        DOCTOR_SQLITE_PROGRESS_OPS,
+        true,
+        Some(expected_fingerprint),
     )
 }
 
@@ -114,6 +145,7 @@ fn probe_database_with_deadline(
     deadline: Instant,
     progress_ops: i32,
     full_integrity: bool,
+    expected_fingerprint: Option<&str>,
 ) -> DoctorStoreReport {
     let mut report = doctor_report(
         DoctorStoreCode::Unreadable,
@@ -182,14 +214,19 @@ fn probe_database_with_deadline(
         &connection,
         configured_dimension,
         full_integrity.then_some(deadline),
+        expected_fingerprint,
     ) {
-        Ok((corpus_revision, indexed_dimension, sampled_chunks)) => doctor_report(
-            DoctorStoreCode::SampleOk,
-            configured_dimension,
-            indexed_dimension,
-            Some(corpus_revision),
-            Some(sampled_chunks),
-        ),
+        Ok(snapshot) => {
+            let mut report = doctor_report(
+                DoctorStoreCode::SampleOk,
+                configured_dimension,
+                snapshot.indexed_dimension,
+                Some(snapshot.corpus_revision),
+                Some(snapshot.sampled_chunks),
+            );
+            report.embedding_generation = snapshot.embedding_generation;
+            report
+        }
         Err(DoctorProbeFailure::TimedOut) => doctor_report(
             DoctorStoreCode::TimedOut,
             configured_dimension,
@@ -297,6 +334,7 @@ fn doctor_report(
         indexed_dimension,
         corpus_revision,
         full_integrity: DoctorIntegrityState::NotChecked,
+        embedding_generation: DoctorGenerationState::NotChecked,
     }
 }
 
@@ -326,24 +364,54 @@ fn sqlite_probe_failure(
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct DoctorSnapshot {
+    corpus_revision: u64,
+    indexed_dimension: Option<usize>,
+    sampled_chunks: usize,
+    embedding_generation: DoctorGenerationState,
+}
+
 fn check_read_only_database(
     connection: &Connection,
     configured_dimension: Option<usize>,
     integrity_deadline: Option<Instant>,
-) -> std::result::Result<(u64, Option<usize>, usize), DoctorProbeFailure> {
-    check_read_only_database_with(connection, configured_dimension, integrity_deadline, || {})
+    expected_fingerprint: Option<&str>,
+) -> std::result::Result<DoctorSnapshot, DoctorProbeFailure> {
+    check_read_only_database_with(
+        connection,
+        configured_dimension,
+        integrity_deadline,
+        expected_fingerprint,
+        || {},
+    )
 }
 
 fn check_read_only_database_with(
     connection: &Connection,
     configured_dimension: Option<usize>,
     integrity_deadline: Option<Instant>,
+    expected_fingerprint: Option<&str>,
     after_metadata: impl FnOnce(),
-) -> std::result::Result<(u64, Option<usize>, usize), DoctorProbeFailure> {
+) -> std::result::Result<DoctorSnapshot, DoctorProbeFailure> {
     let snapshot = connection
         .unchecked_transaction()
         .map_err(|error| sqlite_probe_failure(error, DoctorProbeFailure::MetadataInvalid))?;
     let (revision, fingerprint) = read_doctor_metadata(&snapshot)?;
+    let embedding_generation = match expected_fingerprint {
+        None => DoctorGenerationState::NotChecked,
+        Some(expected)
+            if expected.trim().is_empty()
+                || expected.len() > MAX_DOCTOR_METADATA_BYTES as usize =>
+        {
+            DoctorGenerationState::NotChecked
+        }
+        Some(expected) => match fingerprint.as_deref() {
+            None => DoctorGenerationState::Unrecorded,
+            Some(current) if current == expected => DoctorGenerationState::Matching,
+            Some(_) => DoctorGenerationState::Mismatch,
+        },
+    };
     after_metadata();
     let corpus_revision = revision
         .context("corpus revision missing")
@@ -365,7 +433,12 @@ fn check_read_only_database_with(
     if let Some(deadline) = integrity_deadline {
         check_sqlite_integrity(&snapshot, deadline, MAX_DOCTOR_INTEGRITY_BYTES)?;
     }
-    Ok((corpus_revision, indexed_dimension, sampled_chunks))
+    Ok(DoctorSnapshot {
+        corpus_revision,
+        indexed_dimension,
+        sampled_chunks,
+        embedding_generation,
+    })
 }
 
 fn check_sqlite_integrity(
@@ -709,6 +782,92 @@ mod tests {
     }
 
     #[test]
+    fn doctor_compares_complete_embedding_generations_without_recording_or_exposing_them() {
+        let (directory, store) = store_with_fixture_chunks(1, 16);
+        let path = directory.path().join("store.sqlite3");
+        let current = "openai:http://127.0.0.1:6999/v1:synthetic-private-generation-a:16";
+        let different = "openai:http://127.0.0.1:6999/v1:synthetic-private-generation-b:16";
+        store
+            .writer()
+            .execute(
+                "UPDATE meta SET value=?1 WHERE key='embedding_fingerprint'",
+                [current],
+            )
+            .unwrap();
+        let matching = probe_database_integrity_with_generation(&path, Some(16), current);
+        assert_eq!(matching.code, DoctorStoreCode::SampleOk);
+        assert_eq!(
+            matching.embedding_generation,
+            DoctorGenerationState::Matching
+        );
+        assert!(
+            !serde_json::to_string(&matching)
+                .unwrap()
+                .contains("synthetic-private-generation")
+        );
+        let mut previous_report = serde_json::to_value(&matching).unwrap();
+        previous_report
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding_generation");
+        let previous_report: DoctorStoreReport = serde_json::from_value(previous_report).unwrap();
+        assert_eq!(
+            previous_report.embedding_generation,
+            DoctorGenerationState::NotChecked
+        );
+        for invalid in [
+            String::new(),
+            " ".into(),
+            "x".repeat(MAX_DOCTOR_METADATA_BYTES as usize + 1),
+        ] {
+            assert_eq!(
+                probe_database_integrity_with_generation(&path, Some(16), &invalid)
+                    .embedding_generation,
+                DoctorGenerationState::NotChecked
+            );
+        }
+        let mismatch = probe_database_integrity_with_generation(&path, Some(16), different);
+        assert_eq!(mismatch.code, DoctorStoreCode::SampleOk);
+        assert_eq!(
+            mismatch.embedding_generation,
+            DoctorGenerationState::Mismatch
+        );
+        let recorded: String = store
+            .writer()
+            .query_row(
+                "SELECT value FROM meta WHERE key='embedding_fingerprint'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, current);
+        store
+            .writer()
+            .execute("DELETE FROM meta WHERE key='embedding_fingerprint'", [])
+            .unwrap();
+        let unrecorded = probe_database_integrity_with_generation(&path, Some(16), current);
+        assert_eq!(
+            unrecorded.embedding_generation,
+            DoctorGenerationState::Unrecorded
+        );
+        assert_eq!(store.stats().unwrap().embedding_fingerprint, None);
+        assert_eq!(store.stats().unwrap().documents, 1);
+    }
+
+    #[test]
+    fn doctor_generation_probe_does_not_initialize_a_missing_database() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("missing.sqlite3");
+        let report = probe_database_integrity_with_generation(&path, Some(16), "synthetic:16");
+        assert_eq!(report.code, DoctorStoreCode::Missing);
+        assert_eq!(
+            report.embedding_generation,
+            DoctorGenerationState::NotChecked
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn read_only_doctor_probe_reports_missing_without_creating_a_database() {
         let directory = tempdir().expect("temporary directory");
         let database = directory.path().join("missing.sqlite3");
@@ -875,6 +1034,7 @@ mod tests {
             Instant::now() - Duration::from_secs(1),
             1,
             true,
+            Some("deterministic:16"),
         );
         assert_eq!(report.code, DoctorStoreCode::TimedOut);
         assert_eq!(report.full_integrity, DoctorIntegrityState::TimedOut);
@@ -891,6 +1051,7 @@ mod tests {
             &connection,
             Some(16),
             Some(Instant::now() + Duration::from_secs(2)),
+            Some("deterministic:16"),
             || {
                 store
                     .writer()
@@ -1066,18 +1227,32 @@ mod tests {
         )
         .expect("open read-only test connection");
 
-        let report = check_read_only_database_with(&connection, Some(16), None, || {
-            store
-                .writer()
-                .execute_batch(
-                    "UPDATE meta SET value='84' WHERE key='corpus_revision';
+        let report = check_read_only_database_with(
+            &connection,
+            Some(16),
+            None,
+            Some("deterministic:16"),
+            || {
+                store
+                    .writer()
+                    .execute_batch(
+                        "UPDATE meta SET value='84' WHERE key='corpus_revision';
                      UPDATE meta SET value='deterministic:8' WHERE key='embedding_fingerprint';",
-                )
-                .expect("commit a concurrent metadata change");
-        })
+                    )
+                    .expect("commit a concurrent metadata change");
+            },
+        )
         .expect("probe a consistent read snapshot");
 
-        assert_eq!(report, (42, Some(16), 1));
+        assert_eq!(
+            report,
+            DoctorSnapshot {
+                corpus_revision: 42,
+                indexed_dimension: Some(16),
+                sampled_chunks: 1,
+                embedding_generation: DoctorGenerationState::Matching,
+            }
+        );
         let writer = store.writer();
         let latest_revision: String = writer
             .query_row(
@@ -1104,11 +1279,16 @@ mod tests {
             Instant::now() - Duration::from_secs(1),
             1,
             false,
+            Some("deterministic:16"),
         );
 
         assert_eq!(report.code, DoctorStoreCode::TimedOut);
         assert_eq!(report.sampled_chunks, None);
         assert_eq!(report.corpus_revision, None);
+        assert_eq!(
+            report.embedding_generation,
+            DoctorGenerationState::NotChecked
+        );
     }
 
     #[test]

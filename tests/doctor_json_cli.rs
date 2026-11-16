@@ -3,6 +3,53 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 #[test]
+fn json_doctor_reports_generation_mismatch_without_exposing_or_changing_the_fingerprint() {
+    let directory = tempdir().unwrap();
+    let mut config = cortana::config::Config {
+        data_dir: directory.path().join("data"),
+        sources: Vec::new(),
+        ..Default::default()
+    };
+    config.embedding.dimension = 16;
+    config.embedding.model = "synthetic-current-alias".into();
+    config.embedding.base_url = "https://synthetic.invalid/v1".into();
+    config.embedding.service.managed = Some(serde_json::from_value(serde_json::json!({
+        "selection":{"catalog_digest":"a".repeat(64),"model_id":"Synthetic/Embed","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"embed","context_tokens":32},
+        "environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)
+    })).unwrap());
+    let store = cortana::store::Store::open(&config.database_path()).unwrap();
+    let original = "openai:synthetic:private-legacy-generation-marker:16";
+    store.ensure_fingerprint(original).unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let output = Command::cargo_bin("cortana")
+        .unwrap()
+        .arg("--config")
+        .arg(path)
+        .args(["doctor", "--json"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["store"]["embedding_generation"], "mismatch");
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["code"] == "embedding_generation_mismatch"
+                && check["state"] == "failed")
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-legacy-generation-marker"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-legacy-generation-marker"));
+    assert_eq!(
+        store.stats().unwrap().embedding_fingerprint.as_deref(),
+        Some(original)
+    );
+}
+
+#[test]
 fn json_doctor_reports_missing_config_without_initializing_anything() {
     let directory = tempdir().unwrap();
     let config = directory.path().join("private-config-location.toml");

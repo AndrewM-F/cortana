@@ -447,6 +447,16 @@ pub struct OpenAiEmbedder {
 }
 
 impl OpenAiEmbedder {
+    /// Encode the configured generation without credentials or provider I/O.
+    pub fn fingerprint_for_config(config: &EmbeddingConfig) -> String {
+        format!(
+            "openai:{}:{}:{}",
+            config.base_url.trim_end_matches('/'),
+            config.model,
+            config.dimension
+        )
+    }
+
     pub fn new(config: EmbeddingConfig, api_key: Option<String>) -> Result<Self> {
         validate_provider_base_url("embedding", &config.base_url)?;
         Ok(Self {
@@ -591,12 +601,7 @@ impl Embedder for OpenAiEmbedder {
     }
 
     fn fingerprint(&self) -> String {
-        format!(
-            "openai:{}:{}:{}",
-            self.config.base_url.trim_end_matches('/'),
-            self.config.model,
-            self.config.dimension
-        )
+        Self::fingerprint_for_config(&self.config)
     }
 
     fn expected_dimension(&self) -> Option<usize> {
@@ -749,6 +754,30 @@ mod tests {
     use tokio::sync::{Barrier, Notify};
 
     use super::*;
+
+    #[test]
+    fn configured_embedding_fingerprint_is_available_without_credentials_or_a_request() {
+        let config = EmbeddingConfig {
+            base_url: "http://127.0.0.1:6999/v1/".into(),
+            model: "synthetic/model-a".into(),
+            dimension: 16,
+            ..Default::default()
+        };
+        let expected = "openai:http://127.0.0.1:6999/v1:synthetic/model-a:16";
+        assert_eq!(OpenAiEmbedder::fingerprint_for_config(&config), expected);
+        assert_eq!(
+            OpenAiEmbedder::new(config.clone(), None)
+                .unwrap()
+                .fingerprint(),
+            expected
+        );
+        let mut other = config.clone();
+        other.model = "synthetic/model-b".into();
+        assert_ne!(OpenAiEmbedder::fingerprint_for_config(&other), expected);
+        other = config;
+        other.dimension = 8;
+        assert_ne!(OpenAiEmbedder::fingerprint_for_config(&other), expected);
+    }
 
     struct CountingEmbedder {
         calls: AtomicUsize,
