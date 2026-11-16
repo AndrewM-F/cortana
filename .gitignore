@@ -95,3 +95,4 @@ eval-results/
 .hermes/
 .pi/
 # .agents/ is committed for team sharing — do NOT ignore it
+junit-reports/
