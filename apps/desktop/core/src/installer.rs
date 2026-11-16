@@ -464,11 +464,32 @@ async fn run_command(
     {
         // Never flash a console window from a GUI app.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
+        process.creation_flags(CREATE_NO_WINDOW | cortana_process_job::SUSPENDED_CREATION_FLAG);
     }
+    #[cfg(windows)]
+    let job = cortana_process_job::JobObject::new()
+        .map_err(|error| format!("create installer process job: {error}"))?;
     let mut child = process
         .spawn()
         .map_err(|error| format!("start {}: {error}", command.program.display()))?;
+    #[cfg(windows)]
+    {
+        let assignment = child
+            .raw_handle()
+            .ok_or_else(|| std::io::Error::other("installer process handle unavailable"))
+            .and_then(|handle| {
+                // The child owns this live handle throughout this synchronous call;
+                // the borrow ends before any subsequent await or child mutation.
+                let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+                job.assign_and_resume_suspended(process, child.id().unwrap_or_default())
+            });
+        if let Err(error) = assignment {
+            let _ = job.terminate_members();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(format!("assign installer process job: {error}"));
+        }
+    }
     let process_group = child.id();
     let stdout = child
         .stdout
@@ -493,8 +514,12 @@ async fn run_command(
         Ok(result) => result.map_err(|error| format!("wait for installer: {error}"))?,
         Err(_) => {
             terminate_installer_process(&mut child).await;
+            #[cfg(windows)]
+            let cleanup = terminate_installer_job(&job).await;
             stdout_task.abort();
             stderr_task.abort();
+            #[cfg(windows)]
+            cleanup?;
             return Err(format!(
                 "installer command timed out after {} seconds",
                 INSTALL_COMMAND_TIMEOUT.as_secs()
@@ -504,6 +529,12 @@ async fn run_command(
     // A helper the command backgrounded and that outlived it must not keep
     // modifying the user's environment or hold the output pipes open.
     kill_process_group(process_group);
+    #[cfg(windows)]
+    if let Err(error) = terminate_installer_job(&job).await {
+        stdout_task.abort();
+        stderr_task.abort();
+        return Err(error);
+    }
     // Output may trail the exit briefly; a helper that escaped the group and
     // still holds a pipe must not hold the job open.
     let (stdout, stderr) = drain(stdout_task, stderr_task).await;
@@ -523,6 +554,26 @@ async fn run_command(
         MAX_LOG_BYTES as usize,
     );
     Ok((status.code(), log))
+}
+
+#[cfg(windows)]
+async fn terminate_installer_job(job: &cortana_process_job::JobObject) -> Result<(), String> {
+    job.terminate_members()
+        .map_err(|error| format!("terminate installer process job: {error}"))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if job
+                .active_processes()
+                .map_err(|error| format!("inspect installer process job: {error}"))?
+                == 0
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| "installer process job cleanup timed out".to_string())?
 }
 
 /// Kill whatever is left in the command's process group. The group id is the
@@ -954,5 +1005,83 @@ mod tests {
         cancelled.cancel();
         let result = task.await.expect("cancel task").expect("cancelled job");
         assert_ne!(result.0, Some(0));
+    }
+
+    #[cfg(windows)]
+    fn windows_descendant_command(marker: &Path, started: Option<&Path>) -> CommandSpec {
+        use base64::Engine;
+        let script = format!(
+            "Start-Sleep -Milliseconds 1500; Set-Content -LiteralPath '{}' -Value escaped",
+            marker.display().to_string().replace('\'', "''")
+        );
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut script = format!(
+            "$start = New-Object System.Diagnostics.ProcessStartInfo; $start.FileName = 'powershell.exe'; $start.Arguments = '-NoProfile -NonInteractive -EncodedCommand {encoded}'; $start.UseShellExecute = $false; $start.CreateNoWindow = $true; $child = [System.Diagnostics.Process]::Start($start); Write-Output ('ready:' + $child.Id)"
+        );
+        if let Some(started) = started {
+            script.push_str(&format!(
+                "; Set-Content -LiteralPath '{}' -Value $child.Id; Start-Sleep -Seconds 30",
+                started.display().to_string().replace('\'', "''")
+            ));
+        }
+        CommandSpec {
+            program: "powershell.exe".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_completed_installer_terminates_background_helpers() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let marker = directory.path().join("escaped.txt");
+        let result = run_command(
+            &windows_descendant_command(&marker, None),
+            &Cancellation::default(),
+        )
+        .await
+        .expect("installer command");
+        assert_eq!(result.0, Some(0));
+        assert!(result.1.contains("ready:"), "helper was spawned");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "background helper escaped completed installer"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cancelled_installer_terminates_descendants() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let marker = directory.path().join("escaped.txt");
+        let started = directory.path().join("started.pid");
+        let command = windows_descendant_command(&marker, Some(&started));
+        let cancellation = Arc::new(Cancellation::default());
+        let child_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move { run_command(&command, &child_cancellation).await });
+        let spawned = tokio::time::timeout(Duration::from_secs(15), async {
+            while !started.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancel settled")
+            .expect("installer task")
+            .expect("installer command");
+        assert!(spawned, "parent reached descendant startup");
+        assert_ne!(result.0, Some(0));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "helper escaped cancelled installer");
     }
 }

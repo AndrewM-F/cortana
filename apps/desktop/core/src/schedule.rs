@@ -131,15 +131,15 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn set_owner_only_path(path: &Path) -> Result<(), String> {
+fn set_owner_only_path(_path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = fs::metadata(path)
+        let metadata = fs::metadata(_path)
             .map_err(|error| format!("inspect service schedule backup: {error}"))?;
         let mut permissions = metadata.permissions();
         permissions.set_mode(0o600);
-        fs::set_permissions(path, permissions)
+        fs::set_permissions(_path, permissions)
             .map_err(|error| format!("secure service schedule backup: {error}"))?;
     }
     Ok(())

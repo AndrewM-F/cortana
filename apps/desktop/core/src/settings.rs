@@ -2433,18 +2433,18 @@ fn remove_secret_line(body: &str, name: &str) -> String {
     }
 }
 
-fn ensure_private_secret_file(path: &Path) -> Result<(), String> {
+fn ensure_private_secret_file(_path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)
+        let mode = fs::metadata(_path)
             .map_err(|error| format!("inspect secret file: {error}"))?
             .permissions()
             .mode();
         if mode & 0o077 != 0 {
             return Err(format!(
                 "refusing to migrate an owner token from non-private secret file {}",
-                path.display()
+                _path.display()
             ));
         }
     }
@@ -3362,11 +3362,12 @@ fn set_owner_only(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("secure {}: {error}", path.display()))
 }
 
-fn set_owner_only_file(file: &std::fs::File) -> Result<(), String> {
+fn set_owner_only_file(_file: &std::fs::File) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
+        _file
+            .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("secure config lock: {error}"))?;
     }
     Ok(())

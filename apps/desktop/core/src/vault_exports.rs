@@ -408,6 +408,7 @@ mod tests {
         CortanaCli::new(path)
     }
 
+    #[cfg(unix)]
     async fn wait_until(
         exports: &VaultExports,
         id: &str,
