@@ -17,6 +17,7 @@ pub mod installer;
 pub mod links;
 pub(crate) mod model_license;
 pub(crate) mod model_setup;
+pub(crate) mod model_verification;
 pub mod provider_models;
 pub mod readiness;
 pub mod runtime;

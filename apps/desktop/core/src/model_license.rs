@@ -35,7 +35,7 @@ struct SavedLicense {
     license_accepted_at_unix_ms: Option<u64>,
 }
 
-fn validate_selection(model: &str, digest: &str) -> Result<(), String> {
+pub(crate) fn validate_selection(model: &str, digest: &str) -> Result<(), String> {
     if model.is_empty()
         || model.len() > 128
         || !model.split('/').all(|part| {
@@ -178,7 +178,7 @@ pub(crate) async fn status(
     let data = model_setup::data_directory(config).map_err(|_| UNAVAILABLE)?;
     status_at(cli, &data, model, digest).await
 }
-fn approved_directory(config: &Path, fingerprint: &str) -> Result<PathBuf, String> {
+pub(crate) fn approved_directory(config: &Path, fingerprint: &str) -> Result<PathBuf, String> {
     if !model_setup::valid_digest(fingerprint) {
         return Err("Invalid model storage identity.".into());
     }
