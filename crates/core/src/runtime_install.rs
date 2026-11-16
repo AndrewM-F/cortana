@@ -26,6 +26,9 @@ const MAX_PATH_BYTES: usize = 512;
 const MAX_PATH_DEPTH: usize = 32;
 const MAX_LINK_CHAIN_DEPTH: usize = 128;
 
+#[cfg(windows)]
+mod windows;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuntimeOperatingSystem {
@@ -316,6 +319,92 @@ pub struct InstalledRuntime {
     pub path: PathBuf,
 }
 
+/// Retain the shared lock while a child uses this owned installation.
+/// This verifies receipt identity, not extracted payload hashes.
+#[must_use = "retain the runtime lease throughout child use"]
+pub struct RuntimeUseLease {
+    runtime: InstalledRuntime,
+    _file: File,
+}
+
+impl RuntimeUseLease {
+    pub fn open(plan: &RuntimeInstallPlan, data_dir: &Path) -> Result<Option<Self>> {
+        if find_installed_runtime(plan, data_dir)?.is_none() {
+            return Ok(None);
+        }
+        let file = open_runtime_lock(data_dir, false)?;
+        fs2::FileExt::try_lock_shared(&file).context("native_runtime_mutation_in_progress")?;
+        Ok(find_installed_runtime(plan, data_dir)?.map(|runtime| Self {
+            runtime,
+            _file: file,
+        }))
+    }
+
+    pub fn runtime(&self) -> &InstalledRuntime {
+        &self.runtime
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for RuntimeUseLease {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self._file)
+    }
+}
+
+fn open_runtime_lock(data_dir: &Path, create: bool) -> Result<File> {
+    ensure_real_directory(data_dir)?;
+    let path = data_dir.join(".cortana-native-runtime.lock");
+    if path_exists_no_follow(&path)? {
+        ensure_regular_file_no_follow(&path)?;
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(&path)
+        .context("native_runtime_lock_unavailable")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && !metadata.is_symlink(),
+        "native_runtime_lock_not_regular"
+    );
+    #[cfg(windows)]
+    windows::validate_lock_file(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(metadata.nlink() == 1, "native_runtime_lock_not_owned");
+    }
+    Ok(file)
+}
+
+fn runtime_mutation_lock(data_dir: &Path) -> Result<File> {
+    let file = open_runtime_lock(data_dir, true)?;
+    fs2::FileExt::try_lock_exclusive(&file).context("native_runtime_in_use")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 impl RuntimeRegistry {
     /// Load and validate the registry shipped with the Cortana core binary.
     pub fn bundled() -> Result<Self> {
@@ -372,7 +461,12 @@ impl RuntimeRegistry {
 
         Ok(RuntimeInstallPlan {
             package: package.clone(),
-            required_executable: None,
+            required_executable: Some(match package.platform.os {
+                RuntimeOperatingSystem::Windows => PathBuf::from("llama-server.exe"),
+                RuntimeOperatingSystem::Macos | RuntimeOperatingSystem::Linux => {
+                    PathBuf::from(format!("llama-{}/llama-server", package.version))
+                }
+            }),
         })
     }
 }
@@ -395,6 +489,7 @@ pub fn install_runtime(
         "runtime installation cancelled before verification"
     );
 
+    let _mutation = runtime_mutation_lock(data_dir)?;
     let runtime_root = ensure_runtime_root(data_dir)?;
     let staging = runtime_root.join(format!(".staging-{}", Uuid::new_v4()));
     create_private_dir(&staging)?;
@@ -446,13 +541,13 @@ pub fn install_runtime(
         )?;
         let executable = payload_dir.join(relative);
         ensure_regular_file_no_follow(&executable)
-            .context("runtime archive has no required interpreter entry point")?;
+            .context("runtime archive has no required executable entry point")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             ensure!(
                 fs::metadata(&executable)?.permissions().mode() & 0o100 != 0,
-                "runtime interpreter entry point is not executable"
+                "runtime entry point lacks executable permissions"
             );
         }
     }
@@ -601,7 +696,7 @@ pub fn find_installed_runtime(
             use std::os::unix::fs::PermissionsExt;
             ensure!(
                 fs::metadata(&executable)?.permissions().mode() & 0o100 != 0,
-                "runtime interpreter entry point is not executable"
+                "runtime entry point lacks executable permissions"
             );
         }
     }
@@ -624,6 +719,7 @@ pub fn uninstall_runtime(data_dir: &Path, id: &str, version: &str) -> Result<()>
         return Ok(());
     }
     ensure_real_directory(&runtime_root)?;
+    let _mutation = runtime_mutation_lock(data_dir)?;
     let package_dir = runtime_root.join(id);
     if !path_exists_no_follow(&package_dir)? {
         return Ok(());
@@ -1593,7 +1689,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("required interpreter entry point")
+                .contains("required executable entry point")
         );
         assert!(!data.join("runtimes").exists());
     }
@@ -1617,7 +1713,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
             let error = install_runtime(&plan, &[archive], directory.path(), || false).unwrap_err();
-            assert!(error.to_string().contains("not executable"));
+            assert!(error.to_string().contains("lacks executable permissions"));
             assert!(!directory.path().join("runtimes").exists());
         }
     }
@@ -1641,6 +1737,166 @@ mod tests {
         );
         uninstall_runtime(&data, &installed.id, &installed.version).unwrap();
         assert!(!data.join("runtimes").exists());
+    }
+
+    #[test]
+    fn native_plans_require_the_publisher_server_entrypoint() {
+        let registry = RuntimeRegistry::bundled().unwrap();
+        let mut checked = 0;
+        for package in registry
+            .packages
+            .iter()
+            .filter(|package| package.installable)
+        {
+            let host = RuntimeHostProfile {
+                os: package.platform.os,
+                architecture: package.platform.architecture,
+                verified_backend_abi: Some(package.backend_abi.clone()),
+                driver_major: Some(999),
+            };
+            let plan = registry.resolve(&host, package.backend).unwrap();
+            let expected = if package.platform.os == RuntimeOperatingSystem::Windows {
+                PathBuf::from("llama-server.exe")
+            } else {
+                PathBuf::from(format!("llama-{}/llama-server", package.version))
+            };
+            assert_eq!(
+                plan.required_executable(),
+                Some(expected.as_path()),
+                "{}",
+                package.id
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn native_install_refuses_an_archive_without_its_server_entrypoint() {
+        let registry = RuntimeRegistry::bundled().unwrap();
+        let host = RuntimeHostProfile {
+            os: RuntimeOperatingSystem::Linux,
+            architecture: RuntimeArchitecture::X86_64,
+            verified_backend_abi: None,
+            driver_major: None,
+        };
+        let mut plan = registry.resolve(&host, RuntimeBackend::Cpu).unwrap();
+        let bytes = tar_fixture(&[("unrelated-file", b"synthetic payload")]);
+        plan.package.archives = synthetic_plan(ArchiveFormat::TarGz, &bytes)
+            .package
+            .archives;
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        assert!(install_runtime(&plan, &[archive], &data, || false).is_err());
+        assert!(!data.join("runtimes").exists());
+    }
+
+    #[test]
+    fn native_runtime_use_lease_prevents_mutation_and_releases_on_drop() {
+        let bytes = tar_fixture(&[("bin/llama-server", b"synthetic runtime; never execute")]);
+        let plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        assert!(RuntimeUseLease::open(&plan, &data).unwrap().is_none());
+        assert!(!data.join(".cortana-native-runtime.lock").exists());
+        let missing = data.join("missing");
+        assert!(RuntimeUseLease::open(&plan, &missing).unwrap().is_none());
+        assert!(!missing.exists());
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let installed =
+            install_runtime(&plan, std::slice::from_ref(&archive), &data, || false).unwrap();
+        let writer = runtime_mutation_lock(&data).unwrap();
+        assert!(RuntimeUseLease::open(&plan, &data).is_err());
+        drop(writer);
+        let lease = RuntimeUseLease::open(&plan, &data).unwrap().unwrap();
+        assert_eq!(lease.runtime(), &installed);
+        let second = RuntimeUseLease::open(&plan, &data).unwrap().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                data.join(".cortana-native-runtime.lock"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+        assert!(uninstall_runtime(&data, &installed.id, &installed.version).is_err());
+        assert!(installed.path.exists());
+        assert!(install_runtime(&plan, std::slice::from_ref(&archive), &data, || false).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(data.join(".cortana-native-runtime.lock"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640,
+                "busy mutations must not change lock permissions"
+            );
+        }
+        drop(lease);
+        assert!(uninstall_runtime(&data, &installed.id, &installed.version).is_err());
+        drop(second);
+        uninstall_runtime(&data, &installed.id, &installed.version).unwrap();
+        assert!(!installed.path.exists());
+        assert!(RuntimeUseLease::open(&plan, &data).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_locks_refuse_symlinks_and_hardlinks_without_modifying_the_target() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        let target = data.join("outside-lock");
+        let lock = data.join(".cortana-native-runtime.lock");
+        fs::write(&target, b"synthetic marker").unwrap();
+        symlink(&target, &lock).unwrap();
+        assert!(runtime_mutation_lock(&data).is_err());
+        assert!(open_runtime_lock(&data, false).is_err());
+        fs::remove_file(&lock).unwrap();
+        fs::hard_link(&target, &lock).unwrap();
+        assert!(runtime_mutation_lock(&data).is_err());
+        assert!(open_runtime_lock(&data, false).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"synthetic marker");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_lock_ownership_rejects_hardlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        let target = data.join("outside-lock");
+        fs::write(&target, b"synthetic marker").unwrap();
+        fs::hard_link(&target, data.join(".cortana-native-runtime.lock")).unwrap();
+        assert!(runtime_mutation_lock(&data).is_err());
+        assert!(open_runtime_lock(&data, false).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"synthetic marker");
+    }
+
+    #[test]
+    fn older_runtime_receipts_require_explicit_reinstallation_before_leasing() {
+        let bytes = tar_fixture(&[("bin/llama-server", b"synthetic runtime")]);
+        let plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().canonicalize().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let installed =
+            install_runtime(&plan, std::slice::from_ref(&archive), &data, || false).unwrap();
+        let lock = data.join(".cortana-native-runtime.lock");
+        fs::remove_file(&lock).unwrap();
+        assert!(find_installed_runtime(&plan, &data).unwrap().is_some());
+        assert!(RuntimeUseLease::open(&plan, &data).is_err());
+        assert!(
+            !lock.exists(),
+            "read-only use checks never adopt old installations"
+        );
+        uninstall_runtime(&data, &installed.id, &installed.version).unwrap();
+        install_runtime(&plan, &[archive], &data, || false).unwrap();
+        assert!(RuntimeUseLease::open(&plan, &data).unwrap().is_some());
     }
 
     #[test]
