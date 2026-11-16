@@ -52,23 +52,23 @@ struct InstallJob {
 /// for the command currently running, so cancelling acts at once instead of
 /// on the next poll.
 #[derive(Default)]
-struct Cancellation {
+pub(crate) struct Cancellation {
     requested: AtomicBool,
     notify: Notify,
 }
 
 impl Cancellation {
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.requested.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.requested.load(Ordering::SeqCst)
     }
 
     /// Resolve once cancellation is requested.
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         // Register before checking the flag so a cancel between the check and
@@ -119,6 +119,67 @@ impl Installer {
             return Err("installation requires explicit approval".into());
         }
         let plan = install_plan(tool, connector_workspace)?;
+        let (snapshot, cancelled) = self.reserve(tool, plan.summary.clone())?;
+        let id = snapshot.id.clone();
+
+        let state = self.clone();
+        let connector_command = plan.connector_command.clone();
+        let config = config_path.to_path_buf();
+        tokio::spawn(async move {
+            let result = match (run_plan(plan, cancelled.clone()).await, connector_command) {
+                (Ok((Some(0), log)), Some(command)) if !cancelled.is_cancelled() => {
+                    match settings::configure_connector_command_at(&config, &command) {
+                        Ok(()) => Ok((Some(0), log)),
+                        Err(error) => Err(format!("{error}; connector installation output: {log}")),
+                    }
+                }
+                (result, _) => result,
+            };
+            state.complete(&config, &id, result, cancelled.is_cancelled());
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
+    pub async fn start_bootstrap(
+        &self,
+        cli: &crate::cli::CortanaCli,
+        config_path: &Path,
+        workspace: Option<&Path>,
+        accepted_digest: &str,
+        approved: bool,
+    ) -> Result<InstallJobSnapshot, String> {
+        if !approved {
+            return Err("installation requires explicit approval".into());
+        }
+        let plan = crate::bootstrap::prepare(cli, config_path, workspace).await?;
+        if accepted_digest != plan.plan_digest {
+            return Err("bootstrap installation requires approval for this exact plan".into());
+        }
+        let (snapshot, cancelled) =
+            self.reserve("python-bootstrap", "Set up bundled Python".into())?;
+        let state = self.clone();
+        let id = snapshot.id.clone();
+        let cli = cli.clone();
+        let config = config_path.to_path_buf();
+        let workspace = workspace.map(Path::to_path_buf);
+        let accepted = accepted_digest.to_owned();
+        tokio::spawn(async move {
+            let result =
+                crate::bootstrap::install(&cli, &plan, workspace.as_deref(), &accepted, &cancelled)
+                    .await
+                    .map(|summary| (Some(0), summary));
+            state.complete(&config, &id, result, cancelled.is_cancelled());
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
+    fn reserve(
+        &self,
+        tool: &str,
+        summary: String,
+    ) -> Result<(InstallJobSnapshot, Arc<Cancellation>), String> {
         let mut jobs = self
             .jobs
             .lock()
@@ -147,7 +208,7 @@ impl Installer {
             id: id.clone(),
             tool: tool.into(),
             status: "running",
-            summary: plan.summary.clone(),
+            summary,
             log: String::new(),
             started_at_unix_seconds: started_at,
             completed_at_unix_seconds: None,
@@ -162,24 +223,7 @@ impl Installer {
             },
         );
         drop(jobs);
-
-        let state = self.clone();
-        let connector_command = plan.connector_command.clone();
-        let config = config_path.to_path_buf();
-        tokio::spawn(async move {
-            let result = match (run_plan(plan, cancelled.clone()).await, connector_command) {
-                (Ok((Some(0), log)), Some(command)) if !cancelled.is_cancelled() => {
-                    match settings::configure_connector_command_at(&config, &command) {
-                        Ok(()) => Ok((Some(0), log)),
-                        Err(error) => Err(format!("{error}; connector installation output: {log}")),
-                    }
-                }
-                (result, _) => result,
-            };
-            state.complete(&config, &id, result, cancelled.is_cancelled());
-        });
-        audit(config_path, &snapshot, "started");
-        Ok(snapshot)
+        Ok((snapshot, cancelled))
     }
 
     pub fn status(&self, id: &str) -> Result<InstallJobSnapshot, String> {
@@ -538,6 +582,25 @@ fn audit(config_path: &Path, snapshot: &InstallJobSnapshot, phase: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bootstrap_requires_approval_before_reading_settings_or_starting_a_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let installer = Installer::default();
+        let error = installer
+            .start_bootstrap(
+                &crate::cli::CortanaCli::new(directory.path().join("missing-cli")),
+                &directory.path().join("missing-config"),
+                None,
+                "unapproved",
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "installation requires explicit approval");
+        assert!(installer.jobs.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn installer_requires_approval_and_rejects_unknown_tools() {

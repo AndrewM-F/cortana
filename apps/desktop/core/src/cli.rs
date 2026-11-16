@@ -357,6 +357,23 @@ impl CortanaCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_until(args, max_output_bytes, limit, std::future::pending())
+            .await
+    }
+
+    /// Cancel an owned command and await its native cleanup before returning.
+    pub(crate) async fn run_until<I, S, F>(
+        &self,
+        args: I,
+        max_output_bytes: usize,
+        limit: Duration,
+        cancelled: F,
+    ) -> Result<CliOutput, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+        F: std::future::Future<Output = ()>,
+    {
         let (mut command, mut registry) = self
             .command(args)
             .map_err(|error| format!("prepare connector process registry: {error}"))?;
@@ -380,18 +397,21 @@ impl CortanaCli {
         }
         let stdout = tokio::spawn(read_bounded(child.stdout.take(), max_output_bytes));
         let stderr = tokio::spawn(read_bounded(child.stderr.take(), max_output_bytes));
-        let status = match tokio::time::timeout(limit, child.wait()).await {
-            Ok(status) => {
-                status.map_err(|error| format!("run bundled Cortana runtime: {error}"))?
+        let result = tokio::select! {
+            biased;
+            result = tokio::time::timeout(limit, child.wait()) => {
+                result.map_err(|_| format!("bundled Cortana runtime timed out after {} seconds", limit.as_secs()))
+                    .and_then(|status| status.map_err(|error| format!("run bundled Cortana runtime: {error}")))
             }
-            Err(_) => {
+            () = cancelled => Err("bundled Cortana runtime cancelled".to_string()),
+        };
+        let status = match result {
+            Ok(status) => status,
+            Err(error) => {
                 terminate_group(&mut child, &registry).await;
                 stdout.abort();
                 stderr.abort();
-                return Err(format!(
-                    "bundled Cortana runtime timed out after {} seconds",
-                    limit.as_secs()
-                ));
+                return Err(error);
             }
         };
         let (stdout, stderr) = drain(stdout, stderr).await;
@@ -891,6 +911,34 @@ mod tests {
         assert!(!stale.exists());
         assert!(live.exists());
         assert!(unrelated.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_run_waits_for_native_cleanup() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let ready = temp.path().join("ready");
+        let stopped = temp.path().join("stopped");
+        let script = format!(
+            "trap 'wait; printf stopped > \"{}\"; exit 0' TERM; sleep 30 & printf ready > \"{}\"; wait",
+            stopped.display(),
+            ready.display()
+        );
+        let cancellation = async {
+            for _ in 0..100 {
+                if ready.exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("fixture did not start");
+        };
+        let error = CortanaCli::new("/bin/sh")
+            .run_until(["-c", &script], 64, Duration::from_secs(10), cancellation)
+            .await
+            .expect_err("cancelled");
+        assert_eq!(error, "bundled Cortana runtime cancelled");
+        assert_eq!(std::fs::read_to_string(stopped).unwrap(), "stopped");
     }
 
     #[cfg(unix)]

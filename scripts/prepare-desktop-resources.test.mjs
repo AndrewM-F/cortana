@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -66,6 +67,7 @@ test('prepares a complete connector tree and leaves no staging directories', () 
   const root = makeFixture()
   try {
     const destination = prepareResources(root)
+    if (process.platform !== 'win32') expect(statSync(destination).mode & 0o777).toBe(0o755)
     expect(readFileSync(join(destination, 'pyproject.toml'), 'utf8')).toContain('fixture')
     expect(readFileSync(join(destination, 'runtime-profiles', 'cpu', 'uv.lock'), 'utf8')).toBe(
       '# cpu lock\n'

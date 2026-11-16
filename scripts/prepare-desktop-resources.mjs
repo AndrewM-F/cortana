@@ -2,6 +2,7 @@
 
 import {
   cpSync,
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -123,6 +124,7 @@ export function prepareResources(
     if (bootstrapArchive) {
       copyPythonBootstrapResource(root, staging, bootstrapArchive, bootstrapPlatform, bootstrapArch)
     }
+    chmodSync(staging, 0o755)
 
     // Swap only fully materialized trees. The lock serializes the brief rename
     // window so parallel desktop builds can never observe a deleted or partial

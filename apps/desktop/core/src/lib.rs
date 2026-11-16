@@ -5,6 +5,7 @@
 
 pub mod autostart;
 pub mod backups;
+pub(crate) mod bootstrap;
 pub mod bridge;
 pub mod cli;
 pub mod info;
