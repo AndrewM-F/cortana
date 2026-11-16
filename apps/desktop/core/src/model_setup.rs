@@ -1,6 +1,7 @@
 use crate::{cli::CortanaCli, settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
@@ -13,18 +14,7 @@ pub(crate) async fn load(cli: &CortanaCli, config: &Path) -> Result<Value, Strin
     let _request = PLAN_REQUEST
         .try_lock()
         .map_err(|_| "Model setup choices are already being checked.")?;
-    let settings = settings::load_without_secret_states_at(config).map_err(|_| UNAVAILABLE)?;
-    let data = PathBuf::from(settings.runtime.data_dir);
-    if !data.is_absolute()
-        || data.file_name().is_none()
-        || data.as_os_str().as_encoded_bytes().len() > 4096
-        || data.components().count() > 64
-        || data
-            .components()
-            .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
-    {
-        return Err(UNAVAILABLE.into());
-    }
+    let data = data_directory(config)?;
     let output = cli
         .run(
             [
@@ -42,7 +32,39 @@ pub(crate) async fn load(cli: &CortanaCli, config: &Path) -> Result<Value, Strin
     if !output.success {
         return Err(UNAVAILABLE.into());
     }
-    decode(&output.stdout)
+    let mut report = decode(&output.stdout)?;
+    report["data_directory_fingerprint"] = data_directory_fingerprint(&data).into();
+    if serde_json::to_vec(&report).map_err(|_| UNAVAILABLE)?.len() > MAX_OUTPUT_BYTES {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(report)
+}
+
+pub(crate) fn data_directory(config: &Path) -> Result<PathBuf, String> {
+    let settings = settings::load_without_secret_states_at(config).map_err(|_| UNAVAILABLE)?;
+    let data = PathBuf::from(settings.runtime.data_dir);
+    if !data.is_absolute()
+        || data.file_name().is_none()
+        || data.as_os_str().as_encoded_bytes().len() > 4096
+        || data.components().count() > 64
+        || data
+            .components()
+            .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(data)
+}
+
+pub(crate) fn data_directory_fingerprint(data: &Path) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"cortana.model-setup.directory.v1\0");
+    hash.update(data.as_os_str().as_encoded_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn valid_digest(value: &str) -> bool {
+    hex(value, 64)
 }
 
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -574,5 +596,14 @@ mod tests {
             "f32"
         );
         assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_OUTPUT_BYTES);
+    }
+    #[test]
+    fn storage_identity_is_stable_and_changes_with_the_owned_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let a = data_directory_fingerprint(&root.path().join("a"));
+        assert!(valid_digest(&a));
+        assert_eq!(a, data_directory_fingerprint(&root.path().join("a")));
+        assert_ne!(a, data_directory_fingerprint(&root.path().join("b")));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }
