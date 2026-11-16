@@ -6,6 +6,7 @@
 // The bundle-budget check already runs inside `apps/web`'s build script, so the
 // web lane covers the trailing budget gate from the old serial chain.
 import { spawnSync } from 'node:child_process'
+import { reportsPresent } from './junit-report-check.mjs'
 import { replayBufferedOutput, runUnitLane, signalTree } from './unit-lane-runner.mjs'
 
 // Prefer nextest's process-per-test runner when it is installed: each eval
@@ -14,6 +15,8 @@ import { replayBufferedOutput, runUnitLane, signalTree } from './unit-lane-runne
 // Probed only when the eval lane runs (CI skips it, see UNIT_LANE_SKIP).
 const hasNextest = () =>
   spawnSync('cargo', ['nextest', '--version'], { stdio: 'ignore' }).status === 0
+
+const pytestReport = `${process.env.CORTANA_JUNIT_DIR}/unit-pytest.xml`
 
 const lanes = [
   ['js', ['bun', 'scripts/run-js-tests.mjs']],
@@ -40,11 +43,7 @@ const lanes = [
       // A fleet qualification run reads the JUnit file. xunit1 is the family that records each
       // test's file, which the report needs to name a skipped test.
       ...(process.env.CORTANA_JUNIT_DIR
-        ? [
-            `--junitxml=${process.env.CORTANA_JUNIT_DIR}/unit-pytest.xml`,
-            '-o',
-            'junit_family=xunit1',
-          ]
+        ? [`--junitxml=${pytestReport}`, '-o', 'junit_family=xunit1']
         : []),
     ],
   ],
@@ -126,5 +125,13 @@ const failed = results.filter((result) => result.code !== 0)
 if (failed.length > 0) {
   console.error(`\nUnit lanes failed: ${failed.map((result) => result.name).join(', ')}`)
   process.exit(failed[0].code || 1)
+}
+// pytest exits 0 when it cannot write its report; the JS lane checks its own (run-js-tests.mjs).
+if (
+  process.env.CORTANA_JUNIT_DIR &&
+  selected.some(([name]) => name === 'pytest') &&
+  !reportsPresent('pytest', [pytestReport])
+) {
+  process.exit(1)
 }
 console.log(`\nAll ${results.length} unit lanes passed.`)

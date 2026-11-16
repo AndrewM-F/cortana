@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import { buildTestGroups, resolveMaxParallel, runScheduledGroups } from './js-test-groups.mjs'
 import { describeTestGroup, runTestGroup } from './js-test-group-runner.mjs'
+import { reportsPresent } from './junit-report-check.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const testRoots = ['apps/web/src', 'apps/web/tooling', 'apps/desktop-electrobun/tests', 'scripts']
@@ -121,10 +122,9 @@ const groupTimeoutMs = Number(process.env.JS_GROUP_TIMEOUT_MS ?? 420_000)
 // the groups run.
 const junitDirectory = process.env.CORTANA_JUNIT_DIR
 if (junitDirectory) mkdirSync(junitDirectory, { recursive: true })
+const junitReport = (index) => join(junitDirectory, `unit-js-${index + 1}.xml`)
 const junitArgs = (index) =>
-  junitDirectory
-    ? ['--reporter=junit', `--reporter-outfile=${join(junitDirectory, `unit-js-${index + 1}.xml`)}`]
-    : []
+  junitDirectory ? ['--reporter=junit', `--reporter-outfile=${junitReport(index)}`] : []
 
 function runGroup(group) {
   const labels = group.map((test) => relative(root, join(root, test)))
@@ -158,6 +158,16 @@ for (const result of results) {
 
 const failed = results.filter((result) => result.code !== 0)
 if (failed.length > 0) process.exit(failed[0].code || 1)
+// Bun exits 0 when it cannot write a report, so a group without one has not shown its result.
+if (
+  junitDirectory &&
+  !reportsPresent(
+    'js',
+    groups.map((_group, index) => junitReport(index))
+  )
+) {
+  process.exit(1)
+}
 
 console.log(
   `\nPassed ${tests.length} JavaScript test files in ${maxParallel} parallel group(s); API-mock suites ran in isolated processes.`

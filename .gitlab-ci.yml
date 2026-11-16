@@ -260,6 +260,7 @@ desktop-core-test:
         cp "$built/cortana-desktop-bridge" apps/desktop/core/target/debug/ &&
         { [ "$built" -ef target/debug ] || cp "$built/cortana" target/debug/; }; then
         bun test apps/desktop-electrobun/tests/desktop-services.test.ts --reporter=junit --reporter-outfile="$CORTANA_JUNIT_DIR/desktop-services.xml" || failed="$failed desktop-services"
+        test -s "$CORTANA_JUNIT_DIR/desktop-services.xml" || failed="$failed desktop-services-report"
       else
         failed="$failed desktop-bridge-build"
       fi
