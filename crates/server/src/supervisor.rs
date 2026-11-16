@@ -49,6 +49,25 @@ pub fn uses_local_service(config: &Config) -> bool {
             .is_some_and(|url| is_loopback_host(&url))
 }
 
+pub(crate) async fn check_local_embedding(config: &Config) -> Option<bool> {
+    let Ok(url) = embedding_probe_url(config) else {
+        return Some(false);
+    };
+    if !is_loopback_host(&url) {
+        return None;
+    }
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Some(false);
+    }
+    let Ok(client) = runtime::probe_client() else {
+        return Some(false);
+    };
+    Some(healthy(&client, &url, config).await)
+}
+
 /// `host_str()` renders IPv6 hosts bracketed (`[::1]`), so loopback is
 /// decided on the parsed host instead.
 fn is_loopback_host(url: &Url) -> bool {

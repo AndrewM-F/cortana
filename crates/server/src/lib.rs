@@ -3,6 +3,7 @@
 pub use cortana_retrieval::*;
 
 pub mod api;
+pub mod doctor;
 pub mod knowledge_evaluation;
 pub mod readiness;
 pub mod relay;
