@@ -4,6 +4,31 @@
   "release_published_at": "2026-11-14T00:08:02Z",
   "packages": [
     {
+      "id": "llama.cpp-macos-aarch64-cpu",
+      "version": "b12374",
+      "release_channel": "upstream-prerelease",
+      "publisher": "ggml-org/llama.cpp",
+      "platform": {
+        "os": "macos",
+        "architecture": "aarch64"
+      },
+      "backend": "cpu",
+      "backend_abi": "cpu",
+      "minimum_driver_major": null,
+      "installable": true,
+      "unsupported_reason": null,
+      "archives": [
+        {
+          "name": "llama-b12374-bin-macos-arm64.tar.gz",
+          "size_bytes": 16914602,
+          "sha256": "952eeaf63ff612eec37a00f9bf2775a2de40c4f21724632c314fac12985781e8",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12374/llama-b12374-bin-macos-arm64.tar.gz",
+          "format": "tar_gz",
+          "role": "runtime"
+        }
+      ]
+    },
+    {
       "id": "llama.cpp-macos-aarch64-metal",
       "version": "b12374",
       "release_channel": "upstream-prerelease",
