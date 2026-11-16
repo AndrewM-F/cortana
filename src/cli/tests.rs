@@ -2949,3 +2949,49 @@ fn model_catalog_approval_can_accompany_exactly_one_source() {
         .is_err()
     );
 }
+
+#[test]
+fn cached_model_catalog_requires_a_digest_and_its_store_directory() {
+    Cli::try_parse_from([
+        "cortana",
+        "models",
+        "--cached-catalog",
+        "synthetic-digest",
+        "--model-data-dir",
+        "synthetic-store",
+        "list",
+    ])
+    .expect("cached catalogs have an explicit store and digest");
+    for args in [
+        vec![
+            "cortana",
+            "models",
+            "--cached-catalog",
+            "synthetic-digest",
+            "list",
+        ],
+        vec![
+            "cortana",
+            "models",
+            "--model-data-dir",
+            "synthetic-store",
+            "--release-catalog",
+            "list",
+        ],
+        vec![
+            "cortana",
+            "models",
+            "--cached-catalog",
+            "synthetic-digest",
+            "--model-data-dir",
+            "synthetic-store",
+            "--release-catalog",
+            "list",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&args).is_err(),
+            "unexpected accepted arguments: {args:?}"
+        );
+    }
+}

@@ -23,6 +23,8 @@ use crate::{
     oauth_common,
 };
 
+mod catalog_cache;
+
 const STATE_DIRECTORY: &str = ".cortana-state";
 const STATE_FILE: &str = "store.json";
 const LOCK_FILE: &str = "store.lock";
@@ -379,6 +381,7 @@ impl ModelDownloadStore {
         let model = find_model(catalog, model_id)?;
         let lock = self.lock_store()?;
         let mut state = self.read_state()?;
+        self.cache_catalog(catalog)?;
         let accepted_at_unix_ms = now_unix_ms()?;
         let acceptance = LicenseAcceptance {
             catalog_digest: catalog.digest().to_owned(),
@@ -923,6 +926,8 @@ impl ModelDownloadStore {
         if cancellation.is_cancelled() {
             anyhow::bail!("model_download_cancelled");
         }
+
+        self.cache_catalog(catalog)?;
 
         let mut ready = HashMap::new();
         let mut remaining = 0_u64;
@@ -2207,8 +2212,15 @@ mod tests {
     }
 
     fn verified_catalog() -> crate::model_catalog::VerifiedModelCatalog {
+        verified_catalog_with_acceptance(true)
+    }
+
+    fn verified_catalog_with_acceptance(
+        requires_acceptance: bool,
+    ) -> crate::model_catalog::VerifiedModelCatalog {
         let mut catalog: ModelCatalog =
             serde_json::from_str(SYNTHETIC_CATALOG).expect("synthetic catalog parses");
+        catalog.models[0].license.requires_acceptance = requires_acceptance;
         let file = &mut catalog.models[0].quantizations[0].files[0];
         file.size_bytes = MODEL_BYTES.len() as u64;
         file.sha256 = sha256_hex(MODEL_BYTES);
@@ -2583,6 +2595,7 @@ mod tests {
         assert_eq!(status.source_revision, MODEL_REVISION);
         assert!(status.license_accepted_at_unix_ms.is_none());
         assert!(!status.quantizations[0].installed);
+        assert!(!store.state_dir().join("catalogs").exists());
         assert!(!models_directory.exists());
     }
 
@@ -3093,6 +3106,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ungated_download_retains_the_exact_verified_signed_catalog() {
+        let directory = tempdir().unwrap();
+        let catalog = verified_catalog_with_acceptance(false);
+        let server =
+            FixtureServer::start("ungated_catalog_cache", vec![FixtureReply::ok(MODEL_BYTES)])
+                .await;
+        let store = ModelDownloadStore::open(directory.path(), 0)
+            .unwrap()
+            .with_test_origin(server.origin());
+        let result = store
+            .download(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                &DownloadCancellation::new(),
+                None,
+            )
+            .await;
+        server.stop().await;
+        assert!(result.unwrap().installed);
+        let path = store
+            .state_dir()
+            .join("catalogs")
+            .join(format!("{}.json", catalog.digest()));
+        let cached: SignedModelCatalog = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(&cached, catalog.signed());
+        assert!(
+            store
+                .status(&catalog, MODEL_ID)
+                .unwrap()
+                .license_accepted_at_unix_ms
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn download_is_gated_until_the_verified_catalog_license_is_accepted() {
         let directory = tempdir().unwrap();
         let store = ModelDownloadStore::open(directory.path(), 0).expect("open model store");
@@ -3119,6 +3169,7 @@ mod tests {
         let status = store.status(&catalog, MODEL_ID).expect("read gated status");
         assert!(status.license_accepted_at_unix_ms.is_none());
         assert!(!status.quantizations[0].installed);
+        assert!(!store.state_dir().join("catalogs").exists());
     }
 
     #[tokio::test]

@@ -239,17 +239,21 @@ pub struct SignedModelCatalog {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedModelCatalog {
-    catalog: ModelCatalog,
+    signed: SignedModelCatalog,
     digest: String,
 }
 
 impl VerifiedModelCatalog {
     pub fn catalog(&self) -> &ModelCatalog {
-        &self.catalog
+        &self.signed.catalog
     }
 
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    pub(crate) fn signed(&self) -> &SignedModelCatalog {
+        &self.signed
     }
 }
 
@@ -277,7 +281,6 @@ pub fn load_signed_model_catalog(
     path: &std::path::Path,
     trusted_keys: &[TrustedAddonKey],
 ) -> Result<VerifiedModelCatalog, ModelCatalogError> {
-    use std::io::Read;
     let metadata =
         std::fs::symlink_metadata(path).map_err(|_| ModelCatalogError::CatalogInvalid)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -298,6 +301,14 @@ pub fn load_signed_model_catalog(
     let file = options
         .open(path)
         .map_err(|_| ModelCatalogError::CatalogInvalid)?;
+    read_signed_model_catalog(file, trusted_keys)
+}
+
+pub(crate) fn read_signed_model_catalog(
+    file: std::fs::File,
+    trusted_keys: &[TrustedAddonKey],
+) -> Result<VerifiedModelCatalog, ModelCatalogError> {
+    use std::io::Read;
     let metadata = file
         .metadata()
         .map_err(|_| ModelCatalogError::CatalogInvalid)?;
@@ -342,7 +353,7 @@ pub fn verify_signed_model_catalog(
         .verify_strict(signed.catalog.signing_message().as_bytes(), &signature)
         .map_err(|_| ModelCatalogError::SignatureInvalid)?;
     Ok(VerifiedModelCatalog {
-        catalog: signed.catalog.clone(),
+        signed: signed.clone(),
         digest: signed.catalog.digest(),
     })
 }

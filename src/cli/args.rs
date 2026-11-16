@@ -1123,7 +1123,7 @@ pub(crate) enum SourceAction {
 
 #[derive(Debug, clap::Args)]
 #[group(skip)]
-#[command(group(clap::ArgGroup::new("catalog_source").required(true).multiple(false).args(["path", "release_catalog"])))]
+#[command(group(clap::ArgGroup::new("catalog_source").required(true).multiple(false).args(["path", "release_catalog", "cached_catalog"])))]
 pub(crate) struct ModelCatalogSource {
     #[arg(
         long = "catalog",
@@ -1134,6 +1134,12 @@ pub(crate) struct ModelCatalogSource {
     /// Fetch and verify the catalog published for this Cortana release.
     #[arg(long)]
     pub(crate) release_catalog: bool,
+    /// Reverify a previously approved catalog without network access.
+    #[arg(long, value_name = "SHA256", requires = "model_data_dir")]
+    pub(crate) cached_catalog: Option<String>,
+    /// Existing Cortana data directory holding the approved catalog cache.
+    #[arg(long, value_name = "DIR", requires = "cached_catalog", conflicts_with_all = ["path", "release_catalog"])]
+    pub(crate) model_data_dir: Option<PathBuf>,
     /// Require the signed catalog digest shown by the setup preview.
     #[arg(long, value_name = "SHA256")]
     pub(crate) expected_catalog_digest: Option<String>,
