@@ -8,6 +8,7 @@ pub mod backups;
 pub(crate) mod bootstrap;
 pub mod bridge;
 pub mod cli;
+pub(crate) mod environment;
 pub mod info;
 pub mod installer;
 pub mod links;

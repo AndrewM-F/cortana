@@ -99,6 +99,8 @@ pub const COMMANDS: &[&str] = &[
     "desktop_installer_start",
     "desktop_runtime_bootstrap_plan",
     "desktop_runtime_bootstrap_install",
+    "desktop_runtime_environment_plan",
+    "desktop_runtime_environment_install",
     "desktop_installer_status",
     "desktop_installer_cancel",
     "desktop_source_validation_start",
@@ -284,6 +286,22 @@ struct InstallArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BootstrapInstallArgs {
+    accept_plan: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentPlanArgs {
+    #[serde(default)]
+    backend: crate::environment::Backend,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentInstallArgs {
+    #[serde(default)]
+    backend: crate::environment::Backend,
     accept_plan: String,
     approved: bool,
 }
@@ -531,6 +549,37 @@ pub async fn dispatch(
         "desktop_services_action_all" => {
             let ApprovedActionArgs { action, approved } = parse_args(&command, args)?;
             to_value(services::action_all(cli, config_path, &action, approved).await?)
+        }
+        "desktop_runtime_environment_plan" => {
+            let EnvironmentPlanArgs { backend } = parse_args(&command, args)?;
+            to_value(
+                crate::environment::prepare(
+                    cli,
+                    config_path,
+                    connector_workspace.as_deref(),
+                    backend,
+                )
+                .await?,
+            )
+        }
+        "desktop_runtime_environment_install" => {
+            let EnvironmentInstallArgs {
+                backend,
+                accept_plan,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(
+                installer
+                    .start_environment(
+                        cli,
+                        config_path,
+                        connector_workspace.as_deref(),
+                        backend,
+                        &accept_plan,
+                        approved,
+                    )
+                    .await?,
+            )
         }
         "desktop_runtime_bootstrap_plan" => {
             let NoArgs {} = parse_args(&command, args)?;
@@ -1764,6 +1813,31 @@ mod tests {
         assert_eq!(error(1), "vault export requires explicit approval");
         assert_eq!(error(2), "invalid vault export job id");
         assert_eq!(error(3), "vault export job was not found");
+    }
+
+    #[test]
+    fn environment_commands_keep_paths_native_and_require_explicit_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = [
+            json!({"id":1,"command":"desktop_runtime_environment_install","args":{"approved":false,"accept_plan":"unapproved","backend":"cpu"}}),
+            json!({"id":2,"command":"desktop_runtime_environment_install","args":{"approved":true,"accept_plan":"unapproved","backend":"cpu","data_dir":"/arbitrary"}}),
+            json!({"id":3,"command":"desktop_runtime_environment_plan","args":{"backend":"cpu","resources":"/arbitrary"}}),
+            json!({"id":4,"command":"desktop_runtime_environment_plan","args":{"backend":"vulkan"}}),
+            json!({"id":5,"command":"desktop_runtime_environment_plan","args":{"backend":"cpu"}}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        let replies = run(&context(&directory), input.as_bytes());
+        let error = |id: u64| {
+            replies.iter().find(|reply| reply["id"] == id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(error(1), "installation requires explicit approval");
+        assert!(error(2).contains("data_dir"));
+        assert!(error(3).contains("resources"));
+        assert!(error(4).contains("vulkan"));
+        assert_eq!(error(5), "bundled runtime resources are unavailable");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]

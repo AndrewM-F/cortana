@@ -175,6 +175,43 @@ impl Installer {
         Ok(snapshot)
     }
 
+    pub(crate) async fn start_environment(
+        &self,
+        cli: &crate::cli::CortanaCli,
+        config_path: &Path,
+        workspace: Option<&Path>,
+        backend: crate::environment::Backend,
+        accepted_digest: &str,
+        approved: bool,
+    ) -> Result<InstallJobSnapshot, String> {
+        if !approved {
+            return Err("installation requires explicit approval".into());
+        }
+        let plan = crate::environment::prepare(cli, config_path, workspace, backend).await?;
+        if accepted_digest != plan.plan_digest {
+            return Err(
+                "model environment installation requires approval for this exact plan".into(),
+            );
+        }
+        let (snapshot, cancelled) = self.reserve(
+            &format!("model-runtime-{}", backend.name()),
+            "Set up local model runtime".into(),
+        )?;
+        let state = self.clone();
+        let id = snapshot.id.clone();
+        let cli = cli.clone();
+        let config = config_path.to_path_buf();
+        let accepted = accepted_digest.to_owned();
+        tokio::spawn(async move {
+            let result = crate::environment::install(&cli, &plan, &accepted, &cancelled)
+                .await
+                .map(|summary| (Some(0), summary));
+            state.complete(&config, &id, result, cancelled.is_cancelled());
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
     fn reserve(
         &self,
         tool: &str,
