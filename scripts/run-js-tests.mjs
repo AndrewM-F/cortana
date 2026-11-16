@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readdirSync } from 'node:fs'
+import { mkdirSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -116,6 +116,16 @@ const groupTimeoutMs = Number(process.env.JS_GROUP_TIMEOUT_MS ?? 420_000)
 // not reach them; the orphan keeps the output pipe open and `close` never
 // fires, which is exactly how a timeout fails to fail. Spawn each group as
 // its own process-group leader so signals reach the whole tree.
+// A fleet qualification run reads one JUnit file per group. Each group is its own Bun process, so
+// each needs its own file; Bun writes test files relative to the repository root, which is where
+// the groups run.
+const junitDirectory = process.env.CORTANA_JUNIT_DIR
+if (junitDirectory) mkdirSync(junitDirectory, { recursive: true })
+const junitArgs = (index) =>
+  junitDirectory
+    ? ['--reporter=junit', `--reporter-outfile=${join(junitDirectory, `unit-js-${index + 1}.xml`)}`]
+    : []
+
 function runGroup(group) {
   const labels = group.map((test) => relative(root, join(root, test)))
   if (streamTestProgress) {
@@ -124,7 +134,7 @@ function runGroup(group) {
   return runTestGroup({
     labels,
     command: bun,
-    args: [...bunArgs, ...group],
+    args: [...bunArgs, ...junitArgs(groups.indexOf(group)), ...group],
     cwd: root,
     env: process.env,
     timeoutMs: groupTimeoutMs,

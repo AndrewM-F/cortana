@@ -29,7 +29,25 @@ const lanes = [
       'cargo fetch --locked --quiet && cargo metadata --format-version 1 --locked --offline >/dev/null',
     ],
   ],
-  ['pytest', ['uv', 'run', 'pytest', '-m', 'not integration and not smoke']],
+  [
+    'pytest',
+    [
+      'uv',
+      'run',
+      'pytest',
+      '-m',
+      'not integration and not smoke',
+      // A fleet qualification run reads the JUnit file. xunit1 is the family that records each
+      // test's file, which the report needs to name a skipped test.
+      ...(process.env.CORTANA_JUNIT_DIR
+        ? [
+            `--junitxml=${process.env.CORTANA_JUNIT_DIR}/unit-pytest.xml`,
+            '-o',
+            'junit_family=xunit1',
+          ]
+        : []),
+    ],
+  ],
   ['release', ['uv', 'run', 'python', 'scripts/check-release-consistency.py']],
   [
     'eval',

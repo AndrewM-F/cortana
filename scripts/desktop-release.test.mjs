@@ -147,8 +147,16 @@ test('every CircleCI workflow is unconditionally paused, including release and p
 
 test('Cortana MR and train jobs disable test suites and retain Desktop static checks', () => {
   const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
-  for (const name of ['unit', 'rust-test', 'desktop-core-test', 'hardware-linux-x64'])
-    assert.equal(ci[name].rules[0].when, 'never', name)
+  // The suites run in a fleet qualification run only (SHADOW_EXPECTED_SHA set); every other
+  // pipeline stops at the `never` that follows.
+  // hardware-linux-x64 stays paused in every pipeline until its runner has an amd64 base image.
+  assert.deepEqual(ci['hardware-linux-x64'].rules[0], { when: 'never' })
+  for (const name of ['unit', 'rust-test', 'desktop-core-test']) {
+    // It waits for no other job, so a failed check elsewhere in the run does not skip it.
+    assert.deepEqual(ci[name].rules[0], { if: '$SHADOW_EXPECTED_SHA', needs: [] }, name)
+    assert.deepEqual(ci[name].rules[1], { when: 'never' }, name)
+    assert.equal(ci[name].artifacts.reports.junit, 'junit-reports/*.xml', name)
+  }
   const desktop = ci['desktop-core-static']
   assert.equal(desktop.stage, 'static')
   assert.match(desktop.script.join('\n'), /cargo fmt/)
@@ -159,10 +167,24 @@ test('Cortana MR and train jobs disable test suites and retain Desktop static ch
 
 test('verification runs on the merge train and pre-train admission performs no checks', () => {
   const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
+  // Besides merge requests, only a fleet qualification run for the exact commit it names.
   assert.deepEqual(ci.workflow.rules, [
+    { if: '$SHADOW_EXPECTED_SHA && $CI_COMMIT_SHA != $SHADOW_EXPECTED_SHA', when: 'never' },
+    {
+      if: '$SHADOW_EXPECTED_SHA && ($CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "api")',
+      auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },
+    },
     { if: '$CI_PIPELINE_SOURCE == "merge_request_event"' },
     { when: 'never' },
   ])
+  // The template revision is pinned by commit, and every job that sets its own script or
+  // before_script starts with the qualification guard.
+  assert.match(ci.include[0].ref, /^[0-9a-f]{40}$/)
+  const guard = ['.adea-qualification-guard', 'script']
+  for (const name of ['mr-admission', 'release-consistency-guard'])
+    assert.deepEqual(ci[name].script[0], guard, name)
+  for (const name of ['desktop-core-static', 'desktop-core-test', 'hardware-linux-x64'])
+    assert.deepEqual(ci[name].before_script[0], guard, name)
   const onlyTrain =
     '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"'
   for (const name of [
@@ -198,7 +220,8 @@ test('verification runs on the merge train and pre-train admission performs no c
   assert.equal(admission.variables.GIT_STRATEGY, 'none')
   assert.deepEqual(admission.before_script, [])
   assert.deepEqual(admission.after_script, [])
-  assert.equal(admission.script.length, 1)
-  assert.match(admission.script[0], /^echo .*no code verification was performed/)
+  // The qualification guard, then the one line the job prints.
+  assert.equal(admission.script.length, 2)
+  assert.match(admission.script[1], /^echo .*no code verification was performed/)
   assert.equal(admission.rules.filter((rule) => rule.if?.includes('merge_train')).length, 0)
 })

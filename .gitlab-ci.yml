@@ -1,6 +1,7 @@
 include:
   - project: adea-ai/misc/ci-templates
-    ref: v1
+    # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
+    ref: ee1be6eacdcfcf902746a066e11a454ea464420f
     file:
       - templates/base.yml
       - templates/security.yml
@@ -19,8 +20,22 @@ update-from-main:
     - when: never
 
 # Verification runs once on the integrated train commit; main pushes create no pipeline.
+#
+# Merge request pipelines, and fleet qualification runs. test-suite triggers a qualification run on
+# protected main (source `pipeline`) and names the commit it reviewed in SHADOW_EXPECTED_SHA; a
+# proof of such a run is started through the API with the same variable. Nothing else creates a
+# pipeline: no branch push, schedule or web run, and no API run without that variable.
 workflow:
   rules:
+    # A qualification run for a commit that is no longer the one named creates no pipeline at all.
+    - if: $SHADOW_EXPECTED_SHA && $CI_COMMIT_SHA != $SHADOW_EXPECTED_SHA
+      when: never
+    # It reports every suite, so a failed job cancels nothing, and a new commit does not cancel it:
+    # the result is for the exact commit it started on. `api` is the source of a proof run.
+    - if: $SHADOW_EXPECTED_SHA && ($CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "api")
+      auto_cancel:
+        on_new_commit: none
+        on_job_failure: none
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - when: never
 
@@ -74,6 +89,8 @@ mr-admission:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "detached"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merged_result"
   script:
+    # This job sets its own empty before_script, so it carries the qualification guard itself.
+    - !reference [.adea-qualification-guard, script]
     - echo "Queue admission only; no code verification was performed. Static, build, lint and security checks run on the merge train."
 
 release-mr:
@@ -122,23 +139,53 @@ release-consistency-guard:
     - !reference [.adea-rules, not-draft]
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release-please--/
   script:
+    # This job sets its own empty before_script, so it carries the qualification guard itself.
+    - !reference [.adea-qualification-guard, script]
     - python3 scripts/check-release-consistency.py
 
 # The unit job's eval lane (cargo test --test evaluation) is part of rust-test, and its web lane
 # (apps/web build) is the build job, so CI skips both here and runs each once.
+#
+# The automated test suites are paused on merge requests and trains. They run in a fleet
+# qualification run only (SHADOW_EXPECTED_SHA set), which reads one JUnit file per lane.
 unit:
   rules:
+    # Each suite reports on its own: it waits for no other job, so a failed check or suite
+    # elsewhere in the run does not skip it.
+    - if: $SHADOW_EXPECTED_SHA
+      needs: []
     - when: never
   variables:
     UNIT_LANE_SKIP: eval web
+    # scripts/run-js-tests.mjs writes one file per test group and the pytest lane one more.
+    CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      junit: junit-reports/*.xml
 
 # Keep temporary database fixtures off the shared Docker builds volume.
 rust-test:
   rules:
+    # Each suite reports on its own: it waits for no other job, so a failed check or suite
+    # elsewhere in the run does not skip it.
+    - if: $SHADOW_EXPECTED_SHA
+      needs: []
     - when: never
   variables:
     ADEA_TMPFS_TMPDIR: '1'
     RUST_TEST_THREADS: '2'
+    CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
+  # The template's command, through a wrapper that also writes the JUnit report cargo cannot
+  # (scripts/cargo-test-junit.sh). The log and the exit status are cargo's own.
+  script:
+    - scripts/cargo-test-junit.sh rust-test --workspace --locked
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      junit: junit-reports/*.xml
 
 # Keep bridge formatting and Clippy while automated test suites are paused.
 desktop-core-static:
@@ -150,6 +197,8 @@ desktop-core-static:
     - !reference [.adea-rules, not-draft]
     - exists: [apps/desktop/core/Cargo.toml]
   before_script:
+    # This job sets its own before_script, so it carries the qualification guard itself.
+    - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
     - mise install --yes rust
     - eval "$(mise env -s bash)"
@@ -166,12 +215,26 @@ desktop-core-test:
   extends: .adea-rust-test-lane
   stage: test
   rules:
+    # Each suite reports on its own: it waits for no other job, so a failed check or suite
+    # elsewhere in the run does not skip it.
+    - if: $SHADOW_EXPECTED_SHA
+      needs: []
     - when: never
     - !reference [.adea-rules, skip-main-push]
     - exists: [apps/desktop/core/Cargo.toml]
+  variables:
+    CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      junit: junit-reports/*.xml
   before_script:
+    # This job sets its own before_script, so it carries the qualification guard itself.
+    - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    - mise install --yes rust
+    # node runs the JUnit converter (scripts/libtest-junit.mjs).
+    - mise install --yes rust node
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
   # Clippy needs no runtime, so a lint failure stops the job before the root `cortana` build.
@@ -180,7 +243,7 @@ desktop-core-test:
     - cargo clippy --manifest-path apps/desktop/core/Cargo.toml --locked --all-targets -- -D warnings
     - cargo build --locked --bin cortana
     - export CORTANA_TEST_RUNTIME="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug/cortana"
-    - cargo test --manifest-path apps/desktop/core/Cargo.toml --locked
+    - scripts/cargo-test-junit.sh desktop-core-test --manifest-path apps/desktop/core/Cargo.toml --locked
 
 # This runner executes amd64 containers through Rosetta; native-host acceptance is separate.
 hardware-linux-x64:
@@ -188,7 +251,16 @@ hardware-linux-x64:
   stage: test
   variables:
     ADEA_TEST_PLATFORM: linux-x64
+    CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      junit: junit-reports/*.xml
   rules:
+    # Paused everywhere, fleet qualification included: the linux-x64 test runner's base image has
+    # no amd64 variant, so the job cannot start (cortana pipeline 3074102104). The three suites
+    # below run in no CI job until it does. The guard and the JUnit wrapper are in place for then.
     - when: never
     - !reference [.adea-rules, skip-main-push]
     - changes:
@@ -205,13 +277,20 @@ hardware-linux-x64:
         - .mise.toml
         - .gitlab-ci.yml
   before_script:
+    # This job sets its own before_script, so it carries the qualification guard itself.
+    - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    - mise install --yes rust
+    # node runs the JUnit converter (scripts/libtest-junit.mjs).
+    - mise install --yes rust node
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
     - cargo fetch --locked
   script:
     - test "$(uname -m)" = x86_64
-    - cargo test -p cortana-core hardware::tests --lib --locked
-    - cargo test -p cortana --test hardware_cli --locked
-    - cargo test -p cortana --test runtime_bootstrap_cli --locked
+    # Every suite runs, whatever the others did; the job fails at the end if any of them failed.
+    - |
+      failed=""
+      scripts/cargo-test-junit.sh hardware-core -p cortana-core hardware::tests --lib --locked || failed="$failed hardware-core"
+      scripts/cargo-test-junit.sh hardware-cli -p cortana --test hardware_cli --locked || failed="$failed hardware-cli"
+      scripts/cargo-test-junit.sh hardware-runtime-bootstrap -p cortana --test runtime_bootstrap_cli --locked || failed="$failed hardware-runtime-bootstrap"
+      if [ -n "$failed" ]; then echo "Failed suites:$failed"; exit 1; fi
