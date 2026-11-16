@@ -4189,6 +4189,80 @@ fn fingerprint_mismatch_explains_the_required_generation_change() {
 }
 
 #[test]
+fn managed_generation_initializes_an_empty_index_and_preserves_a_matching_generation() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    store.ensure_managed_fingerprint("managed-model:2").unwrap();
+    store
+        .upsert(
+            &document("entry", "synthetic note"),
+            &[("synthetic note".into(), vec![0.25, 0.75])],
+        )
+        .unwrap();
+    store.ensure_managed_fingerprint("managed-model:2").unwrap();
+    assert!(store.ensure_managed_fingerprint("other-model:2").is_err());
+    let stats = store.stats().unwrap();
+    assert_eq!(
+        stats.embedding_fingerprint.as_deref(),
+        Some("managed-model:2")
+    );
+    assert_eq!(stats.documents, 1);
+}
+
+#[test]
+fn managed_generation_refuses_unrecorded_legacy_data_without_changing_it() {
+    for scenario in ["document", "vectors", "embedding_cache", "query_cache"] {
+        let directory = tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        match scenario {
+            "document" => {
+                store
+                    .upsert(&document("entry", "synthetic legacy note"), &[])
+                    .unwrap();
+            }
+            "vectors" => {
+                store
+                    .upsert(
+                        &document("entry", "synthetic legacy note"),
+                        &[("synthetic legacy note".into(), vec![0.25, 0.75])],
+                    )
+                    .unwrap();
+            }
+            "embedding_cache" => {
+                store
+                    .cache_embedding("legacy", "synthetic note", &[0.25, 0.75])
+                    .unwrap();
+            }
+            "query_cache" => {
+                store
+                    .cache_query("legacy", "{\"synthetic\":true}", 60)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = store.stats().unwrap();
+        let error = store
+            .ensure_managed_fingerprint("managed-model:2")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("managed_embedding_generation_adoption_required"),
+            "{scenario}: {error}"
+        );
+        let after = store.stats().unwrap();
+        assert_eq!(after.embedding_fingerprint, None);
+        assert_eq!(after.documents, before.documents);
+        assert_eq!(after.chunks, before.chunks);
+        assert_eq!(
+            after.embedding_cache_entries,
+            before.embedding_cache_entries
+        );
+        assert_eq!(after.query_cache_entries, before.query_cache_entries);
+    }
+}
+
+#[test]
 fn embedding_generation_migration_updates_meta_and_invalidates_derived_caches() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
@@ -8208,8 +8282,12 @@ fn ensure_fingerprint_does_not_write_once_the_generation_is_recorded() {
     store
         .ensure_fingerprint("model:a")
         .expect("matching generation");
+    store
+        .ensure_managed_fingerprint("model:a")
+        .expect("matching managed generation remains read-only");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert!(store.ensure_fingerprint("model:b").is_err());
+    assert!(store.ensure_managed_fingerprint("model:b").is_err());
     other.execute_batch("ROLLBACK").expect("release");
 }
 

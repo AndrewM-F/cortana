@@ -8,6 +8,113 @@ use predicates::prelude::*;
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+#[test]
+fn provider_credentials_validate_references_before_using_environment_values() {
+    for scenario in ["embedding", "query", "evaluation"] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut config = cortana::config::Config {
+            data_dir: directory.path().join("data"),
+            sources: Vec::new(),
+            ..Default::default()
+        };
+        let name = "1CORTANA_SYNTHETIC_PROVIDER_STORAGE_TEST";
+        let value = "synthetic-value-that-must-not-be-used";
+        if scenario == "embedding" {
+            config.embedding.api_key_env = Some(name.into());
+        } else {
+            config.query.api_key_env = Some(name.into());
+        }
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let mut command = Command::cargo_bin("cortana").unwrap();
+        command
+            .args(["--config"])
+            .arg(&path)
+            .env(name, value)
+            .timeout(std::time::Duration::from_secs(5));
+        match scenario {
+            "embedding" => command.args(["search", "synthetic"]),
+            "query" => command.args(["--offline", "serve", "--no-web"]),
+            "evaluation" => command.args(["eval", "--model"]),
+            _ => unreachable!(),
+        };
+        command
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "provider credential reference is invalid",
+            ))
+            .stderr(predicate::str::contains(value).not());
+    }
+}
+
+#[test]
+fn managed_startup_refuses_an_unrecorded_legacy_index_without_retagging_it() {
+    let directory = tempdir().unwrap();
+    let mut config = cortana::config::Config {
+        data_dir: directory.path().join("data"),
+        sources: Vec::new(),
+        ..Default::default()
+    };
+    config.embedding.dimension = 256;
+    config.embedding.api_key_env = None;
+    config.query.synthesis_enabled = false;
+    config.embedding.service.managed = Some(serde_json::from_value(serde_json::json!({
+        "selection":{"catalog_digest":"a".repeat(64),"model_id":"synthetic/model","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"embed","context_tokens":32},
+        "environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)
+    })).unwrap());
+    let path = directory.path().join("config.toml");
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let store = cortana::store::Store::open(&config.database_path()).unwrap();
+    let document = cortana::model::Document {
+        source: "synthetic".into(),
+        source_id: "legacy".into(),
+        title: "legacy".into(),
+        content: "synthetic legacy note".into(),
+        uri: None,
+        updated_at: chrono::Utc::now(),
+        project: "personal".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({}),
+    };
+    let mut vector = vec![0.0; 256];
+    vector[0] = 1.0;
+    store
+        .upsert(&document, &[(document.content.clone(), vector)])
+        .unwrap();
+    drop(store);
+    let ledger = directory.path().join("cli-process.json");
+    fs::write(
+        &ledger,
+        br#"{"owner":"managed generation CLI test","state":"planned"}"#,
+    )
+    .unwrap();
+    // Deterministic fixture mode isolates generation checks; this is not model offline acceptance.
+    let output = Command::cargo_bin("cortana")
+        .unwrap()
+        .args(["--offline", "--config"])
+        .arg(&path)
+        .args(["search", "legacy"])
+        .timeout(std::time::Duration::from_secs(5))
+        .output()
+        .unwrap();
+    fs::write(
+        &ledger,
+        br#"{"owner":"managed generation CLI test","state":"settled"}"#,
+    )
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("managed_embedding_generation_adoption_required")
+    );
+    let store = cortana::store::Store::open(&config.database_path()).unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.embedding_fingerprint, None);
+    assert_eq!(stats.documents, 1);
+    assert_eq!(stats.chunks, 1);
+}
+
 // Compile into the test's temporary directory so the fixture is removed with it.
 fn connector_fixture(
     directory: &std::path::Path,
@@ -101,7 +208,7 @@ fn model_evaluation_is_opt_in_without_changing_safe_runtime_default() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(format!(
-            "query API key environment variable {missing_key} is not set"
+            "query credential reference {missing_key} is not configured"
         )))
         .stderr(predicate::str::contains("query synthesis is not enabled").not());
 }

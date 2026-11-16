@@ -12,7 +12,7 @@ use crate::{
 pub const IDENTITY_CONTRACT: &str = "cortana.managed-model.v1";
 pub const MAX_MANAGED_CONTEXT_TOKENS: usize = 32_768;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedModelSelection {
     pub catalog_digest: String,
@@ -74,6 +74,11 @@ impl VerifiedRuntimeBinding {
     }
     pub fn model(&self) -> &VerifiedInstalledModel {
         self.model.model()
+    }
+
+    #[cfg(unix)]
+    pub fn inherited_lease_fd(&mut self) -> std::os::fd::RawFd {
+        self.model.inherited_lease_fd()
     }
 }
 

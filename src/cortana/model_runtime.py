@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import stat
@@ -22,7 +23,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -896,7 +897,127 @@ def _translate_inference_errors() -> Iterator[None]:
         raise _InferenceFailed from error
 
 
+def _watch_parent_liveness() -> None:
+    raw = os.environ.pop("CORTANA_MODEL_PARENT_LIVENESS_FD", None)
+    if raw is None:
+        return
+    if sys.platform == "win32":
+        raise ValueError("model parent liveness descriptor is invalid")
+    if os.name != "posix" or not raw.isascii() or not raw.isdigit():
+        raise ValueError("model parent liveness descriptor is invalid")
+    descriptor = int(raw)
+    if descriptor < 3 or os.getpgrp() != os.getpid():
+        raise ValueError("model runtime requires its own process group")
+    mode = os.fstat(descriptor).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        raise ValueError("model parent liveness descriptor must be a pipe")
+    os.set_inheritable(descriptor, False)
+
+    def watch() -> None:
+        try:
+            while os.read(descriptor, 1):
+                pass
+        finally:
+            with suppress(OSError):
+                os.close(descriptor)
+            os.killpg(os.getpid(), signal.SIGKILL)
+
+    threading.Thread(target=watch, name="model-parent-liveness", daemon=True).start()
+
+
+@contextmanager
+def _windows_shared_lease(path: Path) -> Iterator[None]:
+    if sys.platform != "win32":
+        raise ValueError("Windows runtime leases require Windows")
+    import ctypes
+    import ctypes.wintypes as types
+    import msvcrt
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("internal", ctypes.c_size_t),
+            ("internal_high", ctypes.c_size_t),
+            ("offset", types.DWORD),
+            ("offset_high", types.DWORD),
+            ("event", types.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [
+        types.LPCWSTR,
+        types.DWORD,
+        types.DWORD,
+        types.LPVOID,
+        types.DWORD,
+        types.DWORD,
+        types.HANDLE,
+    ]
+    create_file.restype = types.HANDLE
+    handle = create_file(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), "model runtime lease is unavailable")
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        close_handle = kernel.CloseHandle
+        close_handle.argtypes = [types.HANDLE]
+        close_handle.restype = types.BOOL
+        close_handle(handle)
+        raise
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_file_attributes & 0x400:
+            raise ValueError("model runtime lease must be a regular owned file")
+        lock_file = kernel.LockFileEx
+        lock_file.argtypes = [
+            types.HANDLE,
+            types.DWORD,
+            types.DWORD,
+            types.DWORD,
+            types.DWORD,
+            ctypes.POINTER(Overlapped),
+        ]
+        lock_file.restype = types.BOOL
+        overlapped = Overlapped()
+        # Shared, nonblocking, same whole-file range as Rust fs2.
+        if not lock_file(
+            msvcrt.get_osfhandle(descriptor), 1, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(overlapped)
+        ):
+            raise OSError(ctypes.get_last_error(), "model runtime lease is unavailable")
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _hold_runtime_leases() -> Iterator[None]:
+    if sys.platform != "win32":
+        yield
+        return
+    names = ("CORTANA_MODEL_STORE_LOCK", "CORTANA_MODEL_ENVIRONMENT_LOCK")
+    values = [os.environ.pop(name, None) for name in names]
+    if not any(values) and "CORTANA_MODEL_IDENTITY" not in os.environ:
+        yield
+        return
+    if any(value is None or not Path(value).is_absolute() for value in values):
+        raise ValueError("managed model runtime requires both owned leases")
+    with ExitStack() as leases:
+        for value in values:
+            leases.enter_context(_windows_shared_lease(Path(cast(str, value))))
+        data = Path(cast(str, values[1])).parent
+        if any((data / "python-environments").glob(".runtime-removal-*.json")):
+            raise ValueError("managed runtime removal is pending")
+        yield
+
+
 def run_from_environment() -> None:
+    _watch_parent_liveness()
+    with _hold_runtime_leases():
+        _serve_from_environment()
+
+
+def _serve_from_environment() -> None:
     config = RuntimeConfig.from_environment()
     runtime = ModelRuntime.from_local(config)
     server = None

@@ -9,6 +9,15 @@ impl Store {
     /// to run an `INSERT OR IGNORE` on the writer, a write transaction (and
     /// a wait for the write lock) even for read-only commands like `search`.
     pub fn ensure_fingerprint(&self, fingerprint: &str) -> Result<()> {
+        self.ensure_fingerprint_with_policy(fingerprint, false)
+    }
+
+    /// Managed startup may initialize an empty index, but cannot identify unrecorded legacy data.
+    pub fn ensure_managed_fingerprint(&self, fingerprint: &str) -> Result<()> {
+        self.ensure_fingerprint_with_policy(fingerprint, true)
+    }
+
+    fn ensure_fingerprint_with_policy(&self, fingerprint: &str, require_empty: bool) -> Result<()> {
         let read_fingerprint = |connection: &Connection| -> Result<Option<String>> {
             Ok(connection
                 .prepare_cached("SELECT value FROM meta WHERE key='embedding_fingerprint'")?
@@ -25,17 +34,36 @@ impl Store {
             Some(current) => return Err(mismatch(&current)),
             None => {}
         }
-        let connection = self.writer();
+        let mut connection = self.writer();
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Another writer may have recorded a generation since the read.
-        if let Some(current) = read_fingerprint(&connection)?
-            && current != fingerprint
-        {
-            return Err(mismatch(&current));
+        if let Some(current) = read_fingerprint(&transaction)? {
+            return if current == fingerprint {
+                Ok(())
+            } else {
+                Err(mismatch(&current))
+            };
         }
-        connection.execute(
+        if require_empty {
+            let populated: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM documents)
+                     OR EXISTS(SELECT 1 FROM chunks)
+                     OR EXISTS(SELECT 1 FROM embedding_cache)
+                     OR EXISTS(SELECT 1 FROM query_cache)",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !populated,
+                "managed_embedding_generation_adoption_required: use an empty index or review a generation migration"
+            );
+        }
+        transaction.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('embedding_fingerprint',?1)",
             [fingerprint],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 

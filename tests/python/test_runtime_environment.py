@@ -392,6 +392,29 @@ def test_adapter_payload_imports_under_isolated_python_without_connector_install
         check=True,
     )
     assert str(payload) in result.stdout
+    ledger = tmp_path / "isolated-zipapp-process.json"
+    ledger.write_text(json.dumps({"owner": "isolated zipapp test", "state": "planned"}))
+    invocation = subprocess.run(
+        [sys.executable, "-I", "-B", str(payload)],
+        cwd=tmp_path,
+        env={},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    ledger.write_text(
+        json.dumps(
+            {
+                "owner": "isolated zipapp test",
+                "state": "settled",
+                "returncode": invocation.returncode,
+            }
+        )
+    )
+    assert invocation.returncode == 1
+    assert invocation.stderr == "local model runtime startup failed\n"
+    assert invocation.stdout == ""
 
 
 def test_changed_adapter_is_never_published_as_an_approved_install(

@@ -237,6 +237,13 @@ impl VerifiedModelUse {
     pub fn model(&self) -> &VerifiedInstalledModel {
         &self.model
     }
+
+    /// Keep the shared lock until the last child descriptor closes after inheritance.
+    #[cfg(unix)]
+    pub fn inherited_lease_fd(&mut self) -> std::os::fd::RawFd {
+        self._lease.unlock_on_drop = false;
+        std::os::fd::AsRawFd::as_raw_fd(&self._lease._file)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -316,11 +323,14 @@ struct DownloadContext<'a> {
 #[derive(Debug)]
 struct StoreLock {
     _file: File,
+    unlock_on_drop: bool,
 }
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self._file);
+        if self.unlock_on_drop {
+            let _ = fs2::FileExt::unlock(&self._file);
+        }
     }
 }
 
@@ -916,7 +926,10 @@ impl ModelDownloadStore {
         let file =
             open_regular_readonly(&path).map_err(|_| anyhow::anyhow!("model_download_store_io"))?;
         match fs2::FileExt::try_lock_shared(&file) {
-            Ok(()) => Ok(StoreLock { _file: file }),
+            Ok(()) => Ok(StoreLock {
+                _file: file,
+                unlock_on_drop: true,
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 anyhow::bail!("model_download_store_busy")
             }
@@ -955,7 +968,10 @@ impl ModelDownloadStore {
         );
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => {
-                let guard = StoreLock { _file: file };
+                let guard = StoreLock {
+                    _file: file,
+                    unlock_on_drop: true,
+                };
                 self.ensure_store_directories()?;
                 oauth_common::set_owner_only(&path)?;
                 Ok(guard)
@@ -3688,6 +3704,185 @@ mod tests {
             assert_eq!(fs::read(&state_path).unwrap(), before);
             store.accept_license(&catalog, MODEL_ID).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_runtime_guard_releases_an_unprepared_descriptor_copy() {
+        let root = tempdir().unwrap();
+        let (store, catalog, _, _) = integrity_fixture(root.path(), true, true);
+        drop(store.lock_store().unwrap());
+        let binding = store
+            .verify_for_runtime(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                &DownloadCancellation::new(),
+            )
+            .await
+            .unwrap();
+        let unprepared = binding._lease._file.try_clone().unwrap();
+        drop(binding);
+        store.accept_license(&catalog, MODEL_ID).unwrap();
+        drop(unprepared);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_inherited_runtime_lease_outlives_the_parent_binding() {
+        let root = tempdir().unwrap();
+        let (store, catalog, _, _) = integrity_fixture(root.path(), true, true);
+        drop(store.lock_store().unwrap());
+        let mut binding = store
+            .verify_for_runtime(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                &DownloadCancellation::new(),
+            )
+            .await
+            .unwrap();
+        binding.inherited_lease_fd();
+        let inherited = binding._lease._file.try_clone().unwrap();
+        drop(binding);
+        assert_eq!(
+            store
+                .accept_license(&catalog, MODEL_ID)
+                .unwrap_err()
+                .to_string(),
+            "model_download_store_busy"
+        );
+        drop(inherited);
+        // Parallel forks can retain a close-on-exec copy until their exec completes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match store.accept_license(&catalog, MODEL_ID) {
+                Ok(_) => break,
+                Err(error) => {
+                    assert_eq!(error.to_string(), "model_download_store_busy");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "model lease did not release: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_lease_child_fixture() {
+        use std::os::fd::FromRawFd;
+        let Ok(raw) = std::env::var("CORTANA_TEST_MODEL_LEASE_FD") else {
+            return;
+        };
+        let descriptor: i32 = raw.parse().unwrap();
+        assert!(descriptor >= 3);
+        // SAFETY: the parent passes one owned descriptor through exec for this fixture only.
+        let lease = unsafe { fs::File::from_raw_fd(descriptor) };
+        lease.metadata().unwrap();
+        fs::write(
+            std::env::var("CORTANA_TEST_MODEL_LEASE_READY").unwrap(),
+            b"ready",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_process_keeps_the_model_lease_until_it_is_reaped() {
+        use std::os::unix::process::ExitStatusExt;
+        let root = tempdir().unwrap();
+        let (store, catalog, _, _) = integrity_fixture(root.path(), true, true);
+        drop(store.lock_store().unwrap());
+        let mut binding = store
+            .verify_for_runtime(
+                &catalog,
+                MODEL_ID,
+                QUANTIZATION,
+                platform(),
+                &DownloadCancellation::new(),
+            )
+            .await
+            .unwrap();
+        let descriptor = binding.inherited_lease_fd();
+        let marker = root.path().join("child-ready");
+        let ledger = fixture_ledger_path().with_file_name("model-lease-child.json");
+        fs::write(
+            &ledger,
+            br#"{"owner":"model lease fixture","state":"planned"}"#,
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "model_download::tests::model_lease_child_fixture",
+            ])
+            .env_clear()
+            .env("CORTANA_TEST_MODEL_LEASE_FD", descriptor.to_string())
+            .env("CORTANA_TEST_MODEL_LEASE_READY", &marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        // SAFETY: only async-signal-safe fcntl touches the still-owned descriptor after fork.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags == -1
+                    || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let recorded = fs::write(
+            &ledger,
+            serde_json::to_vec(
+                &serde_json::json!({"owner":"model lease fixture","state":"running","pid":pid}),
+            )
+            .unwrap(),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let ready = marker.exists();
+        drop(binding);
+        let blocked = store
+            .accept_license(&catalog, MODEL_ID)
+            .err()
+            .map(|error| error.to_string());
+        let _ = child.start_kill();
+        let reaped = child.wait().await;
+        fs::write(&ledger, serde_json::to_vec(&serde_json::json!({"owner":"model lease fixture","state":"killed_reaped","pid":pid})).unwrap()).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match store.accept_license(&catalog, MODEL_ID) {
+                Ok(_) => break,
+                Err(error) => {
+                    assert_eq!(error.to_string(), "model_download_store_busy");
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "model lease did not release after reaping its child: {error}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        }
+        recorded.unwrap();
+        assert_eq!(reaped.unwrap().signal(), Some(libc::SIGKILL));
+        assert!(ready);
+        assert_eq!(blocked.as_deref(), Some("model_download_store_busy"));
     }
 
     #[cfg(unix)]

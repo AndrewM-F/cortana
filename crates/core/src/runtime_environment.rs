@@ -11,6 +11,82 @@ pub struct ManagedEnvironmentLease {
     directory: PathBuf,
 }
 
+#[must_use = "retain the environment guard throughout runtime use"]
+pub struct VerifiedModelEnvironment {
+    lease: ManagedEnvironmentLease,
+    program: PathBuf,
+    adapter: PathBuf,
+}
+
+impl VerifiedModelEnvironment {
+    pub fn open(
+        data: &Path,
+        environment: &str,
+        backend: &str,
+        adapter_sha256: &str,
+    ) -> Result<Self> {
+        ensure!(
+            is_digest(environment, 64) && is_digest(adapter_sha256, 64),
+            "model_environment_identity_invalid"
+        );
+        ensure!(
+            matches!(backend, "cpu" | "cuda" | "rocm"),
+            "model_environment_backend_unavailable"
+        );
+        let directory = data.join("python-environments").join(environment);
+        let program = directory.join(if cfg!(windows) {
+            "environment/Scripts/python.exe"
+        } else {
+            "environment/bin/python"
+        });
+        let lease = ManagedEnvironmentLease::for_program(&program)?
+            .context("model_environment_not_owned")?;
+        let receipt_file = regular_file(&directory.join(".cortana-runtime.json"))?;
+        let mut bytes = Vec::new();
+        receipt_file.take(16_385).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 16_384, "model_environment_receipt_oversized");
+        let receipt: Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            receipt["backend"] == backend && receipt["adapter_sha256"] == adapter_sha256,
+            "model_environment_receipt_mismatch"
+        );
+        let adapter = directory.join("adapter.pyz");
+        let file = regular_file(&adapter)?;
+        ensure!(
+            file.metadata()?.len() <= 256 * 1024,
+            "model_environment_adapter_oversized"
+        );
+        let mut bytes = Vec::new();
+        file.take(256 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 256 * 1024 && crate::util::sha256_hex(&bytes) == adapter_sha256,
+            "model_environment_adapter_mismatch"
+        );
+        Ok(Self {
+            lease,
+            program,
+            adapter,
+        })
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+    pub fn adapter(&self) -> &Path {
+        &self.adapter
+    }
+    pub fn command_environment(&self) -> Result<std::collections::BTreeMap<&'static str, PathBuf>> {
+        self.lease.command_environment()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for VerifiedModelEnvironment {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.lease)
+    }
+}
+
 fn is_digest(value: &str, length: usize) -> bool {
     value.len() == length
         && value
@@ -216,6 +292,35 @@ impl std::os::fd::AsRawFd for ManagedEnvironmentLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_environment_requires_the_approved_adapter_and_backend() {
+        let (data, program) = fixture();
+        let root = data.path().canonicalize().unwrap();
+        let directory = program
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let id = directory.file_name().unwrap().to_str().unwrap();
+        let adapter = directory.join("adapter.pyz");
+        fs::write(&adapter, b"synthetic adapter").unwrap();
+        let receipt_path = directory.join(".cortana-runtime.json");
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        let digest = crate::util::sha256_hex(b"synthetic adapter");
+        receipt["adapter_sha256"] = digest.clone().into();
+        receipt["backend"] = "cpu".into();
+        fs::write(receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let verified = VerifiedModelEnvironment::open(&root, id, "cpu", &digest).unwrap();
+        assert_eq!(verified.program(), program);
+        assert_eq!(verified.adapter(), adapter);
+        assert!(VerifiedModelEnvironment::open(&root, id, "cuda", &digest).is_err());
+        assert!(VerifiedModelEnvironment::open(&root, id, "cpu", &"f".repeat(64)).is_err());
+        fs::write(adapter, b"tampered adapter").unwrap();
+        assert!(VerifiedModelEnvironment::open(&root, id, "cpu", &digest).is_err());
+    }
     use serde_json::json;
     use std::fs;
 
