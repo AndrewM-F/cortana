@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -26,6 +27,8 @@ def test_worker_plan_reads_profiles_without_creating_an_environment(monkeypatch,
     assert events[0]["kind"] == "plan"
     assert events[0]["plan_digest"] == plan.approval_digest
     assert events[0]["platform"] == host.platform
+    assert events[0]["health_sha256"] == hashlib.sha256(plan.health_script).hexdigest()
+    assert events[0]["adapter_sha256"] == hashlib.sha256(plan.adapter).hexdigest()
     assert events[0]["archive_download_bytes"] == (
         plan.python_archive.size_bytes + plan.uv_archive.size_bytes
     )
@@ -148,3 +151,76 @@ def test_worker_bad_host_reply_never_publishes_or_echoes_diagnostics(monkeypatch
     assert len([event for event in events if event["kind"] == "command"]) == 1
     assert not (root / plan.approval_digest).exists()
     assert "synthetic-host-secret" not in json.dumps(events)
+
+
+def test_worker_cancel_marker_refuses_install_before_writes(monkeypatch, tmp_path):
+    plan, _, _, _ = install_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime, "load_plan", lambda *args: plan)
+    root = tmp_path / "managed"
+    marker = tmp_path / (".runtime-cancel-" + "a" * 32)
+    marker.touch()
+    code, events = invoke(
+        monkeypatch,
+        [
+            "install",
+            "--resources",
+            str(PROFILES),
+            "--root",
+            str(root),
+            "--accept-plan",
+            plan.approval_digest,
+            "--cancel-file",
+            str(marker),
+        ],
+    )
+    assert code == 1
+    assert events == [{"kind": "error", "code": "runtime_installation_failed"}]
+    assert not root.exists()
+    assert marker.is_file()
+
+
+@pytest.mark.parametrize("name", ["cancel", ".runtime-cancel-abc", ".runtime-cancel-" + "Z" * 32])
+def test_worker_rejects_unowned_cancel_marker_names(monkeypatch, tmp_path, name):
+    plan, _, _, _ = install_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime, "load_plan", lambda *args: plan)
+    root = tmp_path / "managed"
+    code, events = invoke(
+        monkeypatch,
+        [
+            "install",
+            "--resources",
+            str(PROFILES),
+            "--root",
+            str(root),
+            "--accept-plan",
+            plan.approval_digest,
+            "--cancel-file",
+            str(tmp_path / name),
+        ],
+    )
+    assert code == 1
+    assert events == [{"kind": "error", "code": "runtime_installation_failed"}]
+    assert not root.exists()
+
+
+def test_cancel_marker_must_be_a_sibling_of_the_managed_root(tmp_path):
+    marker_name = ".runtime-cancel-" + "a" * 32
+    for marker in (tmp_path / "elsewhere" / marker_name, Path(marker_name)):
+        with pytest.raises(ValueError, match="not owned"):
+            runtime._cancellation_check(tmp_path / "managed", marker)
+
+
+def test_cancel_marker_errors_fail_closed_and_marker_is_not_consumed(tmp_path, monkeypatch):
+    marker = tmp_path / (".runtime-cancel-" + "b" * 32)
+    check = runtime._cancellation_check(tmp_path / "managed", marker)
+    assert check is not None
+    assert check() is False
+    marker.mkdir()
+    assert check() is True
+    assert marker.is_dir()
+
+    def denied(*args):
+        raise PermissionError("synthetic unavailable cancellation channel")
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    assert check() is True
