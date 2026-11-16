@@ -46,7 +46,11 @@ async fn setup_plan_at(
 
 pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAction) -> Result<()> {
     anyhow::ensure!(
-        source.path.is_some() != source.release_catalog,
+        usize::from(source.path.is_some())
+            + usize::from(source.release_catalog)
+            + usize::from(source.cached_catalog.is_some())
+            == 1
+            && source.model_data_dir.is_some() == source.cached_catalog.is_some(),
         "model_catalog_source_required"
     );
     let catalog = if let Some(path) = source.path.as_deref() {
@@ -55,6 +59,12 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
             &cortana::addon::release_trusted_keys(),
         )
         .context("model_catalog_invalid: a valid release-signed catalog is required")?
+    } else if let Some(digest) = source.cached_catalog.as_deref() {
+        let data = source
+            .model_data_dir
+            .as_deref()
+            .context("model_catalog_source_required")?;
+        model_store(data)?.cached_catalog(digest, &cortana::addon::release_trusted_keys())?
     } else {
         cortana::model_catalog::fetch_release_model_catalog().await?
     };
@@ -265,6 +275,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_cached_catalog_fails_locally_without_creating_a_store() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("missing-offline-models");
+        let source = ModelCatalogSource {
+            path: None,
+            release_catalog: false,
+            cached_catalog: Some("a".repeat(64)),
+            model_data_dir: Some(data.clone()),
+            expected_catalog_digest: None,
+        };
+        assert_eq!(
+            manage_models(&source, &ModelAction::List)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "model_catalog_cache_invalid"
+        );
+        assert!(!data.exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
     async fn model_commands_reject_ambiguous_sources_before_any_catalog_access() {
         for (path, release) in [
             (None, false),
@@ -276,6 +312,8 @@ mod tests {
                         path: path.map(std::path::Path::to_path_buf),
                         release_catalog: release,
                         expected_catalog_digest: None,
+                        cached_catalog: None,
+                        model_data_dir: None,
                     },
                     &ModelAction::List
                 )
