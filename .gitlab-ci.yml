@@ -1,7 +1,7 @@
 include:
   - project: adea-ai/misc/ci-templates
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
-    ref: ee1be6eacdcfcf902746a066e11a454ea464420f
+    ref: 2046e033aedb1175402f24b9952efd6fc9ae9c10
     file:
       - templates/base.yml
       - templates/security.yml
