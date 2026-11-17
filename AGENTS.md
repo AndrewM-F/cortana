@@ -99,6 +99,25 @@ with its verbatim copy and the source files. After the MR merges, the canvas is
 republished from `main`. MRs with no user-visible change tick the "No
 user-visible change" box instead.
 
+## Tests
+
+Adea's tests live in [adea-ai/misc/test-suite](https://gitlab.com/adea-ai/misc/test-suite), and this
+repository's CI runs no tests: the nightly test-suite run does.
+
+- Before writing, moving or fixing a test, read test-suite's `AGENTS.md` and its `adea-testing`
+  skill (`.agents/skills/adea-testing/SKILL.md`). It decides where a test goes and how to write it.
+- End-to-end, integration, smoke, browser, packed, release and script tests go in test-suite under
+  `projects/cortana/`, at the path they would have here.
+- Only a hermetic unit test of one module (no database, server, subprocess, temp tree, browser or
+  other repository) may be added here, and only when it helps local development.
+- Rust `#[cfg(test)]` modules stay inside their source file. Rust `tests/*.rs`, `tests/python` and
+  `tests/powershell` suites go to test-suite.
+- Run moved tests from test-suite with this checkout beside it: `bun run t cortana <suite>`
+  (`bun run t list` shows the suites).
+- A change here that breaks a test in test-suite ships with a test-suite MR in the same push.
+- Tests that have not moved yet stay here until their move merges. Change them in place, and never
+  skip or delete one to get green.
+
 ## Merge requests
 
 GitLab is the forge: issues, merge requests, CI and releases all live at
