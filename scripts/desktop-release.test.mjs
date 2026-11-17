@@ -38,8 +38,10 @@ test('Windows restores a verified local bundle instead of attempting private SSH
   assert.match(commands(windows)[1], /restore-windows-source\.test\.ps1/)
 })
 
-test('paused desktop release definitions retain serialized tag-only publication', () => {
-  assert.equal(workflow.when, false)
+test('desktop release runs on release tags only, serialized', () => {
+  assert.deepEqual(workflow.when, {
+    matches: { pattern: '^v[0-9]+\\.[0-9]+\\.[0-9]+$', value: '<< pipeline.git.tag >>' },
+  })
   // CircleCI takes serial-group only on workflow invocations, and one key at most once per
   // workflow, so the whole lane is a job group serialized as a unit.
   assert.deepEqual(workflow.jobs, [
@@ -134,15 +136,16 @@ test('the release hooks parse and never trace the add-on key', () => {
   for (const line of uses) assert.match(line, /^\s*[A-Z_]+="\$\(b64d "\$[A-Z_]+_KEY_B64"\)" /)
 })
 
-test('every CircleCI workflow is unconditionally paused, including release and publishing', () => {
+test('release runs on main only; acceptance workflows stay paused', () => {
   assert.deepEqual(Object.keys(config.workflows).toSorted(), [
     'desktop-release',
     'model-offline-acceptance',
     'release',
     'windows-acceptance',
   ])
-  for (const [name, definition] of Object.entries(config.workflows))
-    assert.equal(definition.when, false, name)
+  assert.deepEqual(config.workflows.release.when, { equal: ['main', '<< pipeline.git.branch >>'] })
+  for (const name of ['model-offline-acceptance', 'windows-acceptance'])
+    assert.equal(config.workflows[name].when, false, name)
 })
 
 test('Cortana MR and train jobs disable test suites and retain Desktop static checks', () => {
