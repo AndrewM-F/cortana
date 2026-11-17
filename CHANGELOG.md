@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.87.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.86.0...v0.87.0) (2026-11-17)
+
+
+### Features
+
+* **addon:** rerank local context within its deadline ([f5165d5](https://gitlab.com/adea-ai/ade/cortana/commit/f5165d5379ead40388406c8c0c2cc8c661eb6ce5))
+* **cli:** rerank search and context with scoped local models ([91d8d7e](https://gitlab.com/adea-ai/ade/cortana/commit/91d8d7e1a851f21e7e67a36750a0bdbf1bc28b3e))
+* **desktop:** bundle verified standalone Python archives ([25d1d02](https://gitlab.com/adea-ai/ade/cortana/commit/25d1d020d57fe21178d6cf0b276bdda4fbd9a151))
+* **desktop:** download and verify approved models as native jobs ([139d047](https://gitlab.com/adea-ai/ade/cortana/commit/139d047215dcc9d490e0296dd3455608e0d9df3b))
+* **desktop:** expose bounded model setup choices ([bd00112](https://gitlab.com/adea-ai/ade/cortana/commit/bd00112e4f28307f0dba59195f7f6482b83e3ebb))
+* **desktop:** install approved local model environments ([92d192c](https://gitlab.com/adea-ai/ade/cortana/commit/92d192c6baf33ca876deab3b37f64ede187320f1))
+* **desktop:** install bundled Python through approved native jobs ([708f25c](https://gitlab.com/adea-ai/ade/cortana/commit/708f25ce7c5aabe0eda8ff1fcf23065dda10b5f7))
+* **desktop:** record and show model licence consent ([7df5d85](https://gitlab.com/adea-ai/ade/cortana/commit/7df5d8580dc3eb8fd5eef1d6d1ce6a2070f0285c))
+* **desktop:** verify approved model files as cancellable jobs ([b026c4d](https://gitlab.com/adea-ai/ade/cortana/commit/b026c4d7a767c55767b778b9680cacced5250c2d))
+* **doctor:** compare complete index embedding generations ([ff09e8f](https://gitlab.com/adea-ai/ade/cortana/commit/ff09e8fb5c704b22cb6b4bfad98c52728ca36702))
+* **doctor:** report bounded read-only environment diagnostics as JSON ([1b4e2fd](https://gitlab.com/adea-ai/ade/cortana/commit/1b4e2fde970eca9d29c3ba81e3b1c51eee172a8d))
+* **doctor:** report bounded user service state ([9e3c081](https://gitlab.com/adea-ai/ade/cortana/commit/9e3c0812df8627dc1a655c74575345cf23aa3753))
+* **doctor:** verify managed model identities and hashes ([4b578d0](https://gitlab.com/adea-ai/ade/cortana/commit/4b578d07cc362b3b34418ab8e28c5f331ec41310))
+* **doctor:** verify managed runtime bindings and health ([f276c87](https://gitlab.com/adea-ai/ade/cortana/commit/f276c871a19ef546bfe7fd7b01e4ec4aba17b4ab))
+* **mcp:** rerank authorized search and context evidence ([e773463](https://gitlab.com/adea-ai/ade/cortana/commit/e773463689b12f678a23fa44e0562c36516a7096))
+* **models:** reuse approved signed catalogs offline ([64184f1](https://gitlab.com/adea-ai/ade/cortana/commit/64184f1e5aa99e861c6b9b218028ba28e5419954))
+* **runtime:** add an Apple silicon CPU installation plan ([7644b25](https://gitlab.com/adea-ai/ade/cortana/commit/7644b2571fb1c38195e5e9cea39c7c85b04f49d4))
+* **runtime:** bind verified model use to immutable identities ([d99fb20](https://gitlab.com/adea-ai/ade/cortana/commit/d99fb20de1f87c0c1ba1de4f234d693f70e4d16e))
+* **runtime:** guard native installations throughout use ([9462868](https://gitlab.com/adea-ai/ade/cortana/commit/94628687b8913430287b693714d4efafbbd0910a))
+* **runtime:** inspect and remove approved owned model environments ([8ac1ba2](https://gitlab.com/adea-ai/ade/cortana/commit/8ac1ba29b34f77adc3964b42487a5edd5d7c2376))
+* **runtime:** launch verified managed model services ([d6f4532](https://gitlab.com/adea-ai/ade/cortana/commit/d6f4532409ee54d7852cc1d58453762af9d8618d))
+* **runtime:** own approved Python installer commands ([dc71e59](https://gitlab.com/adea-ai/ade/cortana/commit/dc71e598ce41a25e2294ae51fb271198b9c11fb0))
+* **runtime:** stage the pinned native MLX embedding helper ([5eee8b2](https://gitlab.com/adea-ai/ade/cortana/commit/5eee8b2a1c71cfc21183621c1a1e4cf8eb0793dd))
+* **server:** supervise local embedding and reranking runtimes ([4136489](https://gitlab.com/adea-ai/ade/cortana/commit/413648979e54fd28af57a68aff913c791684819d))
+
+
+### Bug Fixes
+
+* **ci:** remove manual merge request triggers ([c58d33d](https://gitlab.com/adea-ai/ade/cortana/commit/c58d33dba86faefd1ee69ecaf5d6401f20207421))
+* **installer:** own Windows installation process trees ([977353f](https://gitlab.com/adea-ai/ade/cortana/commit/977353fb9e8d3875e11f27ee3fb5adb483fe73c2))
+* **models:** handle native Windows download checks ([30d07f0](https://gitlab.com/adea-ai/ade/cortana/commit/30d07f068011566b6875c0d27ba07c4bad60ba1c))
+* **models:** initialize private storage during approved first-run operations ([9c6ee78](https://gitlab.com/adea-ai/ade/cortana/commit/9c6ee789fd08536cc8c558b3c85d6802e38c48ee))
+* **web:** fit narrow pages beside native scrollbars ([7f6f92b](https://gitlab.com/adea-ai/ade/cortana/commit/7f6f92b90405a77ba96bca5e7ac4c674585ea27f))
+
+
+### CI
+
+* **qualification:** fail a test job whose JUnit report is missing ([80bdd31](https://gitlab.com/adea-ai/ade/cortana/commit/80bdd31dfa6062ad18f821dc3606ae545cbcfc48))
+* **qualification:** run and report every suite in a fleet qualification run ([a22bd23](https://gitlab.com/adea-ai/ade/cortana/commit/a22bd23bf8126bfc6923ec199710469e55a6f804))
+* **qualification:** run the desktop bridge suites that skipped in every CI job ([27f63f5](https://gitlab.com/adea-ai/ade/cortana/commit/27f63f58e5d05297fa4ca3c17f4e5bbb9d5cc7d7))
+* **release:** turn on the daily release after the nightly fleet run ([25fa22b](https://gitlab.com/adea-ai/ade/cortana/commit/25fa22bc1626fecbe8e317392568792aff82195a))
+
+
+### Maintenance
+
+* **ci:** pause CircleCI and verify only on merge trains ([37be77f](https://gitlab.com/adea-ai/ade/cortana/commit/37be77f997f7d26b54534c23c1ad61859b52a539))
+
 ## [0.86.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.85.0...v0.86.0) (2026-11-15)
 
 
