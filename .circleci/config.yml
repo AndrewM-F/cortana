@@ -1,5 +1,8 @@
-# CircleCI workflows are paused, including testing, releases and publishing.
-# Keep job definitions for the later CI migration.
+# Build and release only. The release workflow runs release-please on main: the release merge
+# request stays a draft until test-suite's nightly fleet-release step merges it, and the release is
+# created only for a commit the nightly fleet run qualified (requireFleetQualification in
+# ci-templates' release script). A release tag runs desktop-release. Windows and offline-model
+# acceptance stay paused.
 version: 2.1
 
 parameters:
@@ -240,13 +243,17 @@ workflows:
           requires: [windows-source]
 
   release:
-    when: false
+    when:
+      equal: [main, << pipeline.git.branch >>]
     jobs:
       - release:
           context: release-please
 
   desktop-release:
-    when: false
+    when:
+      matches:
+        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+        value: << pipeline.git.tag >>
     jobs:
       - desktop-release-lane:
           serial-group: << pipeline.project.slug >>/desktop-release
