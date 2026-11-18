@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Local adea-ai preflight: the same checks the Free-plan CI jobs run, before a push.
+
+The policy script and regexes are fetched from ci-templates / the group variables with `glab` and
+cached for a day, so the CI and the local check share one source. Use `--refresh` after changing
+the policy.
+
+Only the keys in `POLICY_KEYS` are cached and exported. They hold regexes, examples and the commit
+identity, never secrets; every other group variable is ignored even when it starts with `ADEA_`, so
+a secret that happens to share the prefix is neither written to the cache nor inherited by the
+checks' subprocesses. The cache directory and files are private to the current user.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+GROUP = "adea-ai"
+CI_TEMPLATES = "adea-ai/misc/ci-templates"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "adea"
+POLICY_PY = CACHE / "policy.py"
+POLICY_JSON = CACHE / "policy.json"
+CACHE_TTL = 24 * 60 * 60
+
+# The group variables the checks read: regexes, their examples and the expected commit identity.
+# This is an allowlist, not a prefix: a variable named ADEA_<something secret> is not policy data.
+POLICY_KEYS = (
+    "ADEA_TITLE_REGEX",
+    "ADEA_TITLE_EXAMPLE",
+    "ADEA_BRANCH_REGEX",
+    "ADEA_BRANCH_EXAMPLE",
+    "ADEA_COMMIT_REGEX",
+    "ADEA_COMMIT_EXAMPLE",
+    "ADEA_COMMIT_NAME",
+    "ADEA_COMMIT_EMAIL",
+)
+# Project variables that are policy data too; read per project, never cached.
+PROJECT_POLICY_KEYS = ("ADEA_REPO_SHAPE_SKIP",)
+
+
+def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def glab_api(path: str) -> str:
+    proc = run(["glab", "api", path], check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
+    return proc.stdout
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a cache file that only the current user can read."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode())
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def protect_cache() -> None:
+    """Tighten a cache written by an older preflight, or copied without its modes."""
+    try:
+        if CACHE.exists():
+            # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- 0700 is the most restrictive mode a directory can have.
+            os.chmod(CACHE, 0o700)
+    except OSError:
+        pass
+    for path in (POLICY_PY, POLICY_JSON):
+        try:
+            if path.exists():
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def policy_values() -> dict[str, str]:
+    """Return the allowlisted policy values from the group variables, and nothing else."""
+    variables = json.loads(glab_api(f"groups/{GROUP}/variables?per_page=100") or "[]")
+    values: dict[str, str] = {}
+    ignored = 0
+    for variable in variables:
+        key = str(variable.get("key", ""))
+        if key in POLICY_KEYS:
+            values[key] = str(variable.get("value", ""))
+        elif key.startswith("ADEA_"):
+            ignored += 1
+    if ignored:
+        print(
+            f"policy: ignoring {ignored} ADEA_ group variable(s) outside the policy allowlist",
+            file=sys.stderr,
+        )
+    return values
+
+
+def refresh_cache() -> None:
+    CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- 0700 is the most restrictive mode a directory can have.
+    os.chmod(CACHE, 0o700)
+    project = urllib.parse.quote(CI_TEMPLATES, safe="")
+    file_path = urllib.parse.quote("scripts/policy.py", safe="")
+    raw = glab_api(f"projects/{project}/repository/files/{file_path}/raw?ref=main")
+    write_private(POLICY_PY, raw)
+    write_private(POLICY_JSON, json.dumps(policy_values(), indent=2, sort_keys=True) + "\n")
+
+
+def ensure_cache(refresh: bool) -> None:
+    fresh = POLICY_PY.is_file() and POLICY_JSON.is_file()
+    if fresh and not refresh:
+        age = time.time() - min(POLICY_PY.stat().st_mtime, POLICY_JSON.stat().st_mtime)
+        fresh = age < CACHE_TTL
+    if fresh:
+        protect_cache()
+        return
+    try:
+        refresh_cache()
+        print(f"policy cache refreshed from {CI_TEMPLATES}", file=sys.stderr)
+    except Exception as err:
+        if not (POLICY_PY.is_file() and POLICY_JSON.is_file()):
+            raise SystemExit(f"preflight: cannot fetch the policy and no cache exists: {err}")
+        print(f"preflight: using the cached policy ({err})", file=sys.stderr)
+        protect_cache()
+
+
+def load_policy(refresh: bool):
+    ensure_cache(refresh)
+    spec = importlib.util.spec_from_file_location("adea_policy", POLICY_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cached = json.loads(POLICY_JSON.read_text())
+    values = {key: str(cached[key]) for key in POLICY_KEYS if key in cached}
+    stale = sorted(set(cached) - set(POLICY_KEYS))
+    if stale:
+        # A cache written before the allowlist existed: drop the extra keys on disk too.
+        write_private(POLICY_JSON, json.dumps(values, indent=2, sort_keys=True) + "\n")
+        print(
+            f"policy: dropped cached key(s) outside the policy allowlist: {', '.join(stale)}",
+            file=sys.stderr,
+        )
+    os.environ.update(values)
+    return module
+
+
+def git(*args: str) -> str:
+    return run(["git", *args]).stdout.strip()
+
+
+def project_path() -> str:
+    try:
+        url = git("remote", "get-url", "origin")
+    except Exception:
+        return ""
+    match = re.search(r"gitlab\.com[:/]([^/]+(?:/[^/]+)+?)(?:\.git)?$", url)
+    if not match:
+        return ""
+    path = match.group(1)
+    return path[:-4] if path.endswith(".git") else path
+
+
+def project_variables(project: str) -> None:
+    if not project:
+        return
+    try:
+        encoded = urllib.parse.quote(project, safe="")
+        variables = json.loads(glab_api(f"projects/{encoded}/variables?per_page=100") or "[]")
+    except Exception:
+        return
+    for variable in variables:
+        if variable.get("key") in PROJECT_POLICY_KEYS:
+            os.environ[variable["key"]] = str(variable.get("value", ""))
+
+
+def check_identity(base: str, head: str) -> int:
+    expected_email = os.environ.get("ADEA_COMMIT_EMAIL", "")
+    expected_name = os.environ.get("ADEA_COMMIT_NAME", "")
+    problems = []
+    if expected_email and git("config", "user.email") != expected_email:
+        problems.append(f"git user.email is {git('config', 'user.email')!r}, expected {expected_email!r}")
+    if expected_name and git("config", "user.name") != expected_name:
+        problems.append(f"git user.name is {git('config', 'user.name')!r}, expected {expected_name!r}")
+    shas = [s for s in git("rev-list", "--no-merges", f"{base}..{head}").splitlines() if s]
+    for sha in shas:
+        subject = git("show", "-s", "--format=%s", sha)
+        if subject == "GitButler Workspace Commit":
+            continue
+        fields = git("show", "-s", "--format=%ae%n%ce%n%an%n%cn", sha).splitlines()
+        if len(fields) != 4:
+            continue
+        author_email, committer_email, author_name, committer_name = fields
+        if expected_email and (author_email != expected_email or committer_email != expected_email):
+            problems.append(f"{sha[:8]}: author/committer email is not {expected_email}")
+        if expected_name and (author_name != expected_name or committer_name != expected_name):
+            problems.append(f"{sha[:8]}: author/committer name is not {expected_name}")
+    if problems:
+        print("policy: commit identity problems:\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 1
+    print(f"identity ok ({len(shas)} commit(s))")
+    return 0
+
+
+def check_upstream(branch: str) -> int:
+    proc = run(["git", "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"], check=False)
+    if proc.returncode != 0:
+        return 0
+    upstream = proc.stdout.strip()
+    if upstream == "origin/main":
+        print(
+            f"policy: {branch} tracks origin/main; run `git branch --unset-upstream {branch}` before "
+            "pushing so the push creates origin/<branch>",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="adea-ai local preflight")
+    parser.add_argument("--title", default=os.environ.get("CI_MERGE_REQUEST_TITLE", ""))
+    parser.add_argument("--branch", default="")
+    parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--project", default="")
+    parser.add_argument("--refresh", action="store_true", help="refresh the cached policy")
+    parser.add_argument("--no-title", action="store_true")
+    parser.add_argument("--no-shape", action="store_true")
+    parser.add_argument("--no-files", action="store_true")
+    args = parser.parse_args(argv)
+
+    policy = load_policy(args.refresh)
+    root = Path(git("rev-parse", "--show-toplevel"))
+    project = args.project or project_path()
+    project_variables(project)
+    branch = args.branch or git("branch", "--show-current")
+    base = args.base
+    head = args.head
+    failures = 0
+
+    if not branch:
+        print("policy: detached HEAD; pass --branch", file=sys.stderr)
+        failures += 1
+    else:
+        failures += check_upstream(branch)
+        if branch in ("main", "master"):
+            print(f"policy: {branch} is a protected branch; create a type/description branch", file=sys.stderr)
+            failures += 1
+        else:
+            failures += policy.check_branch(branch)
+    if not args.no_title:
+        if args.title:
+            failures += policy.check_title(args.title)
+        else:
+            print("skip title (no --title and no CI_MERGE_REQUEST_TITLE)")
+    failures += policy.check_commits(base, head)
+    failures += check_identity(base, head)
+    if not args.no_shape:
+        failures += policy.check_shape(root, project)
+    if not args.no_files:
+        failures += policy.check_files(root)
+
+    if failures:
+        print(f"preflight failed: {failures} check(s)", file=sys.stderr)
+        return 1
+    print("preflight ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

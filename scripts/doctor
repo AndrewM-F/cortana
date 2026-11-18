@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Check the local adea-ai agent setup: identity, remotes, upstreams and GitButler workspaces."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+GROUP = "adea-ai"
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def git(*args: str) -> str:
+    return run(["git", *args]).stdout.strip()
+
+
+def group_variables() -> dict:
+    proc = run(["glab", "api", f"groups/{GROUP}/variables?per_page=100"])
+    if proc.returncode != 0:
+        return {}
+    try:
+        return {v["key"]: v.get("value", "") for v in json.loads(proc.stdout)}
+    except Exception:
+        return {}
+
+
+def main() -> int:
+    failures = 0
+    warnings = 0
+
+    def ok(message: str) -> None:
+        print(f"ok   {message}")
+
+    def warn(message: str) -> None:
+        nonlocal warnings
+        warnings += 1
+        print(f"warn {message}")
+
+    def fail(message: str) -> None:
+        nonlocal failures
+        failures += 1
+        print(f"FAIL {message}", file=sys.stderr)
+
+    top = run(["git", "rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
+        print("FAIL not inside a git repository", file=sys.stderr)
+        return 1
+    root = Path(top.stdout.strip())
+    print(f"repo {root}")
+
+    expected = group_variables()
+    expected_email = expected.get("ADEA_COMMIT_EMAIL")
+    expected_name = expected.get("ADEA_COMMIT_NAME")
+    email = git("config", "user.email")
+    name = git("config", "user.name")
+    if expected_email and email != expected_email:
+        fail(f"git user.email is {email!r}, expected {expected_email!r}")
+    elif expected_email:
+        ok(f"git user.email {email}")
+    else:
+        warn("cannot read ADEA_COMMIT_EMAIL from the group")
+    if expected_name and name != expected_name:
+        fail(f"git user.name is {name!r}, expected {expected_name!r}")
+    elif expected_name:
+        ok(f"git user.name {name}")
+
+    include = Path.home() / ".gitconfig-adea-gitlab"
+    if include.is_file() and expected_email:
+        text = include.read_text()
+        match = re.search(r"^\s*email\s*=\s*(\S+)", text, re.M)
+        if match and match.group(1) != expected_email:
+            fail(f"{include} sets email {match.group(1)!r}, expected {expected_email!r}")
+
+    but = run(["but", "config", "user"])
+    if but.returncode == 0:
+        match = re.search(r"Email:\s*(\S+)", but.stdout)
+        if match and expected_email and match.group(1) != expected_email:
+            fail(f"but user.email is {match.group(1)!r}, expected {expected_email!r}")
+        elif match:
+            ok(f"but user.email {match.group(1)}")
+    else:
+        warn("but config user failed; is GitButler installed?")
+
+    auth = run(["glab", "auth", "status"])
+    if auth.returncode != 0:
+        fail("glab is not authenticated")
+    else:
+        ok("glab authenticated")
+
+    remote = git("remote", "get-url", "origin")
+    if "gitlab.com/adea-ai/" not in remote and "gitlab.com:adea-ai/" not in remote:
+        warn(f"origin is not an adea-ai GitLab remote: {remote}")
+    else:
+        ok(f"origin {remote}")
+
+    branch = git("branch", "--show-current")
+    if branch:
+        upstream = run(["git", "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"])
+        if upstream.returncode == 0:
+            value = upstream.stdout.strip()
+            if value == "origin/main":
+                fail(f"{branch} tracks origin/main; run `git branch --unset-upstream {branch}`")
+            else:
+                ok(f"{branch} tracks {value}")
+        else:
+            warn(f"{branch} has no upstream")
+    else:
+        warn("detached HEAD")
+
+    dirty = [line for line in git("status", "--porcelain").splitlines() if line]
+    if dirty:
+        warn(f"{len(dirty)} uncommitted file(s)")
+    else:
+        ok("working tree clean")
+
+    counts = git("rev-list", "--left-right", "--count", "HEAD...origin/main").split()
+    if len(counts) == 2 and counts[0] != "0":
+        warn(f"{counts[0]} commit(s) ahead of origin/main")
+
+    status = run(["but", "status"])
+    if status.returncode != 0:
+        message = (status.stderr or status.stdout).strip()
+        fail(f"GitButler workspace is unhealthy: {message}")
+        missing = re.search(r"\b([0-9a-f]{40})\b", message)
+        if not missing and "no target information" in message:
+            target = git("config", "--get", "gitbutler.project.targetcommitid")
+            if target:
+                missing = re.search(r"([0-9a-f]{40})", target)
+        print("     repair:", file=sys.stderr)
+        if missing:
+            print(f"       git fetch origin {missing.group(1)}", file=sys.stderr)
+        print("       but config target main && but pull", file=sys.stderr)
+    else:
+        ok("GitButler workspace healthy")
+
+    print(f"\n{len(dirty)} dirty, {warnings} warning(s), {failures} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

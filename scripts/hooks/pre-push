@@ -1,0 +1,30 @@
+#!/bin/sh
+# Reject protected-branch pushes, invalid branch names, an origin/main upstream and a wrong identity
+# for adea-ai remotes. Install with scripts/install-hooks.
+url="$2"
+case "$url" in
+  *gitlab.com/adea-ai/*|*gitlab.com:adea-ai/*) ;;
+  *) exit 0 ;;
+esac
+branch=$(git symbolic-ref --short HEAD 2>/dev/null || true)
+case "$branch" in
+  main|master|"")
+    echo "pre-push: refusing to push the protected branch '$branch'" >&2
+    exit 1
+    ;;
+esac
+printf '%s\n' "$branch" | grep -Eq '^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)/[a-z0-9]+([._-][a-z0-9]+)*$|^(release-please--|renovate/|dependabot/)[a-z0-9._/-]+$' || {
+  echo "pre-push: branch '$branch' does not match type/short-description (e.g. feat/auth-sso)" >&2
+  exit 1
+}
+upstream=$(git rev-parse --abbrev-ref "$branch@{upstream}" 2>/dev/null || true)
+if [ "$upstream" = "origin/main" ]; then
+  echo "pre-push: $branch tracks origin/main; run: git branch --unset-upstream $branch" >&2
+  exit 1
+fi
+email=$(git config user.email 2>/dev/null || true)
+if [ "$email" != "noreply@andrewmf.com" ]; then
+  echo "pre-push: git user.email is '$email', expected noreply@andrewmf.com" >&2
+  exit 1
+fi
+exit 0
