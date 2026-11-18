@@ -1927,6 +1927,8 @@ mod tests {
                 .arg("-C")
                 .arg(directory.path())
                 .args(arguments)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .expect("git command");
             assert!(status.success(), "git {arguments:?}");
@@ -1995,6 +1997,8 @@ mod tests {
                 .arg("-C")
                 .arg(&repository)
                 .args(arguments)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .expect("git command");
             assert!(status.success(), "git {arguments:?}");
@@ -2044,6 +2048,8 @@ mod tests {
                 .arg("-C")
                 .arg(directory.path())
                 .args(arguments)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .expect("git command");
             assert!(status.success(), "git {arguments:?}");
@@ -2100,6 +2106,8 @@ mod tests {
                     .arg("-C")
                     .arg(repository)
                     .args(["init", "-b", "main"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status()
                     .expect("git init")
                     .success()
