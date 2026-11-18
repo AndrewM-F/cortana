@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.87.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.0...v0.87.1) (2026-11-18)
+
+
+### Bug Fixes
+
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([36d8675](https://gitlab.com/adea-ai/ade/cortana/commit/36d8675c61c56edb7873432666b5157599ba222f))
+
+
+### Documentation
+
+* **agents:** send test writing to test-suite ([060d7c7](https://gitlab.com/adea-ai/ade/cortana/commit/060d7c7d08a3685bee095881221b6bb0228ca21a))
+
+
+### CI
+
+* pin shared ci-templates to the current commit ([1951d49](https://gitlab.com/adea-ai/ade/cortana/commit/1951d49cc205803512b00e06de73e233c2d72a77))
+* **release:** pin the release tooling to a ci-templates commit ([2e2f83f](https://gitlab.com/adea-ai/ade/cortana/commit/2e2f83f354f6dd704f89475af184f27123481993))
+* restore the final newline in .gitlab-ci.yml ([1099e9e](https://gitlab.com/adea-ai/ade/cortana/commit/1099e9eabed98db602847f02d7bae376ed3b27d8))
+
+
+### Maintenance
+
+* **agents:** adopt the shared policy and helper scripts ([1a54204](https://gitlab.com/adea-ai/ade/cortana/commit/1a542047bb1785967e18354bdcc3261ec69dad26))
+
 ## [0.87.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.86.0...v0.87.0) (2026-11-17)
 
 
