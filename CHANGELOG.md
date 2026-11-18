@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.87.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.2...v0.87.3) (2026-11-18)
+
+
+### Bug Fixes
+
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([c764e70](https://gitlab.com/adea-ai/ade/cortana/commit/c764e70ff9683f0f54c9992172cc397a614145a9))
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([4ab755b](https://gitlab.com/adea-ai/ade/cortana/commit/4ab755b08e978bf4b4aac22c6e4f3277fdde43f1))
+* nightly repair of rust-test, unit ([7d43317](https://gitlab.com/adea-ai/ade/cortana/commit/7d43317176a44252001db3037e6ee496a596fc03))
+
 ## [0.87.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.1...v0.87.2) (2026-11-18)
 
 
