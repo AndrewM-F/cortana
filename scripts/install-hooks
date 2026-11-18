@@ -1,0 +1,16 @@
+#!/bin/sh
+# Install the shared adea-ai commit-msg and pre-push hooks into the global hooks directory.
+# Existing hooks are backed up first.
+set -eu
+dest="${1:-$HOME/.git-global-hooks}"
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+mkdir -p "$dest"
+for hook in commit-msg pre-push; do
+  if [ -f "$dest/$hook" ]; then
+    cp "$dest/$hook" "$dest/$hook.bak.$(date +%Y%m%d%H%M%S)"
+  fi
+  cp "$here/hooks/$hook" "$dest/$hook"
+  chmod +x "$dest/$hook"
+  echo "installed $dest/$hook"
+done
+echo "Set core.hooksPath=$dest if it is not already set."

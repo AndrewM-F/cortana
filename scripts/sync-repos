@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Update clean adea-ai checkouts and repair broken GitButler workspaces.
+
+The intended remote branch is fetched before anything is compared, so a checkout is never reported
+as ok from a stale `origin/main`. Every Git command that decides the outcome is checked: a failed
+fetch, status, comparison or pull is reported as FAIL for that checkout and the checkout is left
+untouched. Dirty checkouts and branches with unpushed commits are reported and left alone: pulling
+them would rebase another agent's work.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_ROOT = Path.home() / "Developer" / "Adea"
+DEFAULT_BRANCH = "main"
+
+
+class GitError(RuntimeError):
+    """A git (or GitButler) command needed to decide the outcome exited non-zero."""
+
+
+def run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def git(cwd: Path, *args: str) -> str:
+    """Run git and return its stdout, raising GitError instead of guessing on failure."""
+    proc = run(["git", *args], cwd)
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)}: {(proc.stderr or proc.stdout).strip()}")
+    return proc.stdout.strip()
+
+
+def resolve_remote(cwd: Path, explicit: str) -> str:
+    remotes = [name for name in git(cwd, "remote").splitlines() if name]
+    if explicit:
+        if explicit not in remotes:
+            raise GitError(f"no {explicit!r} remote; configured: {', '.join(remotes) or 'none'}")
+        return explicit
+    if "origin" in remotes:
+        return "origin"
+    if len(remotes) == 1:
+        return remotes[0]
+    raise GitError(f"cannot choose a remote; configured: {', '.join(remotes) or 'none'}")
+
+
+def fetch(cwd: Path, remote: str, branch: str) -> None:
+    """Fetch the remote branch the comparison uses, and fail when that ref cannot be fetched."""
+    git(cwd, "fetch", "--prune", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+
+
+def repair(cwd: Path, remote: str, branch: str) -> tuple[bool, str]:
+    """Repair a GitButler workspace whose target commit is missing.
+
+    A checkout without the `but` binary is a plain git checkout: there is nothing to repair.
+    """
+    but = shutil.which("but")
+    if not but:
+        return True, ""
+    status = run([but, "status"], cwd)
+    if status.returncode == 0:
+        return True, ""
+    message = (status.stderr or status.stdout).strip()
+    missing = re.search(r"\b([0-9a-f]{40})\b", message)
+    if not missing and "no target information" in message:
+        target = run(["git", "config", "--get", "gitbutler.project.targetcommitid"], cwd).stdout.strip()
+        if target:
+            missing = re.search(r"([0-9a-f]{40})", target)
+    if not missing:
+        return False, message
+    fetch = run(["git", "fetch", remote, missing.group(1)], cwd)
+    if fetch.returncode != 0:
+        return False, (fetch.stderr or fetch.stdout).strip()
+    run([but, "config", "target", branch], cwd)
+    pull = run([but, "pull"], cwd)
+    if pull.returncode != 0:
+        return False, (pull.stderr or pull.stdout).strip()
+    return True, "repaired GitButler target"
+
+
+def pull(cwd: Path, target: str) -> None:
+    """Bring the checkout up to date, fast-forward only, and fail closed when that fails."""
+    but = shutil.which("but")
+    cmd = [but, "pull"] if but else ["git", "merge", "--ff-only", target]
+    proc = run(cmd, cwd)
+    if proc.returncode != 0:
+        raise GitError(f"{' '.join(cmd)}: {(proc.stderr or proc.stdout).strip()}")
+
+
+def counts(cwd: Path, target: str) -> tuple[int, int]:
+    """Ahead/behind counts against the freshly fetched target ref."""
+    out = git(cwd, "rev-list", "--left-right", "--count", f"HEAD...{target}")
+    parts = out.split()
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise GitError(f"git rev-list HEAD...{target}: unexpected output {out!r}")
+    return int(parts[0]), int(parts[1])
+
+
+def update(repo: Path, branch: str, remote: str) -> tuple[str, str]:
+    """Return (action, message) for one checkout; raise GitError when a needed step fails."""
+    resolved = resolve_remote(repo, remote)
+    target = f"{resolved}/{branch}"
+    fetch(repo, resolved, branch)
+    git(repo, "rev-parse", "--verify", f"{target}^{{commit}}")
+    dirty = [line for line in git(repo, "status", "--porcelain").splitlines() if line]
+    if dirty:
+        return "skip", f"{len(dirty)} uncommitted file(s)"
+    ahead, behind = counts(repo, target)
+    if ahead:
+        return "skip", f"{ahead} unpushed commit(s)"
+    healthy, message = repair(repo, resolved, branch)
+    if not healthy:
+        raise GitError(message)
+    if behind:
+        pull(repo, target)
+        detail = f"{behind} commit(s)"
+        if message:
+            detail += f"; {message}"
+        return "pull", detail
+    if message:
+        return "fix", message
+    return "ok", ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="update clean adea-ai checkouts")
+    parser.add_argument("--root", default=str(DEFAULT_ROOT))
+    parser.add_argument("--remote", default="", help="remote to fetch (default: origin, else the only one)")
+    parser.add_argument("--branch", default=DEFAULT_BRANCH, help="remote branch to compare against")
+    args = parser.parse_args(argv)
+    root = Path(args.root).expanduser()
+    if not root.is_dir():
+        raise SystemExit(f"no such directory: {root}")
+
+    failed = 0
+    for repo in sorted(p for p in root.iterdir() if (p / ".git").exists()):
+        try:
+            action, message = update(repo, args.branch, args.remote)
+        except GitError as err:
+            failed += 1
+            print(f"FAIL {repo.name}: {err}")
+            continue
+        if action == "skip":
+            print(f"skip {repo.name}: {message}")
+        elif action == "fix":
+            print(f"fix  {repo.name}: {message}")
+        elif action == "pull":
+            print(f"pull {repo.name}: {message}")
+        else:
+            print(f"ok   {repo.name}")
+    if failed:
+        print(f"sync-repos: {failed} checkout(s) could not be updated", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

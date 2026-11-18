@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Create a ready merge request after the local preflight passes."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_BODY = """## Summary
+
+<!-- What changed, why was it needed, and which issue or requirement does it address? -->
+
+## Validation
+
+- `scripts/preflight` passed.
+- This MR's pipeline.
+
+## Impact and rollout
+
+- [x] No migration or rollout action is required
+- [ ] Migration or rollout steps are documented below
+- [ ] Environment or secret changes are documented below
+- [ ] Security, privacy, compatibility, or performance impact is documented below
+- [ ] Rollback or follow-up work is documented below
+
+## Review notes
+
+<!-- Call out tradeoffs, known limitations, generated files or areas that need focused review. -->
+
+## Related issue
+
+<!-- Use `Closes #123` when applicable. -->
+"""
+
+
+def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def git(*args: str) -> str:
+    return run(["git", *args]).stdout.strip()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="open a ready adea-ai merge request")
+    parser.add_argument("title")
+    parser.add_argument("body", nargs="?", help="Markdown body file; defaults to the MR template")
+    parser.add_argument("--branch", default="")
+    args = parser.parse_args(argv)
+
+    branch = args.branch or git("branch", "--show-current")
+    if not branch:
+        print("mr: detached HEAD; pass --branch", file=sys.stderr)
+        return 1
+    if branch in ("main", "master"):
+        print(f"mr: {branch} is a protected branch; create a type/description branch", file=sys.stderr)
+        return 1
+
+    upstream = run(["git", "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"], check=False)
+    if upstream.returncode == 0 and upstream.stdout.strip() == "origin/main":
+        run(["git", "branch", "--unset-upstream", branch])
+        print(f"mr: unset {branch}'s origin/main upstream", file=sys.stderr)
+
+    preflight = run([str(HERE / "preflight"), "--title", args.title, "--branch", branch], check=False)
+    sys.stdout.write(preflight.stdout)
+    sys.stderr.write(preflight.stderr)
+    if preflight.returncode != 0:
+        print("mr: preflight failed; nothing was opened", file=sys.stderr)
+        return 1
+
+    if args.body:
+        body = Path(args.body).read_text()
+    else:
+        template = Path(".gitlab/merge_request_templates/Default.md")
+        body = template.read_text() if template.is_file() else DEFAULT_BODY
+
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
+        handle.write(args.title.rstrip() + "\n\n" + body)
+        message_file = handle.name
+    result = run(["but", "pr", "new", branch, "-F", message_file], check=False)
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    return result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

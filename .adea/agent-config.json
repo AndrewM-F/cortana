@@ -1,0 +1,13 @@
+{
+  "scripts": {
+    "scripts/doctor": "96153e05d9d1d33fdabf91f764c4c57eafe150333bc384b779857051253a9475",
+    "scripts/hooks/commit-msg": "2825db51f1a27b68c1e1669242b8f5985c1f7119a9d883e21939cc4cd3891b4b",
+    "scripts/hooks/pre-push": "b41096ed16401b1be1bffecf2d83045fb5bd892088bb5e644d282cb247bdd607",
+    "scripts/install-hooks": "432c0255f456fec629db125ef720623d264c58bbceae12cc748cef80e45840fd",
+    "scripts/mr": "c3fd67815c7dd200f6a5dd1ed080ea007c6df94cb3ccf9a5f6d19e578fe34dd2",
+    "scripts/preflight": "5d50d7188f7428915a5e1cb631e8c845c847e46dfd16f228545ad0305835dbd9",
+    "scripts/sync-repos": "c29324c0632abb30b860d10e02669baef51f9e436ec4e413104a62033e0f89df",
+    "scripts/tests/test_shared_scripts.py": "dbf16df23a89bf5230bdd2d19552a5bd19229759a1270db5dee5fccb34e1f8b9"
+  },
+  "version": 1
+}

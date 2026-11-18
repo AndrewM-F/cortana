@@ -6,3 +6,19 @@ uv = "0.13.7"
 
 [settings]
 experimental = true
+
+[tasks.doctor]
+description = "Check local Git, GitButler and glab configuration"
+run = "scripts/doctor"
+[tasks.preflight]
+description = "Run the Free-plan policy checks before pushing"
+run = "scripts/preflight"
+[tasks.sync]
+description = "Pull clean checkouts and repair broken GitButler workspaces"
+run = "scripts/sync-repos"
+[tasks.mr]
+description = "Open a ready merge request after preflight"
+run = "scripts/mr"
+[tasks.hooks]
+description = "Install the shared commit-msg and pre-push hooks"
+run = "scripts/install-hooks"

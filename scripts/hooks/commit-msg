@@ -1,0 +1,19 @@
+#!/bin/sh
+# Validate the commit subject for adea-ai remotes. Install with scripts/install-hooks.
+url=$(git config --get remote.origin.url 2>/dev/null || true)
+case "$url" in
+  *gitlab.com/adea-ai/*|*gitlab.com:adea-ai/*) ;;
+  *) exit 0 ;;
+esac
+subject=$(head -n 1 "$1")
+case "$subject" in
+  Merge\ *|Revert\ *|"GitButler Workspace Commit") exit 0 ;;
+esac
+printf '%s\n' "$subject" | grep -Eq '^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)(\([^()]+\))?!?: .+' && exit 0
+cat >&2 <<'EOF'
+commit-msg: use a Conventional Commit subject, for example:
+  feat(auth): add SSO
+  fix(voice): stop the timeout
+  chore(deps): update dependency
+EOF
+exit 1

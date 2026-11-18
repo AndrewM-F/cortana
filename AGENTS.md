@@ -3,13 +3,16 @@
 Cortana is a local-first knowledge store and memory for people and their agents. It is a Rust
 runtime with a Python connector package, a Solid web app, and an Electrobun desktop shell.
 
+<!-- adea-agent-config:docs:start -->
+
 ## Documentation
 
-All documentation lives in [adea-ai/misc/docs](https://gitlab.com/adea-ai/misc/docs), published at
-[adea.dev/docs](https://adea.dev/docs/reference/cortana/). This repository keeps only READMEs. Do
-not add Markdown docs, specs or plans here, and do not write long explanatory comments; put that
-material in the docs repository in its own merge request, following the
-[writing guide](https://adea.dev/docs/handbook/writing/), and link to it.
+All Adea documentation lives in `adea-ai/misc/docs` and is published at <https://adea.dev/docs/>.
+Code repositories keep a README that links there. New prose docs and ADRs go to the docs repository;
+a local `docs/` tree in an older repository is legacy and is being migrated. Do not add new pages
+to it.
+
+<!-- adea-agent-config:docs:end -->
 
 ## Safety
 
@@ -157,6 +160,35 @@ Never push branches or open pull requests there.
 - Reviewers sometimes post after the merge. Fix findings that still apply in a
   new merge request.
 
+<!-- adea-agent-config:policy:start -->
+
+## Policy
+
+The Free plan has no server-side push rules or merge request title validation. CI enforces the same
+rules, so a paid plan is not required:
+
+- **Branch:** `type/short-description`, lowercase kebab-case, for example `feat/auth-sso` or
+  `chore/batch`. `release-please--`, `renovate/` and `dependabot/` branches are allowed. `main`,
+  uppercase, spaces and `..` are rejected by the `branch-name` job.
+- **MR title:** `type(scope)!: summary`, for example `feat(auth): add SSO`. `Draft:`/`WIP:`
+  prefixes are allowed; `release-please` and Renovate titles match. The `mr-title` job uses the
+  same `ADEA_TITLE_REGEX` as the Premium title validation.
+- **Commits:** Conventional Commits, for example `fix(voice): stop the timeout`. Merge commits and
+  `Revert "..."` are allowed. The `commit-message` job checks every non-merge commit in the MR.
+- **Repository shape:** `repo-shape` requires README, AGENTS, LICENSE, Renovate, mise, GitLab
+  templates, the ci-templates include and `.gitignore`. A project that intentionally differs sets
+  `ADEA_REPO_SHAPE_SKIP` (for example `mise files` on 3d/assets).
+- **Files:** `file-policy` rejects tracked files over 5 MB and secret-looking names. Add `files` to
+  `ADEA_REPO_SHAPE_SKIP` only for a repository whose large files are the product.
+
+Run `scripts/preflight` before `but push` to catch these locally. `scripts/doctor` checks the
+local Git, GitButler and glab setup; `scripts/sync-repos` pulls clean checkouts and repairs broken
+GitButler workspaces without touching dirty or unpushed work. `scripts/install-hooks` installs the
+same commit-msg and pre-push checks in the global hooks directory (it backs up existing hooks).
+`scripts/new-project` creates a project from the template and prints its settings-registry entry.
+
+<!-- adea-agent-config:policy:end -->
+
 ## Version control
 
 - Use GitButler (`but`) for every version-control write: branching, committing,
@@ -171,3 +203,31 @@ Never push branches or open pull requests there.
   first so the push creates `origin/<branch>`.
 - Leave uncommitted changes you didn't make alone, and don't edit the same
   files until you know whose they are.
+
+<!-- adea-agent-config:shared:start -->
+
+## Shared agent configuration
+
+The `## Policy` section, this section, the scripts under `scripts/` (with their tests in
+`scripts/tests/`) and the `[tasks.*]` entries in `.mise.toml` are managed by this template. Do not
+hand-edit them in a project repository. Change them here and let the scheduled
+`agent-config-sync` job open a draft `chore/batch` MR; the `agent-config-audit` job reports drift
+daily. `mise run agent-config-check` runs the same check locally and needs a GitLab token with
+`api` scope.
+
+When you work in an adea-ai repository:
+
+- Use `but` for every version-control write. Never run `git commit`, `git push`, `git checkout`,
+  `git stash` or `git rebase`, and never create a worktree without the maintainer's approval.
+- Treat another agent's uncommitted files and applied branches as theirs. Do not stash, restore,
+  unapply, reset or force-push them. If a commit is blocked by their conflict, stop and report the
+  branch name and SHA instead of resolving it for them.
+- Commit only the files you changed, by explicit file ID from `but diff`. Keep small chores on the
+  draft `chore/batch` MR rather than opening one MR per fix.
+- Run `mise run preflight` before pushing. A GitButler workspace commit is synthetic and is ignored
+  by the identity check; pass `--head <branch>` when you need to check a specific stack.
+- Never delete or rewrite documentation in a code repository while its destination in
+  `adea-ai/misc/docs` is still an unmerged MR. Create the docs pages, pass `bun run lint` and
+  `bun run build`, then open the source-repo cleanup separately.
+
+<!-- adea-agent-config:shared:end -->
