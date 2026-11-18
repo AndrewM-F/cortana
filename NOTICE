@@ -8,7 +8,7 @@ The web application incorporates the shared UI and theme packages listed below,
 each distributed under the Apache License, Version 2.0. The full published
 notices record their design, component, and palette provenance.
 
-# @adea-ai/themes 0.12.0 published NOTICE
+# @adea-ai/themes 0.12.2 published NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -202,7 +202,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.157.0 published dist/NOTICE
+# @adea-ai/ui 0.159.4 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -814,7 +814,7 @@ from React to Solid onto this library's InputGroup, Button and ActionButton.
 from t3code at revision `ff7aa5ace3`, under the MIT License, Copyright (c)
 2026 T3 Tools Inc., reproduced in the floating preview section above.
 
-# @adea-ai/app-framework 0.43.0 published NOTICE
+# @adea-ai/app-framework 0.46.6 published NOTICE
 
 App framework
 
