@@ -1,15 +1,7 @@
 import { Kbd } from '@adea-ai/ui/components/ui/kbd'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import {
-  createContext,
-  createSignal,
-  For,
-  mapArray,
-  onCleanup,
-  Show,
-  useContext,
-  type JSX,
-} from 'solid-js'
+import { createContext, createSignal, For, mapArray, onCleanup, Show, useContext } from 'solid-js'
+import { type JSX } from '@solidjs/web'
 
 import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
 import {
@@ -29,7 +21,7 @@ import {
   Settings2,
   Sparkles,
   TerminalSquare,
-} from 'lucide-solid'
+} from '@lucide/solid'
 
 import { Badge } from '@adea-ai/ui/components/ui/badge'
 import { EntityIcon } from '@adea-ai/ui/components/ui/entity-icon'
@@ -54,7 +46,7 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from '@adea-ai/ui/components/ui/popover'
-import { Activity } from 'lucide-solid'
+import { Activity } from '@lucide/solid'
 import { WorkspaceSwitcher } from '@adea-ai/ui/components/composites/workspace-switcher'
 import {
   Breadcrumb,
@@ -96,7 +88,9 @@ type CortanaNavigationValue = {
   isMobile: () => boolean
 }
 
-const CortanaNavigationContext = createContext<CortanaNavigationValue>()
+// A null default keeps this hook's own error: Solid 2 throws its generic
+// ContextNotFoundError for a default-less context read outside a provider.
+const CortanaNavigationContext = createContext<CortanaNavigationValue | null>(null)
 
 function useCortanaNavigation() {
   const value = useContext(CortanaNavigationContext)
@@ -176,6 +170,24 @@ const navigationItems = [
     icon: MessageCircle,
   },
 ]
+
+/**
+ * The System status popover's anchor: ui-sdk positions against any object with
+ * `getBoundingClientRect()` and reads it on every check, so the rect follows the
+ * bar as it wraps (see systemStatusAnchorRect). The shared Popover types
+ * `anchorRef` as an element, though ui-sdk takes this virtual anchor as well.
+ */
+function systemStatusAnchor(trigger: HTMLElement | undefined): HTMLElement | undefined {
+  if (!trigger) return undefined
+  const anchor = {
+    getBoundingClientRect() {
+      const bar = trigger.closest<HTMLElement>('[data-slot="shell-top-bar"]') ?? undefined
+      const rect = systemStatusAnchorRect(trigger, bar)
+      return rect ? DOMRect.fromRect(rect) : trigger.getBoundingClientRect()
+    },
+  }
+  return anchor as unknown as HTMLElement
+}
 
 /** The toolbar slots Cortana fills in the shared shell. */
 function headerSlots(props: HeaderProps) {
@@ -292,7 +304,9 @@ function headerSlots(props: HeaderProps) {
                   <Search aria-hidden="true" />
                 </InputGroupAddon>
                 <InputGroupInput
-                  ref={(el) => (props.searchRef.current = el)}
+                  ref={(el) => {
+                    props.searchRef.current = el
+                  }}
                   aria-label="Search your knowledge"
                   value={props.query}
                   onInput={(event) => props.onQueryChange(event.target.value)}
@@ -327,14 +341,13 @@ function headerSlots(props: HeaderProps) {
           <Popover
             open={systemOpen()}
             onOpenChange={setSystemOpen}
-            anchorRef={() =>
-              statusTrigger()?.closest<HTMLElement>('[data-slot="shell-top-bar"]') ?? undefined
-            }
-            getAnchorRect={(bar) => systemStatusAnchorRect(statusTrigger(), bar)}
+            anchorRef={() => systemStatusAnchor(statusTrigger())}
           >
             <PopoverTrigger
               as={Button}
-              ref={setStatusTrigger}
+              ref={(el: HTMLElement) => {
+                setStatusTrigger(el)
+              }}
               variant="ghost"
               size="icon-sm"
               aria-label="System status"
@@ -354,10 +367,12 @@ function headerSlots(props: HeaderProps) {
             </PopoverContent>
           </Popover>
         </Show>
-        <DropdownMenu modal={false}>
+        <DropdownMenu modal={false} placement="bottom-end">
           <DropdownMenuTrigger
             as={Button}
-            ref={(el: HTMLButtonElement) => (actionsRef.current = el)}
+            ref={(el: HTMLElement) => {
+              actionsRef.current = el as HTMLButtonElement
+            }}
             variant="outline"
             size="icon-sm"
             aria-label="Actions"
@@ -365,7 +380,7 @@ function headerSlots(props: HeaderProps) {
           >
             <MoreVertical aria-hidden="true" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent>
             <DropdownMenuGroup>
               <DropdownMenuLabel>Workspace</DropdownMenuLabel>
               <DropdownMenuItem onSelect={() => props.onOpenSources(actionsRef.current)}>
@@ -421,8 +436,8 @@ export function PanelBoundary(props: PanelBoundaryProps) {
     <Show when={compact()} fallback={props.children}>
       <Sheet open={props.open} onOpenChange={props.onOpenChange}>
         <SheetContent
-          // The shared Sheet delegates close-focus to Kobalte's
-          // onCloseAutoFocus hook; the old local sheet took a ref object.
+          // The shared Sheet delegates close-focus to its onCloseAutoFocus
+          // hook; the old local sheet took a ref object.
           onCloseAutoFocus={(event: Event) => {
             const target = props.finalFocus?.current
             if (target?.isConnected) {
@@ -724,7 +739,7 @@ export function ShellProvider(props: {
 }) {
   const isMobile = createMediaQuery(DEFAULT_NARROW_QUERY)
   return (
-    <CortanaNavigationContext.Provider
+    <CortanaNavigationContext
       value={{
         sidebarOpen: props.sidebarOpen,
         setSidebarOpen: props.onSidebarOpenChange,
@@ -732,7 +747,7 @@ export function ShellProvider(props: {
       }}
     >
       {props.children}
-    </CortanaNavigationContext.Provider>
+    </CortanaNavigationContext>
   )
 }
 

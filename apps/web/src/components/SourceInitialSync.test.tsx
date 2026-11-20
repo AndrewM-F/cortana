@@ -2,7 +2,7 @@ import { isActionDisabled } from '../test/actionState'
 import { act } from '../test/act'
 import { createSignal } from 'solid-js'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import { desktopInfo, desktopSettings } from '../test/fixtures'
 import type {
   DesktopInitialSyncPlan,
@@ -439,7 +439,7 @@ test('update channel controls are not duplicated in Settings navigation', async 
     <SettingsView onSaved={() => {}} initialSection="services" desktopSettings={state.settings} />
   ))
   await screen.findByRole('tablist', { name: 'Settings sections' })
-  expect(screen.queryByRole('button', { name: 'Updates', exact: true })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Updates' })).toBeNull()
 })
 test('settings bridge failures expose a retry action', async () => {
   state.settingsLoadError = new Error('settings bridge unavailable')

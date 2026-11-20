@@ -10,12 +10,15 @@
     "typecheck": "bun check --no-pretty && bun check --no-pretty -p tsconfig.node.json"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.46.12",
+    "@adea-ai/app-framework": "0.47.0",
     "@adea-ai/themes": "0.12.2",
-    "@adea-ai/ui": "0.159.9",
-    "lucide-solid": "^1.71.0",
+    "@adea-ai/ui": "0.160.1",
+    "@lucide/solid": "1.77.0",
+    "@solidjs/web": "2.0.3",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/solid": "0.1.0-beta.13",
     "simple-icons": "^16.37.0",
-    "solid-js": "^1.9.19"
+    "solid-js": "2.0.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, type Accessor } from 'solid-js'
+import { createSignal, onSettled, type Accessor } from 'solid-js'
 
 /**
  * Shared foreground/visibility signal, driven by the browser's
@@ -9,20 +9,39 @@ import { createSignal, onCleanup, type Accessor } from 'solid-js'
  * copies, which registered duplicate DOM listeners per consumer.
  */
 export function useDesktopForeground(): Accessor<boolean> {
-  subscribers += 1
-  if (subscribers === 1) install()
-  onCleanup(() => {
-    subscribers -= 1
-    if (subscribers === 0) teardown()
+  // Installing resyncs the signal, a write, so it waits until the caller has
+  // settled: Solid 2 forbids writes from a component body.
+  onSettled(() => {
+    subscribers += 1
+    if (subscribers === 1) install()
+    return () => {
+      subscribers -= 1
+      if (subscribers === 0) teardown()
+    }
   })
-  return foreground
+  return currentForeground
 }
+
+// Until the listeners are installed the shared signal may hold the last
+// subscriber's stale state (a blurred window does not re-emit blur), and the
+// install that resyncs it only runs once the caller settles. A read before
+// then answers from the live document state instead. The signal is read
+// either way, so the reader follows the resync when it lands.
+const currentForeground: Accessor<boolean> = () => {
+  const value = foreground()
+  return installed ? value : liveForeground()
+}
+const liveForeground = () =>
+  typeof document === 'undefined' ||
+  (document.visibilityState !== 'hidden' &&
+    (typeof document.hasFocus === 'function' ? document.hasFocus() : true))
 
 const [foreground, setForeground] = createSignal(
   typeof document === 'undefined' || document.visibilityState !== 'hidden'
 )
 
 let subscribers = 0
+let installed = false
 let visible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
 let focused = true
 
@@ -42,6 +61,7 @@ const markBlurred = () => {
 
 function install() {
   if (typeof window === 'undefined') return
+  installed = true
   visible = document.visibilityState !== 'hidden'
   // Resync focus on every install: a blurred window will not re-emit blur, so
   // a shared stale flag would freeze every later subscriber in the background
@@ -54,6 +74,7 @@ function install() {
 }
 
 function teardown() {
+  installed = false
   window.removeEventListener('focus', markFocused)
   window.removeEventListener('blur', markBlurred)
   document.removeEventListener('visibilitychange', markVisible)

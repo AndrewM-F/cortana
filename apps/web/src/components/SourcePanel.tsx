@@ -4,18 +4,17 @@ import {
   AlertDescription as SharedFeedbackDescription,
 } from '@adea-ai/ui/components/ui/alert'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
-import { CircleStop, Database, ExternalLink, KeyRound, Search, Settings, X } from 'lucide-solid'
+import { CircleStop, Database, ExternalLink, KeyRound, Search, Settings, X } from '@lucide/solid'
 import {
-  createComputed,
   createEffect,
   createMemo,
+  createProjection,
   createSignal,
   For,
   lazy,
+  Loading,
   Show,
-  Suspense,
 } from 'solid-js'
-import { createStore, reconcile } from 'solid-js/store'
 
 import { activeJobs, describeSourceJobProgress } from '../sourceJobs'
 import { operationalSources, sourceHealth, type OperationalSource } from '../operations'
@@ -98,9 +97,12 @@ export function SourcePanel(props: {
 }) {
   const compact = createMediaQuery(DEFAULT_NARROW_QUERY)
   // Warm the progress bar's chunk once another page can be loaded.
-  createEffect(() => {
-    if (props.hasMoreDocuments) void loadProgress()
-  })
+  createEffect(
+    () => Boolean(props.hasMoreDocuments),
+    (more) => {
+      if (more) void loadProgress()
+    }
+  )
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set())
   const sourceJobError = () => props.sourceJobError ?? ''
   const sourceToggleBusy = () => props.sourceToggleBusy ?? null
@@ -127,15 +129,11 @@ export function SourcePanel(props: {
   // Status polls replace the snapshot wholesale. Reconcile by source name,
   // unique within the workspace-filtered list, so an unchanged poll keeps
   // every row's identity instead of rebuilding the tree every interval.
-  const [sources, setSources] = createStore<OperationalSource[]>([])
-  createComputed(() => {
-    setSources(
-      reconcile(
-        operationalSources(props.status).filter((item) => item.project === selectedWorkspaceId()),
-        { key: 'source' }
-      )
-    )
-  })
+  const sources = createProjection<OperationalSource[]>(
+    () => operationalSources(props.status).filter((item) => item.project === selectedWorkspaceId()),
+    [],
+    { key: 'source' }
+  )
   // The job snapshot store reconciles by id, so this only re-runs when a job
   // actually changed instead of on every poll tick.
   const active = createMemo(() => activeJobs(jobs()))
@@ -459,7 +457,7 @@ export function SourcePanel(props: {
                                 <span data-tree-keyboard-stop>
                                   <Switch
                                     checked={item.enabled}
-                                    aria-busy={sourceToggleBusy() === key()}
+                                    aria-busy={sourceToggleBusy() === key() ? 'true' : undefined}
                                     aria-label={`${item.enabled ? 'Disable' : 'Enable'} ${item.name}`}
                                     disabled={
                                       sourceToggleDisabled() ||
@@ -606,14 +604,14 @@ export function SourcePanel(props: {
           </div>
         </Show>
         <Show when={props.documentsLoading && props.documents.length > 0}>
-          <Suspense>
+          <Loading>
             <Progress
               value={undefined}
               indeterminate
               hideValue
               aria-label="Loading more documents"
             />
-          </Suspense>
+          </Loading>
         </Show>
         <Show when={props.hasMoreDocuments && !props.documentsLoading}>
           <ActionButton

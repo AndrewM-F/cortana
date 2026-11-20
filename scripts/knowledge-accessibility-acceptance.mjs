@@ -259,7 +259,7 @@ async function run() {
 
     const workspaceSwitcher = page.getByRole('button', { name: /^Switch workspace/ })
     await workspaceSwitcher.click()
-    // Kobalte selects menu items on activation, which closes the menu and can
+    // The menu selects items on activation, which closes the menu and can
     // detach the element mid-gesture before a full click/press protocol
     // finishes. A single dispatched keydown selects deterministically.
     await page

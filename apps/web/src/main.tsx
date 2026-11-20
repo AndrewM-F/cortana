@@ -1,5 +1,5 @@
-import { Suspense } from 'solid-js'
-import { render } from 'solid-js/web'
+import { Loading } from 'solid-js'
+import { render } from '@solidjs/web'
 
 import { App } from './App'
 import { AppErrorBoundary } from './components/AppErrorBoundary'
@@ -20,9 +20,9 @@ installTooltipFocusGate(document)
 render(
   () => (
     <AppErrorBoundary detail="Couldn’t load. Your index and settings are safe.">
-      <Suspense>
+      <Loading>
         <App />
-      </Suspense>
+      </Loading>
     </AppErrorBoundary>
   ),
   document.getElementById('root')!

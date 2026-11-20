@@ -28,7 +28,7 @@
           },
           {
             "name": "lucide-react",
-            "message": "Use lucide-solid for icons."
+            "message": "Use @lucide/solid for icons."
           },
           {
             "name": "cmdk",

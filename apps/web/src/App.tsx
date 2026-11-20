@@ -1,23 +1,25 @@
 import { desktopUpdateAdapter } from '@adea-ai/app-framework/update-adapter'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
-import { FileText } from 'lucide-solid'
+import { FileText } from '@lucide/solid'
 import {
-  batch,
   lazy,
-  Suspense,
+  Loading,
   Show,
   Switch,
   Match,
   createEffect,
   createMemo,
   createSignal,
+  flush,
   onCleanup,
-  onMount,
-  mergeProps,
+  onSettled,
+  merge,
   untrack,
+  createStore,
+  reconcile,
+  snapshot,
 } from 'solid-js'
-import { createStore, reconcile, unwrap } from 'solid-js/store'
 import {
   getAnswer,
   getDesktopInfo,
@@ -366,17 +368,18 @@ export function App() {
 // A Solid component: its signal captures are per-instance, not module state.
 // oxlint-disable-next-line unicorn/consistent-function-scoping
 function CortanaApplication() {
-  const [query, setQuery] = createSignal('How do releases work?')
+  const initialQuery = 'How do releases work?'
+  const [query, setQuery] = createSignal(initialQuery)
   // Context reads belong in the component body: effects run outside the render's
   // context stack, where useTheme() would find no provider.
   const { setSelection: setThemeSelection } = useTheme()
   const confirm = useSettingsConfirm()
-  const [activeQuery, setActiveQuery] = createSignal(query())
+  const [activeQuery, setActiveQuery] = createSignal(initialQuery)
   const [status, setStatus] = createSignal<BrainStatus | null>(null, { equals: sameSnapshot })
   // Evidence rows are keyed by chunk_id so repeated queries keep stable row
   // identity instead of rebuilding the result list.
   const [evidence, setEvidenceStore] = createStore<Evidence[]>([])
-  const setEvidence = (next: Evidence[]) => setEvidenceStore(reconcile(next, { key: 'chunk_id' }))
+  const setEvidence = (next: Evidence[]) => setEvidenceStore(reconcile(next, 'chunk_id'))
   const [answer, setAnswer] = createSignal<AnswerResponse | null>(null)
   const [reflection, setReflection] = createSignal<ReflectResponse | null>(null)
   const [selected, setSelected] = createSignal(0)
@@ -389,14 +392,13 @@ function CortanaApplication() {
   const [leftOpen, setLeftOpen] = createSignal(false)
   const [rightOpen, setRightOpen] = createSignal(false)
   const [view, setView] = createSignal<AppView>('knowledge')
-  createEffect(() => {
-    // The hidden Knowledge view stays mounted; its narrow-window drawers must
-    // not stay open over the view that replaced it.
-    if (view() === 'knowledge') return
-    batch(() => {
-      setLeftOpen(false)
-      setRightOpen(false)
-    })
+  // The hidden Knowledge view stays mounted; its narrow-window drawers must
+  // not stay open over the view that replaced it.
+  const knowledgeVisible = createMemo(() => view() === 'knowledge')
+  createEffect(knowledgeVisible, (visible) => {
+    if (visible) return
+    setLeftOpen(false)
+    setRightOpen(false)
   })
   const [workspace, setWorkspace] = createSignal(
     (() => (isDesktopApp ? readWorkspacePreference() : ''))()
@@ -404,8 +406,7 @@ function CortanaApplication() {
   const [workspaceTab, setWorkspaceTab] = createSignal<WorkspaceTab>('document')
   let pendingFocus: { scope: string; cancel: () => void } | undefined
   const focusScope = () => JSON.stringify([view(), workspace(), workspaceTab()])
-  createEffect(() => {
-    const scope = focusScope()
+  createEffect(focusScope, (scope) => {
     if (pendingFocus && pendingFocus.scope !== scope) pendingFocus.cancel()
   })
   onCleanup(() => pendingFocus?.cancel())
@@ -417,6 +418,10 @@ function CortanaApplication() {
     select = false
   ) {
     pendingFocus?.cancel()
+    // Callers navigate first. Reads lag writes until a flush, so apply that
+    // navigation now: the scope captured below is the one being focused into,
+    // not the one being left.
+    flush()
     let active = true
     let attempts = 400
     let settled = 0
@@ -473,6 +478,9 @@ function CortanaApplication() {
   const aboutOpenerRef: { current: HTMLElement | undefined } = {
     current: undefined,
   }
+  // Where the Help dialog returns focus when it closes; undefined lets it
+  // return to its opener.
+  let helpReturnFocus: (() => HTMLElement | undefined) | undefined
   const helpOpenerRef: { current: HTMLElement | undefined } = {
     current: undefined,
   }
@@ -510,29 +518,35 @@ function CortanaApplication() {
   const [documents, setDocumentsStore] = createStore<BrainDocumentSummary[]>([])
   // A list with the same ids in the same order (a restored snapshot, or a
   // revalidation that found nothing new) only patches the summaries that
-  // changed. A different list is reconciled from a copy: reconcile unwraps its
-  // argument in place, and snapshots keep the store's own item proxies (see
-  // snapshotDocuments) so that unwrap is a lookup per item, not a walk.
-  const setDocuments = (next: BrainDocumentSummary[]) =>
-    untrack(() => {
-      const current = unwrap(documents)
-      const plain = next.map((item) => unwrap(item))
-      if (
-        current.length !== plain.length ||
-        plain.some((item, index) => item.id !== current[index].id)
-      ) {
-        setDocumentsStore(reconcile(next.slice()))
-        return
-      }
-      batch(() => {
-        plain.forEach((item, index) => {
-          if (!sameSummary(current[index], item)) setDocumentsStore(index, reconcile(item))
-        })
+  // changed; a different list is reconciled by id. Store reads lag writes
+  // until the next flush, so the last list written is kept in a plain mirror
+  // that a second write in the same tick compares against.
+  let currentDocuments: BrainDocumentSummary[] = []
+  const setDocuments = (next: BrainDocumentSummary[]) => {
+    const previous = currentDocuments
+    const plain = next.map((item) => snapshot(item))
+    currentDocuments = plain
+    if (
+      previous.length !== plain.length ||
+      plain.some((item, index) => item.id !== previous[index].id)
+    ) {
+      setDocumentsStore((draft) => {
+        reconcile(plain, 'id')(draft)
       })
+      return
+    }
+    const changed = plain.flatMap((item, index) =>
+      sameSummary(previous[index], item) ? [] : [index]
+    )
+    if (changed.length === 0) return
+    setDocumentsStore((draft) => {
+      for (const index of changed) reconcile(plain[index], 'id')(draft[index])
     })
-  const snapshotDocuments = () => untrack(() => documents.slice())
+  }
+  const snapshotDocuments = () => currentDocuments.slice()
   const [documentCursor, setDocumentCursor] = createSignal<string | null>(null)
-  const [documentsLoading, setDocumentsLoading] = createSignal(view() === 'knowledge')
+  // The app opens on the Knowledge view, which loads documents at once.
+  const [documentsLoading, setDocumentsLoading] = createSignal(true)
   const [documentsError, setDocumentsError] = createSignal('')
   const [documentRetryNonce, setDocumentRetryNonce] = createSignal(0)
   const [activeDocument, setActiveDocument] = createSignal<BrainDocument | null>(null)
@@ -561,14 +575,13 @@ function CortanaApplication() {
   const contextPaneVisible = createMediaQuery('(min-width: 1281px)')
   const [paneGroupElement, setPaneGroupElement] = createSignal<HTMLDivElement>()
   const [paneGroupWidth, setPaneGroupWidth] = createSignal(0)
-  createEffect(() => {
-    const element = paneGroupElement()
+  createEffect(paneGroupElement, (element) => {
     if (!element || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(([entry]) => {
       if (entry?.contentRect.width) setPaneGroupWidth(entry.contentRect.width)
     })
     observer.observe(element)
-    onCleanup(() => observer.disconnect())
+    return () => observer.disconnect()
   })
   const [contextBundle, setContextBundle] = createSignal<ContextBundle | null>(null)
   const [contextLoading, setContextLoading] = createSignal(false)
@@ -684,47 +697,34 @@ function CortanaApplication() {
     const previous = untrack(desktopSettings)
     const dataChanged =
       previous !== null && settingsDataFingerprint(previous) !== settingsDataFingerprint(next)
-    batch(() => {
-      setDesktopSettings(next)
-      if (!dataChanged) return
-      // Sources, workspaces or ingestion changed, so remembered scoped
-      // snapshots may no longer be valid: drop them and re-read what is on
-      // screen. A reload, a discard or a restart flag keeps every cache.
-      documentListCache.clear()
-      documentDetailCache.clear()
-      graphCache.clear()
-      setDocumentRetryNonce((current) => current + 1)
-      setGraphRetryNonce((current) => current + 1)
-    })
+    setDesktopSettings(next)
+    if (!dataChanged) return
+    // Sources, workspaces or ingestion changed, so remembered scoped
+    // snapshots may no longer be valid: drop them and re-read what is on
+    // screen. A reload, a discard or a restart flag keeps every cache.
+    documentListCache.clear()
+    documentDetailCache.clear()
+    graphCache.clear()
+    setDocumentRetryNonce((current) => current + 1)
+    setGraphRetryNonce((current) => current + 1)
   }
-  onMount(() => prefetchDeferredSurfaces())
-  createEffect(() => {
-    // The workspace read stays tracked so a workspace switch re-applies that
-    // workspace's theme (its override, else the device default); the provider write stays untracked because setSelection
-    // reads and replaces the selection signal, and a tracked call would make
-    // this effect depend on the value it writes and re-run forever.
-    const workspaceId = effectiveWorkspace()
-    untrack(() => {
-      setThemeSelection({ darkThemeId: resolveWorkspaceTheme(workspaceId) })
-    })
+  onSettled(() => prefetchDeferredSurfaces())
+  // A workspace switch re-applies that workspace's theme (its override, else
+  // the device default). The provider write happens in the effect's apply
+  // phase, which does not track, so it cannot feed back into the compute.
+  createEffect(effectiveWorkspace, (workspaceId) => {
+    setThemeSelection({ darkThemeId: resolveWorkspaceTheme(workspaceId) })
     const syncTheme = () => {
-      untrack(() => {
-        setThemeSelection({
-          darkThemeId: resolveWorkspaceTheme(effectiveWorkspace()),
-        })
-      })
+      setThemeSelection({ darkThemeId: resolveWorkspaceTheme(workspaceId) })
     }
     window.addEventListener(WORKSPACE_THEME_EVENT, syncTheme)
-    return onCleanup(() => {
+    return () => {
       window.removeEventListener(WORKSPACE_THEME_EVENT, syncTheme)
-    })
+    }
   })
-  onMount(() => {
+  onSettled(() => {
     if (!isDemoMode) return
     let active = true
-    onCleanup(() => {
-      active = false
-    })
     void import('./demo/demoDesktop').then(
       ({ demoDesktopInfo, demoDesktopServices, demoDesktopState }) => {
         if (!active) return
@@ -744,19 +744,20 @@ function CortanaApplication() {
             ? (requested as Parameters<typeof demoDesktopState>[0])
             : 'configured'
         )
-        batch(() => {
-          setDesktopSettings(state.settings)
-          setDesktopInfo(demoDesktopInfo)
-          setDesktopServices(demoDesktopServices)
-          setDesktopUpdate(state.update)
-          setDesktopReadiness(state.readiness)
-          setReadinessActivity(state.readinessActivity)
-          setServiceActivity(state.serviceActivity)
-          setInstallerJob(state.installerJob)
-        })
+        setDesktopSettings(state.settings)
+        setDesktopInfo(demoDesktopInfo)
+        setDesktopServices(demoDesktopServices)
+        setDesktopUpdate(state.update)
+        setDesktopReadiness(state.readiness)
+        setReadinessActivity(state.readinessActivity)
+        setServiceActivity(state.serviceActivity)
+        setInstallerJob(state.installerJob)
         return null
       }
     )
+    return () => {
+      active = false
+    }
   })
   const runReadinessScan = async (): Promise<DesktopReadiness> => {
     setReadinessActivity({
@@ -780,17 +781,17 @@ function CortanaApplication() {
       throw caught
     }
   }
-  createEffect(() => {
-    // The signal read must stay synchronous so the effect tracks it; a read
-    // inside the timeout callback would make the debounce run only once.
-    const next = boundDocumentQuery(documentQuery()).trim()
-    const timeout = window.setTimeout(() => {
-      setDebouncedDocumentQuery(next)
-    }, 250)
-    return onCleanup(() => window.clearTimeout(timeout))
-  })
-  createEffect(() => {
-    if (!pageVisible()) return
+  createEffect(
+    () => boundDocumentQuery(documentQuery()).trim(),
+    (next) => {
+      const timeout = window.setTimeout(() => {
+        setDebouncedDocumentQuery(next)
+      }, 250)
+      return () => window.clearTimeout(timeout)
+    }
+  )
+  createEffect(pageVisible, (visible) => {
+    if (!visible) return
     let disposed = false
     let initialRequest = true
     let controller: AbortController | null = null
@@ -826,39 +827,49 @@ function CortanaApplication() {
     statusRefresh = refresh
     refresh()
     const timer = window.setInterval(refresh, STATUS_REFRESH_MS)
-    return onCleanup(() => {
+    return () => {
       disposed = true
       window.clearInterval(timer)
       controller?.abort()
       statusRequestId += 1
       if (statusRefresh === refresh) statusRefresh = null
-    })
-  })
-  createEffect(() => {
-    // Desktop settings are the control-plane gate for the document index. On
-    // first launch the settings request can redirect the shell to setup; do
-    // not query a half-configured backend (or surface a noisy error) before
-    // the user has finished that flow. The Knowledge view is the only surface
-    // that consumes this list, so avoid background reads while managing the
-    // local runtime in Settings as well.
-    const scope = documentScope()
-    const inKnowledge = view() === 'knowledge'
-    const ready = documentFetchReady()
-    documentRetryNonce()
-
-    const requestId = ++documentListRequestId
-    documentListAbort?.abort()
-    documentPageLoading = false
-
-    if (!inKnowledge) {
-      // Settings and utility views do not consume the document list. Keep the
-      // last Knowledge snapshot so returning to it feels continuous, while the
-      // next Knowledge render still revalidates every page it holds.
-      setDocumentsLoading(false)
-      return
     }
-    if (!ready) {
-      batch(() => {
+  })
+  // Desktop settings are the control-plane gate for the document index. On
+  // first launch the settings request can redirect the shell to setup; do
+  // not query a half-configured backend (or surface a noisy error) before
+  // the user has finished that flow. The Knowledge view is the only surface
+  // that consumes this list, so avoid background reads while managing the
+  // local runtime in Settings as well.
+  createEffect(
+    () => {
+      const ready = documentFetchReady()
+      return {
+        scope: documentScope(),
+        inKnowledge: view() === 'knowledge',
+        ready,
+        // Only the not-ready state shows it, so a ready scope does not
+        // refetch when it changes.
+        pending: ready ? false : settingsPending(),
+        nonce: documentRetryNonce(),
+        project: effectiveWorkspace() || undefined,
+        selectedSource: source() || undefined,
+        filter: debouncedDocumentQuery() || undefined,
+      }
+    },
+    ({ scope, inKnowledge, ready, pending, project, selectedSource, filter }) => {
+      const requestId = ++documentListRequestId
+      documentListAbort?.abort()
+      documentPageLoading = false
+
+      if (!inKnowledge) {
+        // Settings and utility views do not consume the document list. Keep the
+        // last Knowledge snapshot so returning to it feels continuous, while the
+        // next Knowledge render still revalidates every page it holds.
+        setDocumentsLoading(false)
+        return
+      }
+      if (!ready) {
         setDocuments([])
         setDocumentCursor(null)
         setDocumentsError('')
@@ -867,17 +878,15 @@ function CortanaApplication() {
         // Desktop settings have not arrived yet. Once setup is known to be
         // required there is no document request to wait for and the empty
         // state should be calm instead of spinning.
-        setDocumentsLoading(settingsPending())
-      })
-      lastDocumentListScope = null
-      return
-    }
-    // Only a new scope invalidates the open document. Returning from another
-    // view (or a settings snapshot with the same scope) keeps it open.
-    const scopeChanged = scope !== lastDocumentListScope
-    lastDocumentListScope = scope
-    const cached = documentListCache.get(scope)
-    batch(() => {
+        setDocumentsLoading(pending)
+        lastDocumentListScope = null
+        return
+      }
+      // Only a new scope invalidates the open document. Returning from another
+      // view (or a settings snapshot with the same scope) keeps it open.
+      const scopeChanged = scope !== lastDocumentListScope
+      lastDocumentListScope = scope
+      const cached = documentListCache.get(scope)
       setDocumentsError('')
       if (scopeChanged) setActiveDocument(null)
       if (cached) {
@@ -887,85 +896,77 @@ function CortanaApplication() {
         setDocumentCursor(cached.cursor)
       }
       setDocumentsLoading(!cached)
-    })
-    documentPageLoading = true
-    const controller = new AbortController()
-    documentListAbort = controller
-    // Refresh every page already in the list, like the graph: revalidating
-    // only the first page would drop the pages the operator scrolled to. The
-    // API cursor is revision-bound, so later pages follow the fresh chain.
-    const pagesToRefresh = cached?.pageCount ?? 1
-    const project = effectiveWorkspace() || undefined
-    const selectedSource = source() || undefined
-    const filter = debouncedDocumentQuery() || undefined
-    const stale = () => documentListRequestId !== requestId || documentScope() !== scope
-    void (async () => {
-      const refreshed: BrainDocumentSummary[] = []
-      const seen = new Set<string>()
-      let cursor: string | null = null
-      let pageCount = 0
-      while (pageCount < pagesToRefresh) {
-        const page = await getDocuments(
-          project,
-          selectedSource,
-          filter,
-          cursor ?? undefined,
-          controller.signal
-        )
-        if (stale()) return
-        pageCount += 1
-        for (const item of page.documents) {
-          if (seen.has(item.id)) continue
-          seen.add(item.id)
-          refreshed.push(item)
+      documentPageLoading = true
+      const controller = new AbortController()
+      documentListAbort = controller
+      // Refresh every page already in the list, like the graph: revalidating
+      // only the first page would drop the pages the operator scrolled to. The
+      // API cursor is revision-bound, so later pages follow the fresh chain.
+      const pagesToRefresh = cached?.pageCount ?? 1
+      const stale = () => documentListRequestId !== requestId || documentScope() !== scope
+      void (async () => {
+        const refreshed: BrainDocumentSummary[] = []
+        const seen = new Set<string>()
+        let cursor: string | null = null
+        let pageCount = 0
+        while (pageCount < pagesToRefresh) {
+          const page = await getDocuments(
+            project,
+            selectedSource,
+            filter,
+            cursor ?? undefined,
+            controller.signal
+          )
+          if (stale()) return
+          pageCount += 1
+          for (const item of page.documents) {
+            if (seen.has(item.id)) continue
+            seen.add(item.id)
+            refreshed.push(item)
+          }
+          cursor = page.next_cursor
+          if (!cursor) break
         }
-        cursor = page.next_cursor
-        if (!cursor) break
-      }
-      // A fresh list page is the cheapest invalidation signal the API
-      // offers: if a summary's updated_at moved, its cached detail is stale.
-      for (const item of refreshed) {
-        const cachedDetail = documentDetailCache.get(item.id)
-        if (cachedDetail && cachedDetail.updated_at !== item.updated_at) {
-          documentDetailCache.delete(item.id)
+        // A fresh list page is the cheapest invalidation signal the API
+        // offers: if a summary's updated_at moved, its cached detail is stale.
+        for (const item of refreshed) {
+          const cachedDetail = documentDetailCache.get(item.id)
+          if (cachedDetail && cachedDetail.updated_at !== item.updated_at) {
+            documentDetailCache.delete(item.id)
+          }
         }
-      }
-      batch(() => {
         setDocuments(refreshed)
         setDocumentCursor(cursor)
-      })
-      // The snapshot keeps the store's own item proxies, so restoring it
-      // later only patches the summaries that changed.
-      documentListCache.set(scope, { documents: snapshotDocuments(), cursor, pageCount })
-      // The open document survives a revalidation; refresh it when the index
-      // reports a newer revision than the one on screen.
-      const open = activeDocument()
-      const openSummary = open && refreshed.find((item) => item.id === open.id)
-      if (open && openSummary && openSummary.updated_at !== open.updated_at) {
-        void fetchDocumentDetail(open.id)
-          .then((latest) => {
-            if (activeDocument()?.id === latest.id) setActiveDocument(latest)
-            return null
-          })
-          .catch(() => {})
-      }
-    })()
-      .catch((caught: unknown) => {
-        if (isAbort(caught) || controller.signal.aborted || stale()) return
-        batch(() => {
+        // Restoring the snapshot later only patches the summaries that changed.
+        documentListCache.set(scope, { documents: snapshotDocuments(), cursor, pageCount })
+        // The open document survives a revalidation; refresh it when the index
+        // reports a newer revision than the one on screen.
+        const open = activeDocument()
+        const openSummary = open && refreshed.find((item) => item.id === open.id)
+        if (open && openSummary && openSummary.updated_at !== open.updated_at) {
+          void fetchDocumentDetail(open.id)
+            .then((latest) => {
+              if (activeDocument()?.id === latest.id) setActiveDocument(latest)
+              return null
+            })
+            .catch(() => {})
+        }
+      })()
+        .catch((caught: unknown) => {
+          if (isAbort(caught) || controller.signal.aborted || stale()) return
           setDocuments([])
           setDocumentCursor(null)
           setDocumentsError(caught instanceof Error ? caught.message : 'Documents unavailable')
         })
-      })
-      .finally(() => {
-        if (!controller.signal.aborted && !stale()) {
-          documentPageLoading = false
-          setDocumentsLoading(false)
-        }
-      })
-    return onCleanup(() => controller.abort())
-  })
+        .finally(() => {
+          if (!controller.signal.aborted && !stale()) {
+            documentPageLoading = false
+            setDocumentsLoading(false)
+          }
+        })
+      return () => controller.abort()
+    }
+  )
   const graphRequestQuery = () => (graphFocusDocumentId() === null ? debouncedDocumentQuery() : '')
   const graphScope = (edgeKind = graphEdgeKind()) =>
     JSON.stringify([
@@ -983,56 +984,70 @@ function CortanaApplication() {
     origin: edgeOriginFilter(graphOrigin()),
     minConfidence: graphMinConfidence() ?? undefined,
   })
-  createEffect(() => {
-    const scope = graphScope()
-    const active = view() === 'knowledge' && workspaceTab() === 'graph' && documentFetchReady()
-    graphRetryNonce()
+  createEffect(
+    () => ({
+      scope: graphScope(),
+      active: view() === 'knowledge' && workspaceTab() === 'graph' && documentFetchReady(),
+      nonce: graphRetryNonce(),
+      requestOptions: graphRequestOptions(),
+      project: effectiveWorkspace() || undefined,
+      selectedSource: source() || undefined,
+      graphQuery: graphRequestQuery() || undefined,
+      requestedEdgeKind: graphEdgeKind(),
+    }),
+    ({ scope, active, requestOptions, project, selectedSource, graphQuery, requestedEdgeKind }) => {
+      const requestId = ++graphRequestId
+      graphAbort?.abort()
+      graphAppendRequestId += 1
 
-    const requestId = ++graphRequestId
-    graphAbort?.abort()
-    graphAppendRequestId += 1
-
-    if (!active) {
-      setGraphLoading(false)
+      if (!active) {
+        setGraphLoading(false)
+        setGraphAppendLoading(false)
+        setGraphPaginationReady(false)
+        return
+      }
+      setGraphError('')
       setGraphAppendLoading(false)
       setGraphPaginationReady(false)
-      return
-    }
-    setGraphError('')
-    setGraphAppendLoading(false)
-    setGraphPaginationReady(false)
-    const cached = graphCache.get(scope)
-    setGraph(cached?.page ?? null)
-    // A remembered snapshot paints instantly and revalidates silently; a cold
-    // scope keeps the loading surface.
-    setGraphLoading(!cached)
-    const controller = new AbortController()
-    graphAbort = controller
-    const requestOptions = graphRequestOptions()
-    const appendRequestId = graphAppendRequestId
-    // Refresh only the pages already in the user's window. The API cursor is
-    // revision-bound, so later pages must follow the fresh cursor chain; do
-    // not chase pages beyond the previously loaded count.
-    const pagesToRefresh = cached?.pageCount ?? 1
-    const project = effectiveWorkspace() || undefined
-    const selectedSource = source() || undefined
-    const graphQuery = graphRequestQuery() || undefined
-    const requestedEdgeKind = graphEdgeKind()
-    const graphPagesLoaded = loadGraphPages()
-    // A superseded refresh may return before awaiting it.
-    graphPagesLoaded.catch(() => {})
-    void (async () => {
-      const pages: BrainGraphPage[] = []
-      let cursor: string | undefined
-      for (let pageIndex = 0; pageIndex < pagesToRefresh; pageIndex += 1) {
-        const page = await getGraph(
-          project,
-          selectedSource,
-          graphQuery,
-          cursor,
-          controller.signal,
-          requestOptions
-        )
+      const cached = graphCache.get(scope)
+      setGraph(cached?.page ?? null)
+      // A remembered snapshot paints instantly and revalidates silently; a cold
+      // scope keeps the loading surface.
+      setGraphLoading(!cached)
+      const controller = new AbortController()
+      graphAbort = controller
+      const appendRequestId = graphAppendRequestId
+      // Refresh only the pages already in the user's window. The API cursor is
+      // revision-bound, so later pages must follow the fresh cursor chain; do
+      // not chase pages beyond the previously loaded count.
+      const pagesToRefresh = cached?.pageCount ?? 1
+      const graphPagesLoaded = loadGraphPages()
+      // A superseded refresh may return before awaiting it.
+      graphPagesLoaded.catch(() => {})
+      void (async () => {
+        const pages: BrainGraphPage[] = []
+        let cursor: string | undefined
+        for (let pageIndex = 0; pageIndex < pagesToRefresh; pageIndex += 1) {
+          const page = await getGraph(
+            project,
+            selectedSource,
+            graphQuery,
+            cursor,
+            controller.signal,
+            requestOptions
+          )
+          if (
+            graphRequestId !== requestId ||
+            controller.signal.aborted ||
+            graphAppendRequestId !== appendRequestId
+          ) {
+            return
+          }
+          pages.push(page)
+          cursor = page.next_cursor ?? undefined
+          if (!cursor) break
+        }
+        const { mergeGraphPages } = graphPages ?? (await graphPagesLoaded)
         if (
           graphRequestId !== requestId ||
           controller.signal.aborted ||
@@ -1040,48 +1055,35 @@ function CortanaApplication() {
         ) {
           return
         }
-        pages.push(page)
-        cursor = page.next_cursor ?? undefined
-        if (!cursor) break
-      }
-      const { mergeGraphPages } = graphPages ?? (await graphPagesLoaded)
-      if (
-        graphRequestId !== requestId ||
-        controller.signal.aborted ||
-        graphAppendRequestId !== appendRequestId
-      ) {
-        return
-      }
-      const refreshed = mergeGraphPages(pages)
-      graphCache.set(scope, { page: refreshed, pageCount: pages.length })
-      const enabledEdgeKinds = refreshed.derivation?.enabled_edge_kinds
-      const shouldClearDisabledFilter =
-        requestedEdgeKind !== 'all' &&
-        graphScope() === scope &&
-        graphEdgeKind() === requestedEdgeKind &&
-        isGraphEdgeKindList(enabledEdgeKinds) &&
-        !enabledEdgeKinds.includes(requestedEdgeKind)
-      batch(() => {
+        const refreshed = mergeGraphPages(pages)
+        graphCache.set(scope, { page: refreshed, pageCount: pages.length })
+        const enabledEdgeKinds = refreshed.derivation?.enabled_edge_kinds
+        const shouldClearDisabledFilter =
+          requestedEdgeKind !== 'all' &&
+          graphScope() === scope &&
+          graphEdgeKind() === requestedEdgeKind &&
+          isGraphEdgeKindList(enabledEdgeKinds) &&
+          !enabledEdgeKinds.includes(requestedEdgeKind)
         setGraph(refreshed)
         setGraphPaginationReady(true)
         if (shouldClearDisabledFilter) {
           graphCache.delete(graphScope('all'))
           setGraphEdgeKind('all')
         }
-      })
-    })()
-      .catch((caught: unknown) => {
-        if (isAbort(caught) || controller.signal.aborted) return
-        if (graphRequestId !== requestId) return
-        setGraphError(caught instanceof Error ? caught.message : 'Graph data unavailable')
-      })
-      .finally(() => {
-        if (graphRequestId === requestId && !controller.signal.aborted) {
-          setGraphLoading(false)
-        }
-      })
-    return onCleanup(() => controller.abort())
-  })
+      })()
+        .catch((caught: unknown) => {
+          if (isAbort(caught) || controller.signal.aborted) return
+          if (graphRequestId !== requestId) return
+          setGraphError(caught instanceof Error ? caught.message : 'Graph data unavailable')
+        })
+        .finally(() => {
+          if (graphRequestId === requestId && !controller.signal.aborted) {
+            setGraphLoading(false)
+          }
+        })
+      return () => controller.abort()
+    }
+  )
   function loadMoreGraph() {
     const current = graph()
     const cursor = current?.next_cursor
@@ -1129,7 +1131,7 @@ function CortanaApplication() {
         if (graphAppendRequestId === requestId) setGraphAppendLoading(false)
       })
   }
-  onMount(() => {
+  onSettled(() => {
     // Captures the component's command-palette and pane signals.
     // oxlint-disable-next-line unicorn/consistent-function-scoping
     function handleKeyDown(event: KeyboardEvent) {
@@ -1145,11 +1147,9 @@ function CortanaApplication() {
         // A popover, menu or dialog inside a drawer that handled this Escape
         // closes only itself; the drawer stays open.
         if (event.defaultPrevented) return
-        batch(() => {
-          setCommandPaletteOpen(false)
-          setLeftOpen(false)
-          setRightOpen(false)
-        })
+        setCommandPaletteOpen(false)
+        setLeftOpen(false)
+        setRightOpen(false)
         return
       }
       // The shared shell owns the global search shortcut; these app-specific
@@ -1173,9 +1173,9 @@ function CortanaApplication() {
       }
     }
     window.addEventListener('keydown', handleKeyDown)
-    onCleanup(() => window.removeEventListener('keydown', handleKeyDown))
+    return () => window.removeEventListener('keydown', handleKeyDown)
   })
-  createEffect(() => {
+  onSettled(() => {
     if (!isDesktopApp) return
     const requestId = ++desktopSettingsRequestId
     const infoRequestId = ++desktopInfoRequestId
@@ -1213,14 +1213,14 @@ function CortanaApplication() {
       .catch(() => {
         // The Updates section will surface a more specific updater error.
       })
-    return onCleanup(() => {
+    return () => {
       active = false
       desktopInfoRequestId += 1
       desktopUpdateRequestId += 1
       if (desktopSettingsRequestId === requestId) {
         desktopSettingsRequestId += 1
       }
-    })
+    }
   })
   // Each service read runs the bundled runtime's `service status`, and only the
   // system status popover and Settings show the report. The shell reads it on
@@ -1238,11 +1238,9 @@ function CortanaApplication() {
     void getDesktopServices()
       .then((result) => {
         if (desktopServicesRequestId !== requestId) return null
-        batch(() => {
-          setDesktopServices(result)
-          if (result.activity) setServiceActivity(result.activity)
-          setDesktopServicesError('')
-        })
+        setDesktopServices(result)
+        if (result.activity) setServiceActivity(result.activity)
+        setDesktopServicesError('')
         return null
       })
       .catch((caught: unknown) => {
@@ -1256,52 +1254,65 @@ function CortanaApplication() {
       })
   }
   const forceDesktopServicesRefresh = () => refreshDesktopServices(true)
-  createEffect(() => {
-    if (!isDesktopApp || !pageVisible()) return
-    untrack(() => refreshDesktopServices())
+  const desktopForeground = createMemo(() => isDesktopApp && pageVisible())
+  createEffect(desktopForeground, (foreground) => {
+    if (!foreground) return
+    refreshDesktopServices()
     servicesRefresh = forceDesktopServicesRefresh
     // A read that finishes after the window left the foreground is dropped,
     // and no longer blocks the next one.
-    onCleanup(() => {
+    return () => {
       desktopServicesRequestId += 1
       desktopServicesInFlight = false
       servicesRefresh = null
-    })
+    }
   })
   const desktopServicesWatched = () => systemStatusOpen() || view() === 'settings'
-  createEffect(() => {
-    if (!isDesktopApp || !pageVisible() || !desktopServicesWatched()) return
-    if (Date.now() - desktopServicesReadAt >= STATUS_REFRESH_MS) {
-      untrack(() => refreshDesktopServices())
-    }
+  const desktopServicesPolled = createMemo(() => desktopForeground() && desktopServicesWatched())
+  createEffect(desktopServicesPolled, (polled) => {
+    if (!polled) return
+    if (Date.now() - desktopServicesReadAt >= STATUS_REFRESH_MS) refreshDesktopServices()
     const timer = window.setInterval(() => refreshDesktopServices(), STATUS_REFRESH_MS)
-    onCleanup(() => window.clearInterval(timer))
+    return () => window.clearInterval(timer)
   })
-  createEffect(() => {
-    if (!isDesktopApp) return
-    const completed = sourceJobs.jobs.filter(
-      (job) =>
-        job.completed_at_unix_seconds !== null && !['running', 'cancelling'].includes(job.status)
-    )
-    const completedIds = new Set(completed.map((job) => job.id))
-    for (const id of refreshedSourceJobs) {
-      if (!completedIds.has(id)) refreshedSourceJobs.delete(id)
+  createEffect(
+    () =>
+      isDesktopApp
+        ? sourceJobs.jobs
+            .filter(
+              (job) =>
+                job.completed_at_unix_seconds !== null &&
+                !['running', 'cancelling'].includes(job.status)
+            )
+            .map((job) => job.id)
+        : null,
+    (completed) => {
+      if (!completed) return
+      const completedIds = new Set(completed)
+      for (const id of refreshedSourceJobs) {
+        if (!completedIds.has(id)) refreshedSourceJobs.delete(id)
+      }
+      const unseen = completed.filter((id) => !refreshedSourceJobs.has(id))
+      if (unseen.length === 0) return
+      unseen.forEach((id) => refreshedSourceJobs.add(id))
+      // A finished job changes document and sync counts; while the window is
+      // hidden the poll re-reads status as soon as it is visible again.
+      statusRefresh?.()
     }
-    const unseen = completed.filter((job) => !refreshedSourceJobs.has(job.id))
-    if (unseen.length === 0) return
-    unseen.forEach((job) => refreshedSourceJobs.add(job.id))
-    // A finished job changes document and sync counts; while the window is
-    // hidden the poll re-reads status as soon as it is visible again.
-    statusRefresh?.()
-  })
-  createEffect(() => {
-    if (!isDesktopApp || !installerJobId() || !installerActive() || !pageVisible()) return
+  )
+  // The job being polled, or null: a memo, so each polled snapshot of the same
+  // running job does not restart the poll.
+  const polledInstallerJobId = createMemo(() =>
+    isDesktopApp && installerActive() && pageVisible() ? installerJobId() : null
+  )
+  createEffect(polledInstallerJobId, (jobId) => {
+    if (!jobId) return
     let disposed = false
     let requestInFlight = false
     const poll = () => {
       if (disposed || requestInFlight) return
       requestInFlight = true
-      void getDesktopInstaller(installerJobId()!)
+      void getDesktopInstaller(jobId)
         .then((result) => {
           if (!disposed) setInstallerJob(result)
           return null
@@ -1318,18 +1329,18 @@ function CortanaApplication() {
     }
     poll()
     const timer = window.setInterval(poll, pollIntervals.installerMs)
-    return onCleanup(() => {
+    return () => {
       disposed = true
       window.clearInterval(timer)
-    })
+    }
   })
-  createEffect(() => {
+  createEffect(installerStatus, (current) => {
     const previous = previousInstallerStatus
-    previousInstallerStatus = installerStatus()
+    previousInstallerStatus = current
     if (
       !isDesktopApp ||
-      !installerStatus() ||
-      installerStatus() !== 'succeeded' ||
+      !current ||
+      current !== 'succeeded' ||
       previous === 'succeeded' ||
       !previous ||
       !['running', 'cancelling'].includes(previous)
@@ -1340,15 +1351,18 @@ function CortanaApplication() {
     // readiness scan. This keeps the result when Settings is unmounted.
     void runReadinessScan().catch(() => {})
   })
-  createEffect(() => {
-    if (
-      !isDesktopApp ||
-      !desktopUpdatePhase() ||
-      !['downloading', 'installing', 'cancelling'].includes(desktopUpdatePhase()!) ||
-      !pageVisible()
-    ) {
-      return
-    }
+  // A memo, so each progress snapshot polled below does not restart the poll.
+  const desktopUpdateBusy = createMemo(() => {
+    const phase = desktopUpdatePhase()
+    return (
+      isDesktopApp &&
+      phase !== null &&
+      ['downloading', 'installing', 'cancelling'].includes(phase) &&
+      pageVisible()
+    )
+  })
+  createEffect(desktopUpdateBusy, (busy) => {
+    if (!busy) return
     let disposed = false
     let requestInFlight = false
     const poll = () => {
@@ -1368,10 +1382,10 @@ function CortanaApplication() {
     }
     poll()
     const timer = window.setInterval(poll, pollIntervals.updateProgressMs)
-    return onCleanup(() => {
+    return () => {
       disposed = true
       window.clearInterval(timer)
-    })
+    }
   })
   const agentContext = createMemo(() => buildAgentContext(activeQuery(), evidence))
   const agentContextTokens = createMemo(() => estimateTokens(agentContext()))
@@ -1380,19 +1394,15 @@ function CortanaApplication() {
     // generation check keeps that stale result from returning to the shell.
     searchRequestId += 1
     searchAbort?.abort()
-    batch(() => {
-      setLoading(false)
-      setError('')
-    })
+    setLoading(false)
+    setError('')
   }
   const abortContextRequest = (): void => {
     contextRequestId += 1
     contextAbort?.abort()
-    batch(() => {
-      setContextBundle(null)
-      setContextLoading(false)
-      setContextError('')
-    })
+    setContextBundle(null)
+    setContextLoading(false)
+    setContextError('')
   }
   // A scope switch paints the next scope's remembered list straight away: an
   // empty list in between would unmount every row only for the revalidating
@@ -1407,26 +1417,24 @@ function CortanaApplication() {
     graphRequestId += 1
     graphAbort?.abort()
     documentPageLoading = false
-    batch(() => {
-      setDocuments(cached?.documents ?? [])
-      setDocumentCursor(cached?.cursor ?? null)
-      setDocumentsLoading(!cached)
-      setDocumentsError('')
-      setDocumentLoading(false)
-      setAnswer(null)
-      setReflection(null)
-      setEvidence([])
-      setSelected(0)
-      setActiveDocument(null)
-      setWorkspaceTab('document')
-      setGraph(null)
-      setGraphError('')
-      setGraphLoading(false)
-      setGraphPaginationReady(false)
-      setGraphFocusDocumentId(null)
-      setGraphFocusHistory([null])
-      setGraphFocusHistoryIndex(0)
-    })
+    setDocuments(cached?.documents ?? [])
+    setDocumentCursor(cached?.cursor ?? null)
+    setDocumentsLoading(!cached)
+    setDocumentsError('')
+    setDocumentLoading(false)
+    setAnswer(null)
+    setReflection(null)
+    setEvidence([])
+    setSelected(0)
+    setActiveDocument(null)
+    setWorkspaceTab('document')
+    setGraph(null)
+    setGraphError('')
+    setGraphLoading(false)
+    setGraphPaginationReady(false)
+    setGraphFocusDocumentId(null)
+    setGraphFocusHistory([null])
+    setGraphFocusHistoryIndex(0)
   }
   const scopeSources = (nextWorkspace: string, nextSource = source()) => {
     const nextScope = searchScope(nextSource, nextWorkspace, query())
@@ -1468,25 +1476,21 @@ function CortanaApplication() {
       if (searchRequestId !== requestId || searchScopeToken !== requestedScope) {
         return
       }
-      batch(() => {
-        setAnswer(next)
-        setReflection(null)
-        setContextBundle(null)
-        setEvidence(next.evidence)
-        setActiveQuery(value)
-        setSelected(0)
-      })
+      setAnswer(next)
+      setReflection(null)
+      setContextBundle(null)
+      setEvidence(next.evidence)
+      setActiveQuery(value)
+      setSelected(0)
     } catch (caught) {
       if (controller.signal.aborted || isAbort(caught)) return
       if (searchRequestId !== requestId || searchScopeToken !== requestedScope) {
         return
       }
-      batch(() => {
-        setError(caught instanceof Error ? caught.message : 'Search failed')
-        setAnswer(null)
-        setReflection(null)
-        setEvidence([])
-      })
+      setError(caught instanceof Error ? caught.message : 'Search failed')
+      setAnswer(null)
+      setReflection(null)
+      setEvidence([])
     } finally {
       if (
         searchRequestId === requestId &&
@@ -1517,13 +1521,11 @@ function CortanaApplication() {
         controller.signal
       )
       if (searchRequestId !== requestId || searchScopeToken !== requestedScope) return
-      batch(() => {
-        setAnswer(null)
-        setReflection(reflectionResult)
-        setEvidence([])
-        setActiveQuery(value)
-        setSelected(0)
-      })
+      setAnswer(null)
+      setReflection(reflectionResult)
+      setEvidence([])
+      setActiveQuery(value)
+      setSelected(0)
     } catch (caught) {
       if (controller.signal.aborted || isAbort(caught)) return
       // A reflection superseded by a newer request or a scope change must not
@@ -1794,45 +1796,43 @@ function CortanaApplication() {
     const nextWorkspace = requestedWorkspace || (workspaces()[0]?.id ?? '')
     const sameScope = toggle && source() === next && workspace() === nextWorkspace
     const nextSource = sameScope ? '' : next
-    // One update for the whole switch: unbatched, each of the resets below
-    // re-ran its dependents (rows, panels, the list and graph effects) on its
+    // One update for the whole switch: Solid applies the writes of one
+    // synchronous frame together. Applied one at a time, each of the resets
+    // below would re-run its dependents (rows, panels, the list and graph effects) on its
     // own, and the workspace write would start a document read for the old
     // source that the source write aborts.
-    batch(() => {
+    abortSearchRequest()
+    abortContextRequest()
+    clearScopedResults(nextWorkspace, nextSource)
+    scopeSources(nextWorkspace, nextSource)
+    if (project || workspace() !== nextWorkspace) {
+      setWorkspace(nextWorkspace)
+      if (isDesktopApp) {
+        writeWorkspacePreference(nextWorkspace)
+      }
+    }
+    if (isDesktopApp) {
+      writeSourceSelectionPreference(nextSource)
+    }
+    setSource(nextSource)
+    setLeftOpen(false)
+  }
+  const chooseWorkspace = (next: string) => {
+    const nextWorkspace = next || (workspaces()[0]?.id ?? '')
+    const nextSource = ''
+    if (nextWorkspace !== effectiveWorkspace() || source() !== nextSource) {
       abortSearchRequest()
       abortContextRequest()
       clearScopedResults(nextWorkspace, nextSource)
       scopeSources(nextWorkspace, nextSource)
-      if (project || workspace() !== nextWorkspace) {
-        setWorkspace(nextWorkspace)
-        if (isDesktopApp) {
-          writeWorkspacePreference(nextWorkspace)
-        }
-      }
-      if (isDesktopApp) {
-        writeSourceSelectionPreference(nextSource)
-      }
-      setSource(nextSource)
-      setLeftOpen(false)
-    })
+    }
+    setWorkspace(nextWorkspace)
+    setSource(nextSource)
+    if (isDesktopApp) {
+      writeWorkspacePreference(nextWorkspace)
+      writeSourceSelectionPreference(nextSource)
+    }
   }
-  const chooseWorkspace = (next: string) =>
-    batch(() => {
-      const nextWorkspace = next || (workspaces()[0]?.id ?? '')
-      const nextSource = ''
-      if (nextWorkspace !== effectiveWorkspace() || source() !== nextSource) {
-        abortSearchRequest()
-        abortContextRequest()
-        clearScopedResults(nextWorkspace, nextSource)
-        scopeSources(nextWorkspace, nextSource)
-      }
-      setWorkspace(nextWorkspace)
-      setSource(nextSource)
-      if (isDesktopApp) {
-        writeWorkspacePreference(nextWorkspace)
-        writeSourceSelectionPreference(nextSource)
-      }
-    })
   function focusGraphNode(node: BrainGraphNode) {
     if (node.kind === 'document' && node.document_id) {
       navigateGraphFocus(node.document_id)
@@ -1884,15 +1884,13 @@ function CortanaApplication() {
       // Append the page in place. Reconciling the merged list walked and diffed
       // every loaded row (and the duplicate check scanned them per new row), so
       // each page cost more than the last.
-      const loaded = unwrap(documents)
-      const known = new Set(loaded.map((item) => item.id))
-      const start = loaded.length
-      batch(() => {
-        page.documents
-          .filter((item) => !known.has(item.id))
-          .forEach((item, offset) => setDocumentsStore(start + offset, item))
-        setDocumentCursor(page.next_cursor)
+      const known = new Set(currentDocuments.map((item) => item.id))
+      const added = page.documents.filter((item) => !known.has(item.id))
+      currentDocuments.push(...added)
+      setDocumentsStore((draft) => {
+        draft.push(...added)
       })
+      setDocumentCursor(page.next_cursor)
       documentListCache.set(requestedScope, {
         documents: snapshotDocuments(),
         cursor: page.next_cursor,
@@ -1944,15 +1942,13 @@ function CortanaApplication() {
     const cached = documentDetailCache.get(id)
     // One render for the click: the tab, the cleared error and either the cached
     // document or the loading flag land together.
-    batch(() => {
-      setWorkspaceTab('document')
-      setDocumentsError('')
-      setDocumentLoading(!cached)
-      if (cached) {
-        setActiveDocument(cached)
-        setLeftOpen(false)
-      }
-    })
+    setWorkspaceTab('document')
+    setDocumentsError('')
+    setDocumentLoading(!cached)
+    if (cached) {
+      setActiveDocument(cached)
+      setLeftOpen(false)
+    }
     if (cached) {
       void fetchDocumentDetail(id)
         .then((latest) => {
@@ -1967,11 +1963,9 @@ function CortanaApplication() {
     try {
       const next = await fetchDocumentDetail(id)
       if (documentSelectRequestId !== requestId) return
-      batch(() => {
-        setActiveDocument(next)
-        setLeftOpen(false)
-        setDocumentLoading(false)
-      })
+      setActiveDocument(next)
+      setLeftOpen(false)
+      setDocumentLoading(false)
     } catch (caught) {
       if (documentSelectRequestId !== requestId || isAbort(caught)) return
       setDocumentsError(caught instanceof Error ? caught.message : 'Document unavailable')
@@ -2061,6 +2055,10 @@ function CortanaApplication() {
   }
   function focusSearch() {
     leaveSettings(() => {
+      // Help closing would return focus to its opener after the search menu
+      // has opened, and the menu closes when focus leaves it. Send that
+      // returning focus to the search box instead.
+      if (helpOpen()) helpReturnFocus = () => searchRef.current ?? undefined
       setHelpOpen(false)
       setView('knowledge')
       setSearchOpen(true)
@@ -2075,6 +2073,7 @@ function CortanaApplication() {
   function openHelpDialog(opener?: HTMLButtonElement) {
     leaveSettings(() => {
       helpOpenerRef.current = opener
+      helpReturnFocus = undefined
       setHelpDialogMounted(true)
       setHelpOpen(true)
     })
@@ -2317,30 +2316,44 @@ function CortanaApplication() {
     workspaces()
       .map((item) => item.id)
       .join('\u0000')
-  createEffect(() => {
-    if (!workspaceScope()) return
+  // The workspace to auto-select, or null while the selection stands.
+  const workspaceAutoSelection = createMemo(() => {
+    if (!workspaceScope()) return null
     // Wait for the canonical workspace inventory before auto-selecting; the
     // status-derived fallback list has a different order and would leave the
     // shell pinned to the wrong workspace. Demo mode loads its own desktop
     // settings after a dynamic import, so it waits for them the same way.
-    if ((isDesktopApp || isDemoMode) && desktopSettings() === null) return
-    if (workspace() && workspaces().some((item) => item.id === workspace())) return
-    // reconciles the workspace selection with the loaded inventory and persists it
-    chooseWorkspace(workspaces()[0]?.id ?? '')
+    if ((isDesktopApp || isDemoMode) && desktopSettings() === null) return null
+    if (workspace() && workspaces().some((item) => item.id === workspace())) return null
+    return workspaces()[0]?.id ?? ''
   })
-  createEffect(() => {
-    if (!isDesktopApp || !source() || desktopSettings() === null) return
-    if (!sourceInventoryReady() || configuredSourcesForWorkspace().includes(source())) return
-    writeSourceSelectionPreference('')
-    // evicts a source no longer in the configured inventory; also persists and rescopes
-    setSource('')
-    scopeSources(effectiveWorkspace(), '')
+  createEffect(workspaceAutoSelection, (next) => {
+    if (next === null) return
+    // Reconciles the workspace selection with the loaded inventory and
+    // persists it. chooseWorkspace is the click handler's path and reads the
+    // current selection as of now, as it does on a click.
+    untrack(() => chooseWorkspace(next))
   })
-
-  const knowledgeMounted = createMemo<boolean>(
-    (mounted) => mounted || view() === 'knowledge',
-    false
+  const sourceEvicted = createMemo(
+    () =>
+      isDesktopApp &&
+      source() !== '' &&
+      desktopSettings() !== null &&
+      sourceInventoryReady() &&
+      !configuredSourcesForWorkspace().includes(source())
   )
+  createEffect(
+    () => (sourceEvicted() ? effectiveWorkspace() : null),
+    (workspaceId) => {
+      if (workspaceId === null) return
+      writeSourceSelectionPreference('')
+      // evicts a source no longer in the configured inventory; also persists and rescopes
+      setSource('')
+      untrack(() => scopeSources(workspaceId, ''))
+    }
+  )
+
+  const knowledgeMounted = createMemo<boolean>((mounted) => mounted || view() === 'knowledge')
 
   // The Graph rail is a full-screen alternative to the document workspace:
   // while it is active the source and context panels collapse so the graph
@@ -2551,9 +2564,9 @@ function CortanaApplication() {
           data-m7-production-shell-ready=""
         >
           {view() === 'settings' ? (
-            <Suspense
+            <Loading
               fallback={
-                <div tabIndex={-1} class="settings-view" aria-busy="true">
+                <div tabindex={-1} class="settings-view" aria-busy="true">
                   <p role="status">
                     <Spinner size="md" label={false} /> Loading settings…
                   </p>
@@ -2619,18 +2632,16 @@ function CortanaApplication() {
                         (!effectiveWorkspace() || item.project === effectiveWorkspace())
                     )
                   ) {
-                    batch(() => {
-                      abortSearchRequest()
-                      abortContextRequest()
-                      clearScopedResults(effectiveWorkspace(), '')
-                      scopeSources(effectiveWorkspace(), '')
-                      setSource('')
-                    })
+                    abortSearchRequest()
+                    abortContextRequest()
+                    clearScopedResults(effectiveWorkspace(), '')
+                    scopeSources(effectiveWorkspace(), '')
+                    setSource('')
                     if (isDesktopApp) writeSourceSelectionPreference('')
                   }
                 }}
               />
-            </Suspense>
+            </Loading>
           ) : null}
           {/* Knowledge mounts on its first visit, then stays mounted (hidden) while
               other views show: returning restores the open document, scroll and
@@ -2817,7 +2828,7 @@ function CortanaApplication() {
             </div>
           </Show>
           {view() === 'inbox' ? (
-            <Suspense
+            <Loading
               fallback={
                 <div class="utility-view" aria-busy="true">
                   <div role="status">Loading activity…</div>
@@ -2834,9 +2845,9 @@ function CortanaApplication() {
                 onRetryStatus={retryStatus}
                 onCancelSourceJob={cancelSourceJob}
               />
-            </Suspense>
+            </Loading>
           ) : view() !== 'knowledge' && view() !== 'settings' ? (
-            <Suspense
+            <Loading
               fallback={
                 <div class="utility-view" aria-busy="true">
                   <div role="status">Loading workspace view…</div>
@@ -2861,10 +2872,10 @@ function CortanaApplication() {
                 onRetrieveContext={() => void retrieveAgentContext()}
                 onOpenSettings={() => openSettingsAt(view() === 'index' ? 'sources' : 'services')}
               />
-            </Suspense>
+            </Loading>
           ) : null}
           <Show when={aboutDialogMounted()}>
-            <Suspense>
+            <Loading>
               <AboutDialog
                 open={aboutOpen()}
                 onOpenChange={setAboutOpen}
@@ -2879,19 +2890,20 @@ function CortanaApplication() {
                 openExternal={openExternal}
                 restoreFocusRef={() => aboutOpenerRef.current}
               />
-            </Suspense>
+            </Loading>
           </Show>
           <Show when={helpDialogMounted()}>
-            <Suspense>
+            <Loading>
               <HelpCenterDialog
                 open={helpOpen()}
                 onClose={() => setHelpOpen(false)}
                 openExternal={isDesktopApp ? openExternal : undefined}
+                restoreFocusRef={() => helpReturnFocus?.()}
               />
-            </Suspense>
+            </Loading>
           </Show>
           <Show when={updateDialogMounted()}>
-            <Suspense>
+            <Loading>
               <UpdateDialog
                 adapter={updateAdapter}
                 appName="Cortana"
@@ -2912,10 +2924,10 @@ function CortanaApplication() {
                 onOpenChange={setUpdateDialogOpen}
                 restoreFocusRef={() => updateDialogOpenerRef.current}
               />
-            </Suspense>
+            </Loading>
           </Show>
           <Show when={commandPaletteMounted()}>
-            <Suspense>
+            <Loading>
               <CommandPalette
                 open={commandPaletteOpen()}
                 finalFocus={commandPaletteOriginRef}
@@ -2929,7 +2941,7 @@ function CortanaApplication() {
                 }}
                 onOpenSettings={() => setView('settings')}
               />
-            </Suspense>
+            </Loading>
           </Show>
         </div>
       </ApplicationShell>
@@ -3134,7 +3146,7 @@ export function ServiceHealthIndicator(incoming: {
   embeddingRequired?: boolean
   onOpen: () => void
 }) {
-  const props = mergeProps(
+  const props = merge(
     {
       embeddingRequired: true,
     },

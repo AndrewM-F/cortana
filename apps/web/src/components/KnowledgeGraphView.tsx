@@ -1,7 +1,6 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from '@adea-ai/ui/components/ui/tooltip'
-import { Database, FileText, FolderTree, Search } from 'lucide-solid'
-import { createComputed, createMemo, createSignal, For, Match, Show, Switch } from 'solid-js'
-import { createStore, reconcile } from 'solid-js/store'
+import { Database, FileText, FolderTree, Search } from '@lucide/solid'
+import { createMemo, createProjection, createSignal, For, Match, Show, Switch } from 'solid-js'
 
 import {
   ActionButton as Button,
@@ -67,11 +66,14 @@ export default function KnowledgeGraphView(props: {
   // a grid cell stretches the wrapper and the select fills it.
   const selectCell = () => (compactGraph() ? 'grid min-w-35 flex-1' : 'grid max-w-42.5 min-w-0')
   const edgeKindOptions = () => graphEdgeKindOptions(props.graph?.derivation?.enabled_edge_kinds)
-  const [visibleCount, setVisibleCount] = createSignal(12)
   const [filter, setFilter] = createSignal('')
   const [kindFilter, setKindFilter] = createSignal<BrainGraphNode['kind'] | 'all'>('all')
-  const [selectedNodeId, setSelectedNodeId] = createSignal<string | null>(null)
   const usingEvidenceFallback = () => props.graph === null
+  // A plain accessor, not an inline ternary: the compiler wraps a conditional
+  // prop in a memo, and NativeSelect reads its value inside onSettled, where
+  // creating one throws in dev builds (PRIMITIVE_IN_FORBIDDEN_SCOPE).
+  const minConfidenceValue = () =>
+    props.graphMinConfidence == null ? 'all' : String(props.graphMinConfidence)
   const graphNodes = createMemo<BrainGraphNode[]>(
     () =>
       props.graph?.nodes ??
@@ -119,33 +121,26 @@ export default function KnowledgeGraphView(props: {
     }
     return matches
   })
+  // A new filter starts the window over at the first twelve nodes.
+  const [visibleCount, setVisibleCount] = createSignal(() => {
+    kindFilter()
+    normalizedFilter()
+    return 12
+  })
   // Revalidation can reorder nodes even when the set is unchanged; keying the
   // reset on nodes[0] cleared an active selection mid-interaction. Only drop
   // the selection when the selected node actually leaves the filtered set.
-  createComputed(() => {
-    kindFilter()
-    normalizedFilter()
-    setVisibleCount(12)
-  })
-  createComputed(() => {
-    const selected = selectedNodeId()
-    if (
-      selected &&
-      (usingEvidenceFallback() || !filteredNodes().some((node) => node.id === selected))
-    ) {
-      setSelectedNodeId(null)
-    }
-  })
+  const [selectedNodeId, setSelectedNodeId] = createSignal<string | null>((selected) =>
+    selected && !usingEvidenceFallback() && filteredNodes().some((node) => node.id === selected)
+      ? selected
+      : null
+  )
   // The graph revalidates (SWR) while a node may be focused or selected, and
   // every fetch returns fresh node objects. Reconcile by id so an unchanged
   // revalidation keeps row identity; a rebuilt button would drop focus and
-  // lose the pending keyboard activation.
-  // A computation, not an effect: the reconciled list follows the filter in the
-  // same update, so the empty states can read it without a one-tick lag.
-  const [stableNodes, setStableNodes] = createStore<GraphNodeLike[]>([])
-  createComputed(() => {
-    setStableNodes(reconcile(filteredNodes(), { key: 'id' }))
-  })
+  // lose the pending keyboard activation. A projection follows the filter in
+  // the same update, so the empty states can read it without a one-tick lag.
+  const stableNodes = createProjection<GraphNodeLike[]>(() => filteredNodes(), [], { key: 'id' })
   const nothingToShow = () => filteredNodes().length === 0
   const nodes = createMemo((): GraphNodeLike[] => stableNodes.slice(0, visibleCount()))
   const visibleNodeIds = createMemo(() => new Set(nodes().map((node) => node.id)))
@@ -208,8 +203,8 @@ export default function KnowledgeGraphView(props: {
         <Match when>
           <div
             class="graph-view"
-            data-compact={compactGraph() || undefined}
-            data-selected={!!activeGraphNode() || undefined}
+            data-compact={compactGraph() ? 'true' : undefined}
+            data-selected={activeGraphNode() ? 'true' : undefined}
           >
             <Show when={!compactGraph() && visibleEdges().length > 0}>
               <svg class="graph-links" viewBox="0 0 100 100" aria-hidden="true">
@@ -307,11 +302,7 @@ export default function KnowledgeGraphView(props: {
                         size="sm"
                         class="w-full"
                         aria-label="Filter graph minimum confidence"
-                        value={
-                          props.graphMinConfidence == null
-                            ? 'all'
-                            : String(props.graphMinConfidence)
-                        }
+                        value={minConfidenceValue()}
                         onChange={(event) =>
                           props.onGraphMinConfidenceChange?.(
                             event.target.value === 'all' ? null : Number(event.target.value)
@@ -501,7 +492,7 @@ export default function KnowledgeGraphView(props: {
                       variant={selectedNodeId() === node.id ? 'default' : 'outline'}
                       size="lg"
                       type="button"
-                      aria-pressed={selectedNodeId() === node.id}
+                      aria-pressed={selectedNodeId() === node.id ? 'true' : 'false'}
                       aria-label={`${node.document_id ? 'Open document' : node.kind === 'workspace' ? 'Focus workspace' : node.kind === 'source' ? 'Focus source' : 'Open evidence'}: ${node.label}`}
                       tooltip={
                         node.document_id

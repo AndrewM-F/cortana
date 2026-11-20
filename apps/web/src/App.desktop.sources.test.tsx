@@ -1,6 +1,6 @@
 import { isActionDisabled } from './test/actionState'
 import { expect, test } from 'bun:test'
-import { fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { fireEvent, render, screen, waitFor, within } from './test/render'
 import { demoStatus } from './demo/demo'
 import { desktopSettings } from './test/fixtures'
 import { activeView } from './test/activeView'
@@ -290,12 +290,16 @@ test('connecting a provider collects its files before persisting and authorizing
         token_path: '/Users/you/.config/cortana/google-calendar-token.json',
       })
     )
-    expect(
-      screen.queryByRole('dialog', {
-        name: 'Choose a source type',
-      })
-    ).toBeNull()
-    expect(screen.getByText('Authorization · running')).toBeTruthy()
+    // The authorization call returns before its result is committed, so the
+    // chooser closes and the job shows on the next flush.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', {
+          name: 'Choose a source type',
+        })
+      ).toBeNull()
+    )
+    expect(await screen.findByText('Authorization · running')).toBeTruthy()
   } finally {
     state.settings = originalSettings
     state.sourceJob = null
@@ -1656,7 +1660,7 @@ test('a failed source cancellation returns the operation to running so it can be
     fireEvent.click(await screen.findByRole('button', { name: 'Test connection' }))
     const running = await screen.findByText(/Connection check · running/)
     const card = running.closest('.source-validation-job') as HTMLElement
-    const cancel = within(card).getByRole('button', { name: 'Cancel', exact: true })
+    const cancel = within(card).getByRole('button', { name: 'Cancel' })
     fireEvent.click(cancel)
     expect(await activeView().findByText('Cancellation unavailable')).toBeTruthy()
     await waitFor(() => expect(isActionDisabled(cancel)).toBe(false))
@@ -1763,9 +1767,11 @@ test('navigation keys in the source limit fields stay with the field', async () 
         expect(fireEvent.keyDown(input, { key }), `${input.id} ${key}`).toBe(true)
       }
     }
-    // The accordion still owns the keys on its own trigger.
+    // The field guard leaves the accordion's own trigger alone. The ui-sdk
+    // accordion (Solid 2) does not claim arrow keys on its trigger, so the
+    // key goes through uncancelled there as well.
     const trigger = screen.getByRole('button', { name: /Advanced source settings/ })
-    expect(fireEvent.keyDown(trigger, { key: 'ArrowDown' })).toBe(false)
+    expect(fireEvent.keyDown(trigger, { key: 'ArrowDown' })).toBe(true)
   } finally {
     window.confirm = originalConfirm
     state.settings = originalSettings

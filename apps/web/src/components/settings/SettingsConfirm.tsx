@@ -1,4 +1,5 @@
-import { createContext, createSignal, onCleanup, useContext, type JSX } from 'solid-js'
+import { createContext, createSignal, onCleanup, useContext } from 'solid-js'
+import { type JSX } from '@solidjs/web'
 
 import {
   AlertDialog,
@@ -160,7 +161,7 @@ function SettingsConfirmHost(props: { children: JSX.Element }) {
   }
 
   return (
-    <SettingsConfirmContext.Provider value={confirm}>
+    <SettingsConfirmContext value={confirm}>
       {props.children}
       <AlertDialog open={Boolean(pending())} onOpenChange={(open) => !open && settle(false)}>
         <AlertDialogContent>
@@ -190,7 +191,7 @@ function SettingsConfirmHost(props: { children: JSX.Element }) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </SettingsConfirmContext.Provider>
+    </SettingsConfirmContext>
   )
 }
 

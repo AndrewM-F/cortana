@@ -202,7 +202,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.159.9 published dist/NOTICE
+# @adea-ai/ui 0.160.1 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -231,7 +231,7 @@ KiroCrew (https://github.com/kirodotdev/KiroCrew):
 
 The translation is deliberate and total: KiroCrew's React components and its
 bespoke CSS custom properties are re-expressed here as SolidJS components built
-on Kobalte and corvu primitives, styled through the shadcn/ui semantic token
+on ui-sdk primitives, styled through the shadcn/ui semantic token
 vocabulary carried in OKLCH. No KiroCrew source file is reproduced verbatim.
 
 ## Consumed libraries
@@ -239,10 +239,9 @@ vocabulary carried in OKLCH. No KiroCrew source file is reproduced verbatim.
 Components are built on these upstream dependencies, which are consumed rather
 than copied:
 
-    Kobalte (@kobalte/core)        MIT License
-    corvu (@corvu/*)               MIT License
-    SolidJS (solid-js)             MIT License
-    lucide (lucide-solid)          ISC License
+    ui-sdk (@ui-sdk/solid, core)   Apache License 2.0
+    SolidJS (solid-js, @solidjs/web) MIT License
+    lucide (@lucide/solid)         ISC License
     Tailwind CSS                   MIT License
     cn (cn@0.4.0)                  MIT License; generated tables retain the
                                    upstream notice in `src/lib/cn-tables.generated.ts`
@@ -319,7 +318,7 @@ on focus/blur. Solid owner cleanup replaces React effects/ref ownership; native
 propagation replaces React's synthetic-event half. A repeated compositionend
 replaces the previous timer so an older expiry cannot release the latest window.
 The document-latch/focus-trap branch is not copied: this is one textarea's send
-binding, and maintained Kobalte primitives retain overlay focus authority.
+binding, and maintained ui-sdk primitives retain overlay focus authority.
 
 Browser integration tests translate relevant cases from
 `website/src/test/SideChat.imeEnter.test.tsx` and the lifecycle/window cases in
@@ -373,7 +372,7 @@ Destination: packages/ui/src/components/conversation/busy-send-button.tsx
 
 The split fire/mode-picker structure, descriptions, independent disabled-fire
 state, selected radio treatment and conditional alternate-action hint are
-substantially translated to Solid and the shared design system. Kobalte owns
+substantially translated to Solid and the shared design system. ui-sdk owns
 portal positioning, arrow navigation, dismissal and focus restoration. Its
 Tab prevention lacks row cycling, so the donor cycle is translated as a scoped
 menu handler over enabled rows; no document listener or manual focus trap.
@@ -401,7 +400,7 @@ visible labeled restoration and first-line draft preview. The input and shelf
 unmount while collapsed; the host retains the draft. Menu actions and focus
 restore translate applicable cases from `ChatInput.collapse.test.tsx`.
 
-Solid ownership and maintained Kobalte menus replace React/motion/manual portals.
+Solid ownership and maintained ui-sdk menus replace React/motion/manual portals.
 A scoped control replaces the global composer lookup and expand broadcast,
 avoiding ambiguous focus when two conversations are present. Controlled host
 collapse replaces localStorage; no shared preference, session store, runtime,
@@ -453,7 +452,7 @@ behavior from `website/src/components/ChatInput.tsx`,
 Retained: plain-text thresholded paste, trailing-blank cleanup, raw-paste
 bypass, standalone and quote-prefix placement, atomic token deletion and
 navigation, selection snapping, expansion, pruning and expanded copy/cut. The
-Solid mirror and Kobalte tooltip retain the aria-hidden highlight, dwell and
+Solid mirror and ui-sdk tooltip retain the aria-hidden highlight, dwell and
 caret previews, touch suppression, dismissal and `aria-describedby` association.
 `AtomicChatComposer` emits a single controlled `{ text, blocks }` transaction
 and submits a captured text/action/block snapshot; hosts supply IDs, state and
@@ -477,7 +476,7 @@ translated from Zeron (https://github.com/zeronsh/zeron), pinned at:
     crates/ui/src/settings/widgets.rs
 
 This preserves Adea's previously accepted Zeron port. Rust/GPUI rendering is
-re-expressed in Solid and Kobalte with semantic design-system tokens and palettes
+re-expressed in Solid and ui-sdk with semantic design-system tokens and palettes
 supplied by the host from @adea-ai/themes. The library imports theme types only;
 it does not acquire GPUI, global theme storage, normalization or native effects.
 Save/Cancel/Reset, custom accent validation, reduced transparency and capability
@@ -639,7 +638,7 @@ application adoption remain separate gates under UI issue #22.
 fractional frames, horizontal/vertical offsets and exact node references are
 retained; ratio repair uses the accepted 0.1–0.9 range rather than Muxy's 0–1.
 `split-layout.tsx` adapts the accepted Adea pane-header/close/focus behavior
-through generic callbacks, stable keyed leaf owners and Corvu separators.
+through generic callbacks, stable keyed leaf owners and ui-sdk separators.
 It excludes application commands, persistence, harness/thread authority and
 manual pointer listeners. This renderer is independently written against the
 accepted model; it is not a port of Muxy's native UI or an additional layout tree.
@@ -673,7 +672,7 @@ host-restorable explicit pins, distinct request counting, tool-payload unmountin
 mounted interim prose, and visible host-marked actionable or interactive rows.
 The host supplies row identity, redaction, conclusion and call classifications;
 the renderer owns no protocol parser, permission, session, event or success
-authority. Solid/Kobalte-compatible controls and keyed row owners replace React,
+authority. Solid/ui-sdk-compatible controls and keyed row owners replace React,
 Redux and Framer Motion ownership. Relevant test contracts come from
 `website/src/test/groupDisplayItems.test.ts`,
 `website/src/test/groupDisplayItems.structuralSharing.test.ts`,
@@ -814,7 +813,7 @@ from React to Solid onto this library's InputGroup, Button and ActionButton.
 from t3code at revision `ff7aa5ace3`, under the MIT License, Copyright (c)
 2026 T3 Tools Inc., reproduced in the floating preview section above.
 
-# @adea-ai/app-framework 0.46.12 published NOTICE
+# @adea-ai/app-framework 0.47.0 published NOTICE
 
 App framework
 

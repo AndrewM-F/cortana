@@ -1,7 +1,7 @@
 import { isActionDisabled } from './test/actionState'
 import { act } from './test/act'
 import { expect, spyOn, test } from 'bun:test'
-import { fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { fireEvent, render, screen, waitFor, within } from './test/render'
 import { desktopSettings } from './test/fixtures'
 import type { DesktopServiceReport } from './types'
 import {

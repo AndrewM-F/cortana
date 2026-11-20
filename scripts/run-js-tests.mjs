@@ -45,10 +45,10 @@ if (tests.length === 0) {
 const bun = process.env.BUN_BIN || (process.versions.bun ? process.execPath : 'bun')
 const bunArgs = [
   'test',
-  // Solid apps must resolve the browser build of solid-js/web (and Kobalte),
+  // Solid apps must resolve the browser build of solid-js and @solidjs/web,
   // not the server build Bun picks by default in a non-browser environment.
   // Shared UI consumers resolve the installed package exports; the browser
-  // condition also keeps their Solid/Kobalte dependencies on the DOM build.
+  // condition also keeps their Solid and ui-sdk dependencies on the DOM build.
   '--conditions=browser',
   '--isolate',
   '--parallel=1',

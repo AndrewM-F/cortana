@@ -1,6 +1,6 @@
 import { act } from './test/act'
 import { afterEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor } from './test/render'
 import { demoStatus } from './demo/demo'
 import { firstDocumentsPage } from './test/fixtures'
 

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, render, screen, waitFor } from '../../test/render'
 import { createSignal } from 'solid-js'
 import { desktopSettings } from '../../test/fixtures'
 import type { DesktopSettings, SourceSettings } from '../../types'

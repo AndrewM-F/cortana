@@ -1,5 +1,5 @@
 import { EntityIcon } from '@adea-ai/ui/components/ui/entity-icon'
-import { createMemo, createSignal, onCleanup, onMount } from 'solid-js'
+import { createMemo, createSignal, onSettled } from 'solid-js'
 
 import type { WorkspaceSettings } from './types'
 import { LOGO_EVENT, readWorkspaceLogo } from './preferences/workspaceLogoStore'
@@ -19,13 +19,13 @@ export function WorkspaceLogo(props: {
   })
   const size = () => ({ small: 'xs', medium: 'md', large: 'xl' } as const)[props.size ?? 'medium']
 
-  onMount(() => {
-    // Captures the component's setVersion; hoisting past onMount would lose it.
+  onSettled(() => {
+    // Captures the component's setVersion; hoisting out of onSettled would lose it.
     // The memo already read the stored logo, so only later changes re-read it.
     // oxlint-disable-next-line unicorn/consistent-function-scoping
     const refresh = () => setVersion((current) => current + 1)
     window.addEventListener(LOGO_EVENT, refresh)
-    onCleanup(() => window.removeEventListener(LOGO_EVENT, refresh))
+    return () => window.removeEventListener(LOGO_EVENT, refresh)
   })
 
   return (

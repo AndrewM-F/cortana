@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, screen } from 'solid-testing-library'
+import { cleanup, render, screen } from '../../test/render'
 
 import type { BrainStatus, SourceSyncSummary } from '../../types'
 import { StatusGlyph } from '../settings/SettingsWorkflowShared'

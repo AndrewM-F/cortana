@@ -7,17 +7,14 @@ import {
   AccordionTrigger,
   AccordionContent,
 } from '@adea-ai/ui/components/ui/accordion'
-import { Pause, Play, RefreshCw, Search, ShieldCheck } from 'lucide-solid'
+import { Pause, Play, RefreshCw, Search, ShieldCheck } from '@lucide/solid'
 import {
-  batch,
-  createComputed,
   createEffect,
   createMemo,
   createSignal,
   For,
-  on,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
   untrack,
 } from 'solid-js'
@@ -166,23 +163,19 @@ function CandidateQueue(props: {
   // A new view (search, filter or scope) starts at the top once its results
   // replace the previous queue; a refresh of the same view keeps the scroll.
   createEffect(
-    on(
-      () => props.viewKey,
-      () => {
-        setScrollTop(0)
-        if (viewportRef) viewportRef.scrollTop = 0
-      },
-      { defer: true }
-    )
+    () => props.viewKey,
+    () => {
+      setScrollTop(0)
+      if (viewportRef) viewportRef.scrollTop = 0
+    },
+    { defer: true }
   )
-  onMount(() => {
+  onSettled(() => {
     const viewportObserver = new ResizeObserver(([entry]) => {
       if (entry.contentRect.height > 0) setViewportHeight(entry.contentRect.height)
     })
     if (viewportRef) viewportObserver.observe(viewportRef)
-    onCleanup(() => {
-      viewportObserver.disconnect()
-    })
+    return () => viewportObserver.disconnect()
   })
   const updateSelection = (candidate: MemoryCandidate, checked: boolean) => {
     const next = new Set(props.selectedIds)
@@ -197,10 +190,10 @@ function CandidateQueue(props: {
         <ScrollArea
           ref={(element) => (viewportRef = element)}
           class="h-90"
-          tabIndex={-1}
+          tabindex={-1}
           role="list"
           aria-label="Memory candidate queue"
-          aria-busy={props.loading}
+          aria-busy={props.loading ? 'true' : undefined}
           onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         >
           <VirtualWindow totalSize={range().totalHeight} offset={range().offsetTop}>
@@ -343,9 +336,6 @@ export function MemoryReview(props: {
   const [canonical, setCanonical] = createSignal<AgentMemory[]>([])
   const [canonicalTruncated, setCanonicalTruncated] = createSignal(false)
   const [derived, setDerived] = createSignal<DerivedMemoryResponse | null>(null)
-  const [classification, setClassification] = createSignal<MemoryCandidateClassification | null>(
-    null
-  )
   const [selectedId, setSelectedId] = createSignal('')
   const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set())
   const [view, setView] = createSignal<QueueView>('all')
@@ -356,13 +346,12 @@ export function MemoryReview(props: {
   const [canControl, setCanControl] = createSignal(false)
   const [error, setError] = createSignal('')
   const [notice, setNotice] = createSignal('')
-  const [policy, setPolicy] = createSignal({
-    ...DEFAULT_POLICY,
+  // The edited policy keeps its other fields when the host changes maxActive.
+  const [policy, setPolicy] = createSignal<typeof DEFAULT_POLICY>((current) => ({
+    ...(current ?? DEFAULT_POLICY),
     maxActive: props.maxActive ?? DEFAULT_POLICY.maxActive,
-  })
+  }))
   const [editing, setEditing] = createSignal(false)
-  const [editTitle, setEditTitle] = createSignal('')
-  const [editContent, setEditContent] = createSignal('')
   let refreshVersion = 0
   let disposed = false
   onCleanup(() => {
@@ -422,41 +411,40 @@ export function MemoryReview(props: {
     }
   }
 
-  createEffect(() => {
-    // Re-fetch (debounced) whenever the client, project, query, or view changes.
-    client()
-    void props.project
-    query()
-    view()
-    ++refreshVersion
-    // The visible queue stays until the new results replace it, so typing a
-    // search does not blank the list on every keystroke. Actions wait for the
-    // refresh (they are disabled while loading), and the bulk selection is
-    // cleared because it may name candidates the new view excludes.
-    batch(() => {
+  // Re-fetch (debounced) whenever the client, project, query, or view changes.
+  createEffect(
+    () => ({
+      client: client(),
+      project: props.project,
+      query: query(),
+      view: view(),
+      delay: props.refreshDelayMs ?? REFRESH_DEBOUNCE_MS,
+    }),
+    ({ delay }) => {
+      ++refreshVersion
+      // The visible queue stays until the new results replace it, so typing a
+      // search does not blank the list on every keystroke. Actions wait for the
+      // refresh (they are disabled while loading), and the bulk selection is
+      // cleared because it may name candidates the new view excludes.
       setLoading(true)
       setError('')
       setNotice('')
       setSelectedIds(new Set<string>())
       setEditing(false)
-    })
-    const timer = window.setTimeout(
-      () => void refresh(true),
-      props.refreshDelayMs ?? REFRESH_DEBOUNCE_MS
-    )
-    onCleanup(() => {
-      ++refreshVersion
-      window.clearTimeout(timer)
-    })
-  })
+      const timer = window.setTimeout(() => void refresh(true), delay)
+      return () => {
+        ++refreshVersion
+        window.clearTimeout(timer)
+      }
+    }
+  )
 
-  createEffect(() => {
-    client()
-    void props.project
-    // A different client or project is a different memory: drop every layer,
-    // the candidate queue included, instead of showing the previous one.
-    loadedScope = null
-    batch(() => {
+  createEffect(
+    () => [client(), props.project] as const,
+    () => {
+      // A different client or project is a different memory: drop every layer,
+      // the candidate queue included, instead of showing the previous one.
+      loadedScope = null
       setCandidates([])
       setSelectedId('')
       setCanonical([])
@@ -464,13 +452,9 @@ export function MemoryReview(props: {
       setDerived(null)
       setPaused(false)
       setCanControl(false)
-    })
-  })
-
-  createComputed(() => {
-    const maxActive = props.maxActive ?? DEFAULT_POLICY.maxActive
-    setPolicy((current) => ({ ...current, maxActive }))
-  })
+    },
+    { defer: true }
+  )
 
   const selected = () => candidates().find((candidate) => candidate.id === selectedId())
   // Every refresh returns new candidate objects. Keying the selection on its id
@@ -481,36 +465,43 @@ export function MemoryReview(props: {
     return current ? `${current.id}\u0000${current.status}` : ''
   })
 
-  createComputed(
-    on(selectionKey, () => {
-      const current = untrack(selected)
-      batch(() => {
-        setEditTitle(current?.title ?? '')
-        setEditContent(current?.content ?? '')
-        setClassification(null)
-      })
-    })
+  // The edit draft and the classification belong to one selection. They reset
+  // when the key changes and take the candidate as it is at that moment: a
+  // refresh of the same candidate must not overwrite a draft being edited.
+  const [editTitle, setEditTitle] = createSignal(() => {
+    selectionKey()
+    return untrack(selected)?.title ?? ''
+  })
+  const [editContent, setEditContent] = createSignal(() => {
+    selectionKey()
+    return untrack(selected)?.content ?? ''
+  })
+  const [classification, setClassification] = createSignal<MemoryCandidateClassification | null>(
+    () => {
+      selectionKey()
+      return null
+    }
   )
 
-  createEffect(
-    on(selectionKey, () => {
-      const current = untrack(selected)
-      if (current?.status !== 'pending') return
-      let active = true
-      client()
-        .classifyCandidate(current.id)
-        .then((result) => {
-          if (active) setClassification(result)
-          return null
-        })
-        .catch(() => {
-          if (active) setClassification(null)
-        })
-      onCleanup(() => {
-        active = false
+  createEffect(selectionKey, () => {
+    // The candidate and client as they are when the selection changes; a
+    // refresh of the same candidate is not a reason to classify it again.
+    const current = untrack(selected)
+    if (current?.status !== 'pending') return
+    let active = true
+    untrack(client)
+      .classifyCandidate(current.id)
+      .then((result) => {
+        if (active) setClassification(result)
+        return null
       })
-    })
-  )
+      .catch(() => {
+        if (active) setClassification(null)
+      })
+    return () => {
+      active = false
+    }
+  })
 
   async function runAction(
     action: MemoryCandidateAction,
@@ -1047,7 +1038,7 @@ function MemoryLayers(props: {
           </Show>
         </CardHeader>
         <CardContent>
-          <ScrollArea class="max-h-65" tabIndex={-1}>
+          <ScrollArea class="max-h-65" tabindex={-1}>
             <ItemGroup listLabel="Canonical memory records">
               <For each={props.canonical.slice(0, 20)}>
                 {(memory) => (
@@ -1077,7 +1068,7 @@ function MemoryLayers(props: {
           </Text>
         </CardHeader>
         <CardContent>
-          <ScrollArea class="max-h-65" tabIndex={-1}>
+          <ScrollArea class="max-h-65" tabindex={-1}>
             <ItemGroup listLabel="Derived memory representations">
               <For each={props.derived?.representations.slice(0, 20) ?? []}>
                 {(item) => (

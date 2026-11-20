@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import solid from 'vite-plugin-solid'
+import solid from '@solidjs/vite-plugin'
 import { resolveConfig } from 'vite'
 
 import {

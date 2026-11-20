@@ -8,8 +8,8 @@ import { ItemGroup } from '@adea-ai/ui/components/ui/item'
 import { ScrollArea } from '@adea-ai/ui/components/ui/scroll-area'
 import { StatusChip, type StatusTone } from '@adea-ai/ui/components/ui/status-chip'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
-import { Download, RefreshCw } from 'lucide-solid'
-import { createEffect, createSignal, onCleanup } from 'solid-js'
+import { Download, RefreshCw } from '@lucide/solid'
+import { createSignal, onSettled } from 'solid-js'
 
 import { getDesktopAudit, getRuntimeAudit } from '../../api/settingsApi'
 import type { AuditEvent } from '../../types'
@@ -42,11 +42,13 @@ export function AuditSection() {
     setError([...new Set(errors)].join(' · '))
     setLoading(false)
   }
-  createEffect(() => {
-    queueMicrotask(() => void refresh())
-    return onCleanup(() => {
+  // The first load starts once the section has settled; unmounting retires
+  // any request still in flight so it cannot write into a disposed section.
+  onSettled(() => {
+    void refresh()
+    return () => {
       refreshRequestId += 1
-    })
+    }
   })
 
   // The events already shown here are the redacted, bounded metadata snapshots

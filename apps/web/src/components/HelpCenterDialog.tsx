@@ -10,6 +10,8 @@ export type HelpCenterDialogProps = {
   openExternal?: (url: string) => Promise<void>
   onClose: () => void
   open: boolean
+  /** Where focus goes when the dialog closes; undefined returns it to the opener. */
+  restoreFocusRef?: () => HTMLElement | undefined
 }
 
 /** The keyboard shortcuts the workspace shell actually binds. */
@@ -51,6 +53,7 @@ export function HelpCenterDialog(props: HelpCenterDialogProps) {
       shortcuts={shortcuts()}
       links={PROJECT_LINKS}
       openExternal={props.openExternal}
+      restoreFocusRef={() => props.restoreFocusRef?.()}
     />
   )
 }

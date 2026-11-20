@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, screen, within } from 'solid-testing-library'
+import { cleanup, render, screen, within } from '../../test/render'
 
 import type { AuditEvent } from '../../types'
 import { AuditList, auditOutcome } from './AuditSection'

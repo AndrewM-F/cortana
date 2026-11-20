@@ -2,7 +2,7 @@ import { isActionDisabled } from './test/actionState'
 import { act } from './test/act'
 import { searchField, submitSearch } from './test/searchMenu'
 import { afterEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from './test/render'
 import { demoEvidence, demoStatus } from './demo/demo'
 import {
   answerResponse,
@@ -160,7 +160,7 @@ async function flushAppBootstrap() {
   })
 }
 async function chooseWorkspace(id: string) {
-  // Kobalte menu triggers open on pointerdown, not click.
+  // Menu triggers open on pointerdown.
   fireEvent.pointerDown(
     screen.getByRole('button', {
       name: /^Switch workspace/,
@@ -171,8 +171,7 @@ async function chooseWorkspace(id: string) {
     // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
     name: new RegExp(name),
   })
-  // Kobalte menu items select on pointerup.
-  fireEvent.pointerUp(option)
+  fireEvent.click(option)
 }
 // The mobile rail is a modal sheet; tests that drive it must wait for the sheet
 // node rather than for a duration.
@@ -190,8 +189,8 @@ async function openMobileRail() {
 }
 
 // The rail footer keeps one utilities trigger, so its destinations are reached
-// through the menu: Kobalte opens the trigger on pointerdown and selects an item
-// on pointerup.
+// through the menu: the trigger opens on pointerdown and an item selects on
+// click.
 async function openSidebarDestination(label: string) {
   fireEvent.pointerDown(
     screen.getByRole('button', {
@@ -201,7 +200,7 @@ async function openSidebarDestination(label: string) {
   const item = await screen.findByRole('menuitem', {
     name: label === 'Settings' ? /^Settings\b/ : label,
   })
-  fireEvent.pointerUp(item)
+  fireEvent.click(item)
 }
 test('the shadcn renderer composes the real application shell and state', async () => {
   render(() => <App />)
@@ -364,7 +363,7 @@ test('source settings focus handoff completes after the mobile sources sheet clo
   )
 
   fireEvent.pointerDown(screen.getByRole('button', { name: 'Actions' }))
-  fireEvent.pointerUp(await screen.findByRole('menuitem', { name: 'Open sources' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Open sources' }))
   await screen.findByRole('dialog', { name: 'Sources and documents' })
   fireEvent.click(await screen.findByRole('button', { name: 'Source settings' }))
   await waitFor(() =>
@@ -384,7 +383,7 @@ test('a pending settings focus retry yields to newer keyboard input', async () =
   )
 
   fireEvent.pointerDown(screen.getByRole('button', { name: 'Actions' }))
-  fireEvent.pointerUp(await screen.findByRole('menuitem', { name: 'Open sources' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Open sources' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Source settings' }))
 
   const settings = document.querySelector('.settings-view')
@@ -431,7 +430,7 @@ test('mobile navigation dismisses after selecting the current destination', asyn
       name: 'Inbox',
     })
   )
-  // Kobalte restores aria-hidden on the next animation frame after the sheet
+  // The sheet restores aria-hidden after it
   // closes, so the destination can briefly be unreachable by role.
   await waitFor(() => expect(document.querySelector('[data-mobile="true"]')).toBeNull())
   await waitFor(() =>
@@ -754,8 +753,10 @@ test('keyset pagination appends the next page and document selection opens the c
       name: /Deployment playbook/,
     })
   ).toBeTruthy()
+  // The scoped request's response is committed on the next flush, after
+  // the loading text is gone, so the action may arrive a beat later.
   expect(
-    screen.getByRole('button', {
+    await screen.findByRole('button', {
       name: 'Load next page',
     })
   ).toBeTruthy()
@@ -1322,7 +1323,7 @@ test('loading the next page appends only documents that are not already listed',
   render(() => <App />)
   await waitFor(() => expect(screen.getByText('2 loaded')).toBeTruthy())
   await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
-  fireEvent.click(screen.getByRole('button', { name: 'Load next page' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Load next page' }))
   await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
   expect(
     screen.getAllByRole('option').map((option) => option.id.replace('document-option-', ''))
@@ -1336,7 +1337,7 @@ test('revalidating a remembered scope keeps the pages loaded beyond the first', 
   render(() => <App />)
   await waitFor(() => expect(screen.getByText('2 loaded')).toBeTruthy())
   await waitFor(() => expect(screen.queryByText('Loading documents…')).toBeNull())
-  fireEvent.click(screen.getByRole('button', { name: 'Load next page' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Load next page' }))
   await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
 
   const filter = screen.getByRole('textbox', { name: 'Filter documents' })
@@ -1559,11 +1560,11 @@ test('returning to Knowledge keeps every loaded page and revalidates each one', 
   render(() => <App />)
   await flushAppBootstrap()
   await waitFor(() => expect(screen.getByText('2 loaded')).toBeTruthy())
-  fireEvent.click(screen.getByRole('button', { name: 'Load next page' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Load next page' }))
   await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
   state.documentsCalls = []
-  fireEvent.click(screen.getByRole('button', { name: 'Conversations', exact: true }))
-  fireEvent.click(screen.getByRole('button', { name: 'Knowledge', exact: true }))
+  fireEvent.click(screen.getByRole('button', { name: 'Conversations' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Knowledge' }))
   // The remembered pages paint at once, without a loading state.
   expect(screen.getByText('3 loaded')).toBeTruthy()
   // Both pages are re-read along the fresh cursor chain, and none is dropped.

@@ -1,7 +1,8 @@
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
-import { RefreshCw } from 'lucide-solid'
-import { createUniqueId, lazy, Suspense, type JSX } from 'solid-js'
+import { RefreshCw } from '@lucide/solid'
+import { createUniqueId, lazy, Loading } from 'solid-js'
+import { type JSX } from '@solidjs/web'
 
 import { isLoopbackUrl } from '../../operations'
 import type { DesktopSettings } from '../../types'
@@ -328,7 +329,7 @@ function ProviderSection<T extends ProviderValue>(incoming: {
           hint="write-only; leave blank to keep existing"
           controlId={secretFieldId}
         >
-          <Suspense
+          <Loading
             fallback={
               <Input
                 id={secretFieldId}
@@ -372,7 +373,7 @@ function ProviderSection<T extends ProviderValue>(incoming: {
                   : undefined
               }
             />
-          </Suspense>
+          </Loading>
         </FormField>
       </FieldGroup>
       {props.children}

@@ -22,8 +22,8 @@ import {
   ShieldCheck,
   Trash2,
   Zap,
-} from 'lucide-solid'
-import { createEffect, createMemo, createSignal, on, onCleanup, For, Index, Show } from 'solid-js'
+} from '@lucide/solid'
+import { createEffect, createMemo, createSignal, For, Show, untrack } from 'solid-js'
 import { cn } from '@adea-ai/ui/lib/utils'
 import {
   Dialog,
@@ -161,9 +161,11 @@ const ACCESS_TONE_CLASS = {
   muted: 'text-muted-foreground',
 } as const
 const FIELD_NAVIGATION_KEYS = new Set(['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
-// The accordion root claims these keys to move between its triggers, even when they come from a
-// field inside a panel, and cancels them. That stops the number fields stepping and the text
-// fields moving their caret, so a key pressed in a field stays with the field.
+// An accordion root that moves between its triggers with these keys claims them even when they
+// come from a field inside a panel, and cancels them. That stops the number fields stepping and
+// the text fields moving their caret, so a key pressed in a field stays with the field. The
+// ui-sdk accordion under @adea-ai/ui (Solid 2) does not navigate with these keys today; the
+// guard keeps the fields working if it starts to.
 function keepNavigationKeysInFields(event: KeyboardEvent) {
   if (
     FIELD_NAVIGATION_KEYS.has(event.key) &&
@@ -425,8 +427,10 @@ export function SourcesSection(
       }
     >
   >({})
+  // The tab the section opens on; the reset effect below moves it when that
+  // workspace goes away.
   const [sourceWorkspace, setSourceWorkspace] = createSignal(
-    (() => initialSourceWorkspace(props.settings))()
+    untrack(() => initialSourceWorkspace(props.settings))
   )
   const [sourceTypeOpen, setSourceTypeOpen] = createSignal(false)
   const [sourceType, setSourceType] = createSignal<SourceKind>('filesystem')
@@ -444,7 +448,6 @@ export function SourcesSection(
   const foreground = useDesktopForeground()
   const workspaceIdList = createMemo(
     () => props.settings.workspaces.map((workspace) => workspace.id),
-    [],
     {
       equals: (previous, next) =>
         previous.length === next.length && previous.every((id, index) => id === next[index]),
@@ -487,54 +490,73 @@ export function SourcesSection(
       workspaceIdList().join(' '),
     ].join(' ')
   )
-  createEffect(
-    on(
-      workspaceResetKey,
-      () => {
-        if (
-          !sourceWorkspaceIsAssigned() &&
-          !(sourceWorkspace() === UNASSIGNED_WORKSPACE && unassignedSourceCount())
-        ) {
-          setSourceWorkspace(initialSourceWorkspace(props.settings))
-        }
-      },
-      { defer: true }
+  const workspaceNeedsReset = createMemo(() => {
+    workspaceResetKey()
+    return (
+      !sourceWorkspaceIsAssigned() &&
+      !(sourceWorkspace() === UNASSIGNED_WORKSPACE && unassignedSourceCount())
     )
+  })
+  createEffect(
+    workspaceNeedsReset,
+    (reset) => {
+      // The settings as they are when the selection lost its workspace.
+      if (reset) setSourceWorkspace(untrack(() => initialSourceWorkspace(props.settings)))
+    },
+    { defer: true }
   )
 
   // In the full Desktop shell, App owns one poller for the source-job list so
   // SourcePanel, the tray/status bar, and Settings all observe the same
   // snapshots. A standalone SettingsView still uses its local observer.
-  createEffect(() => {
-    if (!props.sourceJobs) return
-    const currentIds = new Set(props.sourceJobs.map((candidate) => candidate.id))
-    props.sourceJobs.forEach((candidate) => sharedJobIds.add(candidate.id))
-    for (const id of sharedJobIds) {
-      if (!currentIds.has(id) && id !== job()?.id) sharedJobIds.delete(id)
+  createEffect(
+    // The job ids are read here, in the compute, so the apply below only
+    // compares plain strings.
+    () => {
+      const current = job()
+      const shared = props.sourceJobs ? [...props.sourceJobs] : null
+      return {
+        shared,
+        sharedIds: shared?.map((candidate) => candidate.id) ?? [],
+        current,
+        currentId: current?.id ?? '',
+      }
+    },
+    ({ shared, sharedIds, current, currentId }) => {
+      if (!shared) return
+      const currentIds = new Set(sharedIds)
+      sharedIds.forEach((id) => sharedJobIds.add(id))
+      for (const id of sharedJobIds) {
+        if (!currentIds.has(id) && id !== currentId) sharedJobIds.delete(id)
+      }
+      // A job may have started while Settings was unmounted. Adopt the newest
+      // recovered snapshot so this section can show and cancel it immediately,
+      // instead of only locking the editor in the background.
+      if (!current) {
+        // adopt the shared poller's recovered job snapshot
+        if (shared[0]) setJob(shared[0])
+        return
+      }
+      const next = shared[sharedIds.indexOf(currentId)]
+      if (next && next !== current) {
+        // reconcile with the shared job registry snapshot
+        setJob(next)
+      } else if (!next && sharedJobIds.has(currentId)) {
+        sharedJobIds.delete(currentId)
+        setJob(null)
+      }
     }
-    // A job may have started while Settings was unmounted. Adopt the newest
-    // recovered snapshot so this section can show and cancel it immediately,
-    // instead of only locking the editor in the background.
-    if (!job()) {
-      // adopt the shared poller's recovered job snapshot
-      if (props.sourceJobs[0]) setJob(props.sourceJobs[0])
-      return
-    }
-    const next = props.sourceJobs.find((candidate) => candidate.id === job()!.id)
-    if (next && next !== job()) {
-      // reconcile with the shared job registry snapshot
-      setJob(next)
-    } else if (!next && sharedJobIds.has(job()!.id)) {
-      sharedJobIds.delete(job()!.id)
-      setJob(null)
-    }
-  })
-  createEffect(() => {
-    if (props.sourceJobs || !foreground()) return
-    if (!job() || !['running', 'cancelling'].includes(job()!.status)) return
+  )
+  const standalonePolledJob = () => {
+    if (props.sourceJobs || !foreground()) return null
+    const current = job()
+    return current && ['running', 'cancelling'].includes(current.status) ? current : null
+  }
+  createEffect(standalonePolledJob, (polled) => {
+    if (!polled) return
     let active = true
     const timer = window.setTimeout(() => {
-      void getDesktopSourceValidation(job()!.id)
+      void getDesktopSourceValidation(polled.id)
         .then((result) => {
           if (!active) return null
           applyJob(result)
@@ -546,10 +568,10 @@ export function SourcesSection(
           }
         })
     }, pollIntervals.standaloneSourceJobMs)
-    return onCleanup(() => {
+    return () => {
       active = false
       window.clearTimeout(timer)
-    })
+    }
   })
   const activeJob = () =>
     (job() && ['running', 'cancelling'].includes(job()!.status) ? job() : undefined) ??
@@ -601,21 +623,27 @@ export function SourcesSection(
   // validation must unlock a fresh plan for the selected initial-sync budget.
   // Keeping this transition here avoids coupling the flow to one polling
   // implementation and prevents duplicate plan requests on rerenders.
-  createEffect(() => {
-    if (
-      !observedJob() ||
-      observedJob()!.status !== 'succeeded' ||
-      observedJob()!.operation !== 'validation' ||
-      !initialSync() ||
-      initialSync()!.source !== observedJob()!.source
-    ) {
-      return
+  createEffect(
+    () => {
+      const observed = observedJob()
+      const flow = initialSync()
+      if (
+        !observed ||
+        observed.status !== 'succeeded' ||
+        observed.operation !== 'validation' ||
+        !flow ||
+        flow.source !== observed.source
+      ) {
+        return null
+      }
+      return { key: `${observed.id}:${flow.budget}`, source: observed.source, budget: flow.budget }
+    },
+    (next) => {
+      if (!next || validationPlanKey === next.key) return
+      validationPlanKey = next.key
+      void requestPlan(next.source, next.budget)
     }
-    const key = `${observedJob()!.id}:${initialSync()!.budget}`
-    if (validationPlanKey === key) return
-    validationPlanKey = key
-    void requestPlan(observedJob()!.source, initialSync()!.budget)
-  })
+  )
   const openInitialSync = (source: SourceSettings, budget: InitialSyncBudget = 'small') => {
     setInitialSync({
       source: source.name,
@@ -1245,7 +1273,7 @@ export function SourcesSection(
                   }
                 />
               )}
-              <Index each={props.settings.sources}>
+              <For keyed={false} each={props.settings.sources}>
                 {(source, index) => {
                   const secret = () =>
                     source().token_env
@@ -1517,7 +1545,7 @@ export function SourcesSection(
                                       value={source().name}
                                       disabled={sourceLocked() || !source().editable}
                                       required
-                                      maxLength={64}
+                                      maxlength={64}
                                       pattern="[a-z0-9][a-z0-9_-]*"
                                       onInput={(event) =>
                                         changeSource(index, {
@@ -1683,7 +1711,7 @@ export function SourcesSection(
                                       aria-label="Source label"
                                       value={source().source || ''}
                                       disabled={sourceLocked() || !source().editable}
-                                      maxLength={128}
+                                      maxlength={128}
                                       placeholder={source().name}
                                       onInput={(event) =>
                                         changeSource(index, {
@@ -1818,7 +1846,7 @@ export function SourcesSection(
                                         <Input
                                           value={source().query || ''}
                                           disabled={sourceLocked() || !source().editable}
-                                          maxLength={2048}
+                                          maxlength={2048}
                                           placeholder={
                                             source().kind === 'gmail' ? 'newer_than:1y' : ''
                                           }
@@ -2517,7 +2545,7 @@ export function SourcesSection(
                     </Show>
                   )
                 }}
-              </Index>
+              </For>
             </div>
 
             {initialSync() && initialSyncSource() && (

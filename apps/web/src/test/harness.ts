@@ -1,17 +1,29 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 
 // Mocked browser environment for Solid component tests, registered before any
-// test file (and therefore before solid-testing-library) evaluates.
+// test file (and therefore before the render helpers in ./render.ts) evaluates.
 GlobalRegistrator.register()
 
-// Kobalte waits for subtree animations before measuring floating elements.
+// The overlay primitives wait for subtree animations before measuring floating elements.
 // happy-dom does not implement the Web Animations API yet, so expose the
 // browser-compatible empty result used when no animations are active.
 if (!Element.prototype.getAnimations) {
   Element.prototype.getAnimations = () => []
 }
 
-// Kobalte's solid-presence treats a non-"none" animation-name as an active
+// Solid 2 writes an element's only text child through `textContent`, and the
+// number 0 is a text a count badge shows. Browsers write "0"; happy-dom skips
+// any falsy value and leaves the element empty, so the next count crashes
+// Solid's in-place text update. Write what a browser writes.
+const textContent = Object.getOwnPropertyDescriptor(Element.prototype, 'textContent')!
+Object.defineProperty(Element.prototype, 'textContent', {
+  ...textContent,
+  set(this: Element, value: unknown) {
+    textContent.set!.call(this, value === null || value === undefined ? value : String(value))
+  },
+})
+
+// Presence tracking treats a non-"none" animation-name as an active
 // exit animation and waits for `animationend`. happy-dom reports the empty
 // string for unset animation names, which would leave closed overlays
 // mounted forever, so normalize it to the real browser default.

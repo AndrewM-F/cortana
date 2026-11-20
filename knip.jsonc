@@ -7,15 +7,18 @@
     ".": {
       "entry": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
       "project": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
-      // scripts/run-lint.mjs (`bun run lint`) runs the oxlint binary.
-      "ignoreDependencies": ["oxlint"],
+      // scripts/run-lint.mjs (`bun run lint`) runs the oxlint binary. The
+      // Solid compiler is loaded by the @adea-ai/ui/testing/solid-transform
+      // test preload (bunfig.toml).
+      "ignoreDependencies": ["oxlint", "@solidjs/compiler"],
     },
     "apps/web": {
       "entry": ["tooling/**/*.ts"],
       "project": ["src/**/*.{ts,tsx,css}", "tooling/**/*.ts"],
       // scripts/check-web-ui-contract.mjs requires the published themes
-      // package as a direct dependency of the web app.
-      "ignoreDependencies": ["@adea-ai/themes"],
+      // package as a direct dependency of the web app. ui-sdk is installed for
+      // its docs, which AGENTS.md points to, and is not imported yet.
+      "ignoreDependencies": ["@adea-ai/themes", "@ui-sdk/core", "@ui-sdk/solid"],
     },
     "apps/desktop-electrobun": {
       "entry": ["src/bun/index.ts", "electrobun.config.ts", "scripts/*.ts", "tests/**/*.ts"],

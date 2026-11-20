@@ -1,4 +1,4 @@
-import { within } from 'solid-testing-library'
+import { within } from './render'
 
 /**
  * Queries scoped to the view on screen. The Knowledge view stays mounted but

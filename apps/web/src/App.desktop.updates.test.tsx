@@ -1,6 +1,6 @@
 import { act } from './test/act'
 import { expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from './test/render'
 import { desktopUpdate } from './test/fixtures'
 import type { DesktopUpdate } from './types'
 import {

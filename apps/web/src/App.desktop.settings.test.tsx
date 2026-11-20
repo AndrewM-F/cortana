@@ -1,7 +1,7 @@
 import { isActionDisabled } from './test/actionState'
 import { act } from './test/act'
 import { expect, test } from 'bun:test'
-import { fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { fireEvent, render, screen, waitFor, within } from './test/render'
 import userEvent from '@testing-library/user-event'
 import { shortcutLabel } from './shortcuts'
 import { resolveWorkspaceTheme } from './preferences/workspaceThemePreference'
@@ -586,11 +586,11 @@ test('advanced settings exports an explicit workspace set as a derived vault', a
     const personal = screen.getByRole('checkbox', {
       name: 'Personal',
     })
-    // Kobalte marks selection with the data-checked attribute, not aria-checked.
+    // The shared checkbox marks selection with data-checked, not aria-checked.
     expect(work.getAttribute('data-checked')).toBe('')
     expect(personal.getAttribute('data-checked')).toBe('')
     await user.click(personal)
-    // Kobalte marks selection via data-checked; an unchecked box has neither.
+    // Selection shows as data-checked; an unchecked box has neither.
     expect(personal.getAttribute('aria-checked')).toBe(null)
     fireEvent.click(
       screen.getByRole('button', {
@@ -1315,7 +1315,10 @@ test('leaving settings with edits asks in the shared dialog and cancel keeps the
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
   )
-  expect(screen.queryByRole('heading', { level: 1, name: 'Settings' })).toBeNull()
+  // The answer resolves a promise; the navigation it allows lands on the next flush.
+  await waitFor(() =>
+    expect(screen.queryByRole('heading', { level: 1, name: 'Settings' })).toBeNull()
+  )
 })
 const pressSearchShortcut = () => {
   const modifier = shortcutLabel('MOD')
@@ -1706,7 +1709,7 @@ test('workspace theme controls persist and apply per workspace', async () => {
   await waitFor(() =>
     expect(document.documentElement.getAttribute('data-theme')).toBe('catppuccin-macchiato')
   )
-  // Kobalte menus open on pointerdown and select on pointerup.
+  // Menus open on pointerdown; an item selects on click.
   fireEvent.pointerDown(
     screen.getByRole('button', {
       name: /^Switch workspace/,
@@ -1715,7 +1718,6 @@ test('workspace theme controls persist and apply per workspace', async () => {
   const personalWorkspace = await screen.findByRole('menuitemradio', {
     name: 'Personal',
   })
-  fireEvent.pointerUp(personalWorkspace)
   fireEvent.click(personalWorkspace)
   await waitFor(() =>
     expect(document.documentElement.getAttribute('data-theme')).toBe('rosepine-moon')
@@ -1774,12 +1776,10 @@ test('device default theme applies to workspaces without an override and clears 
   // Switching workspace applies its override, else the device default.
   fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
   const personalWorkspace = await screen.findByRole('menuitemradio', { name: 'Personal' })
-  fireEvent.pointerUp(personalWorkspace)
   fireEvent.click(personalWorkspace)
   await waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('adea-dark'))
   fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
   const workWorkspace = await screen.findByRole('menuitemradio', { name: 'Work' })
-  fireEvent.pointerUp(workWorkspace)
   fireEvent.click(workWorkspace)
   await waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('nord'))
   fireEvent.change(workTheme, { target: { value: 'dracula' } })
@@ -1870,12 +1870,10 @@ test('device default theme still applies when storage rejects the write, and rec
     // Personal keeps its stored override, which the failed device write never touched.
     fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
     const personalWorkspace = await screen.findByRole('menuitemradio', { name: 'Personal' })
-    fireEvent.pointerUp(personalWorkspace)
     fireEvent.click(personalWorkspace)
     await waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('dracula'))
     fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
     const workWorkspace = await screen.findByRole('menuitemradio', { name: 'Work' })
-    fireEvent.pointerUp(workWorkspace)
     fireEvent.click(workWorkspace)
     await waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('nord'))
     // An override whose write fails is applied for the session as well, and clearing it

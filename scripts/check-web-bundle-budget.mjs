@@ -72,7 +72,10 @@ export function verifyWebBundleBudget() {
     // render once a search returns) measured 520,189 → 511,876 (2026-11-10).
     // Moving the logo upload/compression code out of the shell's logo store
     // measured 525,003 → 521,625 (2026-11-13).
-    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 525_000],
+    // Solid 2 (a larger @solidjs/web runtime) and ui 0.160, which rebuilds every overlay,
+    // menu and form primitive on ui-sdk in place of Kobalte, corvu and Floating UI:
+    // 521,625 → 636,167 (2026-11-20, ui 0.160.1, app-framework 0.47.0).
+    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 645_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
     // Shared-ui growth through 0.113.0 (the update-channel composite) measured
@@ -82,7 +85,8 @@ export function verifyWebBundleBudget() {
     // Themes 0.12 gives every catalogue theme the syntax colours of its own VS Code
     // theme, and ui 0.157 / app-framework 0.43 paint them and import VS Code theme
     // files: 915,995 → 952,489 (2026-11-14), mostly the lazy theme catalogue chunk.
-    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 965_000],
+    // The same Solid 2 and ui-sdk move as above: 952,489 → 1,145,824 (2026-11-20).
+    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_160_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme
     // CSS plus the deleted local theme blocks measured 207,033 (2026-09-28).

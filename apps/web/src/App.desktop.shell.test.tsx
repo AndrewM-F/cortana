@@ -1,7 +1,7 @@
 import { act } from './test/act'
 import { findSearchField } from './test/searchMenu'
 import { expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from './test/render'
 import { shortcutLabel } from './shortcuts'
 import { desktopInfo, desktopSettings } from './test/fixtures'
 import {
@@ -341,7 +341,8 @@ test('the title bar carries the workspace picker with its own mark', async () =>
     name: /^Switch workspace/,
   })
   expect(picker.closest('[data-slot="shell-top-bar"]')).not.toBeNull()
-  expect(picker.querySelector('[data-workspace-logo]')).not.toBeNull()
+  // The mark draws once the workspace inventory has been committed.
+  await waitFor(() => expect(picker.querySelector('[data-workspace-logo]')).not.toBeNull())
   expect(
     document.querySelector('[data-slot="shell-rail"] [aria-label^="Switch workspace"]')
   ).toBeNull()
@@ -714,7 +715,6 @@ test('switching workspace with a source selected reads documents once, for the n
     fireEvent.pointerDown(screen.getByRole('button', { name: /^Switch workspace/ }))
     const personal = await screen.findByRole('menuitemradio', { name: 'Personal' })
     await act(async () => {
-      fireEvent.pointerUp(personal)
       fireEvent.click(personal)
       await Promise.resolve()
     })
@@ -736,7 +736,7 @@ test('an Escape a nested popover already handled leaves the sources drawer open'
     render(() => <App />)
     await flushDesktopBootstrap()
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Actions' }))
-    fireEvent.pointerUp(await screen.findByRole('menuitem', { name: 'Open sources' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Open sources' }))
     await screen.findByRole('dialog', { name: 'Sources and documents' })
     // The nested layer (a menu or popover inside the drawer) closed itself and
     // marked the key handled before it reached the window.

@@ -1,5 +1,6 @@
-import { ErrorBoundary, type JSX } from 'solid-js'
-import { AlertTriangle } from 'lucide-solid'
+import { createEffect, Errored } from 'solid-js'
+import type { JSX } from '@solidjs/web'
+import { AlertTriangle } from '@lucide/solid'
 
 import { EmptyState } from '@adea-ai/ui/components/ui/empty'
 
@@ -10,9 +11,13 @@ import { EmptyState } from '@adea-ai/ui/components/ui/empty'
  */
 export function AppErrorBoundary(props: { detail?: string; children: JSX.Element }) {
   return (
-    <ErrorBoundary
+    <Errored
       fallback={(error) => {
-        console.error('Cortana renderer failed', error)
+        // The error is an accessor; log it from an effect so each error that
+        // reaches this boundary is reported once, outside the render.
+        createEffect(error, (caught) => {
+          console.error('Cortana renderer failed', caught)
+        })
         return (
           <main class="flex h-full w-full">
             <EmptyState
@@ -28,6 +33,6 @@ export function AppErrorBoundary(props: { detail?: string; children: JSX.Element
       }}
     >
       {props.children}
-    </ErrorBoundary>
+    </Errored>
   )
 }

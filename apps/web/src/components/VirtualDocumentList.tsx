@@ -1,18 +1,18 @@
 import { VirtualWindow } from '@adea-ai/ui/components/layout/virtual-window'
-import { FileText } from 'lucide-solid'
+import { FileText } from '@lucide/solid'
 import {
   type Accessor,
   type Setter,
-  createComputed,
   createEffect,
   createMemo,
   createRoot,
   createSignal,
   For,
   getOwner,
-  on,
   onCleanup,
-  onMount,
+  onSettled,
+  runWithOwner,
+  untrack,
 } from 'solid-js'
 
 import type { BrainDocumentSummary } from '../types'
@@ -23,8 +23,24 @@ import { ScrollArea } from '@adea-ai/ui/components/ui/scroll-area'
 
 const DEFAULT_ROW_HEIGHT = 28
 
+/**
+ * ListRow names its open tooltip in the row's `aria-describedby`; the tip is
+ * open while that element carries ui-sdk's `data-open`.
+ */
+function tooltipOpen(row: HTMLElement) {
+  const ids = row.getAttribute('aria-describedby')?.split(/\s+/) ?? []
+  return ids.some((id) => id && document.getElementById(id)?.hasAttribute('data-open'))
+}
+
 type RowBinding = { document: BrainDocumentSummary; index: Accessor<number> }
-type PooledRow = { node: HTMLButtonElement; bind: Setter<RowBinding>; dispose: () => void }
+type PooledRow = {
+  /** The row's own wrapper: the button plus its on-demand tooltip parts. */
+  holder: HTMLElement
+  /** The row button, measured for the window's row height. */
+  node: HTMLButtonElement
+  bind: Setter<RowBinding>
+  dispose: () => void
+}
 
 export function VirtualDocumentList(props: {
   documents: BrainDocumentSummary[]
@@ -47,8 +63,9 @@ export function VirtualDocumentList(props: {
   const [viewportHeight, setViewportHeight] = createSignal(240)
   // The panel keeps the list mounted while a scope has no rows; the next
   // scope's rows start from the top, as a freshly mounted list did.
-  createComputed(() => {
-    if (props.documents.length > 0) return
+  const empty = createMemo(() => props.documents.length === 0)
+  createEffect(empty, (isEmpty) => {
+    if (!isEmpty) return
     pendingScrollTop = 0
     setScrollTop(0)
     if (viewportRef) viewportRef.scrollTop = 0
@@ -78,14 +95,19 @@ export function VirtualDocumentList(props: {
   })
 
   // Keep the keyboard cursor aligned with the external selection.
-  createComputed(
-    on([() => props.selectedDocument, selectedIndex], ([, index]) => {
+  createEffect(
+    () => [props.selectedDocument, selectedIndex()] as const,
+    ([, index]) => {
       setActiveIndex(index)
-      if (keyboardFocused()) scrollIndexIntoView(index)
-    })
+      // Focus and geometry are read as they are when the selection moves; they
+      // are not reasons to move the cursor again, so they stay out of the compute.
+      untrack(() => {
+        if (keyboardFocused()) scrollIndexIntoView(index)
+      })
+    }
   )
 
-  onMount(() => {
+  onSettled(() => {
     const observer = new ResizeObserver(([entry]) => {
       const height = entry?.contentRect.height ?? 0
       // A hidden view reports 0: keep the last window so the mounted rows
@@ -96,11 +118,11 @@ export function VirtualDocumentList(props: {
       if (viewportRef && viewportRef.scrollTop !== scrollTop()) viewportRef.scrollTop = scrollTop()
     })
     observer.observe(viewportRef!)
-    onCleanup(() => {
+    return () => {
       observer.disconnect()
       if (scrollFrame !== null) window.cancelAnimationFrame(scrollFrame)
       if (prefetchTimer !== null) window.clearTimeout(prefetchTimer)
-    })
+    }
   })
 
   // Hover is a weaker open-intent signal than a click or arrow key, so the
@@ -139,20 +161,48 @@ export function VirtualDocumentList(props: {
     setScrollTop(viewport.scrollTop)
   }
 
-  function keepActiveInViewport(top: number) {
-    if (!props.documents.length) return
-    const height = viewportRef?.clientHeight || viewportHeight()
-    const first = Math.min(props.documents.length - 1, Math.floor(Math.max(0, top) / rowHeight()))
+  function clampActiveToViewport(viewport: {
+    top: number
+    height: number
+    row: number
+    length: number
+  }) {
+    const { top, height, row, length } = viewport
+    if (!length) return
+    const first = Math.min(length - 1, Math.floor(Math.max(0, top) / row))
     const last = Math.min(
-      props.documents.length - 1,
-      Math.max(first, Math.ceil((Math.max(0, top) + height) / rowHeight()) - 1)
+      length - 1,
+      Math.max(first, Math.ceil((Math.max(0, top) + height) / row) - 1)
     )
     setActiveIndex((current) => Math.max(first, Math.min(last, current)))
   }
 
-  createEffect(() => {
-    if (keyboardFocused()) keepActiveInViewport(scrollTop())
-  })
+  function keepActiveInViewport(top: number) {
+    clampActiveToViewport({
+      top,
+      height: viewportRef?.clientHeight || viewportHeight(),
+      row: rowHeight(),
+      length: props.documents.length,
+    })
+  }
+
+  // While the list has keyboard focus, the cursor stays inside the viewport
+  // as it scrolls, as rows are measured to a new height, and as the list
+  // changes length.
+  createEffect(
+    () =>
+      keyboardFocused()
+        ? {
+            top: scrollTop(),
+            height: viewportRef?.clientHeight || viewportHeight(),
+            row: rowHeight(),
+            length: props.documents.length,
+          }
+        : null,
+    (viewport) => {
+      if (viewport) clampActiveToViewport(viewport)
+    }
+  )
 
   function handleKeyDown(event: KeyboardEvent) {
     if (!props.documents.length) return
@@ -178,57 +228,94 @@ export function VirtualDocumentList(props: {
     unmounted = true
     for (const row of idleRows.splice(0)) row.dispose()
   })
+  // Each pooled row is its own root under the list, so it outlives the window
+  // slot that first showed it and is disposed with the list.
   const buildRow = (binding: RowBinding) =>
-    createRoot((dispose) => {
-      const [row, bind] = createSignal(binding)
-      const document = () => row().document
-      const index = () => row().index()
-      const id = () => document().id
-      let node!: HTMLButtonElement
-      void (
-        <ListRow
-          as="button"
-          type="button"
-          ref={(el: HTMLButtonElement) => (node = el)}
-          id={`document-option-${id()}`}
-          role="option"
-          tabIndex={-1}
-          aria-selected={props.selectedDocument === id()}
-          selected={keyboardFocused() ? activeIndex() === index() : props.selectedDocument === id()}
-          aria-current={props.selectedDocument === id() ? 'true' : undefined}
-          dense
-          leading={<FileText aria-hidden="true" />}
-          trailing={<span class="max-w-16 truncate text-xs">{document().source}</span>}
-          class="w-full text-left"
-          onMouseEnter={() => {
-            setActiveIndex(index())
-            scheduleHoverPrefetch(id())
-          }}
-          onFocus={() => setActiveIndex(index())}
-          onClick={() => props.onSelect(id())}
-          tooltip={`Open ${document().title} from ${document().source}`}
-          data-m7-document-row=""
-        >
-          {document().title}
-        </ListRow>
-      )
-      return { node, bind, dispose }
-    }, owner)
+    runWithOwner(owner, () =>
+      createRoot((dispose) => {
+        // A pooled row is rebound while the list maps the window, inside the
+        // list's own render: this signal is the pool's internal state, written
+        // there on purpose.
+        const [row, bind] = createSignal(binding, { ownedWrite: true })
+        const document = () => row().document
+        const index = () => row().index()
+        const id = () => document().id
+        let node!: HTMLButtonElement
+        // The row renders into its own wrapper, so its parts (the button and the
+        // tooltip it builds on demand) stay rendered and reactive while the row
+        // waits in the pool; Solid 2 does not update a tree nothing renders.
+        const holder = (
+          <span class="contents">
+            <ListRow
+              as="button"
+              type="button"
+              ref={(el: HTMLButtonElement) => (node = el)}
+              id={`document-option-${id()}`}
+              role="option"
+              tabindex={-1}
+              aria-selected={props.selectedDocument === id() ? 'true' : 'false'}
+              selected={
+                keyboardFocused() ? activeIndex() === index() : props.selectedDocument === id()
+              }
+              aria-current={props.selectedDocument === id() ? 'true' : undefined}
+              dense
+              leading={<FileText aria-hidden="true" />}
+              trailing={<span class="max-w-16 truncate text-xs">{document().source}</span>}
+              class="w-full text-left"
+              onMouseEnter={() => {
+                setActiveIndex(index())
+                scheduleHoverPrefetch(id())
+              }}
+              onFocus={() => setActiveIndex(index())}
+              onClick={() => props.onSelect(id())}
+              tooltip={`Open ${document().title} from ${document().source}`}
+              data-m7-document-row=""
+            >
+              {document().title}
+            </ListRow>
+          </span>
+        ) as HTMLElement
+        return { holder, node, bind, dispose }
+      })
+    )
+  // The row each window slot shows, by document id.
+  const shownRows = new Map<string, PooledRow>()
+  function releaseRow(id: string, row: PooledRow) {
+    shownRows.delete(id)
+    rows.unregister(row.node)
+    // A row whose tooltip is open is not reused: the tip would follow it.
+    if (unmounted || tooltipOpen(row.node)) row.dispose()
+    else idleRows.push(row)
+  }
   function acquireRow(document: BrainDocumentSummary, index: Accessor<number>) {
     const binding = { document, index }
+    // A new object for a document already shown replaces that document's row.
+    const previous = shownRows.get(document.id)
+    if (previous) releaseRow(document.id, previous)
     let row = idleRows.shift()
     if (row) row.bind(binding)
     else row = buildRow(binding)
     const pooled = row
+    shownRows.set(document.id, pooled)
     rows.register(pooled.node)
+    // Usually released already by windowDocuments; this covers the list
+    // itself going away.
     onCleanup(() => {
-      rows.unregister(pooled.node)
-      // A row whose tooltip is open is not reused: the tip would follow it.
-      if (unmounted || pooled.node.hasAttribute('data-expanded')) pooled.dispose()
-      else idleRows.push(pooled)
+      if (shownRows.get(document.id) === pooled) releaseRow(document.id, pooled)
     })
-    return pooled.node
+    return pooled.holder
   }
+  // <For> maps the documents that entered the window before it disposes the
+  // ones that left, so rows are returned to the pool here, as the window
+  // moves, for the entering documents to take. The pool is plain bookkeeping,
+  // not reactive state.
+  const windowDocuments = createMemo(() => {
+    const visible = range()
+    const slice = props.documents.slice(visible.start, visible.end)
+    const ids = new Set(slice.map((document) => document.id))
+    for (const [id, row] of shownRows) if (!ids.has(id)) releaseRow(id, row)
+    return slice
+  })
 
   return (
     <ScrollArea
@@ -237,11 +324,11 @@ export function VirtualDocumentList(props: {
       class="min-h-25 flex-1"
       role="listbox"
       aria-label="Documents"
-      aria-busy={props.loading}
+      aria-busy={props.loading ? 'true' : undefined}
       aria-activedescendant={
         activeDocument() ? `document-option-${activeDocument()!.id}` : undefined
       }
-      tabIndex={0}
+      tabindex={0}
       onKeyDown={handleKeyDown}
       onFocus={() => {
         setKeyboardFocused(true)
@@ -278,7 +365,7 @@ export function VirtualDocumentList(props: {
       }}
     >
       <VirtualWindow totalSize={range().totalHeight} offset={range().offsetTop}>
-        <For each={props.documents.slice(range().start, range().end)}>
+        <For each={windowDocuments()}>
           {(document, offset) => (
             <div class="contents">{acquireRow(document, () => range().start + offset())}</div>
           )}

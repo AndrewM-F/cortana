@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
-import { createSignal } from 'solid-js'
-import { cleanup, render } from 'solid-testing-library'
+import { createSignal, flush } from 'solid-js'
+import { cleanup, render } from './test/render'
 import { WorkspaceLogo } from './workspaceLogos'
 import { readWorkspaceLogoFile } from './preferences/workspaceLogoFile'
 import {
@@ -216,10 +216,12 @@ test('WorkspaceLogo follows the rendered workspace when the shell switches scope
     pngDataUrl
   )
   setWorkspace({ id: 'personal', name: 'Personal', color: null })
+  flush()
   expect((container.querySelector('[data-workspace-logo] img') as HTMLImageElement).src).toBe(
     personalLogo
   )
   setWorkspace({ id: 'archive', name: 'Archive', color: null })
+  flush()
   const tile = container.querySelector('[data-workspace-logo]') as HTMLElement
   expect(tile.tagName).toBe('SPAN')
   expect(tile.textContent).toBe('Ar')
