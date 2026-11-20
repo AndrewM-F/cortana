@@ -67,7 +67,7 @@ libc = "0.2"
 
 [package]
 name = "cortana"
-version = "0.87.4"
+version = "0.87.5"
 edition.workspace = true
 rust-version.workspace = true
 description = "Your own knowledge stack, managed: local-first ingestion, hybrid retrieval and an agent knowledge base"

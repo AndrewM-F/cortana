@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.87.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.4...v0.87.5) (2026-11-20)
+
+
+### Bug Fixes
+
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([9f4e316](https://gitlab.com/adea-ai/ade/cortana/commit/9f4e31686e8075ee75284af119b80532d7761d4d))
+* nightly repair of unit ([2095559](https://gitlab.com/adea-ai/ade/cortana/commit/209555997464c6133833ab2b26807d0f192af540))
+
 ## [0.87.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.3...v0.87.4) (2026-11-19)
 
 
