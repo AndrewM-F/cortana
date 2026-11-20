@@ -9,7 +9,7 @@ import {
   Mail,
   MessageCircle,
   StickyNote,
-} from 'lucide-solid'
+} from '@lucide/solid'
 import type { SimpleIcon } from 'simple-icons'
 import type { SourceKind } from '../types'
 

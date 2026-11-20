@@ -1,7 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
-import { createSignal } from 'solid-js'
-import { createStore } from 'solid-js/store'
+import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
+import { createSignal, createStore, flush } from 'solid-js'
 
 import KnowledgeGraphView from './KnowledgeGraphView'
 import type { BrainGraphPage } from '../types'
@@ -212,6 +211,7 @@ test('reuses normalized node fields while searching and refreshes them when grap
     expect(reads.get('Watch Alpha')).toBe(2)
 
     setCurrentGraph({ ...graph, nodes: [{ ...graph.nodes[0]!, label: 'Watch Beta' }] })
+    flush()
     fireEvent.input(input, { target: { value: 'beta' } })
     await waitFor(() =>
       expect(screen.getByRole('status').textContent).toContain('1 of 1 matching 1')
@@ -268,7 +268,10 @@ test('updates active search results when a reactive graph node changes in place'
   const input = screen.getByRole('searchbox', { name: 'Filter graph nodes' })
   fireEvent.input(input, { target: { value: 'old title' } })
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('1 of 1 matching 1'))
-  setGraph('nodes', 0, 'label', 'New title')
+  setGraph((draft) => {
+    draft.nodes[0]!.label = 'New title'
+  })
+  flush()
   await waitFor(() => expect(screen.getByText('No matching graph nodes')).toBeTruthy())
   fireEvent.input(input, { target: { value: 'new title' } })
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('1 of 1 matching 1'))
@@ -300,6 +303,7 @@ test('relationship options follow enabled graph kinds and preserve the selected 
   await waitFor(() => expect(select.value).toBe('imports'))
 
   setCurrentGraph(graphWithEdges([], graphDerivation(['calls', 'imports'])))
+  flush()
   await waitFor(() => expect(select.querySelector('option[value="calls"]')).not.toBeNull())
   expect(select.value).toBe('imports')
   expect(select.querySelector('option[value="semantically-related"]')).toBeNull()
@@ -320,10 +324,12 @@ test('legacy, empty, and malformed edge-kind metadata use safe relationship opti
       enabled_edge_kinds: ['unknown'],
     } as unknown as BrainGraphPage['derivation'])
   )
+  flush()
   await waitFor(() => expect(select.querySelector('option[value="contains"]')).not.toBeNull())
   expect(select.querySelector('option[value="imports"]')).toBeNull()
 
   setCurrentGraph(graphWithEdges([], graphDerivation([])))
+  flush()
   await waitFor(() => expect(select.querySelectorAll('option')).toHaveLength(1))
 })
 
@@ -358,6 +364,7 @@ test('indexes dense visible edge targets and updates them with graph and node fi
   const outgoingEdges = [makeEdge('node-03', 'node-07'), makeEdge('node-03', 'node-08')]
   MeasuredEdges.targetReads = 0
   setCurrentGraph(graphWithEdges(outgoingEdges))
+  flush()
   await waitFor(() => expect(document.querySelectorAll('.graph-link')).toHaveLength(0))
   expectBoundedTargetReads(outgoingEdges.length, 2)
   expect(MeasuredEdges.someCalls).toBe(0)
@@ -365,6 +372,7 @@ test('indexes dense visible edge targets and updates them with graph and node fi
   const incomingEdges = [makeEdge('node-07', 'node-03'), makeEdge('node-08', 'node-03')]
   MeasuredEdges.targetReads = 0
   setCurrentGraph(graphWithEdges(incomingEdges))
+  flush()
   await waitFor(() => expect(document.querySelectorAll('.graph-link')).toHaveLength(1))
   expectBoundedTargetReads(incomingEdges.length, 2)
   expect(MeasuredEdges.someCalls).toBe(0)
@@ -401,6 +409,7 @@ test('filters retrieved evidence when graph data is unavailable', async () => {
   expect(selectEvidence).toHaveBeenCalledWith('evidence-0')
   const input = screen.getByRole('searchbox', { name: 'Filter graph nodes' })
   input.focus()
+  flush()
   fireEvent.input(input, { target: { value: 'ALPHA' } })
   await waitFor(() =>
     expect(screen.queryByRole('button', { name: 'Open evidence: Beta report' })).toBeNull()

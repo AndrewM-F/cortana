@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
-import type { JSX } from 'solid-js'
-import { cleanup, fireEvent, render, screen } from 'solid-testing-library'
+import type { JSX } from '@solidjs/web'
+import { cleanup, fireEvent, render, screen } from '../../test/render'
 
 import { ApplicationShell, ShellProvider } from './ApplicationShell'
 

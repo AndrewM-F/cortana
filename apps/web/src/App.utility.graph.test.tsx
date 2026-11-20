@@ -1,7 +1,7 @@
 import { act } from './test/act'
 import { searchField } from './test/searchMenu'
 import { expect, test } from 'bun:test'
-import { fireEvent, screen, waitFor, within } from 'solid-testing-library'
+import { fireEvent, screen, waitFor, within } from './test/render'
 import { parseBrainGraphPage } from './api/graphResponse'
 import { answerResponse } from './test/fixtures'
 import type { BrainGraphPage } from './types'
@@ -779,13 +779,19 @@ test('graph pagination keeps the active filter scope and restores its cached pag
       target: { value: 'references' },
     })
     await waitFor(() => expect(state.graphCalls.at(-1)?.options?.edgeKind).toBe('references'))
-    fireEvent.change(screen.getByRole('combobox', { name: 'Filter graph relationship origin' }), {
-      target: { value: 'inferred' },
-    })
+    fireEvent.change(
+      await screen.findByRole('combobox', { name: 'Filter graph relationship origin' }),
+      {
+        target: { value: 'inferred' },
+      }
+    )
     await waitFor(() => expect(state.graphCalls.at(-1)?.options?.origin).toBe('inferred'))
-    fireEvent.change(screen.getByRole('combobox', { name: 'Filter graph minimum confidence' }), {
-      target: { value: '0.75' },
-    })
+    fireEvent.change(
+      await screen.findByRole('combobox', { name: 'Filter graph minimum confidence' }),
+      {
+        target: { value: '0.75' },
+      }
+    )
     await waitFor(() => expect(state.graphCalls.at(-1)?.options?.minConfidence).toBe(0.75))
 
     const scopedRequest = state.graphCalls.at(-1)!

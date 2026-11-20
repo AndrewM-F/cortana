@@ -1,6 +1,6 @@
 import { act } from './test/act'
 import { afterEach, beforeEach, expect, jest, mock, test } from 'bun:test'
-import { cleanup, fireEvent, renderHook } from 'solid-testing-library'
+import { cleanup, fireEvent, renderHook } from './test/render'
 import type { DesktopSourceJob } from './types'
 
 // The hook polls on a one-second interval. Fake timers advance that cadence

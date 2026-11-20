@@ -1,6 +1,6 @@
 import { Text } from '@adea-ai/ui/components/ui/typography'
-import { KeyRound, Plus, Trash2 } from 'lucide-solid'
-import { For, Index } from 'solid-js'
+import { KeyRound, Plus, Trash2 } from '@lucide/solid'
+import { For } from 'solid-js'
 
 import type { AuthPrincipalSettings } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'
@@ -70,9 +70,9 @@ export function AccessSection(
       help="Each principal gets least-privilege scopes and workspace ACL labels. Token values are write-only and never return to the app."
     >
       <div class="principal-list">
-        <Index each={props.settings.auth_principals}>
+        <For keyed={false} each={props.settings.auth_principals}>
           {(principal, slot) => {
-            // Index keys cards by position: every edit rebuilds the principal
+            // keyed={false} keys cards by position: every edit rebuilds the principal
             // object, and keying by identity would remount the card on each
             // keystroke or scope toggle and drop keyboard focus.
             const index = () => slot
@@ -117,7 +117,7 @@ export function AccessSection(
                     <FormField label="Principal name">
                       <Input
                         value={principal().principal}
-                        maxLength={128}
+                        maxlength={128}
                         required
                         onInput={(event) =>
                           change(index(), {
@@ -129,7 +129,7 @@ export function AccessSection(
                     <FormField label="Token environment name">
                       <Input
                         value={principal().token_env}
-                        maxLength={128}
+                        maxlength={128}
                         pattern="[A-Za-z_][A-Za-z0-9_]*"
                         required
                         onInput={(event) =>
@@ -206,7 +206,7 @@ export function AccessSection(
               </Card>
             )
           }}
-        </Index>
+        </For>
       </div>
       <ActionButton tooltip="Add principal" variant="secondary" size="sm" onClick={add}>
         <Plus size={15} aria-hidden="true" /> Add principal

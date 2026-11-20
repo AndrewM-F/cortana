@@ -2,9 +2,9 @@ import { Text } from '@adea-ai/ui/components/ui/typography'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { InputGroup, InputGroupInput, InputGroupAddon } from '@adea-ai/ui/components/ui/input-group'
-import { ArrowDown, ArrowUp, Plus, Search, Trash2, Upload } from 'lucide-solid'
+import { ArrowDown, ArrowUp, Plus, Search, Trash2, Upload } from '@lucide/solid'
 import { useTheme } from '@adea-ai/ui/components/theme/lazy'
-import { createSignal, Index, onMount } from 'solid-js'
+import { createSignal, For, onSettled } from 'solid-js'
 
 import { DEFAULT_THEME, themeDisplayName, type ThemeMode } from '../../theme'
 import type { DesktopSettings, WorkspaceSettings } from '../../types'
@@ -62,7 +62,7 @@ export function WorkspaceSection(incoming: {
   // once it arrives. `themes` is read through `sharedTheme`: it is a getter, and a
   // destructured copy would keep the default pair.
   const sharedTheme = useTheme()
-  onMount(() => void sharedTheme.loadCatalogue?.())
+  onSettled(() => void sharedTheme.loadCatalogue?.())
   const catalogueReady = () => sharedTheme.catalogueReady?.() ?? true
   const themeOptions = (selected: string, leading: { value: string; label: string }[] = []) =>
     catalogueReady()
@@ -251,7 +251,7 @@ export function WorkspaceSection(incoming: {
         </CardContent>
       </Card>
       <div class={`workspace-settings-grid workspace-settings-grid--${visibleWorkspaces().length}`}>
-        <Index each={visibleWorkspaces()}>
+        <For keyed={false} each={visibleWorkspaces()}>
           {(entry) => {
             // Index keys rows by position so typing (which rebuilds the workspace
             // object) does not remount the card and drop input focus.
@@ -296,7 +296,7 @@ export function WorkspaceSection(incoming: {
                         accept="image/*"
                         aria-label={`Upload logo file for ${workspace().name}`}
                         aria-hidden="true"
-                        tabIndex={-1}
+                        tabindex={-1}
                         class="hidden"
                         onInput={(event) => {
                           void updateLogo(workspace().id, event.target.files?.[0])
@@ -372,7 +372,7 @@ export function WorkspaceSection(incoming: {
                           })
                         }
                         required
-                        maxLength={80}
+                        maxlength={80}
                       />
                     </FormField>
                     <FormField
@@ -424,12 +424,12 @@ export function WorkspaceSection(incoming: {
                           >
                             <Input
                               value={workspace().id}
-                              readOnly
+                              readonly
                               disabled={hasWorkspaceSources(workspace().id)}
-                              aria-disabled={hasWorkspaceSources(workspace().id)}
+                              aria-disabled={hasWorkspaceSources(workspace().id) ? 'true' : 'false'}
                               title="Generated from the display name and used internally"
                               required
-                              maxLength={32}
+                              maxlength={32}
                               pattern="[a-z0-9][a-z0-9_-]*"
                             />
                           </FormField>
@@ -444,7 +444,7 @@ export function WorkspaceSection(incoming: {
                                   account_label: event.target.value || null,
                                 })
                               }
-                              maxLength={128}
+                              maxlength={128}
                               placeholder="e.g. Nifty League"
                             />
                           </FormField>
@@ -456,7 +456,7 @@ export function WorkspaceSection(incoming: {
               </Card>
             )
           }}
-        </Index>
+        </For>
       </div>
       {logoError() && (
         <Alert variant="destructive" role="alert" class="my-2">

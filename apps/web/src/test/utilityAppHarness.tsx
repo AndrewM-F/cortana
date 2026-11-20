@@ -4,7 +4,7 @@
 // process (see scripts/run-js-tests.mjs).
 import { act } from './act'
 import { afterEach, beforeEach, expect, mock } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from './render'
 import { demoEvidence, demoStatus } from '../demo/demo'
 import type {
   AnswerResponse,
@@ -211,8 +211,7 @@ export function railButton(label: string) {
   })
 }
 // Destinations behind the rail's utilities trigger are reached through its
-// menu: Kobalte opens the trigger on pointerdown and selects an item on
-// pointerup.
+// menu: the trigger opens on pointerdown and an item selects on click.
 export async function openSidebarDestination(label: string) {
   fireEvent.pointerDown(
     screen.getByRole('button', {
@@ -220,10 +219,10 @@ export async function openSidebarDestination(label: string) {
     })
   )
   const item = await screen.findByRole('menuitem', { name: label })
-  fireEvent.pointerUp(item)
+  fireEvent.click(item)
 }
 export async function selectHeaderAction(label: string) {
-  // Kobalte menu triggers open on pointerdown, not click. The trigger can
+  // Menu triggers open on pointerdown. The trigger can
   // briefly be unreachable while a previous menu's aria-hidden restore lands.
   fireEvent.pointerDown(
     await screen.findByRole('button', {
@@ -233,8 +232,8 @@ export async function selectHeaderAction(label: string) {
   const option = await screen.findByRole('menuitem', {
     name: label,
   })
-  // Kobalte menu items select on pointerup, which runs onSelect and closes.
-  fireEvent.pointerUp(option)
+  // A menu item selects on click, which runs onSelect and closes the menu.
+  fireEvent.click(option)
 }
 export async function renderApp() {
   render(() => <App />)

@@ -1,6 +1,6 @@
 import { isActionDisabled } from '../test/actionState'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../test/render'
 import { createSignal } from 'solid-js'
 import userEvent from '@testing-library/user-event'
 import { desktopSettings } from '../test/fixtures'

@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen } from 'solid-testing-library'
-import { createSignal } from 'solid-js'
+import { cleanup, fireEvent, render, screen } from '../test/render'
+import { createSignal, flush } from 'solid-js'
 import type { DesktopServiceReport, DesktopSettings } from '../types'
 import { desktopSettings } from '../test/fixtures'
 afterEach(cleanup)
@@ -19,6 +19,7 @@ test('browser settings adopt a demo fixture that arrives after the view mounts',
     })
   ).toBeTruthy()
   setDs(desktopSettings)
+  flush()
   expect(
     await screen.findByRole('heading', {
       level: 1,
@@ -95,9 +96,11 @@ test('a services poll keeps each service card and its focused control', async ()
   ))
   const restart = (await screen.findAllByRole('button', { name: 'Restart' }))[0]!
   restart.focus()
+  flush()
   expect(screen.getByText(/PID 101/)).toBeTruthy()
   // Every 15-second poll replaces the report object.
   setServices(serviceReportWithPid(202))
+  flush()
   expect(screen.getByText(/PID 202/)).toBeTruthy()
   expect(screen.getAllByRole('button', { name: 'Restart' })[0]).toBe(restart)
   expect(document.activeElement).toBe(restart)

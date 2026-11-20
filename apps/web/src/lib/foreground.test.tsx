@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render } from 'solid-testing-library'
+import { cleanup, fireEvent, render } from '../test/render'
 
 import { useDesktopForeground } from './foreground'
 

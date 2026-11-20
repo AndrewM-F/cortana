@@ -1,4 +1,4 @@
-import { fireEvent, screen } from 'solid-testing-library'
+import { fireEvent, screen } from './render'
 
 const triggerName = 'Search and reflect'
 

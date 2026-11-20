@@ -9,7 +9,7 @@ import {
   Settings,
   Sparkles,
   TerminalSquare,
-} from 'lucide-solid'
+} from '@lucide/solid'
 import { createMemo, For, Show } from 'solid-js'
 
 import { answerRetrievalStatus } from '../answerRetrievalStatus'

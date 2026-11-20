@@ -1,6 +1,6 @@
 import { isActionDisabled } from '../test/actionState'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import userEvent from '@testing-library/user-event'
 import { desktopSettings } from '../test/fixtures'
 import type {
@@ -207,7 +207,7 @@ test('discord chooser selects every text and announcement channel in the assigne
       .getByRole('checkbox', {
         name: /Town Hall · voice/,
       })
-      // Kobalte marks selection with the data-checked attribute; an unchecked
+      // The shared checkbox marks selection with data-checked; an unchecked
       // box carries no aria-checked at all.
       .getAttribute('data-checked')
   ).toBe(null)

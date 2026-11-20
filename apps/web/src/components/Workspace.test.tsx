@@ -1,7 +1,7 @@
 import { isActionDisabled } from '../test/actionState'
 import { afterEach, expect, test } from 'bun:test'
-import { createSignal } from 'solid-js'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { createSignal, flush } from 'solid-js'
+import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import { act } from '../test/act'
 import { Workspace, type WorkspaceTab } from './Workspace'
 import { safeSourceLink } from '../sourceLinks'
@@ -32,6 +32,7 @@ test('document copy feedback follows the latest request and selected document', 
     expect(screen.getByText('Citation copied.')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
     setSelected({ ...canonicalDocument, id: 'other-document', title: 'Other document' })
+    flush()
     await act(() => requests[2]!.resolve())
     await settle()
     expect(screen.queryByText('Canonical content copied.')).toBeNull()
@@ -42,6 +43,7 @@ test('document copy feedback follows the latest request and selected document', 
       title: 'Other document',
       content: 'Updated content',
     })
+    flush()
     await act(() => requests[3]!.resolve())
     await settle()
     expect(screen.queryByText('Canonical content copied.')).toBeNull()
@@ -177,13 +179,16 @@ test('leaving the graph shows the strip it kept, on the tab chosen before', asyn
       onTabChange={(next) => {
         tabChanges.push(next)
         setTab(next)
+        flush()
       }}
     />
   ))
   const strip = screen.getByRole('tablist')
   setTab('graph')
+  flush()
   expect(screen.queryByRole('tablist')).toBeNull()
   setTab('document')
+  flush()
   expect(screen.getByRole('tablist')).toBe(strip)
   expect(screen.getByRole('tab', { name: /Document/ }).getAttribute('aria-selected')).toBe('true')
   expect(tabChanges).toEqual([])
@@ -209,6 +214,7 @@ test('new answer and document data select their respective views after mount', a
     warnings: [],
     plan: { queries: ['release'], model_generated: false },
   })
+  flush()
   await waitFor(() => expect(answerChanges).toEqual(['answer']))
 
   cleanup()
@@ -223,6 +229,7 @@ test('new answer and document data select their respective views after mount', a
     />
   ))
   setSelectedDocument(canonicalDocument)
+  flush()
   await waitFor(() => expect(documentChanges).toEqual(['document']))
 })
 test('refreshing a document keeps the current tab while a different document opens', async () => {
@@ -238,9 +245,11 @@ test('refreshing a document keeps the current tab while a different document ope
     />
   ))
   setDocument({ ...canonicalDocument, content: 'Refreshed content' })
+  flush()
   await Promise.resolve()
   expect(changes).toEqual([])
   setDocument({ ...canonicalDocument, id: 'another-document' })
+  flush()
   await waitFor(() => expect(changes).toEqual(['document']))
 })
 test('shows a search error while opening a document without duplicating the alert', async () => {
@@ -265,9 +274,11 @@ test('shows a search error while opening a document without duplicating the aler
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
   expect(retries).toBe(1)
   setLoadingDocument(false)
+  flush()
   await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
   expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
   setTab('graph')
+  flush()
   await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
   expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
 })
@@ -688,6 +699,7 @@ test('graph keeps the selection across reordered revalidations and prunes vanish
     edges: [],
     next_cursor: null,
   })
+  flush()
   expect(
     screen.getByRole('complementary', {
       name: 'Selected graph node',
@@ -696,10 +708,10 @@ test('graph keeps the selection across reordered revalidations and prunes vanish
   expect(
     screen.getByRole('button', {
       name: 'Open document',
-      exact: true,
     })
   ).toBeTruthy()
   setGraph({ nodes: [firstPage.nodes[1]], edges: [], next_cursor: null })
+  flush()
   expect(
     screen.queryByRole('complementary', {
       name: 'Selected graph node',

@@ -270,7 +270,7 @@ function sourceData(files) {
           }))
         if (moduleName.startsWith('@adea-ai/ui/components/')) {
           for (const binding of bindings) item.shared.set(binding.local, binding.imported)
-        } else if (moduleName === 'solid-js/web') {
+        } else if (moduleName === '@solidjs/web' || moduleName === 'solid-js/web') {
           for (const binding of bindings)
             if (binding.imported === 'Dynamic') item.dynamicNames.add(binding.local)
         } else {
@@ -960,7 +960,7 @@ function primitiveImportFailures(root, sourceRoot, data) {
       ) {
         const moduleName = node.source.value
         report(moduleName, node.start)
-        if (moduleName === 'lucide-solid') {
+        if (moduleName === '@lucide/solid' || moduleName === 'lucide-solid') {
           const bindings = (node.specifiers ?? [])
             .filter((binding) => ['ImportSpecifier', 'ExportSpecifier'].includes(binding.type))
             .map((binding) =>
@@ -971,7 +971,7 @@ function primitiveImportFailures(root, sourceRoot, data) {
           for (const name of bindings)
             if (name.startsWith('Loader'))
               failures.push(
-                `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} imports ${name} from lucide-solid; use shared Spinner for loading indicators`
+                `${relativeSourcePath(sourceRoot, file)}:${lineAt(item.source, node.start)} imports ${name} from ${moduleName}; use shared Spinner for loading indicators`
               )
         }
       }

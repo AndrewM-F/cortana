@@ -1,7 +1,7 @@
 import { isActionDisabled } from './test/actionState'
 import { searchField } from './test/searchMenu'
 import { expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor } from './test/render'
 import { demoEvidence, demoStatus } from './demo/demo'
 import { answerResponse } from './test/fixtures'
 import { activeView } from './test/activeView'

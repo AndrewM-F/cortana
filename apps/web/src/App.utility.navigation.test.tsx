@@ -1,7 +1,7 @@
 import { isActionDisabled } from './test/actionState'
 import { searchField, submitSearch } from './test/searchMenu'
 import { expect, test } from 'bun:test'
-import { fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { fireEvent, render, screen, waitFor, within } from './test/render'
 import { HelpCenterDialog } from './components/HelpCenterDialog'
 import { shortcutLabel } from './shortcuts'
 import { answerResponse } from './test/fixtures'
@@ -43,7 +43,7 @@ test('the rail utilities menu keeps the footer destinations one step away', asyn
     'Send Feedback',
     'Settings' + shortcutLabel('MOD,'),
   ])
-  fireEvent.pointerUp(screen.getByRole('menuitem', { name: 'Index' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Index' }))
   await waitFor(() =>
     expect(
       screen.getByRole('heading', {
@@ -58,7 +58,7 @@ test('titlebar controls perform real navigation actions', async () => {
   state.answer = () => Promise.resolve(answerResponse)
   await renderApp()
   await selectHeaderAction('Filter documents')
-  // Kobalte defers both focus restoration and its aria-hidden cleanup past the
+  // The menu defers both focus restoration and its aria-hidden cleanup past the
   // select event; assert the behavior directly: focus must land on the
   // filter once the menu has fully dismissed.
   await waitFor(
@@ -136,7 +136,7 @@ test('navigation and source-header actions use the shared icon-button primitive'
         name: 'Actions',
       })
       .getAttribute('aria-haspopup')
-  ).toBe('true')
+  ).toBe('menu')
 })
 test('the help dialog composes project links from the shared help page', () => {
   render(() => <HelpCenterDialog open onClose={() => {}} />)

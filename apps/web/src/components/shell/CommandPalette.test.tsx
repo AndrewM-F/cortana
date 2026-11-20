@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { createSignal } from 'solid-js'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor } from '../../test/render'
 
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { CommandPalette } from './CommandPalette'
@@ -65,7 +65,7 @@ test('the command palette is named, Escape dismisses it, and focus returns to it
 
   const dialog = await screen.findByRole('dialog', { name: 'Cortana command palette' })
   const search = await screen.findByPlaceholderText('Search commands…')
-  // Kobalte schedules initial focus in a zero-delay task.
+  // The dialog moves initial focus after it opens, not synchronously.
   await waitForFocus(search)
   expect(document.activeElement).toBe(search)
 

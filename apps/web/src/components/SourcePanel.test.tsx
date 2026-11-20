@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, within } from 'solid-testing-library'
-import { createSignal } from 'solid-js'
-import { Bot, Code2, Cloud, Database, GitBranch, MessageCircle } from 'lucide-solid'
+import { cleanup, fireEvent, render, screen, within } from '../test/render'
+import { createSignal, flush } from 'solid-js'
+import { Bot, Code2, Cloud, Database, GitBranch, MessageCircle } from '@lucide/solid'
 import {
   siApple,
   siDiscord,
@@ -114,6 +114,7 @@ test('source rows expand and collapse with the arrow keys and keep focus on the 
   renderPanel(demoStatus, '', '', undefined, 'work', true)
   const row = screen.getAllByRole('treeitem', { expanded: true })[0]
   row.focus()
+  flush()
   fireEvent.keyDown(row, { key: 'ArrowLeft' })
   expect(row.getAttribute('aria-expanded')).toBe('false')
   expect(document.activeElement).toBe(row)
@@ -155,6 +156,7 @@ test('a workspace switch keeps source rows keyed to the new workspace for pointe
   expect(workCodeRow().getAttribute('aria-expanded')).toBe('false')
 
   setWorkspaceId('personal')
+  flush()
   // The same-named connector in the other workspace is a different row: it is
   // expanded, selected (the shell keeps the source name) and addressed by its
   // own workspace.
@@ -182,6 +184,7 @@ test('Enter and Space select the focused source row', () => {
   render(() => <SourcePanel {...basePanelProps} onSelect={(source) => selected.push(source)} />)
   const row = screen.getAllByRole('treeitem', { expanded: true })[0]
   row.focus()
+  flush()
   fireEvent.keyDown(row, { key: 'Enter' })
   fireEvent.keyDown(row, { key: ' ' })
   expect(selected).toHaveLength(2)
@@ -752,11 +755,15 @@ test('an emptied document list stays mounted for the next scope and starts it fr
   const list = screen.getByRole('listbox', { name: 'Documents' })
   list.scrollTop = 120
   setLoading(true)
+  flush()
   setDocuments([])
+  flush()
   expect(screen.getByText('Loading documents…')).toBeTruthy()
   expect(screen.queryByRole('listbox', { name: 'Documents' })).toBeNull()
   setDocuments(explorerDocs.slice(1))
+  flush()
   setLoading(false)
+  flush()
   expect(screen.getByRole('listbox', { name: 'Documents' })).toBe(list)
   expect(list.scrollTop).toBe(0)
   expect(screen.queryByText('Loading documents…')).toBeNull()

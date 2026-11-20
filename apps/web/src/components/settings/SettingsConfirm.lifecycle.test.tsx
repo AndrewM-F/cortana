@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor } from '../../test/render'
 
 import { Button } from '@adea-ai/ui/components/ui/button'
 import { SettingsConfirmProvider, useSettingsConfirm } from './SettingsConfirm'

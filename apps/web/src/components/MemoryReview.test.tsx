@@ -1,7 +1,7 @@
 import { isActionDisabled } from '../test/actionState'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
-import { createSignal } from 'solid-js'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../test/render'
+import { createSignal, flush } from 'solid-js'
 import { MemoryReview, type MemoryReviewClient } from './MemoryReview'
 import { SettingsConfirmProvider } from './settings/SettingsConfirm'
 afterEach(cleanup)
@@ -126,7 +126,7 @@ test('shadcn renderer composes memory review controls from shared primitives', a
   expect(document.querySelector('[data-m7-memory-review]')).toBeTruthy()
   expect(document.querySelector('[data-slot="input"]')).toBeTruthy()
   expect(document.querySelectorAll('button').length).toBeGreaterThan(0)
-  // The shared Toggle carries no data-slot; Kobalte's pressed state is its hook.
+  // The shared Toggle carries no data-slot; its pressed state is the hook.
   expect(document.querySelector('[data-pressed]')).toBeTruthy()
   expect(
     (
@@ -134,7 +134,7 @@ test('shadcn renderer composes memory review controls from shared primitives', a
         name: /Select Release preference/,
       })
     )
-      // Kobalte's form-associated checkbox: the role is implicit on the input.
+      // The form-associated checkbox: the role is implicit on the input.
       .getAttribute('type')
   ).toBe('checkbox')
 })
@@ -192,6 +192,7 @@ test('virtualizes the memory queue using measured row and viewport sizes', async
       ).toBe('9000px')
     )
     observers.find((observer) => observer.targets.has(list))!.notify(450)
+    flush()
     expect(list.querySelectorAll('[role="listitem"]')).toHaveLength(9)
     rowHeight = 108
     observers
@@ -225,6 +226,7 @@ test('virtualizes the memory queue using measured row and viewport sizes', async
     expect([...rowObserver.targets].every((target) => target.isConnected)).toBe(true)
     rowHeight = 120
     rowObserver.notify(120)
+    flush()
     expect(
       list.querySelector<HTMLElement>('[data-slot="virtual-window-space"]')?.style.height
     ).toBe('480px')
@@ -389,6 +391,7 @@ test('changing project immediately clears the previous memory layers', async () 
   expect(await screen.findByText(/Concise notes are preferred/)).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
   setProject('next')
+  flush()
   expect(screen.queryByText(/Concise notes are preferred/)).toBeNull()
   expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
   await waitFor(() => expect(resolveNext).toBeDefined())
@@ -406,6 +409,7 @@ test('a confirmation cannot act on a candidate after its project changes', async
   fireEvent.click(await screen.findByRole('button', { name: 'Approve canonical memory' }))
   const confirm = await screen.findByRole('button', { name: 'Continue' })
   setProject('next')
+  flush()
   fireEvent.click(confirm)
   await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
   expect(api.actions).toEqual([])
@@ -475,6 +479,7 @@ test('keeps the review queue available while disabling owner-only consolidation 
   // bare programmatic focus (@adea-ai/ui 0.116 tooltip focus gate).
   fireEvent.keyDown(document, { key: 'Tab' })
   pause.focus()
+  flush()
   expect((await screen.findByRole('tooltip')).textContent).toMatch(/owner/i)
 })
 test('surfaces bounded-response truncation instead of presenting a partial queue as complete', async () => {

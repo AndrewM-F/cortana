@@ -3,7 +3,7 @@ import {
   AlertDescription as SharedFeedbackDescription,
 } from '@adea-ai/ui/components/ui/alert'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
-import { Check, Copy, RefreshCw, X } from 'lucide-solid'
+import { Check, Copy, RefreshCw, X } from '@lucide/solid'
 import { For, Show } from 'solid-js'
 
 import { createMediaQuery } from '@adea-ai/app-framework/app-utilities'

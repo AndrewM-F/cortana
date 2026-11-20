@@ -5,9 +5,8 @@ import {
   AccordionTrigger,
   AccordionContent,
 } from '@adea-ai/ui/components/ui/accordion'
-import { AlertTriangle, CheckCircle2, CircleStop, CircleX, Inbox, Settings } from 'lucide-solid'
-import { createComputed, createMemo, For, Show } from 'solid-js'
-import { createStore, reconcile } from 'solid-js/store'
+import { AlertTriangle, CheckCircle2, CircleStop, CircleX, Inbox, Settings } from '@lucide/solid'
+import { createMemo, createProjection, For, Show } from 'solid-js'
 
 import { describeSyncRunProgress } from '@/operations'
 import {
@@ -260,20 +259,17 @@ export function ActivityInbox(props: ActivityInboxProps) {
   // Status is replaced on every poll. Reconciling its runs by workspace, source
   // and start time keeps each card in place and updates its counters instead
   // of rebuilding the list every 15 seconds.
-  const [attention, setAttention] = createStore<SyncRunRow[]>([])
-  createComputed(() =>
-    setAttention(
-      reconcile(
-        (props.status?.sync_runs ?? [])
-          .filter((run) => ATTENTION_STATUSES.has(run.status))
-          .map((run) =>
-            Object.assign({}, run, {
-              key: `${run.project}\u0000${run.source}\u0000${run.started_at}`,
-            })
-          ),
-        { key: 'key' }
-      )
-    )
+  const attention = createProjection<SyncRunRow[]>(
+    () =>
+      (props.status?.sync_runs ?? [])
+        .filter((run) => ATTENTION_STATUSES.has(run.status))
+        .map((run) =>
+          Object.assign({}, run, {
+            key: `${run.project}\u0000${run.source}\u0000${run.started_at}`,
+          })
+        ),
+    [],
+    { key: 'key' }
   )
   // Source jobs are a reconciled store, so the filtered rows keep their identity.
   const active = createMemo(() => activeJobs(props.sourceJobs))

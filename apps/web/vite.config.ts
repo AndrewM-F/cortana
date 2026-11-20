@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite'
 import { lazyPlugins } from 'vite-plus'
-import solid from 'vite-plugin-solid'
+import solid from '@solidjs/vite-plugin'
 import tailwindcss from '@tailwindcss/vite'
 import { tailwindSources } from '@adea-ai/ui/vite'
 import {
@@ -31,17 +31,17 @@ const fontPackagePaths = [
   '@fontsource-variable/geist-mono',
 ].map((name) => realpathSync(dirname(sharedRequire.resolve(`${name}/package.json`))))
 
-// vite-plugin-solid resolves the `solid` export condition, which points lucide-solid at its JSX
-// barrel: Babel then compiled the barrel and every icon it pulls in on each build (about 3 s of
-// an 11 s build). Its published ESM build is the same components already compiled for the DOM.
-const lucideSolidModule = fileURLToPath(import.meta.resolve('lucide-solid'))
+// @solidjs/vite-plugin resolves the `solid` export condition, which points @lucide/solid at its
+// JSX barrel: the compiler then compiled the barrel and every icon it pulls in on each build. Its
+// published ESM build is the same components already compiled for the DOM (@solidjs/web).
+const lucideSolidModule = fileURLToPath(import.meta.resolve('@lucide/solid'))
 
-const LUCIDE_ICON_MODULE = /[\\/]lucide-solid[\\/]dist[\\/]esm[\\/]icons[\\/][^\\/]+\.mjs$/
+const LUCIDE_ICON_MODULE = /[\\/]@lucide[\\/]solid[\\/]dist[\\/]esm[\\/]icons[\\/][^\\/]+\.mjs$/
 
 /**
- * Each lucide-solid icon module ships React-style `key` props (Solid renders them as stray `key`
- * attributes), the default `size: 24`, and a bare `__iconData.node;` deprecation read that the
- * minifier must keep. Dropping them trims every icon without changing what renders.
+ * Each @lucide/solid icon module ships React-style `key` props (Solid renders them as stray `key`
+ * attributes) and the default `size: 24`, which the icon builder already falls back to. Dropping
+ * them trims every icon without changing what renders.
  */
 function lucideIconData(): Plugin {
   return {
@@ -52,10 +52,7 @@ function lucideIconData(): Plugin {
       filter: { id: LUCIDE_ICON_MODULE },
       handler(code) {
         return {
-          code: code
-            .replace(/,\s*key: '[^']*'/g, '')
-            .replace(/^\s*size: 24,\n/m, '')
-            .replace(/^__iconData\.node;\n/m, ''),
+          code: code.replace(/,\s*key: '[^']*'/g, '').replace(/^\s*size: 24,\n/m, ''),
           map: null,
         }
       },
@@ -210,7 +207,7 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
     resolve: {
       alias: [
         { find: '@', replacement: fileURLToPath(new URL('./src', import.meta.url)) },
-        { find: /^lucide-solid$/, replacement: lucideSolidModule },
+        { find: /^@lucide\/solid$/, replacement: lucideSolidModule },
       ],
     },
     server: {

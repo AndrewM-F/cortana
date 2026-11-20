@@ -1,4 +1,4 @@
-import { Dynamic } from 'solid-js/web'
+import { Dynamic } from '@solidjs/web'
 
 import { sourceBrandForKind, sourceIconForKind } from './sourceIconData'
 

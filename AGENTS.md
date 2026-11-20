@@ -33,6 +33,22 @@ to it.
 - Do not use JSX inline styles or `classList` in the application; use shared layout primitives for geometry and static object-form classes for conditional classes. Do not weaken shared UI rules in overrides or add class exemptions. The rules above are the contract.
 - Run `bun scripts/check-web-ui-contract.mjs`, `bun test scripts/check-web-ui-contract.test.mjs`, and `bunx oxlint --deny-warnings apps/web/src` when changing the web UI or its contract.
 
+## Solid 2 and ui-sdk
+
+`apps/web` is Solid 2 (`solid-js` and `@solidjs/web` 2.x) on `@adea-ai/ui`, whose behaviour
+primitives come from ui-sdk (`@ui-sdk/solid` over `@ui-sdk/core`).
+
+- Before using ui-sdk, follow the ui-sdk skill if it's installed (`.agents/skills/ui-sdk`), and read
+  `apps/web/node_modules/@ui-sdk/solid/docs/llms.txt`. To build a new component, also search
+  `node_modules/@ui-sdk/solid/docs/core.md` by heading, and read `rendering.md` next to it.
+- Before writing reactive code, read `apps/web/node_modules/solid-js/skills/solid-2.0/SKILL.md`. The
+  1.x APIs (one-argument `createEffect`, `createComputed`, `batch`, `onMount`, `splitProps`,
+  `Suspense`, `classList`, `solid-js/web`, `solid-js/store`, `Context.Provider`) do not exist any
+  more.
+- Writes reach readers on the next flush, signal and store reads alike. Component tests use the
+  helpers in `apps/web/src/test/render.ts`, whose `render` and `fireEvent` flush for you; a test
+  that writes a signal or store itself calls `flush()` before it asserts.
+
 ## Repository map
 
 - `src/`, `crates/`: Rust runtime, core, retrieval, server and MCP workspace members.

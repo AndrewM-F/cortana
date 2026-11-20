@@ -32,8 +32,8 @@ export function CommandPalette(props: CommandPaletteProps) {
     <CommandDialog
       open={props.open}
       onOpenChange={props.onOpenChange}
-      // Kobalte's close-focus contract is this hook, not the old finalFocus
-      // ref object the local dialog accepted.
+      // The shared dialog's close-focus contract is this hook, not the old
+      // finalFocus ref object the local dialog accepted.
       onCloseAutoFocus={(event: Event) => {
         const target = props.finalFocus?.current
         if (target) {
@@ -41,7 +41,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           target.focus()
         }
       }}
-      // cmdk's Dialog reads this prop and writes aria-label on its content,
+      // The shared CommandDialog writes this prop as aria-label on its content,
       // the accessible name the old local title/description props provided.
       label="Cortana command palette"
     >

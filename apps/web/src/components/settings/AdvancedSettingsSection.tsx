@@ -1,7 +1,7 @@
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
-import { CircleStop, Download, FolderOpen, KeyRound, Upload } from 'lucide-solid'
-import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js'
+import { CircleStop, Download, FolderOpen, KeyRound, Upload } from '@lucide/solid'
+import { createEffect, createSignal, For, Show, untrack } from 'solid-js'
 
 import {
   cancelDesktopVaultExport,
@@ -54,8 +54,10 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
   >('')
   const [portableNotice, setPortableNotice] = createSignal('')
   const [portableError, setPortableError] = createSignal('')
+  // Every workspace is selected when the section opens; after that the
+  // selection is the operator's, so it does not follow the workspace list.
   const [vaultSelected, setVaultSelected] = createSignal(
-    new Set(props.settings.workspaces.map((workspace) => workspace.id))
+    untrack(() => new Set(props.settings.workspaces.map((workspace) => workspace.id)))
   )
   const [vaultJob, setVaultJob] = createSignal<DesktopVaultExport | null>(null)
   const [vaultError, setVaultError] = createSignal('')
@@ -65,8 +67,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
   const vaultJobRunning = () =>
     Boolean(vaultJob() && ['running', 'cancelling'].includes(vaultJob()!.status))
 
-  createEffect(() => {
-    const job = vaultJob()
+  createEffect(vaultJob, (job) => {
     if (!job || !['running', 'cancelling'].includes(job.status)) return
     let active = true
     const timer = window.setTimeout(async () => {
@@ -79,10 +80,10 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
         }
       }
     }, 250)
-    onCleanup(() => {
+    return () => {
       active = false
       window.clearTimeout(timer)
-    })
+    }
   })
 
   const startVaultExport = async (dryRun: boolean) => {
@@ -222,7 +223,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
           <Input
             value={props.settings.secret_file_path}
             title={props.settings.secret_file_path}
-            readOnly
+            readonly
             aria-readonly="true"
           />
         </FormField>

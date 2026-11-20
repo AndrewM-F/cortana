@@ -1,7 +1,7 @@
 import { act } from '../test/act'
 import { afterEach, expect, test } from 'bun:test'
-import { createSignal } from 'solid-js'
-import { cleanup, fireEvent, render, screen, waitFor } from 'solid-testing-library'
+import { createSignal, flush } from 'solid-js'
+import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import type { AnswerResponse, ContextBundle, Evidence } from '../types'
 import { ContextPanel } from './ContextPanel'
 afterEach(() => {
@@ -192,6 +192,7 @@ test('Context copy feedback is cleared when the context changes', async () => {
     const button = screen.getByRole('button', { name: 'Copy agent context' })
     fireEvent.click(button)
     setContext('second context')
+    flush()
     await act(() => requests[0]!.resolve())
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
     expect(screen.queryByText('Context copied')).toBeNull()
@@ -199,6 +200,7 @@ test('Context copy feedback is cleared when the context changes', async () => {
     await act(() => requests[1]!.resolve())
     await waitFor(() => expect(screen.getByText('Context copied')).toBeTruthy())
     setContext('third context')
+    flush()
     expect(screen.queryByText('Context copied')).toBeNull()
   } finally {
     if (original) Object.defineProperty(navigator, 'clipboard', original)

@@ -23,24 +23,23 @@ import {
   Settings2,
   Upload,
   X,
-} from 'lucide-solid'
+} from '@lucide/solid'
 import {
-  batch,
   lazy,
-  Suspense,
+  Loading,
   Switch as SolidSwitch,
   Match,
   Show,
-  createComputed,
   createEffect,
   createMemo,
+  createProjection,
   createSignal,
-  mergeProps,
-  on,
+  merge,
   onCleanup,
+  onSettled,
   For,
+  untrack,
 } from 'solid-js'
-import { createStore, reconcile } from 'solid-js/store'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { normalizeProviderUrl, type ProviderModelsState } from './settings/providerUtils'
 import { SettingsConfirmProvider, useSettingsConfirm } from './settings/SettingsConfirm'
@@ -217,7 +216,7 @@ function SettingsViewContent(incoming: {
   serviceActivity?: DesktopServiceActivity | null
   onServiceActivity?: (activity: DesktopServiceActivity | null) => void
 }) {
-  const props = mergeProps(
+  const props = merge(
     {
       initialSection: 'readiness' as Section,
     },
@@ -228,10 +227,13 @@ function SettingsViewContent(incoming: {
   // shell-owned desktopSettings object, and a store would write leaf edits
   // into that shared object. A draft owned by the store would need a deep
   // copy on every external adoption, which is a worse trade-off here.
+  // Seeded once from the shell's snapshot; the adoption effect below decides
+  // when a newer snapshot replaces the draft.
   const [settings, setSettings] = createSignal<DesktopSettings | null>(
-    props.desktopSettings ?? null
+    untrack(() => props.desktopSettings ?? null)
   )
-  const [section, setSection] = createSignal<Section>(props.initialSection)
+  // The opening section; later handoffs arrive through the initialSection effect.
+  const [section, setSection] = createSignal<Section>(untrack(() => props.initialSection))
   const [secretValues, setSecretValues] = createSignal<Record<string, string>>({})
   const [clearedSecrets, setClearedSecrets] = createSignal<Set<string>>(new Set())
   const [saving, setSaving] = createSignal(false)
@@ -241,11 +243,13 @@ function SettingsViewContent(incoming: {
   const [dirty, setDirty] = createSignal(false)
   const [localReadiness, setLocalReadiness] = createSignal<DesktopReadiness | null>(null)
   const setupReadiness = () => (props.readiness === undefined ? localReadiness() : props.readiness)
-  const setSetupReadiness = props.onReadiness ?? setLocalReadiness
+  const setSetupReadiness = (next: DesktopReadiness | null) =>
+    (props.onReadiness ?? setLocalReadiness)(next)
   const [localInstallerJob, setLocalInstallerJob] = createSignal<DesktopInstallJob | null>(null)
   const installerJob = () =>
     props.installerJob === undefined ? localInstallerJob() : props.installerJob
-  const setInstallerJob = props.onInstallerJob ?? setLocalInstallerJob
+  const setInstallerJob = (next: DesktopInstallJob | null) =>
+    (props.onInstallerJob ?? setLocalInstallerJob)(next)
   let componentMounted = true
   onCleanup(() => {
     componentMounted = false
@@ -255,7 +259,7 @@ function SettingsViewContent(incoming: {
   // whenever `dirty` changes would overwrite a just-saved draft with that
   // stale snapshot. Defer newer snapshots while dirty and adopt them once the
   // draft is clean.
-  let appliedExternalSettings = props.desktopSettings
+  let appliedExternalSettings = untrack(() => props.desktopSettings)
   const [providerModels, setProviderModels] = createSignal<ProviderModelsState[]>([])
   const [modelsLoading, setModelsLoading] = createSignal<ProviderModelKind | null>(null)
   const [modelsError, setModelsError] = createSignal<Record<ProviderModelKind, string>>({
@@ -340,46 +344,57 @@ function SettingsViewContent(incoming: {
     }
     return entry
   }
-  createEffect(() => {
-    if (props.desktopSettings) {
-      // The shell owns the saved snapshot. Do not replace an in-progress local
-      // draft, or re-apply the same stale object when a save clears `dirty`.
-      // A new object is adopted once the draft is clean; this preserves parent
-      // updates that arrived while the operator was editing.
-      if (dirty() || appliedExternalSettings === props.desktopSettings) return
-      appliedExternalSettings = props.desktopSettings
-      setSettings(props.desktopSettings)
-      return
-    }
-    appliedExternalSettings = undefined
-    if (!isDesktopApp) return
-    void getDesktopSettings()
-      .then(applyLoadedSettings)
-      .catch((caught: unknown) =>
-        setError((current) =>
-          current.startsWith('Source removed,')
-            ? current
-            : caught instanceof Error
-              ? caught.message
-              : 'Unable to load settings'
+  // `dirty` matters only while the shell supplies a snapshot: without one, a
+  // dirty change must not load the settings again.
+  createEffect(
+    () => {
+      const external = props.desktopSettings
+      return external ? { external, dirty: dirty() } : { external: null, dirty: false }
+    },
+    ({ external, dirty: draftDirty }) => {
+      if (external) {
+        // The shell owns the saved snapshot. Do not replace an in-progress local
+        // draft, or re-apply the same stale object when a save clears `dirty`.
+        // A new object is adopted once the draft is clean; this preserves parent
+        // updates that arrived while the operator was editing.
+        if (draftDirty || appliedExternalSettings === external) return
+        appliedExternalSettings = external
+        setSettings(external)
+        return
+      }
+      appliedExternalSettings = undefined
+      if (!isDesktopApp) return
+      void getDesktopSettings()
+        .then(applyLoadedSettings)
+        .catch((caught: unknown) =>
+          setError((current) =>
+            current.startsWith('Source removed,')
+              ? current
+              : caught instanceof Error
+                ? caught.message
+                : 'Unable to load settings'
+          )
         )
-      )
-  })
+    }
+  )
   // The shell can retarget the visible section (for example a status-bar
   // indicator opening Services) while Settings stays mounted. A component
   // body check would only run once, so track the handoff in an effect.
   createEffect(
-    on(
-      () => props.initialSection,
-      (next) => {
-        if (next) setSection(next)
-      },
-      { defer: true }
-    )
+    () => props.initialSection,
+    (next) => {
+      if (next) setSection(next)
+    },
+    { defer: true }
   )
-  createEffect(() => {
-    props.onDirtyChange?.(dirty())
-  })
+  createEffect(
+    () => ({ dirty: dirty(), notify: props.onDirtyChange }),
+    // A block body: whatever the callback returns must not become the
+    // effect's cleanup.
+    ({ dirty: next, notify }) => {
+      notify?.(next)
+    }
+  )
 
   // Restarts the affected core services in the background after a save that
   // reports restart_required. Success clears the pending-restart notice;
@@ -440,21 +455,17 @@ function SettingsViewContent(incoming: {
       : ''
   )
   createEffect(
-    on(
-      referencedSecretIdentityKey,
-      (nextKey) => {
-        const referenced = new Set(nextKey.split('\n').filter(Boolean))
-        batch(() => {
-          setSecretValues((current) =>
-            Object.fromEntries(Object.entries(current).filter(([name]) => referenced.has(name)))
-          )
-          setClearedSecrets(
-            (current) => new Set(Array.from(current).filter((name) => referenced.has(name)))
-          )
-        })
-      },
-      { defer: true }
-    )
+    referencedSecretIdentityKey,
+    (nextKey) => {
+      const referenced = new Set(nextKey.split('\n').filter(Boolean))
+      setSecretValues((current) =>
+        Object.fromEntries(Object.entries(current).filter(([name]) => referenced.has(name)))
+      )
+      setClearedSecrets(
+        (current) => new Set(Array.from(current).filter((name) => referenced.has(name)))
+      )
+    },
+    { defer: true }
   )
   const clearSecret = (name: string) => {
     if (removingSource()) return
@@ -691,9 +702,9 @@ function SettingsViewContent(incoming: {
       group: 'Runtime',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading workspace settings…</p>}>
+          <Loading fallback={<p role="status">Loading workspace settings…</p>}>
             <WorkspaceSection settings={settings()!} update={update} />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -703,7 +714,7 @@ function SettingsViewContent(incoming: {
       group: 'Runtime',
       render: () => (
         <>
-          <Suspense
+          <Loading
             fallback={
               <SettingsSection
                 bodyLayout="content"
@@ -729,7 +740,7 @@ function SettingsViewContent(incoming: {
               onSourceRemoved={refreshAfterSourceRemoval}
               onRemovingChange={setRemovingSource}
             />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -759,7 +770,7 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading access settings…</p>}>
+          <Loading fallback={<p role="status">Loading access settings…</p>}>
             <AccessSection
               settings={settings()!}
               update={update}
@@ -768,7 +779,7 @@ function SettingsViewContent(incoming: {
               clearedSecrets={clearedSecrets()}
               onClearSecret={clearSecret}
             />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -778,9 +789,9 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading audit trail…</p>}>
+          <Loading fallback={<p role="status">Loading audit trail…</p>}>
             <AuditSection />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -790,7 +801,7 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading embedding settings…</p>}>
+          <Loading fallback={<p role="status">Loading embedding settings…</p>}>
             <EmbeddingSection
               settings={settings()!}
               secretValues={secretValues()}
@@ -809,7 +820,7 @@ function SettingsViewContent(incoming: {
               modelsTruncated={advertisedModelsFor('embedding')?.truncated ?? false}
               onRefreshModels={() => void refreshProviderModels('embedding')}
             />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -819,7 +830,7 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading query settings…</p>}>
+          <Loading fallback={<p role="status">Loading query settings…</p>}>
             <QuerySection
               settings={settings()!}
               secrets={settings()!.secrets}
@@ -839,7 +850,7 @@ function SettingsViewContent(incoming: {
               modelsTruncated={advertisedModelsFor('query')?.truncated ?? false}
               onRefreshModels={() => void refreshProviderModels('query')}
             />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -849,9 +860,9 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading ingestion settings…</p>}>
+          <Loading fallback={<p role="status">Loading ingestion settings…</p>}>
             <IngestionSection settings={settings()!} update={update} />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -861,7 +872,7 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense
+          <Loading
             fallback={
               <SettingsSection
                 bodyLayout="content"
@@ -873,7 +884,7 @@ function SettingsViewContent(incoming: {
             }
           >
             <AdvancedSettingsSection settings={settings()!} update={update} dirty={dirty()} />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -883,9 +894,9 @@ function SettingsViewContent(incoming: {
       group: 'Configuration',
       render: () => (
         <>
-          <Suspense fallback={<p role="status">Loading memory settings…</p>}>
+          <Loading fallback={<p role="status">Loading memory settings…</p>}>
             <NativeMemorySection settings={settings()!} update={update} />
-          </Suspense>
+          </Loading>
         </>
       ),
     },
@@ -896,7 +907,7 @@ function SettingsViewContent(incoming: {
     <SolidSwitch>
       <Match when={!isDesktopApp && !props.desktopSettings}>
         <>
-          <div tabIndex={-1} class="settings-view">
+          <div tabindex={-1} class="settings-view">
             <EmptyState
               headingLevel={1}
               icon={<Settings2 aria-hidden="true" />}
@@ -908,7 +919,7 @@ function SettingsViewContent(incoming: {
       </Match>
       <Match when={!settings()}>
         <>
-          <div tabIndex={-1} class="settings-view">
+          <div tabindex={-1} class="settings-view">
             <EmptyState
               headingLevel={1}
               icon={<Settings2 aria-hidden="true" />}
@@ -925,7 +936,7 @@ function SettingsViewContent(incoming: {
       </Match>
       <Match when={true}>
         <>
-          <div tabIndex={-1} class="settings-view" inert={removingSource()}>
+          <div tabindex={-1} class="settings-view" inert={removingSource()}>
             <PageHeader>
               <PageHeaderContent>
                 <Text variant="overline">
@@ -1130,23 +1141,19 @@ function ServicesSection(incoming: {
   const foreground = useDesktopForeground()
   const [localReport, setLocalReport] = createSignal<DesktopServiceReport | null>(null)
   const report = () => (props.services === undefined ? localReport() : props.services)
-  const setReport = props.onServices ?? setLocalReport
+  const setReport = (next: DesktopServiceReport) => (props.onServices ?? setLocalReport)(next)
   // The report is replaced on every 15-second poll. Reconciling its services by
   // name keeps each card, and the focused Start/Stop/Restart button, in place.
-  const [serviceRows, setServiceRows] = createStore<DesktopServiceReport['services']>([])
   // Copies, because reconcile updates the rows it holds in place and the
   // report's own objects belong to the shell.
-  createComputed(() =>
-    setServiceRows(
-      reconcile(
-        (report()?.services ?? []).map((service) => Object.assign({}, service)),
-        { key: 'name' }
-      )
-    )
+  const serviceRows = createProjection<DesktopServiceReport['services']>(
+    () => (report()?.services ?? []).map((service) => Object.assign({}, service)),
+    [],
+    { key: 'name' }
   )
   const [localInfo, setLocalInfo] = createSignal<DesktopInfo | null>(null)
   const info = () => (props.desktopInfo === undefined ? localInfo() : props.desktopInfo)
-  const setInfo = props.onDesktopInfo ?? setLocalInfo
+  const setInfo = (next: DesktopInfo) => (props.onDesktopInfo ?? setLocalInfo)(next)
   const [busy, setBusy] = createSignal('')
   const [localError, setLocalError] = createSignal('')
   const [schedule, setSchedule] = createSignal<DesktopSchedule | null>(
@@ -1157,7 +1164,10 @@ function ServicesSection(incoming: {
           backup_interval_seconds: 86400,
         }
   )
-  const [scheduleDraft, setScheduleDraft] = createSignal<DesktopSchedule | null>(schedule()!)
+  // The draft starts as the schedule itself; loads and saves set both.
+  const [scheduleDraft, setScheduleDraft] = createSignal<DesktopSchedule | null>(
+    isDesktopApp ? null : { sync_interval_seconds: 3600, backup_interval_seconds: 86400 }
+  )
   const [scheduleError, setScheduleError] = createSignal('')
   const [scheduleSaving, setScheduleSaving] = createSignal(false)
   const [scheduleApplyPending, setScheduleApplyPending] = createSignal(false)
@@ -1178,13 +1188,11 @@ function ServicesSection(incoming: {
   // succeeds after a previous section-local failure, clear stale local messages
   // so the user-visible banner is driven by the latest snapshot.
   createEffect(
-    on(
-      () => props.servicesError,
-      (next) => {
-        if (next !== undefined && next.length === 0) setLocalError('')
-      },
-      { defer: true }
-    )
+    () => props.servicesError,
+    (next) => {
+      if (next !== undefined && next.length === 0) setLocalError('')
+    },
+    { defer: true }
   )
   const refresh = async () => {
     if (refreshInFlight || serviceActionInFlight) return
@@ -1207,17 +1215,18 @@ function ServicesSection(incoming: {
       if (servicesRequestId === requestId) refreshInFlight = false
     }
   }
-  createEffect(() => {
-    if (props.services !== undefined || !foreground()) return
+  const pollsServices = createMemo(() => props.services === undefined && foreground())
+  createEffect(pollsServices, (polls) => {
+    if (!polls) return
     void refresh()
     const timer = window.setInterval(() => void refresh(), 15_000)
-    return onCleanup(() => {
+    return () => {
       window.clearInterval(timer)
       servicesRequestId += 1
       refreshInFlight = false
-    })
+    }
   })
-  createEffect(() => {
+  onSettled(() => {
     if (!isDesktopApp) return
     let active = true
     void getDesktopSchedule()
@@ -1232,9 +1241,9 @@ function ServicesSection(incoming: {
         if (!active) return
         setScheduleError(caught instanceof Error ? caught.message : 'Schedule could not be loaded')
       })
-    return onCleanup(() => {
+    return () => {
       active = false
-    })
+    }
   })
   const saveSchedule = async () => {
     if (!scheduleDraft() || scheduleSaving()) return
@@ -1913,7 +1922,7 @@ function ReadinessSection(incoming: {
   onReadinessScan?: () => Promise<DesktopReadiness>
   pollInstaller?: boolean
 }) {
-  const props = mergeProps(
+  const props = merge(
     {
       autoScan: false,
       pollInstaller: true,
@@ -1931,19 +1940,19 @@ function ReadinessSection(incoming: {
   onCleanup(() => {
     pollAlive = false
   })
-  createEffect(() => {
-    if (
-      !props.pollInstaller ||
-      !foreground() ||
-      !props.job ||
-      !['running', 'cancelling'].includes(props.job.status)
-    ) {
-      return
-    }
+  const polledJob = () =>
+    props.pollInstaller &&
+    foreground() &&
+    props.job &&
+    ['running', 'cancelling'].includes(props.job.status)
+      ? props.job
+      : null
+  createEffect(polledJob, (job) => {
+    if (!job) return
     // The liveness flag is component-scoped: props.job updates re-run this
     // effect while a poll callback is still completing, and a per-effect flag
     // would drop the post-install readiness scan and leave scanning stuck on.
-    const jobId = props.job!.id
+    const jobId = job.id
     const timer = window.setTimeout(() => {
       void getDesktopInstaller(jobId)
         .then((result) => {
@@ -1978,9 +1987,7 @@ function ReadinessSection(incoming: {
           }
         })
     }, pollIntervals.standaloneInstallerMs)
-    return onCleanup(() => {
-      window.clearTimeout(timer)
-    })
+    return () => window.clearTimeout(timer)
   })
   const scan = async () => {
     setScanning(true)
@@ -2041,8 +2048,9 @@ function ReadinessSection(incoming: {
   onCleanup(() => {
     autoScanAlive = false
   })
-  createEffect(() => {
-    if (!props.autoScan || props.readiness || autoScanAttempted) return
+  const autoScanDue = createMemo(() => Boolean(props.autoScan && !props.readiness))
+  createEffect(autoScanDue, (due) => {
+    if (!due || autoScanAttempted) return
     // First-launch readiness is intentionally one-shot. A failed scan is
     // surfaced for the operator to retry explicitly; it must not loop every
     // time the shell-owned activity status changes to failed. The liveness

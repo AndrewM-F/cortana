@@ -1,5 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
-import { createStore, reconcile } from 'solid-js/store'
+import { createEffect, createMemo, createSignal, createStore, reconcile } from 'solid-js'
 
 import { getDesktopSourceJobs, getDesktopSourceValidation, isDesktopApp } from './api/api'
 import { formatDuration } from './lib/formatDuration'
@@ -177,19 +176,27 @@ export function useSourceJobs() {
   // Reconcile by id so a 1s poll that returns unchanged snapshots does not
   // invalidate every list derived from the job store.
   const [jobs, setJobs] = createStore<DesktopSourceJob[]>([])
+  // Solid 2 shows a store write to its readers on the next flush, but one poll
+  // records several snapshots in a row and each builds on the last. The
+  // imperative paths here read and write this plain copy; the store only
+  // publishes it.
+  let current: DesktopSourceJob[] = []
+  const publish = (next: DesktopSourceJob[]) => {
+    current = next
+    setJobs(reconcile(next, 'id'))
+  }
   const [error, setError] = createSignal('')
   const foreground = useDesktopForeground()
   const [retryNonce, setRetryNonce] = createSignal(0)
   const hasActiveJob = createMemo(() => jobs.some(isActiveJob))
-  let pollEpoch = 0
   let revision = 0
   const revisions = new Map<string, number>()
 
   const record = (job: DesktopSourceJob) => {
-    const next = upsertJob(jobs, job)
-    if (next === jobs) return false
+    const next = upsertJob(current, job)
+    if (next === current) return false
     revisions.set(job.id, ++revision)
-    setJobs(reconcile(next))
+    publish(next)
     const retained = new Set(next.map((item) => item.id))
     for (const id of revisions.keys()) if (!retained.has(id)) revisions.delete(id)
     return true
@@ -197,7 +204,7 @@ export function useSourceJobs() {
 
   const remember = (job: DesktopSourceJob) => {
     setError('')
-    const existing = jobs.find((item) => item.id === job.id)
+    const existing = current.find((item) => item.id === job.id)
     // reconcile mutates store objects in place, so capture the old snapshot first.
     const previous = existing && { ...existing, acl: [...existing.acl] }
     if (!record(job)) return () => {}
@@ -210,92 +217,105 @@ export function useSourceJobs() {
       )
         return
       revisions.set(job.id, ++revision)
-      setJobs(reconcile(jobs.map((item) => (item.id === job.id ? previous : item))))
+      publish(current.map((item) => (item.id === job.id ? previous : item)))
     }
   }
 
-  createEffect(() => {
-    // Source jobs continue in the native process while the window is hidden;
-    // only their renderer snapshot polling pauses. Re-entering the foreground
-    // starts with a native recovery read so the UI does not resume from stale
-    // progress.
-    const isForeground = foreground()
-    retryNonce()
-    if (!isDesktopApp || !isForeground) return
-    const epoch = ++pollEpoch
-    let disposed = false
-    let polling = false
-    void getDesktopSourceJobs()
-      .then((next) => {
-        if (disposed || epoch !== pollEpoch || !foreground()) return null
-        for (const candidate of next) {
-          const existing = jobs.find((job) => job.id === candidate.id)
-          if (!existing || !snapshotRegresses(existing, candidate))
-            revisions.set(candidate.id, ++revision)
-        }
-        setJobs(reconcile(mergeJobSnapshots(jobs, next)))
-        setError('')
-        return null
-      })
-      .catch((caught: unknown) => {
-        if (disposed || epoch !== pollEpoch || !foreground()) return
-        // A failed recovery read is distinct from an empty native history:
-        // preserve remembered jobs, but tell the operator that the snapshot
-        // may be stale and expose the same explicit retry action used by the
-        // active poller.
-        setError(caught instanceof Error ? caught.message : 'Source job history unavailable')
-      })
-    // The poll exists only while a job is active, so an idle shell runs no
-    // timer at all.
-    createEffect(() => {
-      if (!hasActiveJob()) return
-      const timer = window.setInterval(poll, pollIntervals.sourceJobMs)
-      onCleanup(() => window.clearInterval(timer))
-    })
-    function poll() {
-      if (!foreground() || polling) return
-      const ids = activeJobIds(jobs)
-      if (ids.length === 0) return
-      polling = true
-      void Promise.allSettled(ids.map((id) => getDesktopSourceValidation(id)))
-        .then((results) => {
-          if (disposed || epoch !== pollEpoch || !foreground()) return null
-          let nextError: string | null = null
-          results.forEach((result, index) => {
-            if (result.status === 'fulfilled') {
-              record(result.value)
-            } else if (isMissingJobError(result.reason)) {
-              revisions.delete(ids[index])
-              setJobs(reconcile(dropJob(jobs, ids[index])))
-            } else if (result.reason instanceof Error) {
-              nextError = result.reason.message || 'Source job status unavailable'
-            } else {
-              nextError = 'Source job status unavailable'
-            }
-          })
-          if (nextError) setError(nextError)
-          else if (
-            results.every(
-              (result) =>
-                result.status === 'fulfilled' ||
-                isMissingJobError(result.status === 'rejected' ? result.reason : undefined)
-            )
-          ) {
-            setError('')
+  // One polling session per foreground period (and per retry). Its poll and
+  // recovery read check `disposed` so a session that ended never writes.
+  type PollSession = { disposed: boolean; polling: boolean }
+  let session: PollSession | null = null
+  const live = (owner: PollSession) => !owner.disposed && session === owner && foreground()
+
+  createEffect(
+    () => ({ isForeground: foreground(), nonce: retryNonce() }),
+    ({ isForeground }) => {
+      // Source jobs continue in the native process while the window is hidden;
+      // only their renderer snapshot polling pauses. Re-entering the foreground
+      // starts with a native recovery read so the UI does not resume from stale
+      // progress.
+      if (!isDesktopApp || !isForeground) return
+      const owner: PollSession = { disposed: false, polling: false }
+      session = owner
+      void getDesktopSourceJobs()
+        .then((next) => {
+          if (!live(owner)) return null
+          for (const candidate of next) {
+            const existing = current.find((job) => job.id === candidate.id)
+            if (!existing || !snapshotRegresses(existing, candidate))
+              revisions.set(candidate.id, ++revision)
           }
+          publish(mergeJobSnapshots(current, next))
+          setError('')
           return null
         })
-        .finally(() => {
-          polling = false
+        .catch((caught: unknown) => {
+          if (!live(owner)) return
+          // A failed recovery read is distinct from an empty native history:
+          // preserve remembered jobs, but tell the operator that the snapshot
+          // may be stale and expose the same explicit retry action used by the
+          // active poller.
+          setError(caught instanceof Error ? caught.message : 'Source job history unavailable')
         })
+      return () => {
+        owner.disposed = true
+        if (session === owner) session = null
+      }
     }
-    onCleanup(() => {
-      disposed = true
-    })
+  )
+
+  // The poll exists only while a job is active in a live session, so an idle
+  // or backgrounded shell runs no timer at all. The memo compares, so the
+  // interval is not restarted on every job snapshot.
+  const pollActive = createMemo(() => isDesktopApp && foreground() && hasActiveJob())
+  createEffect(pollActive, (active) => {
+    if (!active) return
+    const timer = window.setInterval(poll, pollIntervals.sourceJobMs)
+    return () => window.clearInterval(timer)
   })
+
+  function poll() {
+    const owner = session
+    if (!owner || !live(owner) || owner.polling) return
+    const ids = activeJobIds(current)
+    if (ids.length === 0) return
+    owner.polling = true
+    void Promise.allSettled(ids.map((id) => getDesktopSourceValidation(id)))
+      .then((results) => {
+        if (!live(owner)) return null
+        let nextError: string | null = null
+        results.forEach((result, index) => {
+          if (result.status === 'fulfilled') {
+            record(result.value)
+          } else if (isMissingJobError(result.reason)) {
+            revisions.delete(ids[index])
+            publish(dropJob(current, ids[index]))
+          } else if (result.reason instanceof Error) {
+            nextError = result.reason.message || 'Source job status unavailable'
+          } else {
+            nextError = 'Source job status unavailable'
+          }
+        })
+        if (nextError) setError(nextError)
+        else if (
+          results.every(
+            (result) =>
+              result.status === 'fulfilled' ||
+              isMissingJobError(result.status === 'rejected' ? result.reason : undefined)
+          )
+        ) {
+          setError('')
+        }
+        return null
+      })
+      .finally(() => {
+        owner.polling = false
+      })
+  }
+
   const retry = () => {
     setError('')
-    setRetryNonce((current) => current + 1)
+    setRetryNonce((value) => value + 1)
   }
 
   return { jobs, remember, track: remember, error, retry }

@@ -1,4 +1,4 @@
-import { onCleanup, onMount } from 'solid-js'
+import { onSettled } from 'solid-js'
 
 /** Track the height of mounted, uniformly sized virtual-list rows. */
 export function createMeasuredRows<Row extends HTMLElement>(onHeight: (height: number) => void) {
@@ -22,7 +22,7 @@ export function createMeasuredRows<Row extends HTMLElement>(onHeight: (height: n
     measureQueued = true
     queueMicrotask(measure)
   }
-  onMount(() => {
+  onSettled(() => {
     observer = new ResizeObserver((entries) => {
       // The observer already carries the laid-out size; reading it back with
       // getBoundingClientRect would force a second layout.
@@ -33,11 +33,11 @@ export function createMeasuredRows<Row extends HTMLElement>(onHeight: (height: n
     })
     for (const row of rows) observer.observe(row)
     measure()
-    onCleanup(() => {
+    return () => {
       observer?.disconnect()
       observer = undefined
       rows.clear()
-    })
+    }
   })
   return {
     register(row: Row) {

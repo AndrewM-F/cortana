@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../../test/render'
 import userEvent from '@testing-library/user-event'
-import { createSignal } from 'solid-js'
+import { createSignal, flush } from 'solid-js'
 
 import type { DesktopSettings } from '../../types'
 import { desktopSettings } from '../../test/fixtures'
@@ -92,6 +92,7 @@ test('repeated keyboard toggles keep focus on the same checkbox and change only 
 
   const admin = scopeBox('desktop-agent', 'admin')
   admin.focus()
+  flush()
   expect(document.activeElement === admin).toBe(true)
 
   await user.keyboard(' ')
@@ -136,6 +137,7 @@ test('typing in a principal field keeps the same input focused', async () => {
   const settings = renderAccess()
   const name = screen.getByDisplayValue('desktop-agent') as HTMLInputElement
   name.focus()
+  flush()
   await user.keyboard('-2')
   expect(settings().auth_principals[0].principal).toBe('desktop-agent-2')
   expect(document.activeElement === name).toBe(true)
@@ -227,14 +229,17 @@ test('the clear action follows the configured and cleared state without remounti
   ))
   const field = screen.getByLabelText('New bearer token') as HTMLInputElement
   field.focus()
+  flush()
   expect(screen.queryByRole('button', { name: 'Clear stored token' })).toBeNull()
 
   setSecrets([{ name: env, configured: true, source: 'secret-file' }])
+  flush()
   expect(screen.getByRole('button', { name: 'Clear stored token' })).toBeTruthy()
   expect(screen.getByLabelText('New bearer token')).toBe(field)
   expect(document.activeElement).toBe(field)
 
   setCleared(new Set([env]))
+  flush()
   expect(screen.queryByRole('button', { name: 'Clear stored token' })).toBeNull()
   expect(screen.getByLabelText('New bearer token')).toBe(field)
   expect(document.activeElement).toBe(field)

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, waitFor } from 'solid-testing-library'
+import { cleanup, fireEvent, render, waitFor } from '../../test/render'
 import {
   Accordion,
   AccordionContent,
@@ -28,7 +28,7 @@ test('settings disclosures close again when their trigger is activated twice', a
   await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('true'))
   expect(queryByText('Internal identifiers')).not.toBeNull()
 
-  // Kobalte's accordion is a single non-collapsible selection by default, which
+  // An accordion is a single non-collapsible selection by default, which
   // is what left an opened section impossible to close.
   fireEvent.click(trigger)
   await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'))

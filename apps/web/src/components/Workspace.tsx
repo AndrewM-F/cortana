@@ -1,28 +1,26 @@
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@adea-ai/ui/components/ui/tooltip'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
-import { BookOpen, FileText, History, Link2, Network, Star } from 'lucide-solid'
+import { BookOpen, FileText, History, Link2, Network, Star } from '@lucide/solid'
 import {
-  createComputed,
   createEffect,
   createMemo,
   createSignal,
   For,
+  Loading,
   Match,
   Show,
   Switch,
-  type JSX,
   lazy,
-  on,
-  Suspense,
+  untrack,
 } from 'solid-js'
+import { Dynamic, type JSX } from '@solidjs/web'
 import {
   Accordion,
   AccordionContent,
   AccordionItem,
   AccordionTrigger,
 } from '@adea-ai/ui/components/ui/accordion'
-import { Dynamic } from 'solid-js/web'
 import { cn } from '@adea-ai/ui/lib/utils'
 import { AppIcon } from './AppIcon'
 
@@ -155,8 +153,11 @@ export function Workspace(props: {
   onRetry: () => void
 }) {
   // Warm the result views as soon as a search starts, so the answer never waits on the chunk.
-  createEffect(() => {
-    if (props.loading || props.answer || props.reflection) void loadWorkspaceResults()
+  const resultsExpected = createMemo(() =>
+    Boolean(props.loading || props.answer || props.reflection)
+  )
+  createEffect(resultsExpected, (expected) => {
+    if (expected) void loadWorkspaceResults()
   })
   const error = () => props.error
   const active = () => props.evidence[props.selected] ?? null
@@ -170,51 +171,49 @@ export function Workspace(props: {
     }
   }
 
-  const [graphVisited, setGraphVisited] = createSignal(false)
-  createComputed(() => {
-    if (props.tab === 'graph') setGraphVisited(true)
-  })
+  // Latches on the first graph visit.
+  const graphVisited = createMemo<boolean>((visited) => visited === true || props.tab === 'graph')
 
   // A refreshed object for the same document updates its contents without stealing the active tab.
   const activeDocumentId = createMemo(() => props.document?.id)
+  // The opt-out flags are read when the document or result arrives; changing
+  // a flag alone must not navigate, so they stay out of the computes.
   createEffect(
-    on(
-      activeDocumentId,
-      (documentId) => {
-        if (documentId && props.selectDocumentOnChange !== false) props.onTabChange('document')
-      },
-      { defer: true }
-    )
+    activeDocumentId,
+    (documentId) => {
+      if (documentId && untrack(() => props.selectDocumentOnChange) !== false)
+        props.onTabChange('document')
+    },
+    { defer: true }
   )
+  const latestResult = createMemo(() => props.answer || props.reflection)
   createEffect(
-    on(
-      () => props.answer || props.reflection,
-      (result) => {
-        if (result && props.selectResultOnChange !== false) props.onTabChange('answer')
-      },
-      { defer: true }
-    )
+    latestResult,
+    (result) => {
+      if (result && untrack(() => props.selectResultOnChange) !== false) props.onTabChange('answer')
+    },
+    { defer: true }
   )
-  createComputed(() => {
-    // Keep an explicitly submitted search visible while retrieval is in
-    // flight. The result tab is hidden from the tab strip until evidence
-    // arrives, but redirecting it immediately would replace the loading
-    // state with the idle document view.
-    if (!props.loading && !hasResults() && resultGatedTabs.has(props.tab)) {
-      props.onTabChange('document')
-    }
+  // Keep an explicitly submitted search visible while retrieval is in
+  // flight. The result tab is hidden from the tab strip until evidence
+  // arrives, but redirecting it immediately would replace the loading
+  // state with the idle document view.
+  const resultTabEmpty = createMemo(
+    () => !props.loading && !hasResults() && resultGatedTabs.has(props.tab)
+  )
+  createEffect(resultTabEmpty, (empty) => {
+    if (empty) props.onTabChange('document')
   })
 
-  // Kobalte reverts a controlled value that is absent from the collection,
-  // so every tab must stay listed while a search is in flight.
+  // The shared Tabs revert a controlled value that is absent from the
+  // collection, so every tab must stay listed while a search is in flight.
   const availableTabs = () =>
     tabs.filter(({ id }) => id === 'document' || hasResults() || props.loading)
 
   // Graph is not a strip tab. The strip stays mounted behind the graph,
   // showing the last tab, so returning from the graph does not rebuild it.
-  const stripTab = createMemo<WorkspaceTab>(
-    (previous) => (props.tab === 'graph' ? previous : props.tab),
-    'document'
+  const stripTab = createMemo<WorkspaceTab>((previous) =>
+    props.tab === 'graph' ? (previous ?? 'document') : props.tab
   )
 
   return (
@@ -277,7 +276,7 @@ export function Workspace(props: {
           the graph tab being active. */}
       <Show when={graphVisited()}>
         <div class={props.tab === 'graph' ? 'contents' : undefined} hidden={props.tab !== 'graph'}>
-          <Suspense
+          <Loading
             fallback={
               <EmptyState
                 class="self-stretch"
@@ -313,7 +312,7 @@ export function Workspace(props: {
               graphMinConfidence={props.graphMinConfidence ?? null}
               onGraphMinConfidenceChange={props.onGraphMinConfidenceChange}
             />
-          </Suspense>
+          </Loading>
         </div>
       </Show>
       <Switch>
@@ -366,12 +365,12 @@ export function Workspace(props: {
           />
         </Match>
         <Match when={props.tab === 'timeline'}>
-          <Suspense fallback={<ResultsLoading />}>
+          <Loading fallback={<ResultsLoading />}>
             <TimelineView evidence={props.evidence} onSelect={selectEvidenceByChunkId} />
-          </Suspense>
+          </Loading>
         </Match>
         <Match when={props.tab === 'answer'}>
-          <Suspense fallback={<ResultsLoading />}>
+          <Loading fallback={<ResultsLoading />}>
             <Show
               when={props.reflection}
               fallback={
@@ -388,7 +387,7 @@ export function Workspace(props: {
             >
               {(reflection) => <ReflectionView response={reflection()} />}
             </Show>
-          </Suspense>
+          </Loading>
         </Match>
         <Match when={active()}>
           <DocumentView active={active()!} evidence={props.evidence} onSelect={props.onSelect} />
@@ -417,8 +416,8 @@ function DocumentActions(props: {
   uri?: string | null
   opener: ReturnType<typeof createSourceLinkOpener>
 }) {
-  const [favorite, setFavorite] = createSignal(false)
-  createComputed(() => setFavorite(isFavoriteDocument(props.id)))
+  // Follows the stored flag for each document; a toggle overrides it until the id changes.
+  const [favorite, setFavorite] = createSignal(() => isFavoriteDocument(props.id))
   const sourceHref = () =>
     props.uri ? safeSourceLink(props.uri, { allowLocalFile: isDesktopApp }) : null
   return (
@@ -428,7 +427,7 @@ function DocumentActions(props: {
         size="icon-sm"
         type="button"
         aria-label={favorite() ? 'Remove favorite' : 'Add favorite'}
-        aria-pressed={favorite()}
+        aria-pressed={favorite() ? 'true' : 'false'}
         tooltip={favorite() ? 'Remove favorite' : 'Add favorite'}
         onClick={() => setFavorite(toggleFavoriteDocument(props.id))}
       >
@@ -465,12 +464,16 @@ function BrainDocumentView(props: {
   const [copyStatus, setCopyStatus] = createSignal('')
   const latestCopy = createLatestAction()
 
-  createComputed(() => {
-    void props.document.id
-    latestCopy.invalidate()
-    sourceOpener.reset()
-    setCopyStatus('')
-  })
+  // Another document drops the previous one's copy and open feedback.
+  createEffect(
+    () => props.document.id,
+    () => {
+      latestCopy.invalidate()
+      sourceOpener.reset()
+      setCopyStatus('')
+    },
+    { defer: true }
+  )
 
   const metadata = () => Object.entries(props.document.metadata).slice(0, 24)
   const copyDocumentValue = async (value: string, success: string) => {
@@ -484,7 +487,7 @@ function BrainDocumentView(props: {
       class={cn('document canonical-document transition-opacity delay-150', {
         'opacity-60': props.busy,
       })}
-      aria-busy={props.busy || undefined}
+      aria-busy={props.busy ? 'true' : undefined}
     >
       <DocumentPathBar
         segments={['Brain', props.document.project, props.document.source]}
@@ -688,10 +691,14 @@ function DocumentView(props: {
 }) {
   const sourceOpener = createSourceLinkOpener()
 
-  createComputed(() => {
-    void props.active.chunk_id
-    sourceOpener.reset()
-  })
+  // Another passage drops the previous one's open feedback.
+  createEffect(
+    () => props.active.chunk_id,
+    () => {
+      sourceOpener.reset()
+    },
+    { defer: true }
+  )
 
   return (
     <article class="document">

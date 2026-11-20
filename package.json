@@ -33,37 +33,34 @@
     "typecheck": "vp run orch:typecheck"
   },
   "devDependencies": {
-    "@adea-ai/app-framework": "0.46.12",
-    "@adea-ai/ui": "0.159.9",
+    "@adea-ai/app-framework": "0.47.0",
+    "@adea-ai/ui": "0.160.1",
     "@axe-core/playwright": "^4.14.0",
     "@babel/core": "^8.1.0",
     "@babel/parser": "^8.1.0",
     "@babel/preset-typescript": "^8.0.7",
     "@happy-dom/global-registrator": "^21.0.4",
     "@shadcn/lint": "^0.2.5",
+    "@solidjs/compiler": "2.0.2",
+    "@solidjs/vite-plugin": "3.0.1",
     "@testing-library/dom": "^10.4.2",
     "@types/bun": "^1.4.4",
-    "babel-preset-solid": "^1.9.19",
     "code-foundry": "1.54.1",
     "knip": "6.45.0",
     "oxfmt": "^0.78.0",
     "oxlint": "^1.93.0",
     "playwright": "^1.65.0",
-    "solid-testing-library": "^0.5.1",
     "typescript": "^7.0.2",
     "vite": "^8.3.7",
-    "vite-plugin-solid": "^2.11.16",
     "vite-plus": "1.5.1"
   },
   "overrides": {
     "happy-dom": "21.0.4",
-    "seroval": "1.7.6"
+    "seroval": "1.8.2",
+    "seroval-plugins": "1.8.0"
   },
   "engines": {
     "node": "24.22.2"
   },
-  "packageManager": "bun@1.4.4",
-  "patchedDependencies": {
-    "@kobalte/core@0.13.14": "patches/@kobalte%2Fcore@0.13.14.patch"
-  }
+  "packageManager": "bun@1.4.4"
 }

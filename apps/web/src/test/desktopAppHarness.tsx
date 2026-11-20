@@ -5,7 +5,7 @@
 import { isActionDisabled } from './actionState'
 import { act } from './act'
 import { afterEach, expect, mock } from 'bun:test'
-import { cleanup, fireEvent, screen, waitFor, within } from 'solid-testing-library'
+import { cleanup, fireEvent, screen, waitFor, within } from './render'
 import { demoStatus } from '../demo/demo'
 import {
   desktopAuditEvents,
@@ -801,8 +801,8 @@ export async function flushDesktopBootstrap() {
   })
 }
 // The rail footer keeps a single utilities trigger, so every destination behind
-// it is reached through the menu. Kobalte opens the trigger on pointerdown and
-// selects an item on pointerup.
+// it is reached through the menu. The trigger opens on pointerdown and an item
+// selects on click.
 export function utilitiesTrigger() {
   return screen.getByRole('button', {
     name: 'User settings',
@@ -811,19 +811,19 @@ export function utilitiesTrigger() {
 export async function openSidebarDestination(label: string) {
   const trigger = screen.queryByRole('button', { name: 'User settings' })
   if (!trigger) {
-    fireEvent.click(screen.getByRole('button', { name: label, exact: true }))
+    fireEvent.click(screen.getByRole('button', { name: label }))
     return
   }
   fireEvent.pointerDown(trigger)
   const item = await screen.findByRole('menuitem', {
     name: label === 'Settings' ? /^Settings\b/ : label,
   })
-  fireEvent.pointerUp(item)
+  fireEvent.click(item)
   const menu = item.closest('[role="menu"]')
   if (menu) {
-    // Happy DOM does not run CSS exit animations, so complete the close Kobalte waits on.
-    await waitFor(() => expect(menu.hasAttribute('data-closed')).toBe(true))
-    fireEvent.animationEnd(menu, { animationName: '' })
+    // The menu closes before the destination takes over; with no exit
+    // animation running (see harness.ts), it leaves the page at once.
+    await waitFor(() => expect(menu.isConnected).toBe(false))
   }
 }
 export async function openUpdaterFromMenu() {
