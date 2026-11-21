@@ -1,7 +1,15 @@
 import { expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildDesktop, verifyPackagedVoiceHelpers } from '../scripts/build-desktop'
@@ -183,31 +191,19 @@ function packagedApp(options: { link?: boolean } = {}) {
     symlinkSync('A', join(helpers, 'Frameworks', 'Current'))
   }
   mkdirSync(join(appRoot, 'artifacts'))
-  const archive = join(appRoot, 'artifacts', 'stable-macos-arm64-Cortana.app.tar.zst')
+  // Bun writes the zstd layer, as the framework gate reads it, so the host tar needs no zstd.
+  const tarball = join(appRoot, 'stage.tar')
   expect(
-    spawnSync('tar', ['--zstd', '-cf', archive, '-C', join(appRoot, 'stage'), 'Cortana.app']).status
+    spawnSync('tar', ['-cf', tarball, '-C', join(appRoot, 'stage'), 'Cortana.app']).status
   ).toBe(0)
+  writeFileSync(
+    join(appRoot, 'artifacts', 'stable-macos-arm64-Cortana.app.tar.zst'),
+    Bun.zstdCompressSync(readFileSync(tarball))
+  )
   return appRoot
 }
 
-/**
- * The framework gate reads the archive with `tar --zstd`, as a macOS release build does. Linux CI
- * images may have no zstd for tar, so the archive tests run only where tar can write one.
- */
-function tarWritesZstd(): boolean {
-  const directory = mkdtempSync(join(tmpdir(), 'cortana-zstd-probe-'))
-  try {
-    return (
-      spawnSync('tar', ['--zstd', '-cf', join(directory, 'probe.tar.zst'), '-C', directory, '.'])
-        .status === 0
-    )
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-  }
-}
-const archiveTest = test.skipIf(!tarWritesZstd())
-
-archiveTest('the Voice gate reads the built app archive with the framework gate', () => {
+test('the Voice gate reads the built app archive with the framework gate', () => {
   const appRoot = packagedApp()
   try {
     expect(
@@ -224,7 +220,7 @@ archiveTest('the Voice gate reads the built app archive with the framework gate'
   }
 })
 
-archiveTest('the Voice gate refuses an archive that packages symlinks among the helpers', () => {
+test('the Voice gate refuses an archive that packages symlinks among the helpers', () => {
   const appRoot = packagedApp({ link: true })
   try {
     expect(() =>
