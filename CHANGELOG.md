@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.88.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.5...v0.88.0) (2026-11-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* move to Solid 2 and ui-sdk
+
+### Features
+
+* move to Solid 2 and ui-sdk ([28d0185](https://gitlab.com/adea-ai/ade/cortana/commit/28d01856fa21e9fcc2e828a8110020e4831d10ff))
+
+
+### Bug Fixes
+
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([41df5b2](https://gitlab.com/adea-ai/ade/cortana/commit/41df5b24807ddfbf2cfa8db05afc8bb1698fd7bb))
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([3844d7e](https://gitlab.com/adea-ai/ade/cortana/commit/3844d7e44cf3dbddd99513547f7acbb057065c82))
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([8139bcc](https://gitlab.com/adea-ai/ade/cortana/commit/8139bccc1ef3bb59bd85c746c84e01a7c97331a2))
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([8934ded](https://gitlab.com/adea-ai/ade/cortana/commit/8934ded917a02abb6e1c1029fec5f8904607508d))
+* restore release marker and shared notice versions after dep bumps ([9fe130e](https://gitlab.com/adea-ai/ade/cortana/commit/9fe130ec850e503d5de29756f9cb5d4554e2a9e4))
+
 ## [0.87.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.4...v0.87.5) (2026-11-20)
 
 
