@@ -1548,9 +1548,9 @@ function CortanaApplication() {
     if (request.kind === 'reflection') void runReflection(request.query)
     else void runSearch(request.query)
   }
-  function submit(event: SubmitEvent) {
+  function submit(event: SubmitEvent, text?: string) {
     event.preventDefault()
-    const value = query().trim()
+    const value = (text ?? query()).trim()
     if (!value) return
     leaveSettings(() => {
       // The title-bar search is global, so submitting it from a utility or

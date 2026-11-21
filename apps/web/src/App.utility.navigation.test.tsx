@@ -1,6 +1,6 @@
 import { isActionDisabled } from './test/actionState'
 import { searchField, submitSearch } from './test/searchMenu'
-import { expect, test } from 'bun:test'
+import { expect, mock, test } from 'bun:test'
 import { fireEvent, render, screen, waitFor, within } from './test/render'
 import { HelpCenterDialog } from './components/HelpCenterDialog'
 import { shortcutLabel } from './shortcuts'
@@ -14,6 +14,27 @@ import {
   selectHeaderAction,
   state,
 } from './test/utilityAppHarness'
+
+type DictationStubProps = {
+  onText(text: string, final: boolean): void
+  onFinal?(text: string): void
+}
+
+// A synthetic dictation: one click delivers a partial result, then the final result and its
+// auto-send in one synchronous turn, the order the framework's DictationButton uses.
+mock.module('./voice/SearchDictationButton', () => ({
+  SearchDictationButton: (props: DictationStubProps) => {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.setAttribute('aria-label', 'Dictate search')
+    button.addEventListener('click', () => {
+      props.onText('reliable releases', false)
+      props.onText('reliable release notes', true)
+      props.onFinal?.('reliable release notes')
+    })
+    return button
+  },
+}))
 
 test('every sidebar destination is enabled and the persistent search remains available', async () => {
   await renderApp()
@@ -272,4 +293,17 @@ test('web support links treat noopener popups returning null as successful opens
     if (originalOpen) Object.defineProperty(window, 'open', originalOpen)
     else Reflect.deleteProperty(window, 'open')
   }
+})
+test('a final dictation result searches the final text, not the partial or prior query', async () => {
+  const queries: (string | undefined)[] = []
+  state.answer = (query) => {
+    queries.push(query)
+    return Promise.resolve(answerResponse)
+  }
+  await renderApp()
+  // Earlier searches can leave a saved query; dictation starts here from an empty one.
+  fireEvent.input(searchField(), { target: { value: '' } })
+  expect(searchField().value).toBe('')
+  fireEvent.click(await screen.findByRole('button', { name: 'Dictate search' }))
+  await waitFor(() => expect(queries).toEqual(['reliable release notes']))
 })

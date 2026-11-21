@@ -33,6 +33,7 @@ target/
 # Build and test output
 dist/
 build/
+apps/desktop-electrobun/.cache/
 out/
 coverage/
 htmlcov/

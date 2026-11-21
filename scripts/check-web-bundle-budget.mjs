@@ -86,7 +86,10 @@ export function verifyWebBundleBudget() {
     // theme, and ui 0.157 / app-framework 0.43 paint them and import VS Code theme
     // files: 915,995 → 952,489 (2026-11-14), mostly the lazy theme catalogue chunk.
     // The same Solid 2 and ui-sdk move as above: 952,489 → 1,145,824 (2026-11-20).
-    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_160_000],
+    // Dictation, read aloud and the Voice settings section from app-framework's shared voice
+    // layer, all loaded on demand (the voice client, the controls and the settings section):
+    // 1,145,885 → 1,228,992 (2026-11-20, app-framework 0.48.0).
+    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_245_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme
     // CSS plus the deleted local theme blocks measured 207,033 (2026-09-28).
