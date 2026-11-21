@@ -102,6 +102,8 @@ import {
   ApplicationSettingsPanel,
   defineSettingsSections,
 } from '@adea-ai/app-framework/app-settings'
+import { voiceSettingsSection } from '@adea-ai/app-framework/voice'
+import { voiceClient } from '../voice/client'
 import {
   PageHeader,
   PageHeaderActions,
@@ -170,6 +172,7 @@ type Section =
   | 'memory'
   | 'ingestion'
   | 'advanced'
+  | 'voice'
 const sectionLabel = (item: Section) => item[0].toUpperCase() + item.slice(1)
 function SettingsViewContent(incoming: {
   /** Shell-owned settings snapshot. Standalone renders fetch their own copy. */
@@ -900,6 +903,8 @@ function SettingsViewContent(incoming: {
         </>
       ),
     },
+    // The framework's Voice section: dictation, read aloud and speech models on this device.
+    voiceSettingsSection({ client: voiceClient(), group: 'Application' }),
   ])
   const restartFailed = () =>
     Boolean(settings()?.restart_required) && props.serviceActivity?.status === 'failed'

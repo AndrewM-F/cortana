@@ -26,14 +26,15 @@ export default {
     // (cortana-desktop-bridge and the cortana runtime),
     // build/cortana-connectors (the connector workspace) and
     // build/update-helper.js (the framework's post-exit update helper) and
-    // build/CHANGELOG.md (recent release notes for the updater) before
-    // packaging.
+    // build/CHANGELOG.md (recent release notes for the updater) and
+    // build/voice-helpers (the pinned Voice helpers) before packaging.
     copy: {
       'build/update-helper.js': UPDATE_HELPER,
       'build/CHANGELOG.md': 'CHANGELOG.md',
       'build/client': 'client',
       'build/sidecars': 'sidecars',
       'build/cortana-connectors': 'cortana-connectors',
+      'build/voice-helpers': 'voice-helpers',
       // The packaged updater's startup checks read the bundled release trust.
       'release-config.json': 'release-config.json',
     },

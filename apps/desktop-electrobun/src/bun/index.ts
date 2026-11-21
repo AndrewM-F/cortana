@@ -43,6 +43,7 @@ import {
 import { packagedChangelog } from './changelog'
 import { registerPickerServices } from './desktop-pickers'
 import { registerBridgeServices } from './desktop-services'
+import { startVoice } from './voice'
 import {
   SMOKE_RENDERER_PREFIX,
   SMOKE_RESULT_PREFIX,
@@ -57,6 +58,7 @@ const smoke = smokeRequested()
 if (smoke) console.log(`${SMOKE_STAGE_PREFIX}worker`)
 
 const HOST_DRAIN_TIMEOUT_MS = 5000
+const VOICE_DISPOSE_TIMEOUT_MS = 2000
 // The update helper's process fence is 30 seconds; once terminal close starts, the process
 // must exit before that fence instead of reopening a stopped window.
 const HOST_TERMINAL_CLOSE_FENCE_MS = 25000
@@ -122,6 +124,28 @@ bridge.start()
 void reconcileConnectors(bridge, (line) => console.error(line))
 registerBridgeServices({ services, bridge, authorize })
 registerPickerServices({ services, bridge, authorize })
+// Dictation and read aloud: the framework voice host over the staged Voice helpers.
+const voice = startVoice({
+  entryDirectory: import.meta.dir,
+  services,
+  authorize,
+  log: (line) => console.error(line),
+})
+/**
+ * Stops the bridge and the voice helpers. Awaiting it bounds the voice helpers' drain, so a
+ * process exit right after never leaves a helper behind or stalls the update handoff.
+ */
+const stopBackground = async () => {
+  bridge.stop()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    voice.dispose().catch((error: unknown) => console.error('voice shutdown failed', error)),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, VOICE_DISPOSE_TIMEOUT_MS)
+    }),
+  ])
+  if (timer) clearTimeout(timer)
+}
 // Electrobun implements application menus on macOS and Windows; the window's own menus
 // cover Linux. The web client handles no framework menu commands yet, so the menu carries
 // the standard roles, the native About panel and help links.
@@ -147,8 +171,7 @@ if (process.platform !== 'linux') {
 if (smoke) {
   setTimeout(() => {
     console.log(`${SMOKE_RESULT_PREFIX}timeout`)
-    bridge.stop()
-    process.exit(2)
+    void stopBackground().finally(() => process.exit(2))
   }, 60_000)
   console.log(`${SMOKE_STAGE_PREFIX}host`)
 }
@@ -181,13 +204,13 @@ const quitManagedApp = async (timing: UpdateShutdownTiming) => {
     // Once terminal host shutdown starts there is no safe way to reopen its native window.
     // End this process so the armed helper can finish the handoff.
     console.error('managed desktop host shutdown failed; exiting for update handoff', error)
-    bridge.stop()
+    await stopBackground()
     process.exit(1)
     return
   } finally {
     if (timer) clearTimeout(timer)
   }
-  bridge.stop()
+  await stopBackground()
   process.exit(0)
 }
 
@@ -256,7 +279,7 @@ try {
     host = await startDesktopHostWithRetry(hostOptions)
   }
 } catch (error) {
-  bridge.stop()
+  await stopBackground()
   if (preparedUpdateStartup) {
     const release = preparedUpdateStartup.releaseLease.release.bind(
       preparedUpdateStartup.releaseLease
@@ -272,7 +295,7 @@ try {
   }
   throw error
 }
-host.window.on('close', () => bridge.stop())
+host.window.on('close', () => void stopBackground())
 
 if (smoke) {
   console.log(`${SMOKE_STAGE_PREFIX}window`)
@@ -285,6 +308,6 @@ if (smoke) {
   const loaded = await renderer.wait(10_000)
   console.log(`${SMOKE_RENDERER_PREFIX}${loaded ? 'loaded' : 'not-seen'}`)
   host.stop()
-  bridge.stop()
+  await stopBackground()
   process.exit(passed ? 0 : 1)
 }

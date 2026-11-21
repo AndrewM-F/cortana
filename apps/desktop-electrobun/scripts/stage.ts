@@ -15,6 +15,10 @@
  *                      the updater runs to swap in a staged update
  *   build/CHANGELOG.md <- the newest release notes from CHANGELOG.md, which the
  *                      updater shows; read at startup, not bundled into the host
+ *   build/voice-helpers <- the Voice helpers voice-helpers.lock.json pins
+ *                      (dictation and read aloud). A release stages them or fails;
+ *                      a development build that cannot (no lock yet, offline)
+ *                      records why, and the shell reports voice as unavailable
  *
  * Usage: bun scripts/stage.ts [--release]
  */
@@ -30,6 +34,7 @@ import {
 } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { stageUpdateHelper } from '@adea-ai/app-framework/desktop-build'
+import { stageAppVoiceHelpers } from '@adea-ai/app-framework/voice-build'
 import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
 import { recentChangelog } from '../src/bun/changelog'
 import { builtExecutable } from './cargo-executable'
@@ -43,6 +48,24 @@ const webDist = join(repositoryRoot, 'apps/web/dist')
 
 if (!existsSync(join(webDist, 'index.html')))
   throw new Error('apps/web/dist is missing; run `bun run --cwd ../web build` first')
+
+/**
+ * Stages the pinned Voice helpers into build/voice-helpers, which electrobun.config.ts copies.
+ * The directory always exists afterwards (empty where no helper is published for this platform).
+ */
+async function stageVoice() {
+  const outDir = join(packageRoot, 'build/voice-helpers')
+  const result = await stageAppVoiceHelpers({
+    appRoot: packageRoot,
+    outDir,
+    mode: release ? 'release' : 'development',
+    cacheDir: join(packageRoot, '.cache/voice-helpers'),
+    env: process.env,
+    log: (line) => console.log(line),
+  })
+  mkdirSync(outDir, { recursive: true })
+  return result
+}
 
 async function run(cmd: string[], failure: string) {
   const child = Bun.spawn({ cmd, stdout: 'inherit', stderr: 'inherit' })
@@ -119,6 +142,10 @@ await run(
     sidecarDirectory,
   ],
   'MLX runtime preparation failed'
+)
+const voiceHelpers = await stageVoice()
+console.log(
+  `Voice helpers: ${voiceHelpers.status}${'reason' in voiceHelpers ? ` (${voiceHelpers.reason})` : ''}`
 )
 console.log(
   `Staged ${clientDirectory}, ${sidecarDirectory}, ${connectorDirectory} and ${updateHelper}`

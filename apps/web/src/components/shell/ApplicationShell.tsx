@@ -1,6 +1,16 @@
 import { Kbd } from '@adea-ai/ui/components/ui/kbd'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import { createContext, createSignal, For, mapArray, onCleanup, Show, useContext } from 'solid-js'
+import {
+  createContext,
+  createSignal,
+  For,
+  lazy,
+  Loading,
+  mapArray,
+  onCleanup,
+  Show,
+  useContext,
+} from 'solid-js'
 import { type JSX } from '@solidjs/web'
 
 import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
@@ -129,7 +139,11 @@ export type HeaderProps = {
   canGoBack: boolean
   canGoForward: boolean
   onQueryChange: (value: string) => void
-  onSubmit: (event: SubmitEvent) => void
+  /**
+   * Submits the search. `query` is the text to search when it is known ahead of the `query` prop
+   * (a final dictation result), since the prop's signal write may not have settled yet.
+   */
+  onSubmit: (event: SubmitEvent, query?: string) => void
   onReflect: () => void
   onHistoryBack: () => void
   onHistoryForward: () => void
@@ -189,6 +203,13 @@ function systemStatusAnchor(trigger: HTMLElement | undefined): HTMLElement | und
   return anchor as unknown as HTMLElement
 }
 
+// Dictation loads on demand, so the framework voice layer stays out of the startup chunk.
+const DictationButton = lazy(() =>
+  import('@/voice/SearchDictationButton').then((module) => ({
+    default: module.SearchDictationButton,
+  }))
+)
+
 /** The toolbar slots Cortana fills in the shared shell. */
 function headerSlots(props: HeaderProps) {
   const actionsRef = { current: null as HTMLButtonElement | null }
@@ -199,6 +220,10 @@ function headerSlots(props: HeaderProps) {
   }
   const [statusTrigger, setStatusTrigger] = createSignal<HTMLElement>()
   const navigation = useCortanaNavigation()
+  const searchForm = { current: null as HTMLFormElement | null }
+  // The final dictation text, handed to the next submit so it never reads a query write that
+  // has not settled yet.
+  const dictatedQuery = { current: null as string | null }
   // Mapped once per workspace object, so the switcher's rows keep their
   // identity. The mark is a render function: the switcher draws it only where
   // it is shown (the trigger and the open menu's row), and each draw is live.
@@ -293,9 +318,12 @@ function headerSlots(props: HeaderProps) {
           <PopoverContent class="w-96 max-w-full" aria-label="Search and reflect">
             <PopoverTitle>Search</PopoverTitle>
             <form
+              ref={(el) => (searchForm.current = el)}
               class="flex min-w-0 flex-col gap-2"
               onSubmit={(event) => {
-                props.onSubmit(event)
+                const dictated = dictatedQuery.current
+                dictatedQuery.current = null
+                props.onSubmit(event, dictated ?? undefined)
                 props.onSearchOpenChange(false)
               }}
             >
@@ -312,6 +340,18 @@ function headerSlots(props: HeaderProps) {
                   onInput={(event) => props.onQueryChange(event.target.value)}
                 />
                 <InputGroupAddon align="end">
+                  <Loading>
+                    <DictationButton
+                      size="icon-xs"
+                      disabled={props.loading}
+                      onText={(text) => props.onQueryChange(text)}
+                      onFinal={(text) => {
+                        if (!text.trim()) return
+                        dictatedQuery.current = text
+                        searchForm.current?.requestSubmit()
+                      }}
+                    />
+                  </Loading>
                   <Show when={!navigation.isMobile()}>
                     <Kbd>{shortcutLabel('MOD K')}</Kbd>
                   </Show>

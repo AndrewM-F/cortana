@@ -15,6 +15,8 @@ import { answerRetrievalStatus } from '../answerRetrievalStatus'
 import { codeRevisionLabel } from '../codeEvidence'
 import type { AnswerResponse, Evidence, ReflectResponse } from '../types'
 import { AppIcon } from './AppIcon'
+import { ReadAloudButton } from '@adea-ai/app-framework/voice'
+import { voiceClient } from '../voice/client'
 
 // One entry inside an answer callout: stacked text separated by a rule from the previous entry.
 const ANSWER_ENTRY_CLASS =
@@ -150,17 +152,26 @@ export function AnswerView(props: {
           </div>
         )}
       </Show>
-      <Callout size="lg" class="mt-5.5 mb-7.5">
-        <div class="flex flex-col gap-3.75">
-          <For
-            each={(props.response?.answer ?? 'Cortana found relevant evidence below.').split(
-              /\n{2,}/
-            )}
-          >
-            {(paragraph) => <Text>{paragraph}</Text>}
-          </For>
-        </div>
-      </Callout>
+      <div class="mt-5.5 mb-7.5 flex flex-col gap-1">
+        <Callout size="lg">
+          <div class="flex flex-col gap-3.75">
+            <For
+              each={(props.response?.answer ?? 'Cortana found relevant evidence below.').split(
+                /\n{2,}/
+              )}
+            >
+              {(paragraph) => <Text>{paragraph}</Text>}
+            </For>
+          </div>
+        </Callout>
+        <Show when={props.response?.answer?.trim()}>
+          {(answer) => (
+            <div class="flex justify-end">
+              <ReadAloudButton client={voiceClient()} text={answer()} />
+            </div>
+          )}
+        </Show>
+      </div>
       <Show when={props.response && props.response.plan.queries.length > 1}>
         <Accordion collapsible class="answer-plan">
           <AccordionItem value="details">

@@ -27,6 +27,29 @@ const frameworkFailures: Record<string, string> = {
 }
 
 /**
+ * One lazily loaded framework desktop client shared by every caller in this renderer (the
+ * desktop commands and the voice client); a failed connection is retried on the next call.
+ * The framework client loads lazily so the browser bundle never fetches it.
+ */
+function sharedFrameworkConnection(
+  connect: () => Promise<FrameworkServiceClient> = async () =>
+    (await import('@adea-ai/app-framework/desktop-client')).createDesktopClient()
+): () => Promise<FrameworkServiceClient> {
+  let framework: Promise<FrameworkServiceClient> | undefined
+  return () =>
+    (framework ??= connect().catch((error: unknown) => {
+      framework = undefined
+      throw error
+    }))
+}
+
+/**
+ * This renderer's framework desktop client. Each window bootstrap revokes the previous session,
+ * so the desktop commands and the voice client must share this one connection.
+ */
+export const connectDesktopFramework = sharedFrameworkConnection()
+
+/**
  * Route `invokeDesktop(command, args)` to the framework service of the same
  * name in the Electrobun shell. The framework client loads lazily so the
  * browser bundle never fetches it.
@@ -35,20 +58,15 @@ export function createDesktopInvoker(options: {
   shell: DesktopShell
   connectFramework?: () => Promise<FrameworkServiceClient>
 }) {
-  const connectFramework =
-    options.connectFramework ??
-    (async () => (await import('@adea-ai/app-framework/desktop-client')).createDesktopClient())
-  let framework: Promise<FrameworkServiceClient> | undefined
+  const connectFramework = options.connectFramework
+    ? sharedFrameworkConnection(options.connectFramework)
+    : connectDesktopFramework
   return async function invokeDesktopCommand<T>(
     command: string,
     args?: Record<string, unknown>
   ): Promise<T> {
     if (options.shell !== 'electrobun') throw new Error('Desktop commands require Cortana Desktop')
-    framework ??= connectFramework().catch((error: unknown) => {
-      framework = undefined
-      throw error
-    })
-    const result = await (await framework).invoke(command, args ?? {})
+    const result = await (await connectFramework()).invoke(command, args ?? {})
     if (result.ok) return result.value as T
     // A bridge error keeps the bridge's readable message.
     if (result.code === 'service_error') throw new Error(result.error.message)

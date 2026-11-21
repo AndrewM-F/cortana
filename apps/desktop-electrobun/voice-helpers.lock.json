@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "version": "0.4.0",
+  "base": "https://adea.dev/releases/voice/",
+  "helpers": {
+    "adea-voice-helper": {
+      "macos-arm64": {
+        "file": "adea-voice-helper-0.4.0-macos-arm64.tar.gz",
+        "sha256": "a63f32e26c485b7f00dcccdf00bcf1c46f6450b3be9026bbdda81486da93fb03",
+        "executableSha256": "5a4c596a58a192de704e59261f22083d03c6ef2f74fa075bedddc1367b158370",
+        "codeSha256": "26fe3db616d3b9933cf0fe7bd833e91bf5318f022286e531becfd9e9d76ae0f6",
+        "bytes": 518695
+      }
+    },
+    "adea-transcribe-helper": {
+      "macos-arm64": {
+        "file": "adea-transcribe-helper-0.4.0-macos-arm64.tar.gz",
+        "sha256": "84c829ec63aa7cde7b818248f148f28ecbee4b5f11576ce25c301c2870f06a20",
+        "executableSha256": "935072cd14b6894bee941debd8236adb0aa9031db6f16e82e269d1617793b12a",
+        "codeSha256": "66c9e7c389d8f63b18659fddcedef7fe67de33012c563b517629fe29fbf28cbf",
+        "bytes": 5668981
+      }
+    }
+  }
+}
