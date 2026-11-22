@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.89.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.88.0...v0.89.0) (2026-11-22)
+
+
+### Features
+
+* **desktop:** dictation, read aloud and Voice settings from the shared framework ([1ce4b1e](https://gitlab.com/adea-ai/ade/cortana/commit/1ce4b1efd802e3e7b608f756fbf806963c5dc81c))
+
+
+### Bug Fixes
+
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([95c91a7](https://gitlab.com/adea-ai/ade/cortana/commit/95c91a7604315a055292f1d050e344374420cbf8))
+* nightly repair of desktop-core-test ([1513046](https://gitlab.com/adea-ai/ade/cortana/commit/1513046805a8816d4a934c9a99db10e7115559dc))
+* nightly repair of desktop-core-test ([f96f900](https://gitlab.com/adea-ai/ade/cortana/commit/f96f900f282d874bceb9dcd431cfc9fceffeb719))
+* nightly repair of desktop-core-test ([cd9302c](https://gitlab.com/adea-ai/ade/cortana/commit/cd9302c47a910ed85a186249cb012c7bc9d5b28c))
+* nightly repair of desktop-core-test ([701ba76](https://gitlab.com/adea-ai/ade/cortana/commit/701ba764cee3ac25246c62526a5467507f98a8b9))
+
+
+### Tests
+
+* **desktop:** run the Voice archive gate tests without host zstd ([0bdcb0a](https://gitlab.com/adea-ai/ade/cortana/commit/0bdcb0ad0aecd56938713ee0cbf65108ee58998d))
+
 ## [0.88.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.87.5...v0.88.0) (2026-11-21)
 
 
