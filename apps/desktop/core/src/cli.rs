@@ -959,8 +959,10 @@ mod tests {
         let temp = tempfile::tempdir().expect("temporary directory");
         let ready = temp.path().join("ready");
         let stopped = temp.path().join("stopped");
+        // Job control can put the background job in its own process group, so
+        // the trap also signals the child by PID before it waits for cleanup.
         let script = format!(
-            "trap 'wait; printf stopped > \"{}\"; exit 0' TERM; sleep 30 & printf ready > \"{}\"; wait",
+            "trap 'kill \"$child\" 2>/dev/null; wait \"$child\"; printf stopped > \"{}\"; exit 0' TERM; sleep 30 & child=$!; printf ready > \"{}\"; wait \"$child\"",
             stopped.display(),
             ready.display()
         );
