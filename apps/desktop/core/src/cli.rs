@@ -643,6 +643,10 @@ async fn read_bounded<R: AsyncRead + Unpin>(reader: Option<R>, maximum: usize) -
 #[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
+/// How often SIGTERM is repeated while waiting for the group to stop.
+#[cfg(unix)]
+const TERMINATE_RESIGNAL: Duration = Duration::from_millis(100);
+
 /// Ask the CLI's process group to stop (SIGTERM) so it can remove staging
 /// files and close its database, then kill everything that is left.
 async fn terminate_group(child: &mut Child, registry: &ProcessGroupRegistry) {
@@ -651,7 +655,24 @@ async fn terminate_group(child: &mut Child, registry: &ProcessGroupRegistry) {
         let group = -(pid as libc::pid_t);
         // SAFETY: kill(2) with a negative pid signals that process group.
         if unsafe { libc::kill(group, libc::SIGTERM) } == 0 {
-            let _ = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await;
+            let deadline = std::time::Instant::now() + TERMINATE_GRACE;
+            loop {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                tokio::time::sleep((deadline - now).min(TERMINATE_RESIGNAL)).await;
+                // A descendant forked just before the first signal can still be
+                // starting up with signals blocked, so it misses that SIGTERM.
+                // Repeat until the leader exits or the grace period ends.
+                // SAFETY: as above.
+                unsafe {
+                    libc::kill(group, libc::SIGTERM);
+                }
+            }
             // The wait may have reaped the leader, after which `kill_group`
             // no longer knows its pid; kill the rest of the group here.
             // SAFETY: as above.
