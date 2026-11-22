@@ -657,7 +657,15 @@ async fn terminate_group(child: &mut Child, registry: &ProcessGroupRegistry) {
         if unsafe { libc::kill(group, libc::SIGTERM) } == 0 {
             let deadline = std::time::Instant::now() + TERMINATE_GRACE;
             loop {
-                if child.try_wait().ok().flatten().is_some() {
+                // Reap the leader so it no longer keeps the group present.
+                let _ = child.try_wait();
+                // A shell can run its TERM trap in a child that briefly outlives
+                // the group leader. Only kill the group once every member has
+                // had its chance to clean up.
+                // SAFETY: signal 0 only checks whether the group exists.
+                let group_gone = unsafe { libc::kill(group, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if group_gone {
                     break;
                 }
                 let now = std::time::Instant::now();
@@ -667,7 +675,7 @@ async fn terminate_group(child: &mut Child, registry: &ProcessGroupRegistry) {
                 tokio::time::sleep((deadline - now).min(TERMINATE_RESIGNAL)).await;
                 // A descendant forked just before the first signal can still be
                 // starting up with signals blocked, so it misses that SIGTERM.
-                // Repeat until the leader exits or the grace period ends.
+                // Repeat until the group empties or the grace period ends.
                 // SAFETY: as above.
                 unsafe {
                     libc::kill(group, libc::SIGTERM);
