@@ -6,7 +6,7 @@ pub(crate) fn mcp_source_groups(config: &Config) -> (Vec<String>, Vec<String>) {
     for source in config.sources.iter().filter(|source| source.enabled) {
         let stored_source = source.source.clone().unwrap_or_else(|| source.name.clone());
         match source.kind.as_str() {
-            "filesystem" | "github" => code.push(stored_source),
+            "filesystem" | "github" | "gitlab" => code.push(stored_source),
             "buzz" | "gmail" | "slack" | "discord" => messages.push(stored_source),
             _ => {}
         }

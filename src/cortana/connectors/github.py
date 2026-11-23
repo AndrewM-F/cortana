@@ -11,7 +11,7 @@ import time
 import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
@@ -247,11 +247,13 @@ class _BlobCache:
         self._pending = 0
 
     @classmethod
-    def open(cls, cache_dir: Path) -> _BlobCache:
-        _cache_dir.prepare_private_cache_directory(cache_dir, "GitHub")
-        path = cache_dir / _BLOB_CACHE_NAME
+    def open(
+        cls, cache_dir: Path, *, provider: str = "GitHub", filename: str = _BLOB_CACHE_NAME
+    ) -> Self:
+        _cache_dir.prepare_private_cache_directory(cache_dir, provider)
+        path = cache_dir / filename
         if path.is_symlink():
-            raise RuntimeError(f"GitHub cache path must not be a symlink: {path}")
+            raise RuntimeError(f"{provider} cache path must not be a symlink: {path}")
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
         os.close(os.open(path, flags, 0o600))
@@ -263,17 +265,17 @@ class _BlobCache:
                 "CREATE TABLE IF NOT EXISTS blobs(sha TEXT PRIMARY KEY,raw BLOB NOT NULL)"
             )
             connection.execute("CREATE TEMP TABLE IF NOT EXISTS used(sha TEXT PRIMARY KEY)")
+            return cls(connection)
         except sqlite3.DatabaseError as error:
             connection.close()
-            raise RuntimeError(f"GitHub blob cache is unreadable; remove {path}") from error
-        return cls(connection)
+            raise RuntimeError(f"{provider} blob cache is unreadable; remove {path}") from error
 
-    def get(self, sha: str, size: int) -> bytes | None:
+    def get(self, sha: str, size: int | None = None) -> bytes | None:
         row = self._db.execute("SELECT raw FROM blobs WHERE sha=?", (sha,)).fetchone()
         if row is None:
             return None
         raw = bytes(row[0])
-        if len(raw) != size or _git_blob_sha(raw) != sha:
+        if (size is not None and len(raw) != size) or _git_blob_sha(raw) != sha:
             # A damaged row is dropped and the blob is downloaded again.
             self._db.execute("DELETE FROM blobs WHERE sha=?", (sha,))
             return None
@@ -311,27 +313,27 @@ def _normalize_repositories(repositories: list[str]) -> list[str]:
     return result
 
 
-def _access_token(token_path: Path | None, token_env: str) -> str:
+def _access_token(token_path: Path | None, token_env: str, provider: str = "GitHub") -> str:
     if token_path is not None:
-        path = validate_token_path(token_path)
+        path = _token_path.validate_token_file_path(token_path, provider, MAX_TOKEN_FILE_BYTES)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise RuntimeError(f"GitHub token file is not valid JSON: {path}") from error
+            raise RuntimeError(f"{provider} token file is not valid JSON: {path}") from error
         if not isinstance(payload, dict):
-            raise RuntimeError(f"GitHub token file must contain a JSON object: {path}")
+            raise RuntimeError(f"{provider} token file must contain a JSON object: {path}")
         token_value = payload.get("access_token") or payload.get("token")
         if not isinstance(token_value, str) or not token_value:
-            raise RuntimeError(f"GitHub token file has no access token: {path}")
+            raise RuntimeError(f"{provider} token file has no access token: {path}")
         token = token_value
         if len(token) > 16 * 1024 or any(
             _invalid_token_character(character) for character in token
         ):
-            raise RuntimeError(f"GitHub token file contains an invalid access token: {path}")
+            raise RuntimeError(f"{provider} token file contains an invalid access token: {path}")
         return token
     token = os.environ.get(token_env, "")
     if len(token) > 16 * 1024 or any(_invalid_token_character(character) for character in token):
-        raise RuntimeError("GitHub token environment value is invalid")
+        raise RuntimeError(f"{provider} token environment value is invalid")
     return token
 
 

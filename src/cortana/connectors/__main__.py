@@ -25,6 +25,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "fetch_discord": (".chat", "fetch_discord"),
     "fetch_slack": (".chat", "fetch_slack"),
     "fetch_github": (".github", "fetch"),
+    "fetch_gitlab": (".gitlab", "fetch"),
     "fetch_calendar": (".google", "fetch_calendar"),
     "fetch_drive": (".google", "fetch_drive"),
     "fetch_gmail": (".google", "fetch_gmail"),
@@ -114,6 +115,17 @@ def parser() -> argparse.ArgumentParser:
     github.add_argument("--token", type=Path)
     github.add_argument("--token-env", default="GITHUB_TOKEN")
 
+    gitlab = commands.add_parser("gitlab")
+    gitlab.add_argument(
+        "--repo",
+        action="append",
+        required=True,
+        dest="repositories",
+        help="select namespace/project or add a branch with namespace/project@branch",
+    )
+    gitlab.add_argument("--token", type=Path)
+    gitlab.add_argument("--token-env", default="GITLAB_TOKEN")
+
     drive = commands.add_parser("google-drive")
     _google_arguments(drive)
     drive.add_argument("--query", default="trashed = false")
@@ -187,8 +199,8 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             cache_dir=None if arguments.no_cache else arguments.cache_dir,
             max_documents=arguments.max_documents,
         )
-    if arguments.connector == "github":
-        return _fetcher("fetch_github")(
+    if arguments.connector in {"github", "gitlab"}:
+        return _fetcher(f"fetch_{arguments.connector}")(
             arguments.repositories,
             arguments.project,
             token_env=arguments.token_env,

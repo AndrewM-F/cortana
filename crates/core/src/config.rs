@@ -28,6 +28,7 @@ const SUPPORTED_SOURCE_KINDS: &[&str] = &[
     "gmail",
     "google-calendar",
     "github",
+    "gitlab",
     "slack",
     "discord",
     "external",
@@ -459,7 +460,8 @@ pub struct SourceConfig {
     /// re-reading the identity file.
     #[serde(default)]
     pub community_names: Vec<String>,
-    /// Explicit `owner/repository` allowlist for GitHub code sources.
+    /// Explicit repository allowlist. GitHub uses owner/repository and GitLab
+    /// uses namespace/project, with optional @branch selectors.
     #[serde(default)]
     pub repositories: Vec<String>,
     #[serde(default)]
@@ -1026,6 +1028,22 @@ fn validate_source_definitions(config: &Config) -> Result<()> {
                     repository
                 );
             }
+        }
+        if source.kind == "gitlab" && source.enabled {
+            anyhow::ensure!(
+                !source.repositories.is_empty(),
+                "source `{}` requires at least one GitLab project",
+                source.name
+            );
+            anyhow::ensure!(
+                source.token.is_some()
+                    || source
+                        .token_env
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty()),
+                "source `{}` requires a GitLab token file or token environment variable",
+                source.name
+            );
         }
         if source.kind == "discord" && source.enabled {
             anyhow::ensure!(
