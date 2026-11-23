@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::answer::{AnswerEngine, AnswerRequest};
+use crate::chunking::chunk_document;
 use crate::config::QueryConfig;
 use crate::contracts::{API_CONTRACT_VERSION, RETRIEVAL_CONTRACT_VERSION, stable_json_digest};
 use crate::embed::{DeterministicEmbedder, Embedder};
@@ -50,6 +51,10 @@ const MODEL_EVALUATION_MAX_OUTPUT_TOKENS: usize = 512;
 pub struct EvaluationFixture {
     pub version: u32,
     pub thresholds: EvaluationThresholds,
+    #[serde(default)]
+    pub structured_chunks: bool,
+    #[serde(default)]
+    pub heuristic_rerank: bool,
     pub documents: Vec<Document>,
     pub retrieval_cases: Vec<RetrievalCase>,
     pub answer_case: AnswerCase,
@@ -269,13 +274,28 @@ async fn run_fixture(
     let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(256));
     store.ensure_fingerprint(&embedder.fingerprint())?;
     for document in &fixture.documents {
-        let embedding = embedder
-            .embed(std::slice::from_ref(&document.content))
-            .await?
-            .into_iter()
-            .next()
-            .context("deterministic embedder returned no vector")?;
-        store.upsert(document, &[(document.content.clone(), embedding)])?;
+        if fixture.structured_chunks {
+            let chunks = chunk_document(document);
+            let text = chunks
+                .iter()
+                .map(|chunk| chunk.content.clone())
+                .collect::<Vec<_>>();
+            let embeddings = embedder.embed(&text).await?;
+            anyhow::ensure!(
+                embeddings.len() == chunks.len(),
+                "missing evaluation embeddings"
+            );
+            let embedded = chunks.into_iter().zip(embeddings).collect::<Vec<_>>();
+            store.upsert_structured(document, &embedded)?;
+        } else {
+            let embedding = embedder
+                .embed(std::slice::from_ref(&document.content))
+                .await?
+                .into_iter()
+                .next()
+                .context("deterministic embedder returned no vector")?;
+            store.upsert(document, &[(document.content.clone(), embedding)])?;
+        }
     }
 
     let mut case_reports = Vec::with_capacity(fixture.retrieval_cases.len());
@@ -284,7 +304,7 @@ async fn run_fixture(
     let mut reciprocal_ranks = Vec::new();
     for case in &fixture.retrieval_cases {
         let started = Instant::now();
-        let evidence = retrieval::retrieve_scoped(
+        let evidence = retrieval::retrieve_scoped_with_status_tuned(
             &store,
             &embedder,
             &case.query,
@@ -292,8 +312,13 @@ async fn run_fixture(
             case.source.as_deref(),
             case.top_k,
             &effective_acl(&case.acl),
+            retrieval::RetrievalTuning {
+                reranker_enabled: fixture.heuristic_rerank,
+                ..retrieval::RetrievalTuning::default()
+            },
         )
-        .await?;
+        .await?
+        .evidence;
         let latency_ms = elapsed_ms(started);
         let returned = evidence
             .iter()

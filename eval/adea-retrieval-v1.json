@@ -1,0 +1,309 @@
+{
+  "version": 1,
+  "top_k": 5,
+  "heuristic_rerank": true,
+  "thresholds": {
+    "min_recall_at_k": 0.85,
+    "min_mrr": 0.65,
+    "min_case_pass_rate": 0.85,
+    "min_citation_validity": 1.0,
+    "max_latency_ms": 300
+  },
+  "answer_case": "migration-cookbook",
+  "corpora": [
+    {
+      "repository": "adea-ai/ade/adea",
+      "project_id": 88672280,
+      "revision": "51ea04d1291ccc23eff4f528950e8e968220b1f6",
+      "cases": [
+        {
+          "name": "boot-credentials",
+          "query": "Where does the desktop launch sequence load credentials from the OS credential store?",
+          "expected_path": "apps/desktop/shell/src/bun/boot-credential-store.ts"
+        },
+        {
+          "name": "desktop-permissions",
+          "query": "Where does the desktop shell ask the OS for permissions?",
+          "expected_path": "apps/desktop/shell/src/desktop-permissions.ts"
+        },
+        {
+          "name": "device-session",
+          "query": "Where does the dev runtime maintain sessions for connected devices?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/devices/device-sessions.ts"
+        },
+        {
+          "name": "harness-checkpoints",
+          "query": "Which module persists a checkpoint for a managed harness?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/harness/checkpoints.ts"
+        },
+        {
+          "name": "claude-stream",
+          "query": "Where is Claude managed harness stream output translated into runtime events?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/harness/claude-stream-driver.ts"
+        },
+        {
+          "name": "workspace-summary",
+          "query": "Which harness component builds the workspace summary?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/harness/workspace-summary.ts"
+        },
+        {
+          "name": "remote-child-reader",
+          "query": "Where does a project session look up a child session on a remote device?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/project-session/remote-child-reader.ts"
+        },
+        {
+          "name": "terminal-input",
+          "query": "Where does desktop terminal input authority decide who can write to a terminal?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/terminal/input-authority.ts"
+        },
+        {
+          "name": "windows-terminal-launch",
+          "query": "Which Windows-specific terminal helper prepares launch credentials?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/terminal/launch-credential-windows.ts"
+        },
+        {
+          "name": "terminal-path-completion",
+          "query": "Where is filesystem path completion implemented for a desktop terminal?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/terminal/path-completion.ts"
+        },
+        {
+          "name": "terminal-shell-integration",
+          "query": "Which module bootstraps shell integration for terminal capabilities?",
+          "expected_path": "apps/desktop/shell/src/dev-runtime/terminal/shell-integration.ts"
+        },
+        {
+          "name": "device-sync-settings",
+          "query": "Which file defines how the desktop reads and writes device sync settings?",
+          "expected_path": "apps/desktop/shell/src/device-sync-settings.ts"
+        },
+        {
+          "name": "gitbutler-session-branch",
+          "query": "Where does a GitButler branch name get associated with a desktop coding session?",
+          "expected_path": "apps/desktop/shell/src/gitbutler/session-branches.ts"
+        },
+        {
+          "name": "workspace-cleanup",
+          "query": "Which module removes local workspace resources during cleanup?",
+          "expected_path": "apps/desktop/shell/src/workspace-cleanup.ts"
+        },
+        {
+          "name": "db-project-sharing",
+          "query": "Where is project sharing persisted in the Adea database layer?",
+          "expected_path": "packages/db/src/project-sharing.ts"
+        },
+        {
+          "name": "browser-navigation",
+          "query": "Where is the dev view's browser navigation model implemented?",
+          "expected_path": "packages/dev-view/src/browser/navigation-model.ts"
+        },
+        {
+          "name": "diff-navigation",
+          "query": "Which code handles jumping between hunks in the source-control diff?",
+          "expected_path": "packages/dev-view/src/source-control/diff-navigation.ts"
+        }
+      ],
+      "distractor_paths": [
+        "apps/desktop/shell/src/dev-runtime/terminal/shells.ts",
+        "apps/desktop/shell/src/workspace-local-data.ts",
+        "packages/db/src/project-access.ts",
+        "packages/dev-view/src/terminal/connection-errors.ts"
+      ]
+    },
+    {
+      "repository": "adea-ai/ade/control-plane",
+      "project_id": 88668305,
+      "revision": "9c922a6b3d31caa487af9d44e17f3236b03b97d6",
+      "cases": [
+        {
+          "name": "workspace-profile-catalog",
+          "query": "Which control API endpoint serves catalog workspace profiles?",
+          "expected_path": "apps/control-api/src/catalog/workspace-profile-catalog.controller.ts"
+        },
+        {
+          "name": "workspace-skill-catalog",
+          "query": "Which control API controller exposes workspace skills from the catalog?",
+          "expected_path": "apps/control-api/src/catalog/workspace-skill-catalog.controller.ts"
+        },
+        {
+          "name": "credential-administration",
+          "query": "Where does the Control Plane implement credential administration operations?",
+          "expected_path": "apps/control-api/src/credentials/credential-administration.service.ts"
+        },
+        {
+          "name": "child-budget",
+          "query": "Which API module applies budget admission to production child model execution?",
+          "expected_path": "apps/control-api/src/models/production-child-budget-admission.ts"
+        },
+        {
+          "name": "pi-lead-readiness",
+          "query": "Where does the production API check whether the Pi lead model is ready?",
+          "expected_path": "apps/control-api/src/models/pi-lead-model-readiness.ts"
+        },
+        {
+          "name": "child-model-retention",
+          "query": "Which production module controls how long child model data is retained?",
+          "expected_path": "apps/control-api/src/models/production-child-model-retention.ts"
+        },
+        {
+          "name": "child-terminal-settlement",
+          "query": "Where does the durable Pi child settle its terminal outcome?",
+          "expected_path": "apps/control-api/src/pi-durable/child-terminal-settlement.ts"
+        },
+        {
+          "name": "credential-lease",
+          "query": "Where is hosted credential lease policy wired in the local Control Plane?",
+          "expected_path": "apps/local-control-plane/src/pi-host/hosted/credential-lease-policy.ts"
+        },
+        {
+          "name": "account-authority",
+          "query": "Which hosted Pi module sets provider account authority?",
+          "expected_path": "apps/local-control-plane/src/pi-host/hosted/provider-account-authority.ts"
+        },
+        {
+          "name": "context-provider-registration",
+          "query": "Where is the domain code for registering a context provider?",
+          "expected_path": "packages/domain/src/context-provider-registration.ts"
+        },
+        {
+          "name": "credential-vault",
+          "query": "Which package implements encrypted credential vault operations?",
+          "expected_path": "packages/credential-vault/src/vault.ts"
+        },
+        {
+          "name": "litellm-transport",
+          "query": "Where does the model gateway translate requests to the LiteLLM HTTP transport?",
+          "expected_path": "packages/model-gateway/src/litellm-http.ts"
+        },
+        {
+          "name": "usage-ledger",
+          "query": "Which repository persists and queries model usage ledger records?",
+          "expected_path": "packages/database/src/usage-ledger-repository.ts"
+        },
+        {
+          "name": "policy-decision",
+          "query": "Where does the policy package implement decision resolution?",
+          "expected_path": "packages/policy/src/decision-resolution.ts"
+        },
+        {
+          "name": "delegation-admission",
+          "query": "Which orchestration module checks admission for a delegation tool call?",
+          "expected_path": "packages/orchestration/src/delegation-tool-admission.ts"
+        },
+        {
+          "name": "tool-registration",
+          "query": "Where are executable tool registrations stored and looked up?",
+          "expected_path": "packages/tool-execution/src/tool-registry.ts"
+        },
+        {
+          "name": "latency-ledger",
+          "query": "What module records model latency in the policy package?",
+          "expected_path": "packages/policy/src/model-latency-ledger.ts"
+        }
+      ],
+      "distractor_paths": [
+        "packages/model-gateway/src/native-model-broker.ts",
+        "apps/local-control-plane/src/runtime-model-route.ts",
+        "packages/sqlite-persistence/src/tool-repositories.ts",
+        "packages/domain/src/context-provider-administration.ts"
+      ]
+    },
+    {
+      "repository": "adea-ai/misc/docs",
+      "project_id": 88877040,
+      "revision": "b2dec297ca1bee57790b61750b58d66e574a792e",
+      "cases": [
+        {
+          "name": "adea-notification-replay",
+          "query": "Which architecture guide covers replaying workspace server-sent events?",
+          "expected_path": "src/content/docs/decisions/adea/adr-023-sse-delivery-and-replay.md"
+        },
+        {
+          "name": "desktop-packaging",
+          "query": "Which decision record connects desktop packaging with browser-based authentication?",
+          "expected_path": "src/content/docs/decisions/adea/adr-020-desktop-packaging-and-authentication.md"
+        },
+        {
+          "name": "native-harness-config",
+          "query": "Which decision says existing harness configuration should be preserved?",
+          "expected_path": "src/content/docs/decisions/adea/adr-007-preserve-native-harness-configuration.md"
+        },
+        {
+          "name": "runtime-adapter-split",
+          "query": "Where was the split between runtime adapters and drivers decided?",
+          "expected_path": "src/content/docs/decisions/adea/adr-016-runtime-adapter-and-driver-split.md"
+        },
+        {
+          "name": "retention-decision",
+          "query": "Which Adea decision record defines data retention periods?",
+          "expected_path": "src/content/docs/decisions/adea/adr-050-retention-periods.md"
+        },
+        {
+          "name": "workspace-mapping",
+          "query": "Which ADR defines the mapping between Adea workspaces and Control Plane workspaces?",
+          "expected_path": "src/content/docs/decisions/adea/adr-045-control-plane-workspace-mapping.md"
+        },
+        {
+          "name": "managed-harness-decision",
+          "query": "Which decision chose Pi as the default managed harness?",
+          "expected_path": "src/content/docs/decisions/adea/adr-002-pi-default-managed-harness.md"
+        },
+        {
+          "name": "cortana-citation-contract",
+          "query": "Which Cortana architecture page explains bounded context compilation and the treatment of citations?",
+          "expected_path": "src/content/docs/architecture/cortana/context-compilation.md"
+        },
+        {
+          "name": "cortana-eval",
+          "query": "Where does the architecture describe Cortana retrieval evaluation and activation gates?",
+          "expected_path": "src/content/docs/architecture/cortana/evaluation.md"
+        },
+        {
+          "name": "cortana-provider-conformance",
+          "query": "Which page explains runtime provider conformance checks for Cortana?",
+          "expected_path": "src/content/docs/architecture/cortana/provider-conformance.md"
+        },
+        {
+          "name": "cortana-scoped-sharing",
+          "query": "Which cookbook recipe shows how to share Cortana with a scoped agent?",
+          "expected_path": "src/content/docs/cookbook/share-cortana-with-a-scoped-agent.md"
+        },
+        {
+          "name": "cortana-folder-recipe",
+          "query": "Where is the cookbook procedure for indexing a folder with Cortana?",
+          "expected_path": "src/content/docs/cookbook/index-a-folder-with-cortana.md"
+        },
+        {
+          "name": "cortana-mcp-recipe",
+          "query": "Which recipe shows how to connect Cortana over MCP?",
+          "expected_path": "src/content/docs/cookbook/connect-cortana-over-mcp.md"
+        },
+        {
+          "name": "control-plane-profiles",
+          "query": "Which Control Plane architecture page compares deployment profiles?",
+          "expected_path": "src/content/docs/architecture/control-plane/deployment-profiles.md"
+        },
+        {
+          "name": "control-plane-context",
+          "query": "Which page explains how context packages cross the Control Plane boundary?",
+          "expected_path": "src/content/docs/architecture/control-plane/context-packages.md"
+        },
+        {
+          "name": "control-plane-install",
+          "query": "Where is the recipe to self-host the Control Plane?",
+          "expected_path": "src/content/docs/cookbook/self-host-control-plane.md"
+        },
+        {
+          "name": "migration-cookbook",
+          "query": "Where is the cookbook for adding a database migration?",
+          "expected_path": "src/content/docs/cookbook/add-a-database-migration.md"
+        }
+      ],
+      "distractor_paths": [
+        "src/content/docs/architecture/adea/workspace-events.md",
+        "src/content/docs/architecture/cortana/interfaces.md",
+        "src/content/docs/architecture/cortana/ingestion.md",
+        "src/content/docs/architecture/control-plane/runtime-adapters.md"
+      ]
+    }
+  ]
+}
