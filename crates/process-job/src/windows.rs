@@ -186,6 +186,22 @@ impl JobObject {
 
     /// The number of processes currently in the job.
     pub fn active_processes(&self) -> io::Result<u32> {
+        Ok(self.accounting()?.ActiveProcesses)
+    }
+
+    /// Cumulative user and kernel CPU time for job members.
+    pub fn cpu_time(&self) -> io::Result<std::time::Duration> {
+        let accounting = self.accounting()?;
+        let ticks = u64::try_from(
+            accounting
+                .TotalUserTime
+                .saturating_add(accounting.TotalKernelTime),
+        )
+        .map_err(io::Error::other)?;
+        Ok(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+    }
+
+    fn accounting(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let queried = unsafe {
             QueryInformationJobObject(
@@ -199,7 +215,7 @@ impl JobObject {
         if queried == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(accounting.ActiveProcesses)
+        Ok(accounting)
     }
 
     /// Current committed memory for every process in this job, in MiB.

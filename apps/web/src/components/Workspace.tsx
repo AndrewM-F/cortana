@@ -27,7 +27,7 @@ import { AppIcon } from './AppIcon'
 import { createLatestAction } from '@adea-ai/ui/lib/async-action'
 import { writeClipboardText } from '@adea-ai/ui/lib/clipboard'
 import { createExternalLinkOpener } from '@adea-ai/ui/lib/external-link'
-import { isDesktopApp, openDesktopUrl } from '../api/api'
+import { isDemoMode, isDesktopApp, openDesktopUrl } from '../api/api'
 import { isFavoriteDocument, toggleFavoriteDocument } from '../preferences/favoriteDocuments'
 import { safeSourceLink } from '../sourceLinks'
 import { Badge } from '@adea-ai/ui/components/ui/badge'
@@ -69,6 +69,13 @@ export type WorkspaceTab = (typeof tabs)[number]['id'] | 'graph'
 // separate view, so neither is gated.
 const resultGatedTabs = new Set<WorkspaceTab>(['answer', 'sources', 'timeline'])
 const LazyKnowledgeGraphView = lazy(() => import('./KnowledgeGraphView'))
+const DocumentChunks = lazy(() => import('./DocumentChunks'))
+
+function evidenceDocumentId(evidence: Evidence) {
+  if (isDemoMode) return evidence.chunk_id.replace(/[^a-f0-9]/gi, '').padEnd(16, '0')
+  const id = evidence.chunk_id.split(':', 1)[0]
+  return id && /^[0-9a-f]{64}$/i.test(id) ? id : null
+}
 // Answer, reflection and timeline only render once a search returns, so they load on demand
 // and stay out of the startup chunk (with the card and callout they use).
 const loadWorkspaceResults = () => import('./WorkspaceResults')
@@ -322,6 +329,11 @@ export function Workspace(props: {
         <Match when={props.tab === 'document' && props.document}>
           <BrainDocumentView
             document={props.document!}
+            citedChunk={
+              active() && evidenceDocumentId(active()!) === props.document!.id
+                ? active()!.chunk_id
+                : undefined
+            }
             busy={props.documentLoading}
             onSelectDocument={props.onSelectDocument}
           />
@@ -390,7 +402,12 @@ export function Workspace(props: {
           </Loading>
         </Match>
         <Match when={active()}>
-          <DocumentView active={active()!} evidence={props.evidence} onSelect={props.onSelect} />
+          <DocumentView
+            active={active()!}
+            evidence={props.evidence}
+            onSelect={props.onSelect}
+            onSelectDocument={props.onSelectDocument}
+          />
         </Match>
       </Switch>
     </div>
@@ -456,6 +473,7 @@ function DocumentActions(props: {
 
 function BrainDocumentView(props: {
   document: BrainDocument
+  citedChunk?: string
   /** The next document is loading; this one is about to be replaced. */
   busy?: boolean
   onSelectDocument: (id: string) => void
@@ -556,6 +574,15 @@ function BrainDocumentView(props: {
                 Open the original source for the complete content.
               </AlertDescription>
             </Alert>
+          </Show>
+          <Show when={props.document.chunk_count > 0}>
+            <Loading fallback={<p role="status">Loading chunk explorer…</p>}>
+              <DocumentChunks
+                id={props.document.id}
+                updatedAt={props.document.updated_at}
+                citedChunk={props.citedChunk}
+              />
+            </Loading>
           </Show>
           <Show when={props.document.backlinks.length > 0 || props.document.surrounding.length > 0}>
             <div class="document-relations">
@@ -688,6 +715,7 @@ function DocumentView(props: {
   active: Evidence
   evidence: Evidence[]
   onSelect: (index: number) => void
+  onSelectDocument: (id: string) => void
 }) {
   const sourceOpener = createSourceLinkOpener()
 
@@ -720,6 +748,18 @@ function DocumentView(props: {
               {(paragraph) => <Text>{paragraph}</Text>}
             </For>
           </div>
+          <Show when={evidenceDocumentId(props.active)}>
+            {(id) => (
+              <ActionButton
+                size="sm"
+                variant="secondary"
+                tooltip="Open this cited passage in its indexed document"
+                onClick={() => props.onSelectDocument(id())}
+              >
+                Open indexed document
+              </ActionButton>
+            )}
+          </Show>
           <div id="related" class="evidence-footer">
             <Heading as="h2" size="subsection">
               Related evidence

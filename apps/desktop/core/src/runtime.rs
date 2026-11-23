@@ -156,6 +156,33 @@ impl BackendClient {
         self.request(Method::GET, "/v1/status", None).await
     }
 
+    pub async fn runtime_status(&self, after: Option<u64>) -> Result<Box<RawValue>, String> {
+        let path = after.map_or_else(
+            || "/v1/runtime".into(),
+            |after| format!("/v1/runtime?after={after}"),
+        );
+        self.request(Method::GET, &path, None).await
+    }
+
+    pub async fn document_chunks(
+        &self,
+        id: String,
+        after: Option<usize>,
+        focus: Option<String>,
+    ) -> Result<Box<RawValue>, String> {
+        validate_document_id(&id)?;
+        let mut url = Url::parse(&format!("{BACKEND_ORIGIN}/v1/documents/{id}/chunks"))
+            .map_err(|error| error.to_string())?;
+        if let Some(after) = after {
+            url.query_pairs_mut()
+                .append_pair("after", &after.to_string());
+        }
+        if let Some(focus) = focus {
+            url.query_pairs_mut().append_pair("focus", &focus);
+        }
+        self.request_url(Method::GET, url, None).await
+    }
+
     pub async fn managed_principals(&self) -> Result<Box<RawValue>, String> {
         self.request(Method::GET, "/v1/auth/principals", None).await
     }
@@ -224,6 +251,18 @@ impl BackendClient {
             .request_url_with_headers(Method::GET, url, None)
             .await?;
         memory_export_reply(&headers, &memories)
+    }
+
+    pub async fn memory_forget(&self, id: String) -> Result<Box<RawValue>, String> {
+        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+            return Err("invalid memory id".into());
+        }
+        self.request(
+            Method::POST,
+            "/v1/memory/forget",
+            Some(serde_json::json!({ "id": id })),
+        )
+        .await
     }
 
     pub async fn memory_candidate_action(
@@ -392,7 +431,9 @@ impl BackendClient {
 
 fn required_scope_for_path(path: &str) -> &'static str {
     match path {
-        "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/auth/principals" => "admin",
+        "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/auth/principals" | "/v1/runtime" => {
+            "admin"
+        }
         "/v1/status" => "status",
         "/v1/memory"
         | "/v1/memory/recall"

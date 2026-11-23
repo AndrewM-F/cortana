@@ -12,6 +12,11 @@ pub(super) fn embedding_generation_has_data(connection: &Connection) -> rusqlite
 }
 
 impl Store {
+    /// Identify the active vector generation without exposing provider endpoints.
+    pub fn embedding_generation_id(&self) -> Result<Option<String>> {
+        embedding_generation_id(&self.reader())
+    }
+
     /// Check the configured embedding generation against the index and
     /// record it when the index has none yet.
     ///
@@ -442,4 +447,12 @@ impl Store {
         )?;
         Ok(deleted)
     }
+}
+
+pub(super) fn embedding_generation_id(connection: &Connection) -> Result<Option<String>> {
+    let fingerprint: Option<String> = connection
+        .prepare_cached("SELECT value FROM meta WHERE key='embedding_fingerprint'")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    Ok(fingerprint.map(|value| hex_digest(value.as_bytes())))
 }

@@ -20,6 +20,8 @@ import type {
   MemoryReviewPolicy,
 } from '../types'
 
+const demoForgotten = new Set<string>()
+
 export async function listMemoryCandidates(
   project?: string,
   queryValue?: string,
@@ -214,7 +216,9 @@ export async function listCanonicalMemories(project?: string): Promise<Canonical
   if (isDemoMode) {
     const { demoCanonicalMemories } = await import('../demo/demo')
     return {
-      memories: demoCanonicalMemories.filter((memory) => !project || memory.project === project),
+      memories: demoCanonicalMemories.filter(
+        (memory) => !demoForgotten.has(memory.id) && (!project || memory.project === project)
+      ),
       truncated: false,
     }
   }
@@ -234,6 +238,26 @@ export async function listCanonicalMemories(project?: string): Promise<Canonical
     memories: parseAgentMemories(await response.json()),
     truncated: response.headers.get('x-cortana-truncated') === 'true',
   }
+}
+
+export async function forgetCanonicalMemory(id: string): Promise<void> {
+  if (isDemoMode) {
+    demoForgotten.add(id)
+    return
+  }
+  const result = isDesktopApp
+    ? await invokeDesktop<unknown>('brain_memory_forget', { id })
+    : await authorizedFetch('/v1/memory/forget', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      }).then((response) => {
+        if (!response.ok) throw new Error(`Forget failed (${response.status})`)
+        return response.json() as Promise<unknown>
+      })
+  const record = assertRecord(result, 'Forget memory')
+  if (record['id'] !== id || record['forgotten'] !== true)
+    throw new Error('Forget was not recorded.')
 }
 
 function consolidationPolicy(policy: MemoryReviewPolicy) {

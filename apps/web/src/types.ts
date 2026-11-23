@@ -367,6 +367,7 @@ export type SourceSettings = {
 
 export type BrainStatus = {
   status: string
+  index_generation?: string | null
   stats_stale?: boolean
   stats_age_seconds?: number
   stats_warning?: string
@@ -725,6 +726,13 @@ export type DesktopUpdate = DesktopUpdateStatus
 
 export type AuditEvent = Record<string, unknown>
 
+export type AnswerProvenance = {
+  runtime: string
+  answer_model?: string | null
+  planner_model?: string | null
+  index_generation?: string | null
+}
+
 export type AnswerResponse = {
   contract_version?: string
   query: string
@@ -743,6 +751,7 @@ export type AnswerResponse = {
   retrieval_degraded?: boolean
   corpus_revision?: number
   memory_revision?: number | null
+  provenance?: AnswerProvenance | null
   degradation?: {
     code: string
     detail?: string | null

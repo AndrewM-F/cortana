@@ -992,6 +992,82 @@ impl Store {
         }))
     }
 
+    pub fn document_chunks_scoped(
+        &self,
+        id: &str,
+        after: Option<usize>,
+        focus: Option<&str>,
+        principal_acl: &[String],
+    ) -> Result<Option<DocumentChunkPage>> {
+        const PAGE_SIZE: usize = 24;
+        const CONTENT_BYTES: usize = 8192;
+        let reader = self.reader();
+        let connection = reader.unchecked_transaction()?;
+        let Some((acl_json, revision)) = connection
+            .query_row(
+                "SELECT acl_json,content_hash FROM documents WHERE id=?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if !readable_acl(&acl_json, id).is_some_and(|acl| acl_allows(&acl, principal_acl)) {
+            return Ok(None);
+        }
+        let index_generation = embeddings::embedding_generation_id(&connection)?;
+        let mut statement = connection.prepare_cached(
+            "SELECT id,ordinal,CAST(substr(CAST(content AS BLOB),1,?3) AS BLOB),
+                    length(CAST(content AS BLOB)),start_byte,end_byte,strategy,policy_version,
+                    embedding_blob IS NOT NULL
+             FROM chunks WHERE document_id=?1 AND ordinal>?2 ORDER BY ordinal LIMIT ?4",
+        )?;
+        let after = if let Some(focus) = focus {
+            connection
+                .query_row(
+                    "SELECT ordinal FROM chunks WHERE id=?1 AND document_id=?2",
+                    params![focus, id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map_or(-1, |ordinal| ordinal.saturating_sub(1))
+        } else {
+            after.map_or(-1, |value| i64::try_from(value).unwrap_or(i64::MAX))
+        };
+        let mut chunks = statement
+            .query_map(
+                params![
+                    id,
+                    after,
+                    (CONTENT_BYTES + 4) as i64,
+                    (PAGE_SIZE + 1) as i64
+                ],
+                |row| {
+                    Ok(DocumentChunk {
+                        id: row.get(0)?,
+                        ordinal: row.get(1)?,
+                        content: bounded_utf8_bytes(row.get(2)?, CONTENT_BYTES),
+                        truncated: row.get::<_, i64>(3)? > CONTENT_BYTES as i64,
+                        start_byte: row.get(4)?,
+                        end_byte: row.get(5)?,
+                        strategy: row.get(6)?,
+                        policy_version: row.get(7)?,
+                        embedded: row.get(8)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_after = (chunks.len() > PAGE_SIZE).then(|| chunks[PAGE_SIZE - 1].ordinal);
+        chunks.truncate(PAGE_SIZE);
+        Ok(Some(DocumentChunkPage {
+            chunks,
+            index_generation,
+            revision,
+            next_after,
+        }))
+    }
+
     /// Load the canonical code document behind a repository-qualified source identity.
     pub fn code_document_by_source_id_scoped(
         &self,

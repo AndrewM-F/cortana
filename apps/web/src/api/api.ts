@@ -469,6 +469,12 @@ export async function getAnswer(
       cached: false,
       latency_ms: 184,
       warnings: [],
+      provenance: {
+        runtime: 'Cortana demo',
+        answer_model: 'Demo answer model',
+        planner_model: 'Demo answer model',
+        index_generation: 'demo-index-v1',
+      },
     }
   }
   if (isDesktopApp) {

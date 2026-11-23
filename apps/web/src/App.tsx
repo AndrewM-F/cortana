@@ -381,6 +381,10 @@ function CortanaApplication() {
   const [evidence, setEvidenceStore] = createStore<Evidence[]>([])
   const setEvidence = (next: Evidence[]) => setEvidenceStore(reconcile(next, 'chunk_id'))
   const [answer, setAnswer] = createSignal<AnswerResponse | null>(null)
+  const [lastAnswerServing, setLastAnswerServing] = createSignal<Pick<
+    AnswerResponse,
+    'provenance' | 'cached'
+  > | null>(null)
   const [reflection, setReflection] = createSignal<ReflectResponse | null>(null)
   const [selected, setSelected] = createSignal(0)
   const [source, setSource] = createSignal(
@@ -1477,6 +1481,7 @@ function CortanaApplication() {
         return
       }
       setAnswer(next)
+      setLastAnswerServing({ provenance: next.provenance, cached: next.cached })
       setReflection(null)
       setContextBundle(null)
       setEvidence(next.evidence)
@@ -2856,6 +2861,7 @@ function CortanaApplication() {
             >
               <UtilityView
                 kind={utilityKindOf(view())}
+                lastAnswerServing={lastAnswerServing()}
                 status={status()}
                 statusError={statusError()}
                 onRetryStatus={retryStatus}

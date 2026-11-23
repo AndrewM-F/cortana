@@ -536,12 +536,7 @@ async function headerControlOrders(page) {
 
       if (theme === primaryTheme && width === 768) {
         await page.getByRole('button', { name: 'Actions' }).click()
-        // Menu items select on activation, which closes the menu and can
-        // detach the element mid-gesture; a single dispatched keydown is
-        // the deterministic activation.
-        await page
-          .getByRole('menuitem', { name: 'Open sources' })
-          .dispatchEvent('keydown', { key: 'Enter' })
+        await page.getByRole('menuitem', { name: 'Open sources' }).press('Enter')
         await page.getByRole('dialog', { name: 'Sources and documents' }).waitFor()
         await page
           .getByRole('dialog', { name: 'Sources and documents' })
@@ -559,12 +554,10 @@ async function headerControlOrders(page) {
         // SourcePanel exposes one settings action; adding a source happens in Settings.
         for (const action of ['Source settings']) {
           await page.getByRole('button', { name: 'Actions' }).click()
-          await page
-            .getByRole('menuitem', { name: 'Open sources' })
-            .dispatchEvent('keydown', { key: 'Enter' })
+          await page.getByRole('menuitem', { name: 'Open sources' }).press('Enter')
           const sourcesDialog = page.getByRole('dialog', { name: 'Sources and documents' })
           await sourcesDialog.waitFor()
-          await sourcesDialog.getByRole('button', { name: action, exact: true }).click()
+          await sourcesDialog.getByRole('button', { name: action, exact: true }).press('Enter')
           await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor()
           await sourcesDialog.waitFor({ state: 'detached' })
           await page.waitForFunction(() => document.activeElement?.matches('.settings-view'))
@@ -576,9 +569,7 @@ async function headerControlOrders(page) {
 
       if (theme === primaryTheme && width === 1024) {
         await page.getByRole('button', { name: 'Actions' }).click()
-        await page
-          .getByRole('menuitem', { name: 'Open agent context' })
-          .dispatchEvent('keydown', { key: 'Enter' })
+        await page.getByRole('menuitem', { name: 'Open agent context' }).press('Enter')
         await page.getByRole('dialog', { name: 'Agent context' }).waitFor()
         await page.waitForTimeout(300)
         await auditAccessibility(page, 'tablet agent context boundary')
@@ -627,7 +618,7 @@ async function headerControlOrders(page) {
         await page.locator('[data-slot="shell-rail"][data-collapsed="true"]').waitFor()
 
         const knowledgeSearch = await openSearchMenu(page)
-        await knowledgeSearch.fill('How do releases work?')
+        await knowledgeSearch.pressSequentially('How do releases work?')
         await knowledgeSearch.press('Enter')
         await page.getByRole('heading', { name: 'How do releases work?', level: 1 }).waitFor()
         await auditAccessibility(page, 'populated knowledge answer')
@@ -656,9 +647,7 @@ async function headerControlOrders(page) {
         await auditAccessibility(page, 'bounded knowledge graph')
         await screenshot(page, `knowledge-graph-${theme}-1440`)
         await page.getByRole('button', { name: 'Actions' }).click()
-        await page
-          .getByRole('menuitem', { name: 'Open agent context' })
-          .dispatchEvent('keydown', { key: 'Enter' })
+        await page.getByRole('menuitem', { name: 'Open agent context' }).press('Enter')
         await page.locator('[data-m7-context-panel]').waitFor()
         if (await page.locator('.graph-view').isVisible())
           throw new Error('Open agent context left Graph covering the panel')
@@ -709,9 +698,7 @@ async function headerControlOrders(page) {
         )
 
         await page.getByRole('button', { name: 'Actions' }).click()
-        await page
-          .getByRole('menuitem', { name: 'Command palette' })
-          .dispatchEvent('keydown', { key: 'Enter' })
+        await page.getByRole('menuitem', { name: 'Command palette' }).press('Enter')
         await page.getByRole('dialog', { name: 'Cortana command palette' }).waitFor()
         await page.keyboard.press('Escape')
         await page.waitForFunction(

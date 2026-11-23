@@ -41,6 +41,10 @@ type PendingConfirmation = {
   trigger: HTMLElement | null
   scope: HTMLElement | null
 }
+const activeSettingsTab = (scope?: HTMLElement | null) =>
+  scope?.querySelector<HTMLElement>(
+    '[data-slot="settings-navigation-trigger"][aria-selected="true"]'
+  )
 
 // Focus is "stranded" when nothing meaningful holds it: on <body> (the closed
 // dialog's button was removed) or still inside the dialog that is closing.
@@ -66,6 +70,7 @@ function SharedConfirm(props: { children: JSX.Element }) {
 function SettingsConfirmHost(props: { children: JSX.Element }) {
   const [pending, setPending] = createSignal<PendingConfirmation | null>(null)
   let pendingRef: PendingConfirmation | null = null
+  let closingFocus: Pick<PendingConfirmation, 'trigger' | 'scope'> | null = null
   let restoreTimer: number | undefined
   let disposed = false
 
@@ -90,9 +95,7 @@ function SettingsConfirmHost(props: { children: JSX.Element }) {
         }
         if (!scope?.isConnected) return
         const fallback =
-          scope.querySelector<HTMLElement>(
-            '[data-slot="settings-navigation-trigger"][aria-selected="true"]'
-          ) ??
+          activeSettingsTab(scope) ??
           // An enclosing dialog (the Updates dialog) keeps focus on itself so
           // the dialog stays operable from the keyboard.
           (scope.matches('[role="dialog"]') ? scope : null) ??
@@ -112,6 +115,7 @@ function SettingsConfirmHost(props: { children: JSX.Element }) {
     const current = pendingRef
     if (!current) return
     pendingRef = null
+    closingFocus = { trigger: current.trigger, scope: current.scope }
     setPending(null)
     current.resolve(confirmed)
     restoreFocus(current)
@@ -156,6 +160,7 @@ function SettingsConfirmHost(props: { children: JSX.Element }) {
             null),
       }
       pendingRef = next
+      closingFocus = null
       setPending(next)
     })
   }
@@ -164,7 +169,13 @@ function SettingsConfirmHost(props: { children: JSX.Element }) {
     <SettingsConfirmContext value={confirm}>
       {props.children}
       <AlertDialog open={Boolean(pending())} onOpenChange={(open) => !open && settle(false)}>
-        <AlertDialogContent>
+        <AlertDialogContent
+          restoreFocusRef={() =>
+            closingFocus?.trigger && !closingFocus.trigger.isConnected
+              ? (activeSettingsTab(closingFocus.scope) ?? undefined)
+              : undefined
+          }
+        >
           <AlertDialogHeader>
             <AlertDialogTitle>Confirm this action</AlertDialogTitle>
             <AlertDialogDescription class="whitespace-pre-line">

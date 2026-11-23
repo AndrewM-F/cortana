@@ -14,7 +14,13 @@ import { createMemo, For, Show } from 'solid-js'
 
 import { answerRetrievalStatus } from '../answerRetrievalStatus'
 import { codeRevisionLabel } from '../codeEvidence'
-import type { AnswerResponse, BrainStatus, ContextBundle, Evidence } from '../types'
+import type {
+  AnswerResponse,
+  BrainStatus,
+  ContextBundle,
+  Evidence,
+  SourceSyncSummary,
+} from '../types'
 import { useClipboardCopy } from '../useClipboardCopy'
 import { ActionButton as Button } from '@adea-ai/ui/components/composites/action-button'
 import { ListGroup, ListRow } from '@adea-ai/ui/components/composites/list-row'
@@ -33,6 +39,8 @@ import { Stat, StatGroup } from '@adea-ai/ui/components/composites/stat'
 
 import type { UtilityKind } from '../utilityKinds'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
+import { AnswerProvenance } from './AnswerProvenance'
+import { RuntimeHealth } from './RuntimeHealth'
 export type { UtilityKind } from '../utilityKinds'
 
 const TITLES: Record<UtilityKind, { eyebrow: string; title: string; description: string }> = {
@@ -49,7 +57,7 @@ const TITLES: Record<UtilityKind, { eyebrow: string; title: string; description:
   index: {
     eyebrow: 'Brain',
     title: 'Index',
-    description: 'Live document, chunk, source and cache metrics.',
+    description: 'Runtime health, index metrics and the services that answer your queries.',
   },
 }
 
@@ -57,6 +65,7 @@ export function UtilityView(props: {
   kind: UtilityKind
   status: BrainStatus | null
   statusError?: string
+  lastAnswerServing?: Pick<AnswerResponse, 'provenance' | 'cached'> | null
   onRetryStatus?: () => void
   query: string
   answer: AnswerResponse | null
@@ -111,6 +120,7 @@ export function UtilityView(props: {
           <IndexView
             status={props.status}
             statusError={props.statusError ?? ''}
+            lastAnswerServing={props.lastAnswerServing}
             onOpenSettings={props.onOpenSettings}
             onRetryStatus={props.onRetryStatus}
           />
@@ -396,12 +406,39 @@ function AgentToolsView(props: {
   )
 }
 
+const sourceKey = (project: string, source: string) => JSON.stringify([project, source])
+
 function IndexView(props: {
   status: BrainStatus | null
   statusError: string
+  lastAnswerServing?: Pick<AnswerResponse, 'provenance' | 'cached'> | null
   onOpenSettings: () => void
   onRetryStatus?: () => void
 }) {
+  const sourceHealth = createMemo(() => {
+    const status = props.status
+    if (!status) return []
+    const runs = new Map<string, SourceSyncSummary>()
+    for (const run of status.sync_runs) {
+      const id = sourceKey(run.project, run.source)
+      if (!runs.has(id) || run.started_at > runs.get(id)!.started_at) runs.set(id, run)
+    }
+    const sources = new Map(
+      status.sources.map(({ project, source }) => [
+        sourceKey(project, source),
+        { project, source, enabled: true },
+      ])
+    )
+    for (const { project, name, enabled } of status.ingestion.configured_sources) {
+      sources.set(sourceKey(project, name), { project, source: name, enabled })
+    }
+    return Array.from(sources, ([id, { project, source, enabled }]) => ({
+      project,
+      source,
+      enabled,
+      run: runs.get(id),
+    }))
+  })
   return (
     <Show
       when={props.status}
@@ -429,6 +466,73 @@ function IndexView(props: {
     >
       {(status) => (
         <>
+          <section class="flex min-w-0 flex-col gap-3" aria-label="Last query">
+            <Heading size="section">Last query</Heading>
+            <Show
+              when={props.lastAnswerServing?.provenance}
+              fallback={
+                <Text as="p" tone="muted">
+                  {props.lastAnswerServing
+                    ? 'Query provenance is unavailable from this runtime.'
+                    : 'Run a query to see what served it.'}
+                </Text>
+              }
+            >
+              {(provenance) => <AnswerProvenance provenance={provenance()} />}
+            </Show>
+            <Show when={props.lastAnswerServing?.cached}>
+              <Text as="p" variant="caption" tone="muted">
+                Served from cache
+              </Text>
+            </Show>
+          </section>
+          <RuntimeHealth />
+          <section class="flex min-w-0 flex-col gap-3">
+            <Heading size="section">Source sync health</Heading>
+            <Show
+              when={sourceHealth().length}
+              fallback={
+                <Text as="p" tone="muted">
+                  No sources in this index.
+                </Text>
+              }
+            >
+              <Table aria-label="Source sync health" class="table-fixed">
+                <TableBody>
+                  <For each={sourceHealth()}>
+                    {({ source, project, enabled, run }) => (
+                      <TableRow>
+                        <TableHead scope="row">
+                          <Text
+                            as="span"
+                            variant="caption"
+                            tone="foreground"
+                            class="wrap-anywhere whitespace-normal"
+                          >
+                            {source} · {project}
+                          </Text>
+                        </TableHead>
+                        <TableCell class="wrap-anywhere">
+                          {enabled
+                            ? (run?.status.replaceAll('_', ' ') ?? 'No recent sync')
+                            : 'Disabled'}
+                          <Show when={run}>
+                            {(latestRun) => (
+                              <Text as="p" variant="caption">
+                                {new Date(
+                                  latestRun().completed_at ?? latestRun().started_at
+                                ).toLocaleString()}
+                              </Text>
+                            )}
+                          </Show>
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </For>
+                </TableBody>
+              </Table>
+            </Show>
+          </section>
           <Show when={status().stats_stale}>
             <Alert variant="warning" class="min-[1180px]:col-span-full" role="status">
               <AlertDescription>
@@ -463,6 +567,7 @@ function IndexView(props: {
                 value={(status().retrieval_fallbacks_total ?? 0).toLocaleString()}
               />
               <Stat label="Answers total" value={status().answers_total.toLocaleString()} />
+              <Stat label="Runtime errors" value={status().errors_total.toLocaleString()} />
               <Stat
                 label="Native memory"
                 value={`${status().memory.active.toLocaleString()} active · ${status().memory.total.toLocaleString()} total`}
@@ -475,6 +580,12 @@ function IndexView(props: {
             <Table aria-label="Index configuration">
               <TableBody>
                 <TableRow>
+                  <TableHead scope="row">Index generation</TableHead>
+                  <TableCell class="wrap-anywhere">
+                    {status().index_generation ?? 'Unavailable'}
+                  </TableCell>
+                </TableRow>
+                <TableRow>
                   <TableHead scope="row">Embedding</TableHead>
                   <TableCell class="wrap-anywhere">
                     {status().embedding_fingerprint ?? '—'}
@@ -483,6 +594,10 @@ function IndexView(props: {
                 <TableRow>
                   <TableHead scope="row">Query mode</TableHead>
                   <TableCell>{status().query.mode}</TableCell>
+                </TableRow>
+                <TableRow>
+                  <TableHead scope="row">Configured query model</TableHead>
+                  <TableCell class="wrap-anywhere">{status().query.model ?? 'None'}</TableCell>
                 </TableRow>
                 <TableRow>
                   <TableHead scope="row">Ingestion</TableHead>

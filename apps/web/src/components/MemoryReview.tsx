@@ -22,6 +22,7 @@ import {
 import {
   actOnMemoryCandidate,
   classifyMemoryCandidate,
+  forgetCanonicalMemory,
   getMemoryConsolidationState,
   listCanonicalMemories,
   listDerivedMemories,
@@ -81,6 +82,7 @@ export type MemoryReviewClient = {
   classifyCandidate: (id: string) => Promise<MemoryCandidateClassification>
   listDerived: (project?: string) => Promise<DerivedMemoryResponse>
   listCanonical: (project?: string) => Promise<CanonicalMemoryPage>
+  forget?: (id: string) => Promise<void>
   act: (
     id: string,
     action: MemoryCandidateAction,
@@ -260,6 +262,16 @@ function CandidateQueue(props: {
             {props.selectedIds.size}/{MAX_BULK_ACTIONS} selected
           </Text>
           <MemoryButton
+            tooltip="Approve selected candidates through the memory policy"
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={props.busy}
+            onClick={() => props.onBulk('approve', [...props.selectedIds])}
+          >
+            Approve selected
+          </MemoryButton>
+          <MemoryButton
             tooltip="Reject selected"
             type="button"
             variant="secondary"
@@ -290,6 +302,7 @@ const defaultClient: MemoryReviewClient = {
   classifyCandidate: classifyMemoryCandidate,
   listDerived: listDerivedMemories,
   listCanonical: listCanonicalMemories,
+  forget: forgetCanonicalMemory,
   act: actOnMemoryCandidate,
   setConsolidationPaused: setMemoryConsolidationPaused,
   getConsolidationState: getMemoryConsolidationState,
@@ -335,6 +348,7 @@ export function MemoryReview(props: {
   const [viewKey, setViewKey] = createSignal(0)
   const [canonical, setCanonical] = createSignal<AgentMemory[]>([])
   const [canonicalTruncated, setCanonicalTruncated] = createSignal(false)
+  const [checkedMemories, setCheckedMemories] = createSignal(new Set<string>())
   const [derived, setDerived] = createSignal<DerivedMemoryResponse | null>(null)
   const [selectedId, setSelectedId] = createSignal('')
   const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set())
@@ -448,6 +462,7 @@ export function MemoryReview(props: {
       setCandidates([])
       setSelectedId('')
       setCanonical([])
+      setCheckedMemories(new Set<string>())
       setCanonicalTruncated(false)
       setDerived(null)
       setPaused(false)
@@ -528,21 +543,33 @@ export function MemoryReview(props: {
     ) {
       return
     }
-    if (actionVersion !== refreshVersion || loading()) return
+    if (disposed || actionVersion !== refreshVersion || loading() || busy()) return
+    const actionClient = client()
+    const actionPolicy = policy()
     setBusy(true)
     setError('')
     setNotice('')
     try {
       const results: MemoryCandidateActionResult[] = []
+      const failed = new Set<string>()
       for (const id of boundedIds) {
-        results.push(await client().act(id, action, policy(), edit))
+        try {
+          results.push(await actionClient.act(id, action, actionPolicy, edit))
+        } catch (caught) {
+          if (boundedIds.length === 1) throw caught
+          failed.add(id)
+        }
         if (disposed || actionVersion !== refreshVersion) return
       }
       const reviews = results.filter(
         (result) => result.status === 'review' || result.decision?.decision === 'review'
       ).length
       const writes = results.filter((result) => Boolean(result.memory_id)).length
-      if (reviews) {
+      if (failed.size) {
+        setNotice(
+          `${results.length} of ${boundedIds.length} candidate actions recorded. ${failed.size} failed.`
+        )
+      } else if (reviews) {
         setNotice(
           `${reviews} candidate(s) remain in review; no canonical memory changed for those records.`
         )
@@ -552,11 +579,51 @@ export function MemoryReview(props: {
         setNotice(`${action.replace('-', ' ')} recorded for ${boundedIds.length} candidate(s).`)
       }
       setEditing(false)
-      setSelectedIds(new Set<string>())
+      setSelectedIds(failed)
       await refresh()
     } catch (caught) {
       if (!disposed && actionVersion === refreshVersion)
         setError(caught instanceof Error ? caught.message : `Memory candidate ${action} failed`)
+    } finally {
+      if (!disposed) setBusy(false)
+    }
+  }
+
+  async function forgetSelected() {
+    const forget = client().forget
+    const ids = [...checkedMemories()].slice(0, MAX_BULK_ACTIONS)
+    if (!forget || !ids.length || busy() || loading()) return
+    const version = refreshVersion
+    if (
+      !(await confirm(
+        `Forget ${ids.length} selected memories? Their content will be redacted, and the audit trail will retain the action.`,
+        { destructive: true }
+      ))
+    )
+      return
+    if (disposed || version !== refreshVersion || busy() || loading()) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    const failed = new Set<string>()
+    try {
+      for (const id of ids) {
+        try {
+          await forget(id)
+        } catch {
+          failed.add(id)
+        }
+        if (disposed || version !== refreshVersion) return
+      }
+      setCheckedMemories(failed)
+      const forgotten = new Set(ids.filter((id) => !failed.has(id)))
+      setCanonical((items) => items.filter((memory) => !forgotten.has(memory.id)))
+      const nextVersion = refreshVersion + 1
+      await refresh()
+      if (!disposed && refreshVersion === nextVersion)
+        setNotice(
+          `${ids.length - failed.size} of ${ids.length} memories forgotten.${failed.size ? ` ${failed.size} failed.` : ''}`
+        )
     } finally {
       if (!disposed) setBusy(false)
     }
@@ -725,6 +792,17 @@ export function MemoryReview(props: {
         canonical={canonical()}
         canonicalTruncated={canonicalTruncated()}
         derived={derived()}
+        candidates={candidates()}
+        forgetEnabled={Boolean(client().forget)}
+        checked={checkedMemories()}
+        busy={busy() || loading()}
+        onCheck={(id, checked) => {
+          const next = new Set(checkedMemories())
+          if (!checked) next.delete(id)
+          else if (next.size < MAX_BULK_ACTIONS) next.add(id)
+          setCheckedMemories(next)
+        }}
+        onForget={() => void forgetSelected()}
       />
     </section>
   )
@@ -1019,77 +1097,158 @@ function MemoryLayers(props: {
   canonical: AgentMemory[]
   canonicalTruncated: boolean
   derived: DerivedMemoryResponse | null
+  candidates: MemoryCandidate[]
+  forgetEnabled: boolean
+  checked: Set<string>
+  busy: boolean
+  onCheck: (id: string, checked: boolean) => void
+  onForget: () => void
 }) {
+  const timeline = createMemo(() =>
+    [
+      ...props.canonical.map((memory) => ({
+        title: memory.title,
+        timestamp: memory.updated_at,
+        status: memory.status ?? 'active',
+        kind: 'Memory',
+      })),
+      ...props.candidates.map((candidate) => ({
+        title: candidate.title,
+        timestamp: candidate.updated_at,
+        status: queueStatus(candidate),
+        kind: 'Candidate',
+      })),
+    ]
+      .toSorted((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp))
+      .slice(0, 100)
+  )
   return (
-    <div class="memory-layer-grid">
-      <Card size="sm" class="min-w-0" role="region" aria-labelledby="canonical-memory-title">
+    <>
+      <Card size="sm" role="region" aria-labelledby="memory-timeline-title">
         <CardHeader>
-          <Text variant="overline">Recall</Text>
-          <Heading size="subsection" id="canonical-memory-title">
-            Canonical memory
+          <Heading size="subsection" id="memory-timeline-title">
+            Memory timeline
           </Heading>
-          <Text variant="caption" tone="muted" as="p">
-            Durable records eligible for recall and evidence-backed answers.
-          </Text>
-          <Show when={props.canonicalTruncated}>
-            <Text variant="caption" tone="muted" as="p" role="status">
-              Partial list: the export reached its size limit. Choose a project to see the rest.
-            </Text>
+        </CardHeader>
+        <CardContent>
+          <Show
+            when={timeline().length}
+            fallback={
+              <Text as="p" tone="muted">
+                No memory activity in this view.
+              </Text>
+            }
+          >
+            <ScrollArea class="max-h-65" tabindex={0} aria-label="Memory timeline entries">
+              <ItemGroup listLabel="Recent memories and candidates">
+                <For each={timeline()}>
+                  {(event) => (
+                    <ItemGroupEntry variant="outline" size="sm">
+                      <ItemTitle>{event.title}</ItemTitle>
+                      <ItemDescription>
+                        {event.kind} · {event.status} · {formatDateTime(event.timestamp)}
+                      </ItemDescription>
+                    </ItemGroupEntry>
+                  )}
+                </For>
+              </ItemGroup>
+            </ScrollArea>
           </Show>
-        </CardHeader>
-        <CardContent>
-          <ScrollArea class="max-h-65" tabindex={-1}>
-            <ItemGroup listLabel="Canonical memory records">
-              <For each={props.canonical.slice(0, 20)}>
-                {(memory) => (
-                  <ItemGroupEntry variant="outline" size="sm">
-                    <ItemTitle>{memory.title}</ItemTitle>
-                    <ItemDescription>{memory.content}</ItemDescription>
-                    <ItemDescription>
-                      {memory.status ?? 'active'}
-                      {memory.supersedes_id ? ` · supersedes ${memory.supersedes_id}` : ''}
-                      {memory.source ? ` · from ${memory.source}` : ''}
-                    </ItemDescription>
-                  </ItemGroupEntry>
-                )}
-              </For>
-            </ItemGroup>
-          </ScrollArea>
         </CardContent>
       </Card>
-      <Card size="sm" class="min-w-0" role="region" aria-labelledby="derived-memory-title">
-        <CardHeader>
-          <Text variant="overline">Reflect</Text>
-          <Heading size="subsection" id="derived-memory-title">
-            Derived · not canonical
-          </Heading>
-          <Text variant="caption" tone="muted" as="p">
-            Recomputed interpretations are never source evidence or citation authority.
-          </Text>
-        </CardHeader>
-        <CardContent>
-          <ScrollArea class="max-h-65" tabindex={-1}>
-            <ItemGroup listLabel="Derived memory representations">
-              <For each={props.derived?.representations.slice(0, 20) ?? []}>
-                {(item) => (
-                  <ItemGroupEntry variant="outline" size="sm">
-                    <ItemTitle>
-                      {item.kind}: {item.statement}
-                    </ItemTitle>
-                    <ItemDescription>
-                      Supports: {item.supporting_memory_ids.join(', ') || 'None'}
-                    </ItemDescription>
-                    <ItemDescription>
-                      Opposes: {item.contradicting_memory_ids.join(', ') || 'None'}
-                    </ItemDescription>
-                  </ItemGroupEntry>
-                )}
-              </For>
-            </ItemGroup>
-          </ScrollArea>
-        </CardContent>
-      </Card>
-    </div>
+      <div class="memory-layer-grid">
+        <Card size="sm" class="min-w-0" role="region" aria-labelledby="canonical-memory-title">
+          <CardHeader>
+            <Text variant="overline">Recall</Text>
+            <Heading size="subsection" id="canonical-memory-title">
+              Canonical memory
+            </Heading>
+            <Text variant="caption" tone="muted" as="p">
+              Durable records eligible for recall and evidence-backed answers.
+            </Text>
+            <Show when={props.canonicalTruncated}>
+              <Text variant="caption" tone="muted" as="p" role="status">
+                Partial list: the export reached its size limit. Choose a project to see the rest.
+              </Text>
+            </Show>
+            <Show when={props.checked.size > 0}>
+              <MemoryButton
+                tooltip="Forget the selected canonical memories after confirmation"
+                size="sm"
+                variant="secondary"
+                disabled={props.busy}
+                onClick={props.onForget}
+              >
+                Forget selected ({props.checked.size})
+              </MemoryButton>
+            </Show>
+          </CardHeader>
+          <CardContent>
+            <ScrollArea class="max-h-65" tabindex={-1}>
+              <ItemGroup listLabel="Canonical memory records">
+                <For each={props.canonical}>
+                  {(memory) => (
+                    <ItemGroupEntry variant="outline" size="sm">
+                      <Show when={props.forgetEnabled && memory.status !== 'retracted'}>
+                        <Checkbox
+                          aria-label={`Select memory ${memory.title}`}
+                          checked={props.checked.has(memory.id)}
+                          disabled={
+                            props.busy ||
+                            (props.checked.size >= MAX_BULK_ACTIONS &&
+                              !props.checked.has(memory.id))
+                          }
+                          onChange={(checked: boolean) => props.onCheck(memory.id, checked)}
+                        />
+                      </Show>
+                      <ItemTitle>{memory.title}</ItemTitle>
+                      <ItemDescription>{memory.content}</ItemDescription>
+                      <ItemDescription>
+                        {memory.status ?? 'active'}
+                        {memory.supersedes_id ? ` · supersedes ${memory.supersedes_id}` : ''}
+                        {memory.source ? ` · from ${memory.source}` : ''}
+                      </ItemDescription>
+                    </ItemGroupEntry>
+                  )}
+                </For>
+              </ItemGroup>
+            </ScrollArea>
+          </CardContent>
+        </Card>
+        <Card size="sm" class="min-w-0" role="region" aria-labelledby="derived-memory-title">
+          <CardHeader>
+            <Text variant="overline">Reflect</Text>
+            <Heading size="subsection" id="derived-memory-title">
+              Derived · not canonical
+            </Heading>
+            <Text variant="caption" tone="muted" as="p">
+              Recomputed interpretations are never source evidence or citation authority.
+            </Text>
+          </CardHeader>
+          <CardContent>
+            <ScrollArea class="max-h-65" tabindex={-1}>
+              <ItemGroup listLabel="Derived memory representations">
+                <For each={props.derived?.representations.slice(0, 20) ?? []}>
+                  {(item) => (
+                    <ItemGroupEntry variant="outline" size="sm">
+                      <ItemTitle>
+                        {item.kind}: {item.statement}
+                      </ItemTitle>
+                      <ItemDescription>
+                        Supports: {item.supporting_memory_ids.join(', ') || 'None'}
+                      </ItemDescription>
+                      <ItemDescription>
+                        Opposes: {item.contradicting_memory_ids.join(', ') || 'None'}
+                      </ItemDescription>
+                    </ItemGroupEntry>
+                  )}
+                </For>
+              </ItemGroup>
+            </ScrollArea>
+          </CardContent>
+        </Card>
+      </div>
+    </>
   )
 }
 

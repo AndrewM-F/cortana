@@ -69,6 +69,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_settings_get",
     "desktop_settings_save",
     "brain_status",
+    "brain_runtime_status",
     "brain_managed_principals",
     "brain_edit_managed_principal",
     "brain_answer",
@@ -79,8 +80,10 @@ pub const COMMANDS: &[&str] = &[
     "brain_memory_consolidation_control",
     "brain_memory_derived",
     "brain_memory_export",
+    "brain_memory_forget",
     "brain_documents",
     "brain_document",
+    "brain_document_chunks",
     "brain_graph",
     "brain_audit",
     "desktop_audit",
@@ -555,6 +558,29 @@ pub async fn dispatch(
             let NoArgs {} = parse_args(&command, args)?;
             return backend.status().await.map(Reply::Raw);
         }
+        "brain_runtime_status" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct RuntimeStatusArgs {
+                after: Option<u64>,
+            }
+            let RuntimeStatusArgs { after } = parse_args(&command, args)?;
+            return backend.runtime_status(after).await.map(Reply::Raw);
+        }
+        "brain_document_chunks" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct DocumentChunksArgs {
+                id: String,
+                after: Option<usize>,
+                focus: Option<String>,
+            }
+            let DocumentChunksArgs { id, after, focus } = parse_args(&command, args)?;
+            return backend
+                .document_chunks(id, after, focus)
+                .await
+                .map(Reply::Raw);
+        }
         "brain_managed_principals" => {
             let NoArgs {} = parse_args(&command, args)?;
             return backend.managed_principals().await.map(Reply::Raw);
@@ -603,6 +629,10 @@ pub async fn dispatch(
             let RequestArgs { request } =
                 parse_args::<RequestArgs<MemoryListRequest>>(&command, args)?;
             return backend.memory_export(request).await.map(Reply::Raw);
+        }
+        "brain_memory_forget" => {
+            let IdArgs { id } = parse_args(&command, args)?;
+            return backend.memory_forget(id).await.map(Reply::Raw);
         }
         "brain_memory_candidate_action" => {
             let CandidateActionArgs {
