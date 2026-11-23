@@ -17,6 +17,7 @@ import type { AnswerResponse, Evidence, ReflectResponse } from '../types'
 import { AppIcon } from './AppIcon'
 import { ReadAloudButton } from '@adea-ai/app-framework/voice'
 import { voiceClient } from '../voice/client'
+import { AnswerProvenance } from './AnswerProvenance'
 
 // One entry inside an answer callout: stacked text separated by a rule from the previous entry.
 const ANSWER_ENTRY_CLASS =
@@ -172,6 +173,18 @@ export function AnswerView(props: {
           )}
         </Show>
       </div>
+      <Show when={props.response?.provenance}>
+        {(provenance) => (
+          <Accordion collapsible class="answer-plan">
+            <AccordionItem value="provenance">
+              <AccordionTrigger>Query provenance</AccordionTrigger>
+              <AccordionContent>
+                <AnswerProvenance provenance={provenance()} />
+              </AccordionContent>
+            </AccordionItem>
+          </Accordion>
+        )}
+      </Show>
       <Show when={props.response && props.response.plan.queries.length > 1}>
         <Accordion collapsible class="answer-plan">
           <AccordionItem value="details">

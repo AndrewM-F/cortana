@@ -46,8 +46,8 @@ export function CommandPalette(props: CommandPaletteProps) {
       label="Cortana command palette"
     >
       <CommandInput placeholder="Search commands…" />
+      <CommandEmpty>No commands found.</CommandEmpty>
       <CommandList>
-        <CommandEmpty>No commands found.</CommandEmpty>
         <CommandGroup heading="Actions">
           <CommandItem onSelect={() => run(props.onSearch)}>
             Search the brain

@@ -7,6 +7,7 @@ pub(super) async fn ready(State(state): State<AppState>) -> impl IntoResponse {
 pub(super) async fn runtime_status(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    AxumQuery(params): AxumQuery<RuntimeStatusParams>,
 ) -> Result<Json<crate::supervisor::RuntimeStatus>, ApiError> {
     if !principal.is_owner() {
         return Err(ApiError::new(
@@ -15,9 +16,37 @@ pub(super) async fn runtime_status(
         ));
     }
     let Some(path) = state.runtime_status_path else {
+        if params.after == Some(0) {
+            tokio::time::sleep(RUNTIME_STATUS_WAIT).await;
+        }
         return Ok(Json(crate::supervisor::RuntimeStatus::default()));
     };
-    let result = tokio::task::spawn_blocking(move || supervisor::read_status(&path))
+    let deadline = tokio::time::Instant::now() + RUNTIME_STATUS_WAIT;
+    loop {
+        let snapshot = read_runtime_status(path.clone()).await?;
+        if params.after != Some(snapshot.updated_at_unix_seconds)
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(Json(snapshot));
+        }
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_secs(3)).min(deadline),
+        )
+        .await;
+    }
+}
+
+const RUNTIME_STATUS_WAIT: Duration = Duration::from_secs(24);
+
+#[derive(Deserialize)]
+pub(super) struct RuntimeStatusParams {
+    after: Option<u64>,
+}
+
+async fn read_runtime_status(
+    path: std::path::PathBuf,
+) -> Result<crate::supervisor::RuntimeStatus, ApiError> {
+    tokio::task::spawn_blocking(move || supervisor::read_status(&path))
         .await
         .map_err(|error| {
             tracing::warn!(%error, "runtime status reader failed");
@@ -25,14 +54,14 @@ pub(super) async fn runtime_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "runtime status unavailable".into(),
             )
-        })?;
-    result.map(Json).map_err(|error| {
-        tracing::warn!(%error, "runtime status could not be read");
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "runtime status unavailable".into(),
-        )
-    })
+        })?
+        .map_err(|error| {
+            tracing::warn!(%error, "runtime status could not be read");
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime status unavailable".into(),
+            )
+        })
 }
 
 pub(super) async fn ready_with_probe_timeout(
@@ -242,6 +271,7 @@ pub(super) async fn status(
         answers_total: counters.answers,
         errors_total: counters.errors,
         retrieval_fallbacks_total: counters.retrieval_fallbacks,
+        index_generation: stats.embedding_generation_id(),
         query: state.answer.status(),
         ingestion,
         workspaces,

@@ -173,6 +173,7 @@ export const demoStatus: BrainStatus = {
   contexts_total: 328,
   errors_total: 2,
   embedding_fingerprint: 'openai-compatible:Qwen/Qwen3-Embedding-0.6B:1024',
+  index_generation: 'demo-index-v1',
   embedding_cache_entries: 42891,
   embedding_cache_hits: 10642,
   query_cache_entries: 328,

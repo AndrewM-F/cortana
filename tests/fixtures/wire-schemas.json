@@ -59,6 +59,16 @@
       "plan": {
         "$ref": "#/$defs/QueryPlan"
       },
+      "provenance": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/AnswerProvenance"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "query": {
         "type": "string"
       },
@@ -79,6 +89,24 @@
     },
     "required": ["query", "answer", "evidence", "plan", "mode", "cached", "latency_ms", "warnings"],
     "$defs": {
+      "AnswerProvenance": {
+        "type": "object",
+        "properties": {
+          "answer_model": {
+            "type": ["string", "null"]
+          },
+          "index_generation": {
+            "type": ["string", "null"]
+          },
+          "planner_model": {
+            "type": ["string", "null"]
+          },
+          "runtime": {
+            "type": "string"
+          }
+        },
+        "required": ["runtime"]
+      },
       "DegradationState": {
         "type": "object",
         "properties": {
@@ -298,6 +326,9 @@
         "type": "integer",
         "format": "uint64",
         "minimum": 0
+      },
+      "index_generation": {
+        "type": ["string", "null"]
       },
       "ingestion": {
         "$ref": "#/$defs/IngestionStatus"

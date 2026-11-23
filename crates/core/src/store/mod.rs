@@ -219,6 +219,14 @@ pub struct StoreStats {
     pub sync_runs: Vec<SourceSyncStats>,
 }
 
+impl StoreStats {
+    pub fn embedding_generation_id(&self) -> Option<String> {
+        self.embedding_fingerprint
+            .as_ref()
+            .map(|value| hex_digest(value.as_bytes()))
+    }
+}
+
 const MAX_STATUS_STATS_CACHE_ENTRIES: usize = 32;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -605,6 +613,27 @@ pub struct DocumentDetail {
     pub backlinks: Vec<DocumentReference>,
     pub surrounding: Vec<DocumentReference>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DocumentChunk {
+    pub id: String,
+    pub ordinal: i64,
+    pub content: String,
+    pub truncated: bool,
+    pub start_byte: Option<i64>,
+    pub end_byte: Option<i64>,
+    pub strategy: Option<String>,
+    pub policy_version: Option<String>,
+    pub embedded: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DocumentChunkPage {
+    pub chunks: Vec<DocumentChunk>,
+    pub index_generation: Option<String>,
+    pub revision: String,
+    pub next_after: Option<i64>,
 }
 
 #[derive(Debug)]

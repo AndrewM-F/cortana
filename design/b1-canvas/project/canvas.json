@@ -37,6 +37,10 @@
     {
       "id": "responsive",
       "name": "Narrow windows"
+    },
+    {
+      "id": "knowledge-review",
+      "name": "Knowledge review"
     }
   ],
   "boards": {
@@ -1605,6 +1609,46 @@
       "h": 1050,
       "title": "Settings · Embedding · Continue to Services",
       "page": "settings"
+    },
+    "KnowledgeAnswerProvenance.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 900,
+      "title": "Answer · query provenance",
+      "page": "knowledge-review"
+    },
+    "IndexStackDashboard.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 900,
+      "title": "Index · stack dashboard",
+      "page": "knowledge-review"
+    },
+    "KnowledgeDocumentChunks.dc.html": {
+      "x": 0,
+      "y": 980,
+      "w": 1440,
+      "h": 900,
+      "title": "Document · cited index chunk",
+      "page": "knowledge-review"
+    },
+    "SetMemoryBulkReview.dc.html": {
+      "x": 1520,
+      "y": 980,
+      "w": 1440,
+      "h": 900,
+      "title": "Settings · bulk candidate review",
+      "page": "knowledge-review"
+    },
+    "SetMemoryTimeline.dc.html": {
+      "x": 0,
+      "y": 1960,
+      "w": 1440,
+      "h": 900,
+      "title": "Settings · memory timeline and forget selection",
+      "page": "knowledge-review"
     }
   },
   "order": [
@@ -1795,7 +1839,12 @@
     "HeaderWrapped.dc.html",
     "SystemStatusWrapped.dc.html",
     "HeaderEnlarged.dc.html",
-    "SearchMenu.dc.html"
+    "SearchMenu.dc.html",
+    "KnowledgeAnswerProvenance.dc.html",
+    "IndexStackDashboard.dc.html",
+    "KnowledgeDocumentChunks.dc.html",
+    "SetMemoryBulkReview.dc.html",
+    "SetMemoryTimeline.dc.html"
   ],
   "notes": {
     "shell-t1": {

@@ -58,6 +58,7 @@ pub struct RuntimeChildStatus {
     pub committed_memory_state: String,
     pub committed_memory_reason: Option<String>,
     pub gpu_memory_mb: Option<u64>,
+    pub cpu_percent: Option<f64>,
     pub gpu_memory_state: String,
     pub gpu_memory_basis: Option<String>,
     pub gpu_memory_reason: Option<String>,
@@ -129,6 +130,7 @@ pub fn read_status(path: &Path) -> Result<RuntimeStatus> {
             child.rss_state = "unknown".into();
             child.rss_reason = Some("supervisor status heartbeat is stale".into());
             child.gpu_memory_mb = None;
+            child.cpu_percent = None;
             child.gpu_memory_state = "unknown".into();
             child.gpu_memory_basis = None;
             child.gpu_memory_reason = Some("supervisor status heartbeat is stale".into());
@@ -172,6 +174,7 @@ impl StatusStore {
             };
             status.rss_reason = status.rss_reason.or_else(|| previous.rss_reason.clone());
             status.gpu_memory_mb = status.gpu_memory_mb.or(previous.gpu_memory_mb);
+            status.cpu_percent = previous.cpu_percent;
             status.gpu_memory_state = if status.gpu_memory_state == "not_sampled" {
                 previous.gpu_memory_state.clone()
             } else {
@@ -208,6 +211,7 @@ impl StatusStore {
         rss_mb: Option<u64>,
         gpu_memory_mb: Option<u64>,
         committed_memory_mb: Option<u64>,
+        cpu_percent: Option<f64>,
     ) {
         let Ok(mut children) = self.children.lock() else {
             return;
@@ -224,6 +228,7 @@ impl StatusStore {
         .into();
         child.rss_reason = rss_mb.is_none().then(|| rss_unknown_reason().into());
         child.gpu_memory_mb = gpu_memory_mb;
+        child.cpu_percent = cpu_percent;
         child.gpu_memory_state = if gpu_memory_mb.is_some() {
             "measured"
         } else {
@@ -554,19 +559,21 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
                         Err(error) => { tracing::warn!(child = spec.name, %error, "could not poll supervised child"); }
                     }
                     let mut committed = None;
+                    let mut cpu = None;
                     let mut sampled = false;
                     let (rss, gpu) = if last_resource_sample.elapsed() >= RESOURCE_SAMPLE_INTERVAL {
                         last_resource_sample = Instant::now();
                         sampled = true;
-                        let sample = resource_sample(pid, &process_owner).await;
+                        let sample = resource_sample(pid, &mut process_owner).await;
                         committed = sample.2;
+                        cpu = sample.3;
                         (sample.0, sample.1)
                     } else {
                         (None, None)
                     };
                     update_state(&spec, &status, "starting", pid, restarts, None, last_exit_code, rss, gpu, None, Some(&log));
                     if sampled {
-                        status.update_resources(spec.name, rss, gpu, committed);
+                        status.update_resources(spec.name, rss, gpu, committed, cpu);
                         if memory_limit_unavailable(spec.memory_limit_mb, rss) {
                             resource_enforcement_unavailable = true;
                             log.record("memory enforcement unavailable; child stopped");
@@ -629,9 +636,9 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
                             Ok(false) => {}
                             Err(error) => { tracing::warn!(child = spec.name, %error, "could not poll supervised child"); }
                         }
-                        let sample = resource_sample(pid, &process_owner).await;
+                        let sample = resource_sample(pid, &mut process_owner).await;
                         let (rss, gpu) = (sample.0, sample.1);
-                        status.update_resources(spec.name, rss, gpu, sample.2);
+                        status.update_resources(spec.name, rss, gpu, sample.2, sample.3);
                         if memory_limit_unavailable(spec.memory_limit_mb, rss) {
                             resource_enforcement_unavailable = true;
                             exit_message = Some("configured memory limit cannot be enforced because process-tree RSS is unavailable".into());
@@ -766,6 +773,7 @@ fn update_state(
         committed_memory_state: "not_sampled".into(),
         committed_memory_reason: None,
         gpu_memory_mb,
+        cpu_percent: None,
         gpu_memory_state: if gpu_memory_mb.is_some() {
             "measured"
         } else {
@@ -993,6 +1001,7 @@ async fn spawn_with_shutdown(
         }
         ProcessOwner {
             job,
+            last_cpu_sample: None,
             _environment_lease: environment_lease,
             _managed_launch: managed_launch,
         }
@@ -1016,6 +1025,7 @@ async fn spawn_with_shutdown(
 #[cfg(windows)]
 struct ProcessOwner {
     job: cortana_process_job::JobObject,
+    last_cpu_sample: Option<(Instant, Duration)>,
     _environment_lease: Option<cortana_core::runtime_environment::ManagedEnvironmentLease>,
     _managed_launch: Option<super::managed::ManagedLaunch>,
 }
@@ -1375,15 +1385,15 @@ async fn probe(client: &reqwest::Client, spec: &ChildSpec, startup: bool) -> boo
 
 async fn resource_sample(
     pid: Option<u32>,
-    owner: &ProcessOwner,
-) -> (Option<u64>, Option<u64>, Option<u64>) {
+    owner: &mut ProcessOwner,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<f64>) {
     #[cfg(windows)]
     let rss = owner.job.resident_memory_mb().ok();
     #[cfg(all(unix, not(target_os = "macos")))]
     let rss = resident_memory_mb(pid).await;
     #[cfg(not(any(unix, windows)))]
     let rss = {
-        let _ = (pid, owner);
+        let _ = pid;
         None
     };
     #[cfg(target_os = "macos")]
@@ -1395,11 +1405,38 @@ async fn resource_sample(
     #[cfg(windows)]
     let committed = owner.job.committed_memory_mb().ok();
     #[cfg(not(windows))]
-    let committed = {
-        let _ = owner;
-        None
-    };
-    (rss, gpu, committed)
+    let committed = None;
+    let cpu = cpu_sample(pid, owner).await;
+    (rss, gpu, committed, cpu)
+}
+
+#[cfg(windows)]
+async fn cpu_sample(_pid: Option<u32>, owner: &mut ProcessOwner) -> Option<f64> {
+    let now = Instant::now();
+    let total = owner.job.cpu_time().ok()?;
+    let (previous_at, previous_total) = owner.last_cpu_sample.replace((now, total))?;
+    let elapsed = now.duration_since(previous_at).as_secs_f64();
+    (elapsed > 0.0).then(|| total.saturating_sub(previous_total).as_secs_f64() * 100.0 / elapsed)
+}
+
+#[cfg(unix)]
+async fn cpu_sample(pid: Option<u32>, _owner: &mut ProcessOwner) -> Option<f64> {
+    let pid = pid?.to_string();
+    let output = bounded_command_output(
+        "ps",
+        &["-p", &pid, "-o", "%cpu="],
+        Duration::from_secs(1),
+        128,
+        None,
+    )
+    .await?;
+    let value: f64 = std::str::from_utf8(&output).ok()?.trim().parse().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn cpu_sample(_pid: Option<u32>, _owner: &mut ProcessOwner) -> Option<f64> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2408,16 +2445,18 @@ mod tests {
             None,
             None,
         );
-        store.update_resources("reranker", Some(200), Some(4), None);
+        store.update_resources("reranker", Some(200), Some(4), None, Some(17.0));
         let sampled = read_status(&path).expect("sampled status");
         let child = &sampled.children[0];
+        assert_eq!(child.cpu_percent, Some(17.0));
         assert_eq!(child.gpu_memory_mb, Some(4));
         assert_eq!(child.gpu_memory_state, "measured");
         assert_eq!(child.gpu_memory_basis.as_deref(), Some(gpu_memory_basis()));
 
-        store.update_resources("reranker", None, None, None);
+        store.update_resources("reranker", None, None, None, None);
         let status = read_status(&path).expect("status");
         let child = &status.children[0];
+        assert_eq!(child.cpu_percent, None);
         assert_eq!(child.rss_state, "unknown");
         assert!(child.rss_reason.is_some());
         assert_eq!(child.gpu_memory_state, "unknown");

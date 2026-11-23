@@ -50,6 +50,7 @@ function parseDocumentSummary(value: unknown, label: string): BrainDocumentSumma
 
 export function parseBrainStatus(value: unknown): BrainStatus {
   const record = assertRecord(value, 'Status')
+  optionalString(record, 'index_generation', 'Status')
   const query = assertRecord(record['query'], 'Status query')
   const ingestion = assertRecord(record['ingestion'], 'Status ingestion')
   requireString(ingestion, 'mode', 'Status')
@@ -96,6 +97,13 @@ export function parseAnswerResponse(value: unknown): AnswerResponse {
   requireBoolean(record, 'cached', 'Answer')
   requireNumber(record, 'latency_ms', 'Answer')
   assertArray(record['warnings'], 'Answer', 'warnings')
+  if (record['provenance'] != null) {
+    const provenance = assertRecord(record['provenance'], 'Answer provenance')
+    requireString(provenance, 'runtime', 'Answer provenance')
+    optionalString(provenance, 'answer_model', 'Answer provenance')
+    optionalString(provenance, 'planner_model', 'Answer provenance')
+    optionalString(provenance, 'index_generation', 'Answer provenance')
+  }
   return value as AnswerResponse
 }
 

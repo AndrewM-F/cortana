@@ -85,6 +85,55 @@ pub(super) async fn document(
     run_store(move || document_blocking(&state, &principal, id)).await
 }
 
+#[derive(Deserialize)]
+pub(super) struct DocumentChunksParams {
+    after: Option<usize>,
+    focus: Option<String>,
+}
+
+pub(super) async fn document_chunks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(params): AxumQuery<DocumentChunksParams>,
+) -> Result<Json<crate::store::DocumentChunkPage>, ApiError> {
+    validate_document_id(&id)?;
+    if let Some(focus) = &params.focus {
+        let suffix = focus
+            .strip_prefix(&id)
+            .and_then(|value| value.strip_prefix(':'));
+        validate_document_id(suffix.unwrap_or_default())?;
+    }
+    run_store(move || {
+        let started = Instant::now();
+        let page = state.store.document_chunks_scoped(
+            &id,
+            params.after,
+            params.focus.as_deref(),
+            &principal.visible_acl(),
+        );
+        let (outcome, count) = match &page {
+            Ok(Some(page)) => ("succeeded", Some(page.chunks.len())),
+            Ok(None) => ("not_found", Some(0)),
+            Err(_) => ("failed", None),
+        };
+        record_audit(
+            &state,
+            &principal,
+            "documents.chunks",
+            None,
+            None,
+            outcome,
+            count,
+            started,
+        );
+        page.map_err(internal_error)?
+            .map(Json)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "document not found".into()))
+    })
+    .await
+}
+
 fn document_blocking(
     state: &AppState,
     principal: &Principal,

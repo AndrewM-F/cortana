@@ -93,8 +93,30 @@ async function searchProducesAnswerWithEvidence(context) {
     (await answer.textContent())?.includes('cited passages'),
     'the answer view did not state its citation count'
   )
+  await answer.getByRole('button', { name: 'Query provenance' }).click()
+  const provenance = answer.getByLabel('Query provenance')
+  await provenance.getByText('Cortana demo', { exact: true }).waitFor()
+  await provenance.getByText('demo-index-v1', { exact: true }).waitFor()
 
   await page.screenshot({ path: resolve(EVIDENCE_DIRECTORY, 'journey-answer.png') })
+  await answer
+    .getByRole('button', { name: /^\[\d+\]/ })
+    .first()
+    .click()
+  await page.getByRole('button', { name: 'Open indexed document' }).click()
+  const chunks = page.getByRole('region', { name: 'Indexed chunks' })
+  await chunks.getByRole('heading', { name: /Cited passage/ }).waitFor()
+  await chunks.getByText(/Index generation · demo-index-v1/).waitFor()
+  await chunks.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: resolve(EVIDENCE_DIRECTORY, 'journey-indexed-chunks.png') })
+
+  await openRailDestination(page, 'Index')
+  const lastQuery = page.getByRole('region', { name: 'Last query' })
+  await lastQuery.getByText('demo-index-v1', { exact: true }).waitFor()
+  await lastQuery.getByText('Demo answer model', { exact: true }).first().waitFor()
+  await page.getByRole('table', { name: 'Runtime health and resource use' }).waitFor()
+  await page.getByRole('table', { name: 'Source sync health' }).waitFor()
+  await page.screenshot({ path: resolve(EVIDENCE_DIRECTORY, 'journey-stack-dashboard.png') })
   return { journey: 'search-answer-evidence', evidenceCount }
 }
 
@@ -142,14 +164,11 @@ async function approveMemoryCandidate(context) {
   }
   ensure(before > 0, 'the demo memory review queue rendered empty')
 
-  // Select the candidate row (its accessible name is the candidate title),
-  // which opens the detail pane holding the approval controls.
-  await queue
-    .getByRole('button', { name: /Release validation preference/ })
-    .first()
-    .click()
-  const approve = page.getByRole('button', { name: /Approve canonical memory/ }).first()
+  await queue.getByRole('checkbox', { name: 'Select Release validation preference' }).press('Space')
+  const approve = page.getByRole('button', { name: 'Approve selected' })
   await approve.waitFor({ state: 'visible', timeout: JOURNEY_TIMEOUT_MS })
+  await approve.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: resolve(EVIDENCE_DIRECTORY, 'journey-memory-bulk.png') })
   await approve.click()
   // Approval routes through the settings confirm dialog ("Continue").
   await page
@@ -167,6 +186,20 @@ async function approveMemoryCandidate(context) {
   )
 
   await page.screenshot({ path: resolve(EVIDENCE_DIRECTORY, 'journey-memory-review.png') })
+  const timeline = page.getByRole('region', { name: 'Memory timeline' })
+  await timeline.getByText('Evidence-backed release decisions', { exact: true }).waitFor()
+  await timeline.getByText('Release validation preference', { exact: true }).waitFor()
+  await timeline.scrollIntoViewIfNeeded()
+  const canonical = page.getByRole('region', { name: 'Canonical memory' })
+  const memory = canonical.getByRole('checkbox', {
+    name: 'Select memory Evidence-backed release decisions',
+  })
+  await memory.press('Space')
+  await page.screenshot({ path: resolve(EVIDENCE_DIRECTORY, 'journey-memory-timeline.png') })
+  await canonical.getByRole('button', { name: 'Forget selected (1)' }).click()
+  await page.getByRole('button', { name: 'Continue' }).click()
+  await memory.waitFor({ state: 'detached' })
+  await page.getByRole('status').filter({ hasText: '1 of 1 memories forgotten' }).waitFor()
   return { journey: 'memory-review-approve', queueBefore: before }
 }
 

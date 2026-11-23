@@ -18,6 +18,7 @@ import {
   createClientAssetManifest,
 } from '@adea-ai/app-framework/client-asset-manifest'
 import { fileURLToPath, URL } from 'node:url'
+import { minify } from 'terser'
 
 import { themeBootSource } from './src/themeBoot.ts'
 
@@ -183,6 +184,26 @@ function themeBoot(): Plugin {
   }
 }
 
+function compressWebChunks(): Plugin {
+  // Compress emitted chunks while retaining the existing JavaScript byte budgets.
+  return {
+    name: 'cortana-compress-web-chunks',
+    apply: 'build',
+    async renderChunk(code, chunk) {
+      const result = await minify(
+        { [chunk.fileName]: code },
+        {
+          module: true,
+          compress: { passes: 2 },
+          sourceMap: { asObject: true },
+        }
+      )
+      const map = typeof result.map === 'string' ? result.map : JSON.stringify(result.map)
+      return result.code ? { code: result.code, map } : null
+    },
+  }
+}
+
 export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) {
   const { hashedOutput, clientAssetManifest } = frameworkClientAssets()
   return defineConfig({
@@ -202,6 +223,7 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
       lucideIconData(),
       solid(),
       tailwindcss(),
+      compressWebChunks(),
       clientAssetManifest,
     ]),
     resolve: {

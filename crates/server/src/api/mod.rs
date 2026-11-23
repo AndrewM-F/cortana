@@ -649,6 +649,7 @@ struct Status {
     answers_total: u64,
     errors_total: u64,
     retrieval_fallbacks_total: u64,
+    index_generation: Option<String>,
     query: QueryRuntimeStatus,
     ingestion: IngestionStatus,
     workspaces: Vec<WorkspaceConfig>,
@@ -877,6 +878,7 @@ fn api_routes() -> Routes {
         .get("/v1/provider/capabilities", provider_capabilities)
         .get("/v1/documents", list_documents)
         .get("/v1/documents/{id}", document)
+        .get("/v1/documents/{id}/chunks", document_chunks)
         .get("/v1/graph", graph)
         .post("/v1/search", search)
         .post("/v1/code/symbols", code_symbols)

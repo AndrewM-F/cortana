@@ -2789,6 +2789,9 @@ async fn answer_returns_a_bounded_extractive_fallback_without_a_model() {
     assert_eq!(value["retrieval_mode"], "hybrid");
     assert_eq!(value["retrieval_degraded"], false);
     assert_eq!(value["cached"], false);
+    assert!(value["provenance"]["runtime"].as_str().is_some());
+    assert!(value["provenance"]["index_generation"].as_str().is_some());
+    assert!(value["provenance"]["answer_model"].is_null());
     assert_eq!(value["plan"]["model_generated"], false);
     assert_eq!(
         value["plan"]["queries"],
@@ -3799,6 +3802,31 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
     assert_eq!(work_rows.len(), 1);
     assert_eq!(work_rows[0].source_id, "work-note");
 
+    let cited_chunk = &work_rows[0].chunk_id;
+    let (document_id, _) = cited_chunk.split_once(':').expect("stored chunk id");
+    let chunk_page = app
+        .clone()
+        .oneshot(
+            request_builder()
+                .uri(format!(
+                    "/v1/documents/{document_id}/chunks?focus={cited_chunk}"
+                ))
+                .header(header::AUTHORIZATION, "Bearer work-secret")
+                .body(Body::empty())
+                .expect("chunk request"),
+        )
+        .await
+        .expect("chunk response");
+    assert_eq!(chunk_page.status(), StatusCode::OK);
+    let body = to_bytes(chunk_page.into_body(), 64 * 1024)
+        .await
+        .expect("chunk page body");
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("chunk page JSON");
+    assert_eq!(page["chunks"][0]["id"], cited_chunk.as_str());
+    assert_eq!(page["chunks"][0]["content"], "work launch phrase");
+    assert_eq!(page["chunks"][0]["embedded"], true);
+    assert!(page["index_generation"].as_str().is_some());
+
     let admin_search = app
         .clone()
         .oneshot(
@@ -4054,6 +4082,18 @@ async fn admin_with_acl_scoped_labels_can_read_documents_outside_acl_and_retriev
         .await
         .expect("work personal read response");
     assert_eq!(work_personal_read.status(), StatusCode::NOT_FOUND);
+    let denied_chunks = app
+        .clone()
+        .oneshot(
+            request_builder()
+                .uri(format!("/v1/documents/{personal_id}/chunks"))
+                .header(header::AUTHORIZATION, "Bearer work-secret")
+                .body(Body::empty())
+                .expect("private chunks request"),
+        )
+        .await
+        .expect("private chunks response");
+    assert_eq!(denied_chunks.status(), StatusCode::NOT_FOUND);
 
     let admin_personal_read = app
         .oneshot(
