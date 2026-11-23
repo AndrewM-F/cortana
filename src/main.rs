@@ -217,6 +217,13 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Principal { address, action }) = cli.command.as_ref() {
         return cli::principals::manage(cli.config.as_deref(), *address, action).await;
     }
+    if let Some(Command::HttpReference) = cli.command.as_ref() {
+        println!("{}", serde_json::to_string_pretty(&api::http_reference())?);
+        return Ok(());
+    }
+    if let Some(Command::Connect(args)) = cli.command.as_ref() {
+        return cli::connect::configure(cli.config.as_deref(), args).await;
+    }
     if let Some(Command::Init {
         connector_command,
         data_dir,
@@ -1071,7 +1078,9 @@ async fn run(cli: Cli) -> Result<()> {
             | Command::Sync { plan: true, .. }
             | Command::SyncFiles { plan: true, .. }
             | Command::Runtime { .. }
-            | Command::Principal { .. },
+            | Command::Principal { .. }
+            | Command::HttpReference
+            | Command::Connect(_),
         )
         | None => unreachable!(),
     }

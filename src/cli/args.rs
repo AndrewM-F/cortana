@@ -61,6 +61,10 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: super::principals::PrincipalAction,
     },
+    /// Print the registered HTTP routes as JSON without starting a server.
+    HttpReference,
+    /// Configure Claude Code, Codex or Adea with a scoped Cortana connection.
+    Connect(super::connect::ConnectArgs),
     /// Inspect a release-signed model catalog without starting services.
     Models {
         #[command(flatten)]
