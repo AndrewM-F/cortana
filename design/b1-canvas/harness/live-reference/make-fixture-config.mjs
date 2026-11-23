@@ -3,13 +3,23 @@ import { writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const appRoot = process.argv[2]
-if (!appRoot) throw new Error('Usage: node make-fixture-config.mjs <app-checkout>')
+const [appRoot, mode] = process.argv.slice(2)
+if (!appRoot || (mode && mode !== '--guided'))
+  throw new Error('Usage: node make-fixture-config.mjs <app-checkout> [--guided]')
 const plugin = fileURLToPath(new URL('./graph-fixture-plugin.mjs', import.meta.url))
 const knowledgePlugin = fileURLToPath(new URL('./knowledge-fixture-plugin.mjs', import.meta.url))
 const settingsPlugin = fileURLToPath(new URL('./settings-fixture-plugin.mjs', import.meta.url))
-const target = resolve(appRoot, 'apps/web/.b1-fixture.config.ts')
-const source = `import base from './vite.config.ts'
+const guidedPlugin = fileURLToPath(new URL('./local-model-fixture-plugin.mjs', import.meta.url))
+const target = resolve(
+  appRoot,
+  mode ? 'apps/web/.b1-guided.config.ts' : 'apps/web/.b1-fixture.config.ts'
+)
+const source = mode
+  ? `import base from './vite.config.ts'
+import { localModelFixturePlugin } from ${JSON.stringify(guidedPlugin)}
+export default { ...base, plugins: [localModelFixturePlugin(), ...base.plugins] }
+`
+  : `import base from './vite.config.ts'
 import { graphFixturePlugin } from ${JSON.stringify(plugin)}
 import { knowledgeFixturePlugin } from ${JSON.stringify(knowledgePlugin)}
 import { settingsFixturePlugin } from ${JSON.stringify(settingsPlugin)}

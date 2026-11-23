@@ -1,0 +1,136 @@
+{
+  "appHead": "ea735f7ae3c2021733c165bbb527e6d3fc55f3a7",
+  "framework": "0.48.6",
+  "fixtureHash": "fddd11c03d05c6890cdec5739750c56642a5143f95bf2972a34bcafec2c60a07",
+  "modelFixtureHash": "73bd4339947d88110adbd7bb27abf1f4bbbfbddbc80268a633d9cee189d39922",
+  "inputHashes": {
+    "api/api.ts": "da8229f05d8bd0169104a537f5574638128e8f60754240e5c24d22f76d561ac8",
+    "components/SettingsView.tsx": "0e693c34b63bc7e9b4a54d8adbed66195be733d6e474e7324860f56edeb29c58",
+    "components/settings/LocalModelSetup.tsx": "3951a823ede356666296a535231bdb110f03f94b9a1abdcbc8fc86a9c8dad972",
+    "demo/demoDesktop.ts": "d95d5ca7caac62f24559d8e648c2cdc5e4ada9c0233a9a528da31ec005b6d65d",
+    "sourceJobs.ts": "36b68ae21412b409e000e0ead8bfe51a2991bf82ee146fe887a03f402c4b6bcc"
+  },
+  "browser": "155.0.8059.84",
+  "results": [
+    {
+      "board": "SetEmbeddingGuidedEntry",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedEntry.png",
+      "sha256": "ec472edd94192e8be7ba7fdcbf7b7e6f458379b729410c56edeb1f76838040b3",
+      "viewport": {
+        "width": 1440,
+        "height": 930
+      },
+      "fixture": "embedding-guided-entry",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedPair",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedPair.png",
+      "sha256": "f9cb8b59eea8d1c7aeebd431479a18ca01b99d8dec3f1ef77a3cf1d2283bed95",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-pair",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedInstall",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedInstall.png",
+      "sha256": "9c72a03b658c0589b50151e06f1aa7a780e87b0ea5e9e977802652f1962588cc",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-install",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedDownload",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedDownload.png",
+      "sha256": "ba4374f38e0410a0e437cf838e6d0edbbd6463c48ba5bca459a866c3ae6290a9",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-cancel",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedCancelled",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedCancelled.png",
+      "sha256": "811ac61f72a5530072a54c9adc59ca2771442b44ccda9256fbc9debfbef62fe9",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-cancel",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedVerified",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedVerified.png",
+      "sha256": "6de632150524aef454df5f6c9a058c5001b5503acc6c4d15b18a6c0c60c6f325",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-verified",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedActivate",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedActivate.png",
+      "sha256": "0ca2457cedcab128ce251f1298ad6b3e6adc74748a265091c185722f3bdddedd",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-confirm",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedConflict",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedConflict.png",
+      "sha256": "ab5d91c4204d275f97ff7ee14d0202cc8ff1db5374fa143752f982c43139ef1e",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-conflict",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedConfigured",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedConfigured.png",
+      "sha256": "1749c5fe09415ab5f4b1515f7cd9dfc477fb967c7446f79fc02d3c323eb94e05",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-success",
+      "pageErrors": []
+    },
+    {
+      "board": "SetEmbeddingGuidedServices",
+      "status": "candidate",
+      "filename": "SetEmbeddingGuidedServices.png",
+      "sha256": "44f1afd09bc3f6cbe9b977aceca6d900b1c2d22568a9851208d00054785d53e1",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "fixture": "embedding-guided-success",
+      "pageErrors": []
+    }
+  ]
+}

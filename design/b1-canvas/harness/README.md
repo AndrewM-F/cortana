@@ -72,6 +72,18 @@ synthetic variable name, not a credential or a saved configuration.
 The harness does not save settings, start a job or authorize any provider. Captures
 remain state-checked candidates, not proof of native or visual acceptance.
 
+To refresh the guided Embedding setup references, start a separate fixture server:
+
+    node design/b1-canvas/harness/live-reference/make-fixture-config.mjs <app-checkout> --guided
+    # In <app-checkout>/apps/web: bun run dev --config .b1-guided.config.ts --port 4175 --strictPort
+    node design/b1-canvas/harness/live-reference/settings.mjs <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium> --guided
+
+The capture checks recommendation, pair selection, both license controls, install approval,
+download progress, cancellation, verification, activation approval, index conflict and Services.
+The fixture supplies synthetic installer and activation results. It makes no native calls.
+The working copy images and their manifest are under `project/guided-embedding/`. Remove
+`.b1-guided.config.ts` after stopping the server.
+
 Render one run (a new output directory per run):
 
     python3 design/b1-canvas/harness/render_run.py \

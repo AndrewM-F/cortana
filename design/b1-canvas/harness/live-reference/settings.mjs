@@ -24,7 +24,13 @@ const fixtureHash = createHash('sha256')
   .digest('hex')
 const inputHashes = Object.fromEntries(
   await Promise.all(
-    ['api/api.ts', 'demo/demoDesktop.ts', 'sourceJobs.ts'].map(async (file) => [
+    [
+      'api/api.ts',
+      'components/SettingsView.tsx',
+      'components/settings/LocalModelSetup.tsx',
+      'demo/demoDesktop.ts',
+      'sourceJobs.ts',
+    ].map(async (file) => [
       file,
       createHash('sha256')
         .update(await readFile(`${appRoot}/apps/web/src/${file}`))
@@ -42,6 +48,16 @@ const cases = [
   ['SetEmbedding', 930, 'embedding'],
   ['SetEmbeddingModels', 970, 'embedding-models'],
   ['SetEmbeddingModelsError', 1001, 'embedding-error'],
+  ['SetEmbeddingGuidedEntry', 930, 'embedding-guided-entry'],
+  ['SetEmbeddingGuidedPair', 1050, 'embedding-guided-pair'],
+  ['SetEmbeddingGuidedInstall', 1050, 'embedding-guided-install'],
+  ['SetEmbeddingGuidedDownload', 1050, 'embedding-guided-cancel'],
+  ['SetEmbeddingGuidedCancelled', 1050, 'embedding-guided-cancel'],
+  ['SetEmbeddingGuidedVerified', 1050, 'embedding-guided-verified'],
+  ['SetEmbeddingGuidedActivate', 1050, 'embedding-guided-confirm'],
+  ['SetEmbeddingGuidedConflict', 1050, 'embedding-guided-conflict'],
+  ['SetEmbeddingGuidedConfigured', 1050, 'embedding-guided-success'],
+  ['SetEmbeddingGuidedServices', 1050, 'embedding-guided-success'],
   ['SetQuery', 1149, 'query'],
   ['SetQueryRefreshing', 1149, 'query-refresh'],
   ['SetQueryKey', 1149, 'query-key'],
@@ -55,13 +71,26 @@ const cases = [
   ['SetSourcesAddProvider', 900, 'sources-add-provider'],
   ['SetSourcesExternal', 900, 'sources-external'],
 ]
+const modelFixtureHash = createHash('sha256')
+  .update(await readFile(new URL('./local-model-fixture-plugin.mjs', import.meta.url)))
+  .update(await readFile(new URL('./local-model-fixture.mjs', import.meta.url)))
+  .digest('hex')
 const results = []
 try {
-  if (selectedBoard && !cases.some(([board]) => board === selectedBoard))
+  if (
+    selectedBoard &&
+    selectedBoard !== '--guided' &&
+    !cases.some(([board]) => board === selectedBoard)
+  )
     throw new Error('Unknown board')
-  for (const [board, height, fixture] of cases.filter(
-    ([name]) => !selectedBoard || name === selectedBoard
-  )) {
+  const selected = cases.filter(([board, , fixture]) =>
+    selectedBoard === '--guided'
+      ? fixture.startsWith('embedding-guided-')
+      : selectedBoard
+        ? board === selectedBoard
+        : !fixture.startsWith('embedding-guided-')
+  )
+  for (const [board, height, fixture] of selected) {
     const context = await browser.newContext({
       viewport: { width: 1440, height },
       reducedMotion: 'reduce',
@@ -112,6 +141,7 @@ try {
                   ? 'Embedding model'
                   : 'Workspaces'
       await page.getByRole('heading', { name: heading, exact: true }).waitFor()
+      if (fixture.startsWith('embedding-guided-')) await checkGuidedSetup(page, board)
       if (fixture === 'query-refresh') {
         const button = page.getByRole('button', {
           name: 'Refresh Query and answer model models from provider',
@@ -195,6 +225,60 @@ try {
 }
 await writeFile(
   `${output}/manifest.json`,
-  `${JSON.stringify({ appHead, framework, fixtureHash, inputHashes, browser: browser.version(), baseUrl, results }, null, 2)}\n`
+  `${JSON.stringify({ appHead, framework, fixtureHash, modelFixtureHash, inputHashes, browser: browser.version(), baseUrl, results }, null, 2)}\n`
 )
 if (results.some((result) => result.status !== 'candidate')) process.exitCode = 1
+
+async function checkGuidedSetup(page, board) {
+  await page.getByRole('heading', { name: 'Set up local models' }).waitFor()
+  const discover = page.getByRole('button', { name: 'Check recommended models' })
+  await discover.waitFor()
+  if (board === 'SetEmbeddingGuidedEntry') return
+  await discover.click()
+  await page.getByText('Apple Silicon · 8192 MiB available memory', { exact: true }).waitFor()
+  const pair = page
+    .getByRole('button', { name: /Qwen\/Qwen3/ })
+    .filter({ hasText: 'CPU embedding' })
+  await pair.click()
+  if ((await pair.getAttribute('aria-pressed')) !== 'true') throw new Error('Pair selection failed')
+  await page.getByRole('button', { name: 'Embedding license' }).waitFor()
+  await page.getByRole('button', { name: 'Reranker license' }).waitFor()
+  if (board === 'SetEmbeddingGuidedPair') return
+  await page.getByRole('button', { name: 'Install selected pair' }).click()
+  const dialog = page.getByRole('alertdialog')
+  await dialog.getByText(/Install the pinned local runtimes and download/).waitFor()
+  if (board === 'SetEmbeddingGuidedInstall') return
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  if (board === 'SetEmbeddingGuidedDownload' || board === 'SetEmbeddingGuidedCancelled') {
+    await page.getByText(/Downloading and verifying Qwen/).waitFor()
+    const cancel = page.getByRole('button', { name: 'Cancel current job' })
+    await cancel.waitFor()
+    if (board === 'SetEmbeddingGuidedCancelled') {
+      await cancel.click()
+      await page.getByRole('alert').filter({ hasText: 'Model download cancelled.' }).waitFor()
+    }
+    return
+  }
+  await page.getByText('Both models are verified and ready to activate.').waitFor()
+  if (board === 'SetEmbeddingGuidedVerified') return
+  await page.getByRole('button', { name: 'Activate local models' }).click()
+  if (board === 'SetEmbeddingGuidedConflict') {
+    await page
+      .getByRole('alert')
+      .filter({ hasText: 'The selected embedding model conflicts' })
+      .waitFor()
+    return
+  }
+  await dialog
+    .getByText('Activate these verified local models for embedding and reranking?')
+    .waitFor()
+  if (board === 'SetEmbeddingGuidedActivate') return
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await page.getByText(/Local models are configured/).waitFor()
+  const services = page.getByRole('button', { name: 'Open Services' })
+  await services.waitFor()
+  if (board === 'SetEmbeddingGuidedServices') {
+    await services.click()
+    await page.getByRole('tab', { name: 'Services', exact: true, selected: true }).waitFor()
+  }
+}
