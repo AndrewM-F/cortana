@@ -33,10 +33,12 @@ pub(super) async fn reload_auth(
         ));
     };
     let path = path.clone();
+    let store = state.store.clone();
     // Loading the configuration and token files is file I/O.
     let result = run_store(move || -> Result<AuthPolicy> {
         let mut config = Config::load(Some(&path))?;
         config.load_environment()?;
+        store.validate_gitlab_sources(&config)?;
         AuthPolicy::from_config_file_preferred(&config)
     })
     .await;
@@ -132,6 +134,9 @@ pub(super) async fn edit_principal(
         // Keep the disk update and the live policy together if a caller disconnects.
         let _guard = guard;
         let outcome = edit_managed_principal(&path, edit, |policy| {
+            state
+                .store
+                .validate_gitlab_sources(&Config::load(Some(&path))?)?;
             validate_listener_policy(remote, policy)
         })
         .and_then(|(policy, receipt)| {

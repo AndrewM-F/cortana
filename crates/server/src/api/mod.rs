@@ -1001,7 +1001,7 @@ async fn authorize(
     } else {
         Some(Principal::local("local-http"))
     };
-    let Some(principal) = principal else {
+    let Some(mut principal) = principal else {
         if let Some(action) = code_audit_action(path) {
             record_audit(
                 &state,
@@ -1037,6 +1037,18 @@ async fn authorize(
             );
         }
         return rate_limited_error(retry_after);
+    }
+    if principal.gitlab_identity().is_some() {
+        let store = state.store.clone();
+        principal = match run_store(move || {
+            store.apply_gitlab_membership(&mut principal);
+            Ok(principal)
+        })
+        .await
+        {
+            Ok(principal) => principal,
+            Err(error) => return internal_error(error).into_response(),
+        };
     }
     if is_mcp {
         // Individual tools check the same scopes and ACLs as their HTTP equivalents.

@@ -991,6 +991,7 @@ async fn run(cli: Cli) -> Result<()> {
                     spawn_addon_parent_guard(parent);
                 }
             }
+            store.validate_gitlab_sources(&config)?;
             let auth = cortana::auth::AuthPolicy::from_config_file_preferred(&config)?;
             anyhow::ensure!(
                 !allow_remote || auth.requires_token(),
@@ -1039,6 +1040,7 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Some(Command::Mcp { token_env, .. }) => {
+            store.validate_gitlab_sources(&config)?;
             let reloadable_token_env = token_env.clone();
             let principal = if let Some(name) = token_env {
                 let token = config

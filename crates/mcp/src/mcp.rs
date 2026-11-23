@@ -500,7 +500,7 @@ impl BrainServer {
         if let PrincipalSource::AuthorizedHttp(principal) = &self.principal {
             return Ok(principal.clone());
         }
-        let (principal, rate_limit) = self.principal.resolve()?;
+        let (mut principal, rate_limit) = self.principal.resolve()?;
         if let Some(rate_limit) = rate_limit {
             self.rate_limiter.reconfigure(rate_limit)?;
         }
@@ -509,6 +509,7 @@ impl BrainServer {
                 retry_after_seconds,
             }));
         }
+        self.store.apply_gitlab_membership(&mut principal);
         Ok(principal)
     }
 

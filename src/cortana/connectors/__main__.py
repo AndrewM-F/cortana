@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import itertools
+import json
 import os
 import sys
 from collections.abc import Callable, Iterable
@@ -27,6 +28,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "fetch_github": (".github", "fetch"),
     "fetch_gitlab": (".gitlab", "fetch"),
     "fetch_gitlab_activity": (".gitlab_activity", "fetch"),
+    "read_project_membership": (".gitlab", "project_membership"),
     "fetch_calendar": (".google", "fetch_calendar"),
     "fetch_drive": (".google", "fetch_drive"),
     "fetch_gmail": (".google", "fetch_gmail"),
@@ -132,6 +134,12 @@ def parser() -> argparse.ArgumentParser:
     gitlab_activity.add_argument("--token", type=Path)
     gitlab_activity.add_argument("--token-env", default="GITLAB_TOKEN")
 
+    gitlab_members = commands.add_parser("gitlab-membership")
+    gitlab_members.add_argument("--repo", required=True)
+    gitlab_members.add_argument("--project-id", type=int, required=True)
+    gitlab_members.add_argument("--token", type=Path)
+    gitlab_members.add_argument("--token-env", default="GITLAB_TOKEN")
+
     drive = commands.add_parser("google-drive")
     _google_arguments(drive)
     drive.add_argument("--query", default="trashed = false")
@@ -170,6 +178,15 @@ def main(argv: list[str] | None = None) -> int:
         report = _connector("certify_builtin")(arguments.connector_id)
         print(report.as_json())
         return 0 if report.approved else 1
+    if arguments.connector == "gitlab-membership":
+        snapshot = _connector("read_project_membership")(
+            arguments.repo,
+            arguments.project_id,
+            token_env=arguments.token_env,
+            token_path=arguments.token,
+        )
+        print(json.dumps(snapshot, separators=(",", ":")))
+        return 0
     documents = _documents(arguments)
     if arguments.max_documents is not None:
         documents = itertools.islice(documents, arguments.max_documents)

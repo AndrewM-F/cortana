@@ -101,6 +101,12 @@ pub(crate) fn remove_source(config_path: &std::path::Path, action: &SourceAction
         .and_then(toml::Value::as_array_mut)
         .context("configuration has no sources")?
         .retain(|s| s.get("name").and_then(toml::Value::as_str) != Some(name));
+    if let Some(bindings) = root
+        .get_mut("gitlab_projects")
+        .and_then(toml::Value::as_table_mut)
+    {
+        bindings.remove(name);
+    }
     let rendered = toml::to_string_pretty(&root)?;
     // Stage the replacement before deleting anything, to catch ordinary write
     // failures while all evidence is still intact.

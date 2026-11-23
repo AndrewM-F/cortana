@@ -1,4 +1,8 @@
 use super::*;
+use cortana::{
+    config::{GITLAB_ACL_PREFIX, GitLabProjectBinding},
+    store::GitLabMembershipSnapshot,
+};
 
 pub(crate) fn mcp_source_groups(config: &Config) -> (Vec<String>, Vec<String>) {
     let mut code = Vec::new();
@@ -329,6 +333,16 @@ pub(crate) async fn sync_configured_sources(
             }),
         };
         let result = async {
+            let membership = if let Some(binding) = config.gitlab_projects.get(&source.name) {
+                let refresh = store.begin_gitlab_permission_refresh(binding)?;
+                store.validate_gitlab_sources(config)?;
+                Some((
+                    refresh,
+                    read_gitlab_membership(config, source, binding, &control).await?,
+                ))
+            } else {
+                None
+            };
             let scope =
                 sync_source_documents(config, store, embedder, source, &control, reconcile).await?;
             control.check(&source.name)?;
@@ -337,6 +351,10 @@ pub(crate) async fn sync_configured_sources(
             } else {
                 0
             };
+            if let Some((refresh, snapshot)) = membership {
+                control.check(&source.name)?;
+                store.install_gitlab_membership(refresh, snapshot)?;
+            }
             Ok::<_, anyhow::Error>((scope, deleted))
         }
         .await;
@@ -372,6 +390,53 @@ pub(crate) async fn sync_configured_sources(
         failures.join(", ")
     );
     Ok(())
+}
+
+async fn read_gitlab_membership(
+    config: &Config,
+    source: &SourceConfig,
+    binding: &GitLabProjectBinding,
+    control: &SourceControl<'_>,
+) -> Result<GitLabMembershipSnapshot> {
+    use std::io::Read;
+    const MAX_MEMBERSHIP_BYTES: u64 = 2 * 1024 * 1024;
+    let repository = source
+        .repositories
+        .first()
+        .context("GitLab permission source has no project")?;
+    let mut command = config.connectors.command.clone();
+    anyhow::ensure!(
+        !command.is_empty(),
+        "GitLab membership requires a connector command"
+    );
+    command.extend([
+        "gitlab-membership".into(),
+        "--repo".into(),
+        repository.clone(),
+        "--project-id".into(),
+        binding.project_id.to_string(),
+    ]);
+    if let Some(token_path) = &source.token {
+        command.extend(["--token".into(), token_path.display().to_string()]);
+    }
+    if let Some(token_env) = &source.token_env {
+        command.extend(["--token-env".into(), token_env.clone()]);
+    }
+    let (spool, diagnostics) = run_spooled_command(config, source, control, command).await?;
+    let result = (|| {
+        let mut payload = Vec::new();
+        std::fs::File::open(&spool)?
+            .take(MAX_MEMBERSHIP_BYTES + 1)
+            .read_to_end(&mut payload)?;
+        anyhow::ensure!(
+            payload.len() as u64 <= MAX_MEMBERSHIP_BYTES,
+            "GitLab membership response exceeds its byte limit"
+        );
+        serde_json::from_slice(&payload).context("connector emitted invalid GitLab membership JSON")
+    })();
+    let _ = std::fs::remove_file(&spool);
+    let _ = std::fs::remove_file(&diagnostics);
+    result
 }
 
 pub(crate) fn failure_status(error: &anyhow::Error) -> SyncRunStatus {
@@ -525,6 +590,8 @@ pub(crate) async fn sync_source_documents(
     let document_cap = (!reconcile).then_some(control.limits.max_documents);
     let (spool, diagnostics) =
         run_connector_to_spool(config, source, control, document_cap, false).await?;
+    let binding = config.gitlab_projects.get(&source.name);
+    let protected_acl = binding.map(|binding| vec![binding.acl()]);
     let result = async {
         let scope = validate_connector_spool(&spool, source, control)?;
         let reader = std::io::BufReader::new(
@@ -543,6 +610,25 @@ pub(crate) async fn sync_source_documents(
                 format!("connector {} emitted invalid Document JSONL", source.name)
             })?;
             normalize_documents(std::slice::from_mut(&mut document), source);
+            if let Some((binding, acl)) = binding.zip(protected_acl.as_ref()) {
+                anyhow::ensure!(
+                    document
+                        .source_id
+                        .split_once(':')
+                        .and_then(|(project_id, _)| project_id.parse::<i64>().ok())
+                        == Some(binding.project_id),
+                    "GitLab connector emitted a document from an unregistered project"
+                );
+                document.acl.clone_from(acl);
+            } else {
+                anyhow::ensure!(
+                    document
+                        .acl
+                        .iter()
+                        .all(|label| !label.starts_with(GITLAB_ACL_PREFIX)),
+                    "connector emitted a reserved GitLab project ACL"
+                );
+            }
             seen.push(document.source_id.clone());
             batch.push(document);
             if batch.len() >= control.limits.document_batch_size {

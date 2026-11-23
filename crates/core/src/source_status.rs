@@ -210,7 +210,10 @@ pub fn configured_source_status(config: &Config, source: &SourceConfig) -> Confi
         kind: source.kind.clone(),
         project: source.project.clone(),
         enabled: source.enabled,
-        acl: source.effective_acl(),
+        acl: config
+            .gitlab_projects
+            .get(&source.name)
+            .map_or_else(|| source.effective_acl(), |binding| vec![binding.acl()]),
         max_documents: source
             .max_documents
             .unwrap_or(config.ingestion.max_documents_per_source),
