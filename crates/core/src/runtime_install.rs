@@ -616,15 +616,21 @@ pub fn install_runtime(
     }
 
     let mut extraction = ExtractionState::default();
+    let omit_terminfo = plan.package.platform.os == RuntimeOperatingSystem::Linux
+        && plan.package.publisher == "astral-sh/python-build-standalone";
     for (archive, verified_path) in plan.package.archives.iter().zip(verified_archives) {
         ensure!(
             !is_cancelled(),
             "runtime installation cancelled before extraction"
         );
         match archive.format {
-            ArchiveFormat::TarGz => {
-                extract_tar_gz(&verified_path, &payload_dir, &mut extraction, &is_cancelled)?
-            }
+            ArchiveFormat::TarGz => extract_tar_gz(
+                &verified_path,
+                &payload_dir,
+                &mut extraction,
+                omit_terminfo,
+                &is_cancelled,
+            )?,
             ArchiveFormat::Zip => {
                 extract_zip(&verified_path, &payload_dir, &mut extraction, &is_cancelled)?
             }
@@ -1140,6 +1146,7 @@ fn extract_tar_gz(
     archive_path: &Path,
     destination: &Path,
     state: &mut ExtractionState,
+    omit_terminfo: bool,
     is_cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     let decoder = GzDecoder::new(open_read_nofollow(archive_path)?);
@@ -1158,9 +1165,26 @@ fn extract_tar_gz(
             .ok_or_else(|| anyhow::anyhow!("runtime archive contains a non-UTF8 path"))?
             .to_string();
         let is_directory = entry_type.is_dir();
-        if entry_type.is_hard_link() {
-            bail!("runtime archive contains an unsupported hard link");
+        ensure!(
+            !entry_type.is_hard_link(),
+            "runtime archive contains an unsupported hard link"
+        );
+        ensure!(
+            is_directory || entry_type.is_file() || entry_type.is_symlink(),
+            "runtime archive contains unsupported link or special entry"
+        );
+        let relative = validate_archive_path(&path, is_directory)?;
+        // The pinned CPython build ships case-distinct terminal database
+        // entries. Headless model workers do not need a bundled terminfo
+        // database. Keep validating paths and counting all archive entries.
+        if omit_terminfo && relative.starts_with("python/share/terminfo") {
+            state.count_entry()?;
+            if entry_type.is_file() {
+                state.reserve_file(entry.size())?;
+            }
+            continue;
         }
+        state.register(&relative, is_directory)?;
         if entry_type.is_symlink() {
             let link_target = entry
                 .link_name()
@@ -1169,20 +1193,12 @@ fn extract_tar_gz(
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("tar symlink target is non-UTF8"))?
                 .to_string();
-            let relative = validate_archive_path(&path, false)?;
-            state.register(&relative, false)?;
             state.links.push(PendingLink {
                 path: relative,
                 target: link_target,
             });
             continue;
         }
-        ensure!(
-            is_directory || entry_type.is_file(),
-            "runtime archive contains unsupported link or special entry"
-        );
-        let relative = validate_archive_path(&path, is_directory)?;
-        state.register(&relative, is_directory)?;
         let target = destination.join(&relative);
         if is_directory {
             create_archive_directory(destination, &relative)?;
@@ -1446,7 +1462,7 @@ fn file_mode(metadata: &fs::Metadata) -> u32 {
 }
 
 impl ExtractionState {
-    fn register(&mut self, relative: &Path, is_directory: bool) -> Result<()> {
+    fn count_entry(&mut self) -> Result<()> {
         self.entry_count = self
             .entry_count
             .checked_add(1)
@@ -1455,6 +1471,11 @@ impl ExtractionState {
             self.entry_count <= MAX_ARCHIVE_ENTRIES,
             "runtime archive contains too many entries"
         );
+        Ok(())
+    }
+
+    fn register(&mut self, relative: &Path, is_directory: bool) -> Result<()> {
+        self.count_entry()?;
         let path = relative
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("runtime archive contains a non-UTF8 path"))?;
@@ -2665,9 +2686,21 @@ mod tests {
             "python/lib/site-packages/setuptools/launcher manifest.xml",
             "python/lib/site-packages/setuptools/script (dev).tmpl",
         ];
-        let bytes = tar_fixture(&paths.map(|path| (path, b"synthetic data".as_slice())));
-        let plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let mut entries = paths
+            .map(|path| (path, b"synthetic data".as_slice()))
+            .to_vec();
+        entries.extend([
+            ("python/share/terminfo/E/Eterm", b"one".as_slice()),
+            ("python/share/terminfo/e/eterm", b"two".as_slice()),
+        ]);
+        let bytes = tar_fixture(&entries);
+        let mut plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let unowned = tempfile::tempdir().unwrap();
+        let source = write_archive(unowned.path(), "terminal-data.tar.gz", &bytes);
+        assert!(install_runtime(&plan, &[source], unowned.path(), || false).is_err());
+        plan.package.publisher = "astral-sh/python-build-standalone".into();
         let (_directory, installed) = install_temp_archive(plan, &bytes);
+        assert!(!installed.path.join("python/share/terminfo").exists());
         for path in paths {
             assert_eq!(
                 fs::read(installed.path.join(path)).unwrap(),
