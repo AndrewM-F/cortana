@@ -10,11 +10,10 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Json,
     extract::{Extension, Path as AxumPath, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -67,22 +66,20 @@ impl AddonRuntime {
     }
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
-        .route(LOCAL_CONTEXT_PATH, post(local_context))
-        .route(PROPOSALS_PATH, post(submit_proposal).get(list_proposals))
-        .route(&format!("{PROPOSALS_PATH}/{{id}}"), get(proposal_status))
-        .route(
+pub(super) fn routes() -> super::Routes {
+    super::Routes::new()
+        .post(LOCAL_CONTEXT_PATH, local_context)
+        .post(PROPOSALS_PATH, submit_proposal)
+        .get(PROPOSALS_PATH, list_proposals)
+        .get(&format!("{PROPOSALS_PATH}/{{id}}"), proposal_status)
+        .post(
             &format!("{PROPOSALS_PATH}/{{id}}/decision"),
-            post(decide_proposal),
+            decide_proposal,
         )
-        .route(
-            &format!("{PROPOSALS_PATH}/{{id}}/apply"),
-            post(apply_proposal),
-        )
-        .route(
+        .post(&format!("{PROPOSALS_PATH}/{{id}}/apply"), apply_proposal)
+        .post(
             &format!("{PROPOSALS_PATH}/{{id}}/reconcile"),
-            post(reconcile_proposal),
+            reconcile_proposal,
         )
 }
 

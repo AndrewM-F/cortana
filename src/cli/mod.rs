@@ -6,6 +6,7 @@ use crate::*;
 mod acl;
 mod args;
 mod audit;
+pub(crate) mod connect;
 mod connector;
 mod connector_supervisor;
 mod identity;

@@ -14,7 +14,6 @@ use axum::{
     http::{HeaderValue, Request, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -861,6 +860,79 @@ impl IngestionStatus {
     }
 }
 
+mod route_reference;
+use route_reference::Routes;
+
+async fn liveness() -> Json<Health> {
+    Json(Health { status: "ok" })
+}
+
+fn api_routes() -> Routes {
+    Routes::new()
+        .get("/healthz", liveness)
+        .get("/readyz", ready)
+        .get("/metrics", metrics)
+        .get("/v1/status", status)
+        .get("/v1/runtime", runtime_status)
+        .get("/v1/provider/capabilities", provider_capabilities)
+        .get("/v1/documents", list_documents)
+        .get("/v1/documents/{id}", document)
+        .get("/v1/graph", graph)
+        .post("/v1/search", search)
+        .post("/v1/code/symbols", code_symbols)
+        .get("/v1/code/relations", code_relations)
+        .post("/v1/context", context)
+        .post("/v1/memory", remember_memory)
+        .post("/v1/memory/recall", recall_memories)
+        .post("/v1/memory/forget", forget_memory)
+        .get("/v1/memory/export", export_memories)
+        .get("/v1/memory/derived", derived_memories)
+        .post("/v1/memory/reflect", reflect_memory)
+        .post("/v1/memory/candidates", propose_memory_candidate)
+        .get("/v1/memory/candidates", list_memory_candidates)
+        .get("/v1/memory/candidates/export", export_memory_candidates)
+        .post("/v1/memory/candidates/{id}/cancel", cancel_memory_candidate)
+        .post("/v1/memory/candidates/{id}/redact", redact_memory_candidate)
+        .post(
+            "/v1/memory/candidates/{id}/classify",
+            classify_memory_candidate,
+        )
+        .post(
+            "/v1/memory/candidates/{id}/consolidate",
+            consolidate_memory_candidate,
+        )
+        .post("/v1/memory/candidates/{id}/edit", edit_memory_candidate)
+        .post(
+            "/v1/memory/candidates/{id}/working",
+            mark_memory_candidate_working,
+        )
+        .post("/v1/memory/candidates/{id}/retry", retry_memory_candidate)
+        .post("/v1/memory/consolidation/pause", pause_memory_consolidation)
+        .post(
+            "/v1/memory/consolidation/resume",
+            resume_memory_consolidation,
+        )
+        .get(
+            "/v1/memory/consolidation/status",
+            memory_consolidation_status,
+        )
+        .post("/v1/answer", answer)
+        .get("/v1/audit", audit_events)
+        .get("/v1/sync/status", sync_status)
+        .get("/v1/sync/conflicts", sync_conflicts)
+        .post("/v1/sync/conflicts/{id}/resolve", resolve_sync_conflict)
+        .post("/v1/auth/reload", reload_auth)
+        .get("/v1/auth/principals", list_principals)
+        .post("/v1/auth/principals", edit_principal)
+        .merge(local_lane_routes::routes())
+}
+
+pub fn http_reference() -> serde_json::Value {
+    let mut routes = api_routes().reference;
+    routes.push(route_reference::Route::new("POST", mcp_http::PATH));
+    serde_json::json!({"contract_version": API_CONTRACT_VERSION, "routes": routes})
+}
+
 pub fn router(state: AppState) -> Router {
     let brain = state.mcp.clone().unwrap_or_else(|| {
         cortana_mcp::mcp::BrainServer::new(state.store.clone(), state.embedder.clone())
@@ -872,89 +944,9 @@ pub fn router(state: AppState) -> Router {
                 state.memory_defaults.importance,
             )
     });
-    Router::new()
+    api_routes()
+        .into_router()
         .route_service(mcp_http::PATH, mcp_http::service(brain))
-        .route("/healthz", get(|| async { Json(Health { status: "ok" }) }))
-        .route("/readyz", get(ready))
-        .route("/metrics", get(metrics))
-        .route("/v1/status", get(status))
-        .route("/v1/runtime", get(runtime_status))
-        .route("/v1/provider/capabilities", get(provider_capabilities))
-        .route("/v1/documents", get(list_documents))
-        .route("/v1/documents/{id}", get(document))
-        .route("/v1/graph", get(graph))
-        .route("/v1/search", post(search))
-        .route("/v1/code/symbols", post(code_symbols))
-        .route("/v1/code/relations", get(code_relations))
-        .route("/v1/context", post(context))
-        .route("/v1/memory", post(remember_memory))
-        .route("/v1/memory/recall", post(recall_memories))
-        .route("/v1/memory/forget", post(forget_memory))
-        .route("/v1/memory/export", get(export_memories))
-        .route("/v1/memory/derived", get(derived_memories))
-        .route("/v1/memory/reflect", post(reflect_memory))
-        .route(
-            "/v1/memory/candidates",
-            post(propose_memory_candidate).get(list_memory_candidates),
-        )
-        .route(
-            "/v1/memory/candidates/export",
-            get(export_memory_candidates),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/cancel",
-            post(cancel_memory_candidate),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/redact",
-            post(redact_memory_candidate),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/classify",
-            post(classify_memory_candidate),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/consolidate",
-            post(consolidate_memory_candidate),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/edit",
-            post(edit_memory_candidate),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/working",
-            post(mark_memory_candidate_working),
-        )
-        .route(
-            "/v1/memory/candidates/{id}/retry",
-            post(retry_memory_candidate),
-        )
-        .route(
-            "/v1/memory/consolidation/pause",
-            post(pause_memory_consolidation),
-        )
-        .route(
-            "/v1/memory/consolidation/resume",
-            post(resume_memory_consolidation),
-        )
-        .route(
-            "/v1/memory/consolidation/status",
-            get(memory_consolidation_status),
-        )
-        .route("/v1/answer", post(answer))
-        .route("/v1/audit", get(audit_events))
-        .route("/v1/sync/status", get(sync_status))
-        .route("/v1/sync/conflicts", get(sync_conflicts))
-        .route(
-            "/v1/sync/conflicts/{id}/resolve",
-            post(resolve_sync_conflict),
-        )
-        .route("/v1/auth/reload", post(reload_auth))
-        .route(
-            "/v1/auth/principals",
-            get(list_principals).post(edit_principal),
-        )
-        .merge(local_lane_routes::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
