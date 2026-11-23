@@ -2810,9 +2810,9 @@ fn status_stats_cache_invalidates_after_external_sqlite_commit() {
     transaction
         .execute(
             "INSERT INTO chunks(
-                   id,document_id,ordinal,content,embedding_json,embedding_blob
-                 ) VALUES('external-chunk','external-doc',0,'fixture','[1.0]',NULL)",
-            [],
+                   id,document_id,ordinal,content,embedding_blob
+                 ) VALUES('external-chunk','external-doc',0,'fixture',?1)",
+            [encode_embedding(&[1.0])],
         )
         .expect("external chunk insert");
     transaction
@@ -4469,6 +4469,14 @@ fn migrates_legacy_json_embeddings_to_compact_blobs() {
         .expect("cache embedding");
     drop(store);
     let connection = Connection::open(&path).expect("open raw database");
+    if !column_exists(&connection, "chunks", "embedding_json").unwrap() {
+        connection
+            .execute(
+                "ALTER TABLE chunks ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .expect("restore the legacy chunk column in the fixture");
+    }
     connection
         .execute(
             "UPDATE chunks SET embedding_json='[0.25,0.75]',embedding_blob=NULL",
@@ -4524,19 +4532,16 @@ fn migrates_legacy_json_embeddings_to_compact_blobs() {
         Some(vec![0.5, 0.5])
     );
     let connection = Connection::open(&path).expect("inspect database");
-    for table in ["chunks", "embedding_cache"] {
-        let blob_rows: i64 = connection
-            .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM {table}
-                         WHERE embedding_blob IS NOT NULL AND embedding_json='[]'"
-                ),
-                [],
-                |row| row.get(0),
-            )
-            .expect("blob count");
-        assert_eq!(blob_rows, if table == "chunks" { 1 } else { 2 });
-    }
+    assert!(!column_exists(&connection, "chunks", "embedding_json").unwrap());
+    let blob_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM embedding_cache
+                 WHERE embedding_blob IS NOT NULL AND embedding_json='[]'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("blob cache count");
+    assert_eq!(blob_rows, 2);
     assert_eq!(
         connection
             .query_row(
@@ -4546,6 +4551,19 @@ fn migrates_legacy_json_embeddings_to_compact_blobs() {
             )
             .expect("embedding schema marker"),
         "1"
+    );
+    drop(migrated);
+    connection
+        .execute_batch(
+            "ALTER TABLE chunks ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]';
+             UPDATE chunks SET embedding_json='[0.75,0.25]',embedding_blob=NULL;",
+        )
+        .expect("simulate a legacy writer after the original migration marker");
+    drop(connection);
+    let reopened = Store::open(&path).expect("migrate a late legacy vector");
+    assert_eq!(
+        reopened.all_chunks(None, None).expect("chunks")[0].embedding,
+        vec![0.75, 0.25]
     );
 }
 
@@ -4675,6 +4693,12 @@ fn malformed_legacy_chunk_embedding_still_fails_migration() {
     let connection = Connection::open(&path).expect("raw connection");
     connection
         .execute(
+            "ALTER TABLE chunks ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .expect("restore the legacy chunk column in the fixture");
+    connection
+        .execute(
             "UPDATE chunks SET embedding_json='{',embedding_blob=NULL",
             [],
         )
@@ -4693,6 +4717,7 @@ fn malformed_legacy_chunk_embedding_still_fails_migration() {
             .contains("invalid legacy embedding in chunks row")
     );
     let connection = Connection::open(&path).expect("inspect failed migration");
+    assert!(column_exists(&connection, "chunks", "embedding_json").unwrap());
     assert_eq!(
         connection
             .query_row(
@@ -8879,7 +8904,7 @@ fn chunk_vectors_follow_chunk_writes_from_any_writer() {
         .expect("reconcile");
     assert_eq!(chunk_vector_alignment(&store.writer()), (1, 0, 0, 0));
 
-    // An older binary re-embeds in place: the row turns pending, the scan
+    // An external writer re-embeds in place: the row turns pending, the scan
     // scores it exactly, and reopening the store quantizes it again.
     let document_id = stable_id("test", "b");
     let b_chunk = format!("{document_id}:0");
@@ -8897,13 +8922,13 @@ fn chunk_vectors_follow_chunk_writes_from_any_writer() {
     assert_eq!(found[0].0, b_chunk);
     assert!((found[0].1 - 1.0).abs() < 1e-6, "{found:?}");
 
-    // An older binary inserts a chunk, with no vector row; reopening the
+    // An external writer inserts a chunk, with no vector row; reopening the
     // store adds and quantizes it.
     store
         .writer()
         .execute(
-            "INSERT INTO chunks(id,document_id,ordinal,content,embedding_json,embedding_blob)
-             VALUES(?1,?2,5,'legacy','[]',?3)",
+            "INSERT INTO chunks(id,document_id,ordinal,content,embedding_blob)
+             VALUES(?1,?2,5,'external',?3)",
             params![
                 format!("{document_id}:5"),
                 document_id,

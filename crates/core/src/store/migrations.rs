@@ -120,8 +120,60 @@ fn put_meta(connection: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Upgrade every canonical chunk with a legacy JSON-only vector, including
+/// rows written after the original blob migration was marked complete. Keep
+/// conversion and schema changes atomic so an invalid row leaves the legacy
+/// column available for recovery.
+pub(super) fn migrate_blob_only_chunks(connection: &mut Connection) -> Result<()> {
+    if !column_exists(connection, "chunks", "embedding_json")? {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !column_exists(&transaction, "chunks", "embedding_json")? {
+        return Ok(());
+    }
+    ensure_column(&transaction, "chunks", "embedding_blob", "BLOB")?;
+    let mut cursor = i64::MIN;
+    loop {
+        let pending = {
+            let mut statement = transaction.prepare_cached(
+                "SELECT rowid,CASE WHEN typeof(embedding_json)='text'
+                      AND octet_length(embedding_json)<=2097152 THEN embedding_json END
+                 FROM chunks
+                 WHERE rowid>=?1 AND embedding_blob IS NULL ORDER BY rowid LIMIT 32",
+            )?;
+            statement
+                .query_map([cursor], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(last) = pending.last().map(|(rowid, _)| *rowid) else {
+            break;
+        };
+        let mut update =
+            transaction.prepare_cached("UPDATE chunks SET embedding_blob=?2 WHERE rowid=?1")?;
+        for (rowid, json) in pending {
+            let json =
+                json.with_context(|| format!("invalid legacy embedding in chunks row {rowid}"))?;
+            let embedding: Vec<f32> = serde_json::from_str(&json)
+                .with_context(|| format!("invalid legacy embedding in chunks row {rowid}"))?;
+            update.execute(params![rowid, encode_embedding(&embedding)])?;
+        }
+        let Some(next) = last.checked_add(1) else {
+            break;
+        };
+        cursor = next;
+    }
+    transaction.execute_batch(
+        "DROP TRIGGER IF EXISTS chunk_vectors_after_update;
+         ALTER TABLE chunks DROP COLUMN embedding_json;",
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 pub(super) fn migrate_embedding_blobs(connection: &mut Connection) -> Result<()> {
-    ensure_column(connection, "chunks", "embedding_blob", "BLOB")?;
     ensure_column(connection, "embedding_cache", "embedding_blob", "BLOB")?;
     let migration_complete = connection
         .query_row(
@@ -136,27 +188,23 @@ pub(super) fn migrate_embedding_blobs(connection: &mut Connection) -> Result<()>
         return Ok(());
     }
 
-    for table in ["chunks", "embedding_cache"] {
+    {
         let rows = {
-            let mut statement = connection.prepare(&format!(
-                "SELECT rowid,embedding_json FROM {table}
-                 WHERE embedding_blob IS NULL"
-            ))?;
+            let mut statement = connection.prepare(
+                "SELECT rowid,embedding_json FROM embedding_cache
+                 WHERE embedding_blob IS NULL",
+            )?;
             statement
                 .query_map([], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if rows.is_empty() {
-            continue;
-        }
-        let is_cache = table == "embedding_cache";
         let transaction = connection.transaction()?;
         for (rowid, json) in rows {
             let embedding: Vec<f32> = match serde_json::from_str(&json) {
                 Ok(embedding) => embedding,
-                Err(error) if is_cache => {
+                Err(error) => {
                     // Embeddings in this table are a rebuildable cache. Drop
                     // only the malformed snapshot we read: another connection
                     // may have repaired the row since the SELECT above.
@@ -169,25 +217,8 @@ pub(super) fn migrate_embedding_blobs(connection: &mut Connection) -> Result<()>
                     }
                     continue;
                 }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("invalid legacy embedding in {table} row {rowid}")
-                    });
-                }
             };
-            if is_cache {
-                migrate_legacy_cache_embedding_if_unchanged(
-                    &transaction,
-                    rowid,
-                    &json,
-                    &embedding,
-                )?;
-            } else {
-                transaction.execute(
-                    "UPDATE chunks SET embedding_blob=?2,embedding_json='[]' WHERE rowid=?1",
-                    params![rowid, encode_embedding(&embedding)],
-                )?;
-            }
+            migrate_legacy_cache_embedding_if_unchanged(&transaction, rowid, &json, &embedding)?;
         }
         transaction.commit()?;
     }
@@ -502,7 +533,7 @@ pub(super) fn migrate_chunk_vectors(connection: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_chunk_vectors_document
            ON chunk_vectors(document_rowid);
          CREATE TRIGGER IF NOT EXISTS chunk_vectors_after_update
-         AFTER UPDATE OF document_id,embedding_blob,embedding_json ON chunks
+         AFTER UPDATE OF document_id,embedding_blob ON chunks
          BEGIN
            INSERT OR REPLACE INTO chunk_vectors(chunk_rowid,document_rowid,quantized)
            VALUES(new.rowid,(SELECT rowid FROM documents WHERE id=new.document_id),NULL);

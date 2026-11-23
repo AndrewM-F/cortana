@@ -741,8 +741,8 @@ mod tests {
             let mut insert_chunk = transaction
                 .prepare_cached(
                     "INSERT INTO chunks(
-                         id,document_id,ordinal,content,embedding_json,embedding_blob
-                     ) VALUES(?1,?2,0,'fixture chunk','[]',?3)",
+                         id,document_id,ordinal,content,embedding_blob
+                     ) VALUES(?1,?2,0,'fixture chunk',?3)",
                 )
                 .expect("chunk insert statement");
             for index in 0..document_count {
@@ -1136,10 +1136,10 @@ mod tests {
         store
             .writer()
             .execute(
-                "UPDATE chunks SET embedding_json=?1 WHERE id='chunk-0'",
-                params!["x".repeat(MAX_DOCTOR_VECTOR_BYTES as usize + 1)],
+                "UPDATE chunks SET embedding_blob=?1 WHERE id='chunk-0'",
+                params![vec![0_u8; MAX_DOCTOR_VECTOR_BYTES as usize + 1]],
             )
-            .expect("write oversized fixture JSON");
+            .expect("write oversized fixture blob");
         let database = directory.path().join("store.sqlite3");
         drop(store);
 
@@ -1148,6 +1148,30 @@ mod tests {
         assert_eq!(report.code, DoctorStoreCode::SampleInvalid);
         assert_eq!(report.sample_limit, DOCTOR_SAMPLE_LIMIT as usize);
         assert_eq!(report.full_integrity, DoctorIntegrityState::NotChecked);
+        let legacy = Connection::open(&database).expect("legacy fixture connection");
+        legacy
+            .execute(
+                "ALTER TABLE chunks ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .expect("restore the legacy JSON column");
+        legacy
+            .execute(
+                "UPDATE chunks SET embedding_blob=?1,embedding_json=?2 WHERE id='chunk-0'",
+                params![
+                    [1.0_f32; 16]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                    "x".repeat(MAX_DOCTOR_VECTOR_BYTES as usize + 1),
+                ],
+            )
+            .expect("write oversized fixture JSON");
+        drop(legacy);
+        assert_eq!(
+            probe_database(&database, None).code,
+            DoctorStoreCode::SampleInvalid
+        );
     }
 
     #[cfg(unix)]
