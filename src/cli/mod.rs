@@ -12,6 +12,7 @@ mod identity;
 mod ingest;
 mod maintenance;
 mod memory;
+mod model_activation;
 mod models;
 mod query;
 mod runtime;

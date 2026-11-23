@@ -108,6 +108,8 @@ pub const COMMANDS: &[&str] = &[
     "desktop_native_runtime_uninstall",
     "desktop_hardware_probe",
     "desktop_model_setup_plan",
+    "desktop_model_activation_plan",
+    "desktop_model_activate",
     "desktop_model_license_accept",
     "desktop_model_license_status",
     "desktop_model_verify",
@@ -328,6 +330,20 @@ struct InstallArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BootstrapInstallArgs {
+    accept_plan: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelActivationArgs {
+    selection: crate::model_activation::Selection,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelActivationApproval {
+    selection: crate::model_activation::Selection,
     accept_plan: String,
     approved: bool,
 }
@@ -691,6 +707,32 @@ pub async fn dispatch(
         "desktop_model_setup_plan" => {
             let NoArgs {} = parse_args(&command, args)?;
             crate::model_setup::load(cli, config_path).await
+        }
+        "desktop_model_activation_plan" => {
+            let ModelActivationArgs { selection } = parse_args(&command, args)?;
+            crate::model_activation::preview(
+                cli,
+                config_path,
+                connector_workspace.as_deref(),
+                &selection,
+            )
+            .await
+        }
+        "desktop_model_activate" => {
+            let ModelActivationApproval {
+                selection,
+                accept_plan,
+                approved,
+            } = parse_args(&command, args)?;
+            crate::model_activation::apply(
+                cli,
+                config_path,
+                connector_workspace.as_deref(),
+                &selection,
+                &accept_plan,
+                approved,
+            )
+            .await
         }
         "desktop_hardware_probe" => {
             let NoArgs {} = parse_args(&command, args)?;

@@ -9,6 +9,7 @@ use std::{
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use toml::{Table, Value};
 use zeroize::Zeroizing;
 
@@ -319,6 +320,177 @@ pub fn save_at(config_path: &Path, update: SettingsUpdate) -> Result<SettingsSna
         config_path: config_path.to_path_buf(),
     }
     .save(update)
+}
+
+pub(crate) fn model_activation_revision(config: &Path) -> Result<String, String> {
+    let current = read_settings_file(config, "Cortana settings")?.unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update(config.as_os_str().as_encoded_bytes());
+    hash.update(b"\0");
+    hash.update(current.as_bytes());
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn apply_model_activation(
+    config: &Path,
+    revision: &str,
+    plan: crate::model_activation::Plan,
+) -> Result<(), String> {
+    let _config_lock = lock_config_file(config)?;
+    if model_activation_revision(config)? != revision {
+        return Err("Settings changed while preparing activation. Review a fresh plan.".into());
+    }
+    let data = crate::model_setup::data_directory(config)?;
+    let mut secret_scope = Sha256::new();
+    secret_scope.update(config.as_os_str().as_encoded_bytes());
+    secret_scope.update(b"\0");
+    secret_scope.update(data.as_os_str().as_encoded_bytes());
+    let key = format!("{:x}", secret_scope.finalize());
+    let embed_key = format!("CORTANA_MANAGED_EMBEDDING_{}", &key[..24]);
+    let rerank_key = format!("CORTANA_MANAGED_RERANKER_{}", &key[..24]);
+    let names = [&embed_key, &rerank_key];
+    let mut root = read_config(config)?;
+    validate_mutable_sections(&root)?;
+    root.insert(
+        "data_dir".into(),
+        Value::String(data.to_str().ok_or("Invalid model data directory.")?.into()),
+    );
+
+    let mut embedding = activation_table(plan.embedding)?;
+    let configured_embedding = mutable_table(&mut root, "embedding");
+    for name in ["base_url", "model", "dimension", "service"] {
+        configured_embedding.insert(
+            name.into(),
+            embedding
+                .remove(name)
+                .ok_or("Invalid embedding activation settings.")?,
+        );
+    }
+    configured_embedding.insert("api_key_env".into(), Value::String(embed_key.clone()));
+    let mut local_reranker = activation_table(plan.local_reranker)?;
+    local_reranker.insert("api_key_env".into(), Value::String(rerank_key.clone()));
+    mutable_table(&mut root, "query").insert("local_reranker".into(), Value::Table(local_reranker));
+    let runtime = mutable_table(&mut root, "runtime");
+    if runtime
+        .get("supervision")
+        .is_some_and(|section| !section.is_table())
+    {
+        return Err("Runtime supervision settings must be a TOML table.".into());
+    }
+    mutable_table(runtime, "supervision").insert(
+        "reranker".into(),
+        Value::Table(activation_table(plan.reranker_service)?),
+    );
+
+    if secret_storage_backend(&root) == "native" {
+        let body = toml::to_string_pretty(&root)
+            .map_err(|_| "Cannot serialize activated model settings.")?;
+        let updates = names
+            .into_iter()
+            .filter_map(|name| match secure_storage::get(name) {
+                Ok(Some(value)) if managed_runtime_secret_valid(&value) => None,
+                Ok(Some(_)) => Some(Err(
+                    "A managed model credential has an invalid value.".into()
+                )),
+                Ok(None) => Some(managed_runtime_secret().map(|value| SecretUpdate {
+                    name: name.clone(),
+                    value: Some(value),
+                    clear: false,
+                })),
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let previous = apply_native_secret_updates(&updates, &[])?;
+        if let Err(error) = atomic_write(config, body.as_bytes()) {
+            if read_settings_file(config, "Cortana settings")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(&body)
+            {
+                let _ = restore_native_values(&previous);
+            }
+            return Err(error);
+        }
+        return Ok(());
+    }
+
+    let secret_path = secret_path(&root, config)?;
+    ensure_managed_secret_path(&secret_path, config)?;
+    mutable_table(&mut root, "runtime")
+        .entry("env_file")
+        .or_insert_with(|| Value::String("secrets.env".into()));
+    let body =
+        toml::to_string_pretty(&root).map_err(|_| "Cannot serialize activated model settings.")?;
+    let previous = read_settings_file(&secret_path, "Cortana secrets")?;
+    let mut secrets = previous
+        .as_deref()
+        .map(parse_secret_map)
+        .transpose()?
+        .unwrap_or_default();
+    let mut modified = false;
+    for name in names {
+        match secrets.get(name) {
+            Some(value) if managed_runtime_secret_valid(value) => {}
+            Some(_) => return Err("A managed model credential has an invalid value.".into()),
+            None => {
+                secrets.insert(name.clone(), managed_runtime_secret()?);
+                modified = true;
+            }
+        }
+    }
+    if modified {
+        atomic_write(&secret_path, render_secrets(&secrets).as_bytes())?;
+    }
+    if let Err(error) = atomic_write(config, body.as_bytes()) {
+        if modified
+            && read_settings_file(config, "Cortana settings")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(&body)
+        {
+            if let Some(previous) = previous {
+                let _ = atomic_write(&secret_path, previous.as_bytes());
+            } else {
+                let _ = fs::remove_file(&secret_path);
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn activation_table(mut value: serde_json::Value) -> Result<Table, String> {
+    fn remove_missing_fields(value: &mut serde_json::Value) {
+        if let serde_json::Value::Object(fields) = value {
+            fields.retain(|_, value| !value.is_null());
+            for value in fields.values_mut() {
+                remove_missing_fields(value);
+            }
+        }
+    }
+    remove_missing_fields(&mut value);
+    Value::try_from(value)
+        .ok()
+        .and_then(|value| match value {
+            Value::Table(table) => Some(table),
+            _ => None,
+        })
+        .ok_or_else(|| "Invalid model activation settings.".into())
+}
+
+fn managed_runtime_secret() -> Result<String, String> {
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut *bytes).map_err(|_| "Cannot generate a local model credential.")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn managed_runtime_secret_valid(value: &str) -> bool {
+    (43..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
 /// Record the installed connector environment's entry point.

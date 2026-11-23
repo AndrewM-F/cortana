@@ -160,6 +160,7 @@ const IngestionSection = lazy(() =>
     default: module.IngestionSection,
   }))
 )
+const LocalModelSetup = lazy(() => import('./settings/LocalModelSetup'))
 type Section =
   | 'readiness'
   | 'services'
@@ -805,6 +806,16 @@ function SettingsViewContent(incoming: {
       render: () => (
         <>
           <Loading fallback={<p role="status">Loading embedding settings…</p>}>
+            {isDesktopApp && (
+              <LocalModelSetup
+                dirty={dirty() || saving()}
+                onActivated={async () => {
+                  const next = await getDesktopSettings()
+                  applyLoadedSettings({ ...next, restart_required: true })
+                }}
+                onOpenServices={() => setSection('services')}
+              />
+            )}
             <EmbeddingSection
               settings={settings()!}
               secretValues={secretValues()}

@@ -2,7 +2,7 @@ use super::*;
 use cortana::model_catalog::{ModelArchitecture, ModelOperatingSystem, ModelPlatform};
 use cortana::model_download::{DownloadCancellation, ModelDownloadStore};
 
-fn current_model_platform() -> Result<ModelPlatform> {
+pub(super) fn current_model_platform() -> Result<ModelPlatform> {
     let os = match std::env::consts::OS {
         "macos" => ModelOperatingSystem::Macos,
         "linux" => ModelOperatingSystem::Linux,
@@ -53,6 +53,13 @@ pub(crate) async fn manage_models(source: &ModelCatalogSource, action: &ModelAct
             && source.model_data_dir.is_some() == source.cached_catalog.is_some(),
         "model_catalog_source_required"
     );
+    if let ModelAction::ActivationPlan { selection } = action {
+        anyhow::ensure!(
+            source.cached_catalog.is_some()
+                && source.model_data_dir.as_ref() == Some(&selection.data_dir),
+            "model_activation_cached_catalog_required"
+        );
+    }
     let catalog = if let Some(path) = source.path.as_deref() {
         cortana::model_catalog::load_signed_model_catalog(
             path,
@@ -106,6 +113,10 @@ async fn execute_model_action(
         ModelAction::SetupPlan { data_dir } => {
             let report = setup_plan_at(catalog, data_dir).await;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        ModelAction::ActivationPlan { selection } => {
+            let plan = super::model_activation::prepare(catalog, selection).await?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
         }
         ModelAction::AcceptLicense {
             model,
