@@ -76,6 +76,7 @@ fn code_symbols_blocking(
     for (name, value, max) in [
         ("repository_id", request.repository_id.as_deref(), 128),
         ("revision", request.revision.as_deref(), 256),
+        ("branch", request.branch.as_deref(), 256),
         ("file", request.file.as_deref(), 1_024),
         ("qualified_name", request.qualified_name.as_deref(), 1_024),
     ] {
@@ -118,7 +119,8 @@ fn code_symbols_blocking(
         qualified_name: request.qualified_name.clone(),
     };
     let acl = principal.visible_acl();
-    match state.store.search_code_symbols(
+    let store = state.store.for_code_branch(request.branch.as_deref());
+    match store.search_code_symbols(
         &request.query,
         request.project.as_deref(),
         request.source.as_deref(),
@@ -260,6 +262,19 @@ fn code_relations_blocking(
             "symbol_id must contain 1 to 256 bytes".into(),
         ));
     }
+    if let Err(error) = validate_code_filter("branch", request.branch.as_deref(), 256) {
+        record_audit(
+            state,
+            principal,
+            "code.relations",
+            request.project.as_deref(),
+            None,
+            "invalid",
+            None,
+            started,
+        );
+        return Err(error);
+    }
     let corpus_revision = match state.store.corpus_revision() {
         Ok(revision) => revision,
         Err(error) => {
@@ -286,6 +301,7 @@ fn code_relations_blocking(
             &acl,
             request.query,
             request.depth,
+            request.branch.as_deref(),
         ) {
             Ok(cursor) => cursor,
             Err(error) => {
@@ -304,7 +320,8 @@ fn code_relations_blocking(
         },
         None => None,
     };
-    match state.store.code_relations(
+    let store = state.store.for_code_branch(request.branch.as_deref());
+    match store.code_relations(
         &request.symbol_id,
         request.project.as_deref(),
         &acl,
@@ -323,6 +340,7 @@ fn code_relations_blocking(
                     &acl,
                     request.query,
                     request.depth,
+                    request.branch.as_deref(),
                 ) {
                     Ok(cursor) => Some(cursor),
                     Err(error) => {

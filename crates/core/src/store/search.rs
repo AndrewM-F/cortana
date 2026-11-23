@@ -68,7 +68,7 @@ impl Store {
         let keep = limit.saturating_mul(2).saturating_add(64);
         let mut prefilter = ApproximateTopK::new(keep);
         let mut rescore_always = Vec::new();
-        let cached = if self.vector_cache.enabled() {
+        let cached = if self.code_branch.is_none() && self.vector_cache.enabled() {
             self.vector_cache.snapshot(&connection)?
         } else {
             None
@@ -90,11 +90,15 @@ impl Store {
             let mut acl_decisions = HashMap::<String, Option<bool>>::new();
             let mut visible = HashMap::<i64, bool>::new();
             {
+                let code_branch = self.code_branch.as_ref();
+                let scope = document_scope_filter(project, source);
+                let branch_filter = CodeBranch::filter(code_branch, 3);
                 let mut statement = connection.prepare_cached(&format!(
-                    "SELECT d.rowid,d.acl_json,d.id FROM documents d WHERE {}",
-                    document_scope_filter(project, source)
+                    "SELECT d.rowid,d.acl_json,d.id FROM documents d
+                     WHERE {scope} AND {branch_filter}"
                 ))?;
-                let mut rows = statement.query(params![project, source])?;
+                let mut rows =
+                    statement.query(params![project, source, CodeBranch::name(code_branch)])?;
                 while let Some(row) = rows.next()? {
                     let acl_json = row.get_ref(1)?.as_str()?;
                     let decision = match acl_decisions.get(acl_json) {
@@ -213,7 +217,7 @@ impl Store {
         // (3 us each, half of a 16k-document scan); the in-memory map costs
         // one hash lookup per document. A scoped scan keeps the join, which
         // the planner drives from that same index.
-        let unscoped = project.is_none() && source.is_none();
+        let unscoped = project.is_none() && source.is_none() && self.code_branch.is_none();
         let mut documents = HashMap::<String, Option<bool>>::new();
         if unscoped {
             let mut statement = connection.prepare_cached(DOCUMENT_ACLS_QUERY)?;
@@ -227,8 +231,7 @@ impl Store {
         let mut best = BinaryHeap::<Reverse<SemanticCandidate>>::with_capacity(limit);
         self.vector_index.scan_exact(
             &connection,
-            project,
-            source,
+            (project, source, self.code_branch.as_ref()),
             ExactQuery {
                 vector: query_embedding,
                 norm: query_norm,
@@ -277,16 +280,23 @@ impl Store {
             .join(",");
         // Ranking candidates are already scored; their vectors are never read,
         // so do not fetch or decode them (`embedding` stays empty).
+        let branch = self.code_branch.as_ref();
+        let branch_filter = CodeBranch::filter(branch, ids.len() + 1);
         let sql = format!(
             "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
                     NULL,NULL,d.updated_at,c.strategy,
                     c.parent_key,c.previous_key,c.next_key,d.metadata_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
-             WHERE c.id IN ({placeholders})"
+             WHERE c.id IN ({placeholders}) AND {branch_filter}"
         );
         let connection = self.reader();
         let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(ids), row_to_chunk_without_embedding)?;
+        let arguments = ids
+            .iter()
+            .map(|id| Some(id.as_str()))
+            .chain([CodeBranch::name(branch)]);
+        let rows =
+            statement.query_map(params_from_iter(arguments), row_to_chunk_without_embedding)?;
         rows.filter_map(|row| match row {
             Ok(chunk) if acl_allows(&chunk.acl, principal_acl) => Some(Ok(chunk)),
             Ok(_) => None,
@@ -316,18 +326,24 @@ impl Store {
         let placeholders = std::iter::repeat_n("?", ids.len())
             .collect::<Vec<_>>()
             .join(",");
+        let branch = self.code_branch.as_ref();
+        let branch_filter = CodeBranch::filter(branch, ids.len() + 1);
         let sql = format!(
             "SELECT seed.id,n.content,d.acl_json
              FROM chunks seed
              JOIN chunks n ON n.document_id=seed.document_id
              JOIN documents d ON d.id=seed.document_id
-             WHERE seed.id IN ({placeholders})
+             WHERE seed.id IN ({placeholders}) AND {branch_filter}
                AND n.ordinal BETWEEN seed.ordinal-{radius} AND seed.ordinal+{radius}
              ORDER BY seed.id,n.ordinal"
         );
         let connection = self.reader();
         let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(ids), |row| {
+        let arguments = ids
+            .iter()
+            .map(|id| Some(id.as_str()))
+            .chain([CodeBranch::name(branch)]);
+        let rows = statement.query_map(params_from_iter(arguments), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -410,9 +426,10 @@ impl Store {
         // snapshot, so a continued ranking picks up exactly where the
         // bounded one stopped.
         let connection = reader.unchecked_transaction()?;
-        let scoped = project.is_some() || source.is_some();
+        let code_branch = self.code_branch.as_ref();
+        let scoped = project.is_some() || source.is_some() || code_branch.is_some();
         let scope = if scoped {
-            lexical_scope_rowids(&connection, project, source)?
+            lexical_scope_rowids(&connection, project, source, code_branch)?
         } else {
             None
         };
@@ -436,14 +453,15 @@ impl Store {
              ORDER BY bm25(chunks_fts),rowid LIMIT ?2 OFFSET ?3"
         })?;
         // The same chunk-id join as before, applied to one ranked row.
-        let mut resolve = connection.prepare_cached(
+        let branch_filter = CodeBranch::filter(code_branch, 4);
+        let mut resolve = connection.prepare_cached(&format!(
             "SELECT c.id,d.acl_json FROM chunks_fts f
              JOIN chunks c ON c.id=f.chunk_id
              JOIN documents d ON d.id=c.document_id
              WHERE f.rowid=?1
                AND (?2 IS NULL OR d.project=?2)
-               AND (?3 IS NULL OR d.source=?3)",
-        )?;
+               AND (?3 IS NULL OR d.source=?3) AND {branch_filter}"
+        ))?;
         let mut acl_decisions = HashMap::<String, bool>::new();
         let mut allowed = Vec::new();
         let mut seen = HashSet::new();
@@ -470,19 +488,23 @@ impl Store {
                     page_rows += 1;
                     let rowid: i64 = row.get(0)?;
                     let Some((id, acl_allowed)) = resolve
-                        .query_row(params![rowid, project, source], |row| {
-                            let acl_json = row.get_ref(1)?.as_str()?;
-                            let acl_allowed = match acl_decisions.get(acl_json) {
-                                Some(allowed) => *allowed,
-                                None => {
-                                    let allowed = readable_acl(acl_json, row.get_ref(0)?.as_str()?)
-                                        .is_some_and(|acl| acl_allows(&acl, principal_acl));
-                                    acl_decisions.insert(acl_json.to_owned(), allowed);
-                                    allowed
-                                }
-                            };
-                            Ok((row.get::<_, String>(0)?, acl_allowed))
-                        })
+                        .query_row(
+                            params![rowid, project, source, CodeBranch::name(code_branch)],
+                            |row| {
+                                let acl_json = row.get_ref(1)?.as_str()?;
+                                let acl_allowed = match acl_decisions.get(acl_json) {
+                                    Some(allowed) => *allowed,
+                                    None => {
+                                        let allowed =
+                                            readable_acl(acl_json, row.get_ref(0)?.as_str()?)
+                                                .is_some_and(|acl| acl_allows(&acl, principal_acl));
+                                        acl_decisions.insert(acl_json.to_owned(), allowed);
+                                        allowed
+                                    }
+                                };
+                                Ok((row.get::<_, String>(0)?, acl_allowed))
+                            },
+                        )
                         .optional()?
                     else {
                         continue;
@@ -514,13 +536,14 @@ fn lexical_scope_rowids(
     connection: &Connection,
     project: Option<&str>,
     source: Option<&str>,
+    branch: Option<&CodeBranch>,
 ) -> Result<Option<RowidSet>> {
     if !chunk_vectors_aligned(connection)? || !chunk_fts_aligned(connection)? {
         return Ok(None);
     }
-    Ok(Some(RowidSet::new(
-        SqliteVectorIndex.scope_chunk_rowids(connection, project, source)?,
-    )))
+    Ok(Some(RowidSet::new(SqliteVectorIndex.scope_chunk_rowids(
+        connection, project, source, branch,
+    )?)))
 }
 
 /// Whether the newest FTS row belongs to the chunk with its rowid, as the

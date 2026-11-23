@@ -200,6 +200,7 @@ pub struct Store {
     /// Opt-in in-memory vector scan inputs; see `vector_cache`.
     vector_cache: Arc<vector_cache::VectorCache>,
     vector_index: Arc<dyn VectorIndex>,
+    code_branch: Option<CodeBranch>,
 }
 
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
@@ -1044,7 +1045,18 @@ impl Store {
             memory_max_active: Arc::new(AtomicUsize::new(memory::DEFAULT_MEMORY_MAX_ACTIVE)),
             vector_cache: Arc::new(vector_cache::VectorCache::new()),
             vector_index: Arc::new(SqliteVectorIndex),
+            code_branch: None,
         })
+    }
+
+    /// Scope code reads to one branch, or to each repository's default branch.
+    /// Documents with no recorded default retain their existing visibility.
+    pub fn for_code_branch(&self, branch: Option<&str>) -> Self {
+        let mut scoped = self.clone();
+        scoped.code_branch = Some(branch.map_or(CodeBranch::Default, |name| {
+            CodeBranch::Named(name.to_owned())
+        }));
+        scoped
     }
 
     /// The writer connection. Every write and every read that must see the
@@ -1224,6 +1236,37 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum CodeBranch {
+    Default,
+    Named(String),
+}
+
+impl CodeBranch {
+    fn name(branch: Option<&Self>) -> Option<&str> {
+        match branch {
+            Some(Self::Named(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// All branch-aware statements alias the documents table as `d`.
+    fn filter(branch: Option<&Self>, parameter: usize) -> String {
+        let name = "json_extract(d.metadata_json,'$.code.branch')";
+        let default = "json_extract(d.metadata_json,'$.code.default_branch')";
+        match branch {
+            None => format!("?{parameter} IS NULL"),
+            Some(Self::Default) => format!(
+                "?{parameter} IS NULL AND CASE WHEN json_valid(d.metadata_json)
+                 THEN ({default} IS NULL OR {name}={default}) ELSE 0 END"
+            ),
+            Some(Self::Named(_)) => {
+                format!("CASE WHEN json_valid(d.metadata_json) THEN {name}=?{parameter} ELSE 0 END")
+            }
+        }
     }
 }
 

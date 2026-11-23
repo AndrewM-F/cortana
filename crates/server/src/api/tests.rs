@@ -452,6 +452,14 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
         .store
         .upsert(&hidden, &[(hidden.content.clone(), vec![1.0; 16])])
         .expect("index hidden code document");
+    let mut feature = document.clone();
+    feature.source_id = "repo:feature/a:src/lib.rs".into();
+    feature.metadata["code"]["branch"] = serde_json::json!("feature/a");
+    feature.metadata["code"]["default_branch"] = serde_json::json!("main");
+    feature.metadata["code"]["revision"] = serde_json::json!("def:feature/a:committed");
+    store
+        .upsert(&feature, &[(feature.content.clone(), vec![1.0; 16])])
+        .expect("index feature branch");
     let mut many = document.clone();
     many.source_id = "repo-many:src/lib.rs".into();
     many.content = (0..60)
@@ -502,6 +510,35 @@ async fn code_symbol_api_returns_revision_aware_exact_definitions() {
         "abc:main:committed"
     );
     assert_eq!(value["results"][0]["symbol"]["span"]["start_byte"], 16);
+    for (branch, revision) in [
+        (None, "abc:main:committed"),
+        (Some("feature/a"), "def:feature/a:committed"),
+    ] {
+        let mut request = serde_json::json!({"query": "target_symbol", "limit": 1});
+        if let Some(branch) = branch {
+            request["branch"] = serde_json::json!(branch);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                request_builder()
+                    .method("POST")
+                    .uri("/v1/code/symbols")
+                    .header(header::AUTHORIZATION, "Bearer work-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("branch response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("branch body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("branch JSON");
+        assert_eq!(value["results"][0]["symbol"]["revision"], revision);
+        assert_eq!(value["results"][0]["ambiguous"], false);
+    }
 
     let response = app
         .clone()
