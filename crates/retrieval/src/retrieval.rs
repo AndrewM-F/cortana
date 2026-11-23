@@ -18,6 +18,8 @@ pub const MAX_QUERY_BYTES: usize = 16 * 1024;
 /// Bump this when ranking inputs or weights change. It is included in query
 /// cache keys so a new ranking policy cannot reuse an old answer.
 pub const RETRIEVAL_RANKING_VERSION: &str = "cortana.retrieval.ranking.v2";
+pub(crate) const RERANKER_FALLBACK_DETAIL: &str =
+    "local model reranking unavailable; using local heuristic reranking";
 
 // The tuning type and shared result cap live in cortana-core so `config` and
 // `store` can reach them without an upward edge into this crate. The re-export
@@ -357,7 +359,7 @@ pub async fn retrieve_scoped_with_reranker_within(
         embedding_budget,
     )
     .await?;
-    finish_model_reranking(query, outcome, limit, reranker, reranking_budget).await
+    finish_model_reranking(query, outcome, limit, reranker, reranking_budget, tuning).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,6 +397,7 @@ pub async fn retrieve_sources_scoped_with_reranker(
         limit,
         reranker,
         INTERACTIVE_RERANKING_TIMEOUT,
+        tuning,
     )
     .await
 }
@@ -405,6 +408,7 @@ async fn finish_model_reranking(
     limit: usize,
     reranker: Option<&dyn crate::rerank::Reranker>,
     reranking_budget: Duration,
+    tuning: RetrievalTuning,
 ) -> Result<RetrievalOutcome> {
     if let Some(reranker) = reranker.filter(|_| !outcome.evidence.is_empty() && limit > 0) {
         let succeeded = !reranking_budget.is_zero()
@@ -417,13 +421,15 @@ async fn finish_model_reranking(
                 Ok(Ok(()))
             );
         if !succeeded {
-            const DETAIL: &str = "local model reranking unavailable; using retrieved ordering";
+            if !tuning.reranker_enabled || outcome.mode == RetrievalMode::LexicalFallback {
+                heuristic_rerank_evidence(query, &mut outcome.evidence);
+            }
             if outcome.mode == RetrievalMode::Hybrid {
                 outcome.mode = RetrievalMode::RerankFallback;
             }
             outcome.warning = Some(match outcome.warning {
-                Some(warning) => format!("{warning}; {DETAIL}"),
-                None => DETAIL.into(),
+                Some(warning) => format!("{warning}; {RERANKER_FALLBACK_DETAIL}"),
+                None => RERANKER_FALLBACK_DETAIL.into(),
             });
         }
     }
@@ -850,7 +856,7 @@ fn rank_with_tuning(
             let recency_adjusted =
                 reranked * (1.0 - tuning.recency_weight + tuning.recency_weight * recency);
             let score = if tuning.reranker_enabled {
-                apply_local_reranker(query, chunk, recency_adjusted)
+                apply_local_reranker(query, &chunk.title, &chunk.content, recency_adjusted)
             } else {
                 recency_adjusted
             };
@@ -913,13 +919,13 @@ fn rank_with_tuning(
 /// This deliberately uses only local title/content terms, so enabling it never
 /// introduces provider latency, secrets, or a new failure mode. The boost is
 /// capped and is included in the ranking version/cache key through tuning.
-fn apply_local_reranker(query: &str, chunk: &StoredChunk, score: f32) -> f32 {
+fn apply_local_reranker(query: &str, title: &str, content: &str, score: f32) -> f32 {
     let normalized_query = query.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized_query.is_empty() {
         return score;
     }
-    let title = chunk.title.to_ascii_lowercase();
-    let content = chunk.content.to_ascii_lowercase();
+    let title = title.to_ascii_lowercase();
+    let content = content.to_ascii_lowercase();
     let query_lower = normalized_query.to_ascii_lowercase();
     let phrase_boost = if content.contains(&query_lower) {
         0.08
@@ -938,6 +944,18 @@ fn apply_local_reranker(query: &str, chunk: &StoredChunk, score: f32) -> f32 {
         .min(16);
     let coverage_boost = (exact_term_count as f32 * 0.01).min(0.16);
     score + phrase_boost + title_boost + coverage_boost
+}
+
+pub(crate) fn heuristic_rerank_evidence(query: &str, evidence: &mut Vec<Evidence>) {
+    let mut ranked: Vec<_> = evidence
+        .drain(..)
+        .map(|item| {
+            let score = apply_local_reranker(query, &item.title, &item.content, item.score);
+            (item, score)
+        })
+        .collect();
+    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    evidence.extend(ranked.into_iter().map(|(item, _)| item));
 }
 
 fn dedupe_key(chunk: &StoredChunk) -> (&str, &str) {
@@ -1706,10 +1724,18 @@ mod tests {
         );
         let base = 0.1;
         assert!(
-            apply_local_reranker("Qwen embedding setup", &exact, base)
-                > apply_local_reranker("Qwen embedding setup", &distractor, base)
+            apply_local_reranker("Qwen embedding setup", &exact.title, &exact.content, base)
+                > apply_local_reranker(
+                    "Qwen embedding setup",
+                    &distractor.title,
+                    &distractor.content,
+                    base
+                )
         );
-        assert!(apply_local_reranker("Qwen embedding setup", &exact, base) < base + 0.31);
+        assert!(
+            apply_local_reranker("Qwen embedding setup", &exact.title, &exact.content, base)
+                < base + 0.31
+        );
     }
 
     #[tokio::test]
