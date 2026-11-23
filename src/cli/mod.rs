@@ -19,6 +19,7 @@ mod runtime_environment;
 mod runtime_environment_inventory;
 mod runtime_environment_remove;
 mod runtime_environment_store;
+mod runtime_native;
 mod runtime_process;
 mod services;
 mod source_removal;

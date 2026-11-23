@@ -1217,6 +1217,42 @@ pub(crate) struct ModelSelection {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RuntimeAction {
+    /// Preview a pinned native runtime operation and its approval digest.
+    NativePlan {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: NativeRuntimeBackend,
+        #[arg(long, value_enum, default_value = "install")]
+        operation: RuntimeOperation,
+    },
+    /// Inspect the receipt and executable for one pinned native runtime.
+    NativeStatus {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: NativeRuntimeBackend,
+    },
+    /// Install a pinned native runtime from the archives in an approved plan.
+    NativeInstall {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: NativeRuntimeBackend,
+        #[arg(long, required = true)]
+        archive: Vec<PathBuf>,
+        #[arg(long)]
+        accept_plan: String,
+    },
+    /// Remove the owned native runtime identified by an approved removal plan.
+    NativeUninstall {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: NativeRuntimeBackend,
+        #[arg(long)]
+        accept_plan: String,
+    },
     /// List owned model environments without starting Python or checking model health.
     #[command(name = "environment-list")]
     EnvironmentList {
@@ -1308,6 +1344,12 @@ pub(crate) enum RuntimeAction {
 pub(crate) enum RuntimeOperation {
     Install,
     Uninstall,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum NativeRuntimeBackend {
+    Cpu,
+    Metal,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, serde::Serialize)]

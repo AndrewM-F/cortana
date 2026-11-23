@@ -56,6 +56,12 @@ pub(super) fn bootstrap_plan(
 
 pub(crate) async fn manage_runtime(action: &RuntimeAction) -> Result<()> {
     let (data_dir, operation) = match action {
+        RuntimeAction::NativePlan { .. }
+        | RuntimeAction::NativeStatus { .. }
+        | RuntimeAction::NativeInstall { .. }
+        | RuntimeAction::NativeUninstall { .. } => {
+            return super::runtime_native::manage(action).await;
+        }
         RuntimeAction::EnvironmentList { data_dir } => {
             let report = super::runtime_environment_inventory::list(data_dir).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -147,7 +153,11 @@ pub(crate) async fn manage_runtime(action: &RuntimeAction) -> Result<()> {
         | RuntimeAction::EnvironmentPlan { .. }
         | RuntimeAction::EnvironmentInstall { .. }
         | RuntimeAction::EnvironmentUninstallPlan { .. }
-        | RuntimeAction::EnvironmentUninstall { .. } => {
+        | RuntimeAction::EnvironmentUninstall { .. }
+        | RuntimeAction::NativePlan { .. }
+        | RuntimeAction::NativeStatus { .. }
+        | RuntimeAction::NativeInstall { .. }
+        | RuntimeAction::NativeUninstall { .. } => {
             unreachable!()
         }
     };
@@ -227,7 +237,11 @@ pub(crate) async fn manage_runtime(action: &RuntimeAction) -> Result<()> {
         | RuntimeAction::EnvironmentInstall { .. }
         | RuntimeAction::EnvironmentUninstallPlan { .. }
         | RuntimeAction::EnvironmentUninstall { .. }
-        | RuntimeAction::EnvironmentList { .. } => unreachable!(),
+        | RuntimeAction::EnvironmentList { .. }
+        | RuntimeAction::NativePlan { .. }
+        | RuntimeAction::NativeStatus { .. }
+        | RuntimeAction::NativeInstall { .. }
+        | RuntimeAction::NativeUninstall { .. } => unreachable!(),
     }
     Ok(())
 }

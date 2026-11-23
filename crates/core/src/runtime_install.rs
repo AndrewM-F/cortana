@@ -278,6 +278,11 @@ impl RuntimeInstallPlan {
         self.package.archives.len()
     }
 
+    pub fn package_digest(&self) -> Result<String> {
+        let metadata = serde_json::to_vec(&(&self.package, &self.required_executable))?;
+        Ok(crate::util::sha256_hex(metadata))
+    }
+
     /// Publisher pins for the exact archives the installer accepts, in required input order.
     pub fn archives(&self) -> impl Iterator<Item = RuntimeArchivePin> + '_ {
         self.package
@@ -301,7 +306,33 @@ struct InstallReceipt {
     publisher: String,
     backend: RuntimeBackend,
     installed_at_unix_seconds: u64,
+    // Legacy v1 receipts remain usable. Native installations created by this
+    // build have a fresh ID even when the same package is installed twice in a second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation_id: Option<Uuid>,
     archives: Vec<ReceiptArchive>,
+}
+
+impl InstallReceipt {
+    fn for_install(plan: &RuntimeInstallPlan, installed_at_unix_seconds: u64) -> Self {
+        Self {
+            contract_version: "cortana.runtime-install.v1".into(),
+            package_id: plan.package.id.clone(),
+            version: plan.package.version.clone(),
+            publisher: plan.package.publisher.clone(),
+            backend: plan.package.backend,
+            installed_at_unix_seconds,
+            installation_id: (plan.package.publisher == "ggml-org/llama.cpp").then(Uuid::new_v4),
+            archives: plan
+                .archives()
+                .map(|archive| ReceiptArchive {
+                    name: archive.name,
+                    size_bytes: archive.size_bytes,
+                    sha256: archive.sha256,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -317,6 +348,53 @@ pub struct InstalledRuntime {
     pub id: String,
     pub version: String,
     pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RuntimeInstallation {
+    pub directory: PathBuf,
+    pub receipt_digest: String,
+    pub executable_available: bool,
+}
+
+/// A package identity for read-only inspection and approved removal.
+pub struct RuntimeInspectionPlan(RuntimeInstallPlan);
+
+impl RuntimeInspectionPlan {
+    pub fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    pub fn version(&self) -> &str {
+        self.0.version()
+    }
+
+    pub fn package_digest(&self) -> Result<String> {
+        self.0.package_digest()
+    }
+
+    pub fn inspect(&self, data_dir: &Path) -> Result<Option<RuntimeInstallation>> {
+        let Some((directory, receipt_digest)) = pinned_receipt(&self.0, data_dir)? else {
+            return Ok(None);
+        };
+        Ok(Some(RuntimeInstallation {
+            executable_available: verify_entry_point(&self.0, &directory).is_ok(),
+            directory,
+            receipt_digest,
+        }))
+    }
+
+    pub fn remove(&self, data_dir: &Path, receipt_digest: &str) -> Result<()> {
+        pinned_receipt(&self.0, data_dir)?.context("native_runtime_installation_changed")?;
+        let _lock = runtime_mutation_lock(data_dir)?;
+        let (directory, actual_digest) =
+            pinned_receipt(&self.0, data_dir)?.context("native_runtime_installation_changed")?;
+        ensure!(
+            actual_digest == receipt_digest,
+            "native_runtime_installation_changed"
+        );
+        remove_runtime_version(&directory, data_dir)
+    }
 }
 
 /// Retain the shared lock while a child uses this owned installation.
@@ -422,27 +500,8 @@ impl RuntimeRegistry {
         host: &RuntimeHostProfile,
         backend: RuntimeBackend,
     ) -> Result<RuntimeInstallPlan> {
-        let package = self
-            .packages
-            .iter()
-            .find(|package| {
-                package.platform.os == host.os
-                    && package.platform.architecture == host.architecture
-                    && package.backend == backend
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("no pinned {backend:?} runtime is published for this host")
-            })?;
-
-        ensure!(
-            package.installable,
-            "runtime {} is unavailable: {}",
-            package.id,
-            package
-                .unsupported_reason
-                .as_deref()
-                .unwrap_or("publisher does not support this host")
-        );
+        let plan = self.lookup(host.os, host.architecture, backend)?;
+        let package = &plan.package;
         ensure!(
             package.backend == RuntimeBackend::Cpu
                 || host.verified_backend_abi.as_deref() == Some(package.backend_abi.as_str()),
@@ -458,7 +517,47 @@ impl RuntimeRegistry {
                 package.id
             );
         }
+        Ok(plan)
+    }
 
+    /// Identify the owned package without claiming that the backend can run.
+    pub fn inspection_plan(
+        &self,
+        os: RuntimeOperatingSystem,
+        architecture: RuntimeArchitecture,
+        backend: RuntimeBackend,
+    ) -> Result<RuntimeInspectionPlan> {
+        self.lookup(os, architecture, backend)
+            .map(RuntimeInspectionPlan)
+    }
+
+    fn lookup(
+        &self,
+        os: RuntimeOperatingSystem,
+        architecture: RuntimeArchitecture,
+        backend: RuntimeBackend,
+    ) -> Result<RuntimeInstallPlan> {
+        let package = self
+            .packages
+            .iter()
+            .find(|package| {
+                package.platform.os == os
+                    && package.platform.architecture == architecture
+                    && package.backend == backend
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("no pinned {backend:?} runtime is published for this host")
+            })?;
+
+        ensure!(
+            package.installable,
+            "runtime {} is unavailable: {}",
+            package.id,
+            package
+                .unsupported_reason
+                .as_deref()
+                .unwrap_or("publisher does not support this host")
+        );
         Ok(RuntimeInstallPlan {
             package: package.clone(),
             required_executable: Some(match package.platform.os {
@@ -556,27 +655,13 @@ pub fn install_runtime(
         "runtime installation cancelled before publication"
     );
 
-    let receipt = InstallReceipt {
-        contract_version: "cortana.runtime-install.v1".into(),
-        package_id: plan.package.id.clone(),
-        version: plan.package.version.clone(),
-        publisher: plan.package.publisher.clone(),
-        backend: plan.package.backend,
-        installed_at_unix_seconds: std::time::SystemTime::now()
+    let receipt = InstallReceipt::for_install(
+        plan,
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs(),
-        archives: plan
-            .package
-            .archives
-            .iter()
-            .map(|archive| ReceiptArchive {
-                name: archive.name.clone(),
-                size_bytes: archive.size_bytes,
-                sha256: archive.sha256.clone(),
-            })
-            .collect(),
-    };
+    );
     let receipt_path = payload_dir.join(RECEIPT_FILE);
     write_private_file(&receipt_path, &serde_json::to_vec(&receipt)?)?;
 
@@ -613,6 +698,18 @@ pub fn find_installed_runtime(
     plan: &RuntimeInstallPlan,
     data_dir: &Path,
 ) -> Result<Option<InstalledRuntime>> {
+    let Some((path, _)) = pinned_receipt(plan, data_dir)? else {
+        return Ok(None);
+    };
+    verify_entry_point(plan, &path)?;
+    Ok(Some(InstalledRuntime {
+        id: plan.id().to_owned(),
+        version: plan.version().to_owned(),
+        path,
+    }))
+}
+
+fn pinned_receipt(plan: &RuntimeInstallPlan, data_dir: &Path) -> Result<Option<(PathBuf, String)>> {
     ensure!(
         !data_dir.as_os_str().is_empty()
             && !data_dir
@@ -676,8 +773,12 @@ pub fn find_installed_runtime(
             && receipt.archives == expected_archives,
         "runtime install receipt does not match the pinned plan"
     );
+    Ok(Some((installed_path, crate::util::sha256_hex(bytes))))
+}
+
+fn verify_entry_point(plan: &RuntimeInstallPlan, installed_path: &Path) -> Result<()> {
     if let Some(relative) = plan.required_executable() {
-        let mut path = installed_path.clone();
+        let mut path = installed_path.to_path_buf();
         for component in relative
             .parent()
             .context("runtime entry point has no parent")?
@@ -700,11 +801,7 @@ pub fn find_installed_runtime(
             );
         }
     }
-    Ok(Some(InstalledRuntime {
-        id: plan.id().to_owned(),
-        version: plan.version().to_owned(),
-        path: installed_path,
-    }))
+    Ok(())
 }
 
 /// Remove only a version directory with a Cortana receipt matching the requested package.
@@ -744,9 +841,16 @@ pub fn uninstall_runtime(data_dir: &Path, id: &str, version: &str) -> Result<()>
             && receipt.version == version,
         "runtime install receipt does not match requested package"
     );
-    fs::remove_dir_all(&installed_path).context("failed to remove owned runtime version")?;
-    remove_dir_if_empty(&package_dir)?;
-    remove_dir_if_empty(&runtime_root)?;
+    remove_runtime_version(&installed_path, data_dir)
+}
+
+fn remove_runtime_version(directory: &Path, data_dir: &Path) -> Result<()> {
+    let package = directory
+        .parent()
+        .context("runtime package directory is invalid")?;
+    fs::remove_dir_all(directory).context("failed to remove owned runtime version")?;
+    remove_dir_if_empty(package)?;
+    remove_dir_if_empty(&data_dir.join("runtimes"))?;
     Ok(())
 }
 
@@ -1808,6 +1912,9 @@ mod tests {
         let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
         let installed =
             install_runtime(&plan, std::slice::from_ref(&archive), &data, || false).unwrap();
+        let inspection = RuntimeInspectionPlan(plan.clone());
+        let status = inspection.inspect(&data).unwrap().unwrap();
+        assert_eq!(status.directory, installed.path);
         let writer = runtime_mutation_lock(&data).unwrap();
         assert!(RuntimeUseLease::open(&plan, &data).is_err());
         drop(writer);
@@ -1824,6 +1931,7 @@ mod tests {
             .unwrap();
         }
         assert!(uninstall_runtime(&data, &installed.id, &installed.version).is_err());
+        assert!(inspection.remove(&data, &status.receipt_digest).is_err());
         assert!(installed.path.exists());
         assert!(install_runtime(&plan, std::slice::from_ref(&archive), &data, || false).is_err());
         #[cfg(unix)]
@@ -1842,7 +1950,9 @@ mod tests {
         drop(lease);
         assert!(uninstall_runtime(&data, &installed.id, &installed.version).is_err());
         drop(second);
-        uninstall_runtime(&data, &installed.id, &installed.version).unwrap();
+        assert!(inspection.remove(&data, &"a".repeat(64)).is_err());
+        assert!(installed.path.exists());
+        inspection.remove(&data, &status.receipt_digest).unwrap();
         assert!(!installed.path.exists());
         assert!(RuntimeUseLease::open(&plan, &data).unwrap().is_none());
     }
@@ -2023,6 +2133,27 @@ mod tests {
                 }],
             },
         }
+    }
+
+    #[test]
+    fn fresh_native_receipts_distinguish_reinstalls_with_the_same_timestamp() {
+        let plan = RuntimeRegistry::bundled()
+            .unwrap()
+            .lookup(
+                RuntimeOperatingSystem::Linux,
+                RuntimeArchitecture::X86_64,
+                RuntimeBackend::Cpu,
+            )
+            .unwrap();
+        let first = InstallReceipt::for_install(&plan, 1234);
+        let second = InstallReceipt::for_install(&plan, 1234);
+        assert!(first.installation_id.is_some());
+        assert_ne!(first.installation_id, second.installation_id);
+        let mut legacy = serde_json::to_value(&first).unwrap();
+        legacy.as_object_mut().unwrap().remove("installation_id");
+        let decoded: InstallReceipt = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.installation_id, None);
+        assert_eq!(decoded.archives, first.archives);
     }
 
     fn write_archive(directory: &Path, name: &str, bytes: &[u8]) -> PathBuf {

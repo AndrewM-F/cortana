@@ -151,17 +151,22 @@ pub(super) async fn launch(
 
 // The wrapper belongs to its own group. The parent opens the gate after spawn;
 // EOF then kills the group even if the parent can no longer run its cleanup.
+// Save the socket before spawning the watchdog. Some shells replace fd 0
+// before applying redirections to background processes. Scope the duplicate
+// to the watchdog so it cannot replace an inherited worker lease.
 #[cfg(unix)]
 const NATIVE_CONTROL: &str = r#"
 IFS= read -r gate && [ "$gate" = start ] || exit 125
 "$@" </dev/null &
 worker=$!
 group=$$
-(
-    while IFS= read -r line; do :; done
-    kill -KILL "-$group"
-) <&0 &
-watcher=$!
+{
+    (
+        while IFS= read -r line; do :; done
+        kill -KILL "-$group"
+    ) <&3 &
+    watcher=$!
+} 3<&0
 wait "$worker"
 status=$?
 kill "$watcher" 2>/dev/null || :
