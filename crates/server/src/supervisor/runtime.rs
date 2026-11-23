@@ -59,6 +59,7 @@ pub struct RuntimeChildStatus {
     pub committed_memory_reason: Option<String>,
     pub gpu_memory_mb: Option<u64>,
     pub gpu_memory_state: String,
+    pub gpu_memory_basis: Option<String>,
     pub gpu_memory_reason: Option<String>,
     pub memory_limit_enforcement: String,
     pub readiness_basis: String,
@@ -129,6 +130,7 @@ pub fn read_status(path: &Path) -> Result<RuntimeStatus> {
             child.rss_reason = Some("supervisor status heartbeat is stale".into());
             child.gpu_memory_mb = None;
             child.gpu_memory_state = "unknown".into();
+            child.gpu_memory_basis = None;
             child.gpu_memory_reason = Some("supervisor status heartbeat is stale".into());
             child.committed_memory_mb = None;
             child.committed_memory_state = "unknown".into();
@@ -175,6 +177,9 @@ impl StatusStore {
             } else {
                 status.gpu_memory_state.clone()
             };
+            status.gpu_memory_basis = status
+                .gpu_memory_basis
+                .or_else(|| previous.gpu_memory_basis.clone());
             status.gpu_memory_reason = status
                 .gpu_memory_reason
                 .or_else(|| previous.gpu_memory_reason.clone());
@@ -225,6 +230,7 @@ impl StatusStore {
             "unknown"
         }
         .into();
+        child.gpu_memory_basis = gpu_memory_mb.map(|_| gpu_memory_basis().into());
         child.gpu_memory_reason = gpu_memory_mb.is_none().then(|| gpu_unknown_reason().into());
         child.committed_memory_mb = committed_memory_mb;
         child.committed_memory_state = if committed_memory_mb.is_some() {
@@ -766,6 +772,7 @@ fn update_state(
             "not_sampled"
         }
         .into(),
+        gpu_memory_basis: gpu_memory_mb.map(|_| gpu_memory_basis().into()),
         gpu_memory_reason: None,
         memory_limit_enforcement: memory_limit_enforcement(spec.memory_limit_mb, rss_mb).into(),
         readiness_basis: spec.probe.readiness_basis().into(),
@@ -1372,13 +1379,18 @@ async fn resource_sample(
 ) -> (Option<u64>, Option<u64>, Option<u64>) {
     #[cfg(windows)]
     let rss = owner.job.resident_memory_mb().ok();
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let rss = resident_memory_mb(pid).await;
     #[cfg(not(any(unix, windows)))]
     let rss = {
         let _ = (pid, owner);
         None
     };
+    #[cfg(target_os = "macos")]
+    let (rss, gpu) = unix_process_tree_memory(pid)
+        .await
+        .map_or((None, None), |(rss, gpu)| (Some(rss), gpu));
+    #[cfg(not(target_os = "macos"))]
     let gpu = gpu_memory_mb(pid).await;
     #[cfg(windows)]
     let committed = owner.job.committed_memory_mb().ok();
@@ -1390,6 +1402,7 @@ async fn resource_sample(
     (rss, gpu, committed)
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn gpu_memory_mb(pid: Option<u32>) -> Option<u64> {
     let pid = pid?;
     let output = bounded_command_output(
@@ -1406,6 +1419,7 @@ async fn gpu_memory_mb(pid: Option<u32>) -> Option<u64> {
     parse_nvidia_memory(&output, pid)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_nvidia_memory(output: &[u8], pid: u32) -> Option<u64> {
     let output = String::from_utf8_lossy(output);
     let mut matched = false;
@@ -1498,10 +1512,18 @@ fn rss_unknown_reason() -> &'static str {
     }
 }
 
+fn gpu_memory_basis() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos_graphics_ledger"
+    } else {
+        "nvidia_compute_process"
+    }
+}
+
 fn gpu_unknown_reason() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "per-process Metal or MLX GPU-memory sampler unavailable"
+        "graphics accounting unavailable for the supervised process tree"
     }
     #[cfg(target_os = "windows")]
     {
@@ -1589,8 +1611,13 @@ async fn resident_memory_mb(pid: Option<u32>) -> Option<u64> {
     (!seen.is_empty()).then(|| total_kib.div_ceil(1024))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 async fn resident_memory_mb(pid: Option<u32>) -> Option<u64> {
+    unix_process_tree_memory(pid).await.map(|(rss, _)| rss)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn unix_process_tree_memory(pid: Option<u32>) -> Option<(u64, Option<u64>)> {
     use std::collections::HashMap;
 
     let pid = pid?;
@@ -1634,7 +1661,32 @@ async fn resident_memory_mb(pid: Option<u32>) -> Option<u64> {
                 }),
         );
     }
-    (!seen.is_empty()).then(|| total_kib.div_ceil(1024))
+    if seen.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let graphics_mb = seen
+        .keys()
+        .copied()
+        .try_fold(0_u64, |total, pid| {
+            Some(total.saturating_add(macos_graphics_bytes(pid)?))
+        })
+        .map(|bytes| bytes.div_ceil(1024 * 1024));
+    #[cfg(not(target_os = "macos"))]
+    let graphics_mb = None;
+    Some((total_kib.div_ceil(1024), graphics_mb))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_graphics_bytes(pid: u32) -> Option<u64> {
+    unsafe extern "C" {
+        fn cortana_macos_graphics_memory(pid: libc::c_int, bytes: *mut u64) -> libc::c_int;
+    }
+
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut bytes = 0;
+    // SAFETY: The C helper takes a PID and one writable u64, and releases its task name port.
+    (unsafe { cortana_macos_graphics_memory(pid, &mut bytes) } == 1).then_some(bytes)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2356,6 +2408,13 @@ mod tests {
             None,
             None,
         );
+        store.update_resources("reranker", Some(200), Some(4), None);
+        let sampled = read_status(&path).expect("sampled status");
+        let child = &sampled.children[0];
+        assert_eq!(child.gpu_memory_mb, Some(4));
+        assert_eq!(child.gpu_memory_state, "measured");
+        assert_eq!(child.gpu_memory_basis.as_deref(), Some(gpu_memory_basis()));
+
         store.update_resources("reranker", None, None, None);
         let status = read_status(&path).expect("status");
         let child = &status.children[0];
@@ -2363,6 +2422,7 @@ mod tests {
         assert!(child.rss_reason.is_some());
         assert_eq!(child.gpu_memory_state, "unknown");
         assert!(child.gpu_memory_reason.is_some());
+        assert!(child.gpu_memory_basis.is_none());
         assert_eq!(child.committed_memory_state, "unknown");
         assert!(child.committed_memory_reason.is_some());
     }
