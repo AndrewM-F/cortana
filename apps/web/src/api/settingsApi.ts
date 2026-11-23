@@ -38,6 +38,27 @@ import type {
   SlackWorkspaceList,
 } from '../types'
 
+export type ManagedPrincipal = {
+  principal: string
+  scopes: string[]
+  acl: string[]
+  active: boolean
+}
+
+export type ManagedPrincipalEdit =
+  | { action: 'mint'; principal: string; scopes: string[]; acl: string[] }
+  | { action: 'rotate' | 'revoke'; principal: string }
+
+export function getManagedPrincipals(): Promise<ManagedPrincipal[]> {
+  return invokeDesktop('brain_managed_principals')
+}
+
+export function editManagedPrincipal(
+  request: ManagedPrincipalEdit
+): Promise<ManagedPrincipal & { token?: string }> {
+  return invokeDesktop('brain_edit_managed_principal', { request, approved: true })
+}
+
 export async function removeDesktopSource(
   source: string,
   plan: boolean,

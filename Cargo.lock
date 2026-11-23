@@ -666,6 +666,7 @@ dependencies = [
  "libc",
  "open",
  "predicates",
+ "reqwest",
  "rmcp",
  "rusqlite",
  "serde",

@@ -1,6 +1,6 @@
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { KeyRound, Plus, Trash2 } from '@lucide/solid'
-import { For } from 'solid-js'
+import { For, Show } from 'solid-js'
 
 import type { AuthPrincipalSettings } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'
@@ -13,6 +13,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@adea-ai/ui/components
 import { Checkbox } from '@adea-ai/ui/components/ui/checkbox'
 import { Input } from '@adea-ai/ui/components/ui/input'
 import { SecretInputGroup } from '@adea-ai/ui/components/ui/input-group'
+import { isDesktopApp } from '../../api/api'
+import { ManagedPrincipalAccess } from './ManagedPrincipalAccess'
 
 export function AccessSection(
   incoming: SettingsSectionProps & {
@@ -69,6 +71,9 @@ export function AccessSection(
       description="Tokens for agents, scoped per workspace."
       help="Each principal gets least-privilege scopes and workspace ACL labels. Token values are write-only and never return to the app."
     >
+      <Show when={isDesktopApp}>
+        <ManagedPrincipalAccess />
+      </Show>
       <div class="principal-list">
         <For keyed={false} each={props.settings.auth_principals}>
           {(principal, slot) => {

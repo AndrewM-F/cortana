@@ -12,6 +12,8 @@ export const BRIDGE_COMMANDS = [
   'desktop_settings_get',
   'desktop_settings_save',
   'brain_status',
+  'brain_managed_principals',
+  'brain_edit_managed_principal',
   'brain_answer',
   'brain_context',
   'brain_reflect',

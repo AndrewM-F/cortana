@@ -54,6 +54,13 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: RuntimeAction,
     },
+    /// Issue, list, rotate or revoke managed agent credentials on the running local API.
+    Principal {
+        #[arg(long, default_value = "127.0.0.1:7331")]
+        address: std::net::SocketAddr,
+        #[command(subcommand)]
+        action: super::principals::PrincipalAction,
+    },
     /// Inspect a release-signed model catalog without starting services.
     Models {
         #[command(flatten)]

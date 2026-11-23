@@ -206,6 +206,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Runtime { action }) = cli.command.as_ref() {
         return manage_runtime(action).await;
     }
+    if let Some(Command::Principal { address, action }) = cli.command.as_ref() {
+        return cli::principals::manage(cli.config.as_deref(), *address, action).await;
+    }
     if let Some(Command::Init {
         connector_command,
         data_dir,
@@ -1059,7 +1062,8 @@ async fn run(cli: Cli) -> Result<()> {
             | Command::ExportVault { .. }
             | Command::Sync { plan: true, .. }
             | Command::SyncFiles { plan: true, .. }
-            | Command::Runtime { .. },
+            | Command::Runtime { .. }
+            | Command::Principal { .. },
         )
         | None => unreachable!(),
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::{ManagedPrincipalEdit, edit_managed_principal, managed_principals};
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(super) struct AuthReloadResponse {
@@ -11,6 +12,7 @@ pub(super) async fn reload_auth(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<AuthReloadResponse>, ApiError> {
     let started = Instant::now();
+    let _guard = state.auth_admin.lock().await;
     let Some(path) = state.auth_config_path.as_ref() else {
         record_audit(
             &state,
@@ -82,4 +84,73 @@ pub(super) async fn reload_auth(
         reloaded: true,
         requires_token,
     }))
+}
+
+pub(super) async fn list_principals(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let path = principal_config_path(&state)?;
+    let principals =
+        run_store(move || Config::load(Some(&path)).map(|config| managed_principals(&config)))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "could not read managed principals".into(),
+                )
+            })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(principals)).into_response())
+}
+
+pub(super) async fn edit_principal(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(edit): Json<ManagedPrincipalEdit>,
+) -> Result<Response, ApiError> {
+    let started = Instant::now();
+    let path = principal_config_path(&state)?;
+    let action = edit.audit_action();
+    let guard = state.auth_admin.clone().lock_owned().await;
+    let remote = state.auth_snapshot().remote_listener;
+    let outcome = run_store(move || {
+        // Keep the disk update and the live policy together if a caller disconnects.
+        let _guard = guard;
+        let outcome = edit_managed_principal(&path, edit, |policy| {
+            validate_listener_policy(remote, policy)
+        })
+        .and_then(|(policy, receipt)| {
+            state.replace_auth_policy(policy)?;
+            Ok(receipt)
+        });
+        record_audit(
+            &state,
+            &principal,
+            action,
+            None,
+            None,
+            if outcome.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            },
+            None,
+            started,
+        );
+        outcome
+    })
+    .await;
+    let receipt = outcome.map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "managed principal change was rejected".into(),
+        )
+    })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response())
+}
+
+fn principal_config_path(state: &AppState) -> Result<std::path::PathBuf, ApiError> {
+    state.auth_config_path.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "principal management requires a file-backed configuration".into(),
+        )
+    })
 }

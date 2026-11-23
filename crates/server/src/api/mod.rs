@@ -90,6 +90,7 @@ pub struct AppState {
     reranker: Option<Arc<dyn crate::rerank::Reranker>>,
     metrics: Arc<RuntimeMetrics>,
     auth: Arc<RwLock<AuthRuntime>>,
+    auth_admin: Arc<tokio::sync::Mutex<()>>,
     ingestion: Arc<IngestionStatus>,
     workspaces: Arc<Vec<WorkspaceConfig>>,
     graph_edge_kinds: Arc<BTreeSet<EdgeKind>>,
@@ -150,6 +151,7 @@ impl AppState {
             reranker: None,
             metrics: Arc::new(RuntimeMetrics::new()),
             auth: Arc::new(RwLock::new(AuthRuntime::new(AuthPolicy::default(), false))),
+            auth_admin: Arc::default(),
             ingestion: Arc::new(IngestionStatus::default()),
             workspaces: Arc::new(Vec::new()),
             graph_edge_kinds: Arc::new(
@@ -300,11 +302,7 @@ impl AppState {
             .auth
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        anyhow::ensure!(
-            !runtime.remote_listener
-                || (policy.requires_token() && policy.allowed_hosts().next().is_some()),
-            "remote listeners must retain a bearer principal and a non-empty auth.allowed_hosts"
-        );
+        validate_listener_policy(runtime.remote_listener, &policy)?;
         runtime
             .rate_limiter
             .reconfigure(policy.rate_limit_config().clone())?;
@@ -326,6 +324,14 @@ impl AppState {
         runtime.remote_listener = remote_listener;
         Ok(())
     }
+}
+
+fn validate_listener_policy(remote_listener: bool, policy: &AuthPolicy) -> Result<()> {
+    anyhow::ensure!(
+        !remote_listener || (policy.requires_token() && policy.allowed_hosts().next().is_some()),
+        "remote listeners must retain a bearer principal and a non-empty auth.allowed_hosts"
+    );
+    Ok(())
 }
 
 struct RuntimeMetrics {
@@ -944,6 +950,10 @@ pub fn router(state: AppState) -> Router {
             post(resolve_sync_conflict),
         )
         .route("/v1/auth/reload", post(reload_auth))
+        .route(
+            "/v1/auth/principals",
+            get(list_principals).post(edit_principal),
+        )
         .merge(local_lane_routes::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
@@ -1042,7 +1052,9 @@ async fn authorize(
         return next.run(request).await;
     }
     let required_scope = match path {
-        "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/runtime" => ADMIN_SCOPE,
+        "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/auth/principals" | "/v1/runtime" => {
+            ADMIN_SCOPE
+        }
         path if path.starts_with("/v1/sync/") => ADMIN_SCOPE,
         "/v1/memory"
         | "/v1/memory/recall"

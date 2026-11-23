@@ -156,6 +156,15 @@ impl BackendClient {
         self.request(Method::GET, "/v1/status", None).await
     }
 
+    pub async fn managed_principals(&self) -> Result<Box<RawValue>, String> {
+        self.request(Method::GET, "/v1/auth/principals", None).await
+    }
+
+    pub async fn edit_managed_principal(&self, edit: Value) -> Result<Box<RawValue>, String> {
+        self.request(Method::POST, "/v1/auth/principals", Some(edit))
+            .await
+    }
+
     pub async fn answer(&self, request: RetrievalRequest) -> Result<Box<RawValue>, String> {
         validate_retrieval_request(&request)?;
         self.request(
@@ -383,7 +392,7 @@ impl BackendClient {
 
 fn required_scope_for_path(path: &str) -> &'static str {
     match path {
-        "/metrics" | "/v1/audit" | "/v1/auth/reload" => "admin",
+        "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/auth/principals" => "admin",
         "/v1/status" => "status",
         "/v1/memory"
         | "/v1/memory/recall"

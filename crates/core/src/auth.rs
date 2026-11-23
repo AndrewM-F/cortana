@@ -16,7 +16,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::{
-    config::{AuthRateLimitConfig, Config},
+    config::{AuthRateLimitConfig, Config, ManagedAuthPrincipal},
     oauth_common,
 };
 
@@ -149,7 +149,7 @@ impl AuthPolicy {
             None
         };
         anyhow::ensure!(
-            config.auth.tokens.len() <= MAX_AUTH_PRINCIPALS,
+            config.auth.tokens.len() + config.auth.managed_principals.len() <= MAX_AUTH_PRINCIPALS,
             "auth tokens exceed the {MAX_AUTH_PRINCIPALS} principal safety limit"
         );
         let mut credentials = Vec::new();
@@ -262,6 +262,30 @@ impl AuthPolicy {
                 .all(|name| principals.contains(name)),
             "auth principal expiry does not match a configured token"
         );
+        for (name, managed) in &config.auth.managed_principals {
+            validate_managed_principal(name, &managed.scopes, &managed.acl)?;
+            anyhow::ensure!(
+                principals.insert(name.clone()),
+                "duplicate auth principal {name}"
+            );
+            if let Some(encoded) = &managed.digest {
+                let digest = URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .context("invalid managed auth principal digest")?;
+                credentials.push(Credential {
+                    digest,
+                    principal: Principal {
+                        name: name.clone(),
+                        scopes: managed.scopes.iter().cloned().collect(),
+                        acl: managed.acl.iter().cloned().collect(),
+                        trusted_local_owner: false,
+                    },
+                    expires_at: None,
+                });
+            }
+        }
         let mut digests = HashSet::new();
         anyhow::ensure!(
             credentials
@@ -271,7 +295,8 @@ impl AuthPolicy {
         );
         Ok(Self {
             credentials,
-            tokens_configured: !config.auth.tokens.is_empty(),
+            tokens_configured: !config.auth.tokens.is_empty()
+                || !config.auth.managed_principals.is_empty(),
             allowed_hosts,
             allow_unauthenticated_loopback: config.auth.allow_unauthenticated_loopback,
             rate_limit,
@@ -794,6 +819,161 @@ fn ensure_table<'a>(
         .with_context(|| format!("configuration section `{name}` must be a table"))
 }
 
+fn validate_managed_principal(name: &str, scopes: &[String], acl: &[String]) -> Result<()> {
+    let valid_id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    anyhow::ensure!(
+        valid_id(name) && name != OWNER_PRINCIPAL,
+        "invalid managed principal name"
+    );
+    anyhow::ensure!(
+        !scopes.is_empty()
+            && scopes.len() <= 3
+            && scopes
+                .iter()
+                .all(|scope| matches!(scope.as_str(), QUERY_SCOPE | STATUS_SCOPE | MEMORY_SCOPE))
+            && scopes.iter().collect::<HashSet<_>>().len() == scopes.len(),
+        "managed principals require distinct query, status or memory scopes"
+    );
+    anyhow::ensure!(
+        acl.len() <= 64
+            && acl.iter().all(|label| valid_id(label))
+            && acl.iter().collect::<HashSet<_>>().len() == acl.len(),
+        "managed principals require distinct bounded ACL labels"
+    );
+    Ok(())
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManagedPrincipalEdit {
+    Mint {
+        principal: String,
+        scopes: Vec<String>,
+        acl: Vec<String>,
+    },
+    Rotate {
+        principal: String,
+    },
+    Revoke {
+        principal: String,
+    },
+}
+
+impl ManagedPrincipalEdit {
+    pub fn audit_action(&self) -> &'static str {
+        match self {
+            Self::Mint { .. } => "auth.principal.mint",
+            Self::Rotate { .. } => "auth.principal.rotate",
+            Self::Revoke { .. } => "auth.principal.revoke",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct ManagedPrincipalView {
+    pub principal: String,
+    pub scopes: Vec<String>,
+    pub acl: Vec<String>,
+    pub active: bool,
+}
+
+pub fn managed_principals(config: &Config) -> Vec<ManagedPrincipalView> {
+    config
+        .auth
+        .managed_principals
+        .iter()
+        .map(|(principal, record)| ManagedPrincipalView {
+            principal: principal.clone(),
+            scopes: record.scopes.clone(),
+            acl: record.acl.clone(),
+            active: record.digest.is_some(),
+        })
+        .collect()
+}
+
+#[derive(serde::Serialize)]
+pub struct ManagedPrincipalReceipt {
+    #[serde(flatten)]
+    pub principal: ManagedPrincipalView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+pub fn edit_managed_principal(
+    config_path: &Path,
+    edit: ManagedPrincipalEdit,
+    validate_listener_policy: impl FnOnce(&AuthPolicy) -> Result<()>,
+) -> Result<(AuthPolicy, ManagedPrincipalReceipt)> {
+    let _lock = lock_auth_config(config_path)?;
+    let mut config = Config::load(Some(config_path))?;
+    config.load_environment()?;
+    let records = &mut config.auth.managed_principals;
+    let (name, record, token) = match edit {
+        ManagedPrincipalEdit::Mint {
+            principal,
+            scopes,
+            acl,
+        } => {
+            validate_managed_principal(&principal, &scopes, &acl)?;
+            anyhow::ensure!(
+                !records.contains_key(&principal),
+                "managed principal already exists"
+            );
+            let token = generate_owner_token()?;
+            let digest = Some(URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())));
+            let record = records
+                .entry(principal.clone())
+                .or_insert(ManagedAuthPrincipal {
+                    digest,
+                    scopes,
+                    acl,
+                });
+            (principal, record, Some(token))
+        }
+        ManagedPrincipalEdit::Rotate { principal } => {
+            let record = records
+                .get_mut(&principal)
+                .filter(|record| record.digest.is_some())
+                .context("active managed principal not found")?;
+            let token = generate_owner_token()?;
+            record.digest = Some(URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())));
+            (principal, record, Some(token))
+        }
+        ManagedPrincipalEdit::Revoke { principal } => {
+            let record = records
+                .get_mut(&principal)
+                .filter(|record| record.digest.is_some())
+                .context("active managed principal not found")?;
+            record.digest = None;
+            (principal, record, None)
+        }
+    };
+    let receipt = ManagedPrincipalReceipt {
+        principal: ManagedPrincipalView {
+            principal: name,
+            scopes: record.scopes.clone(),
+            acl: record.acl.clone(),
+            active: record.digest.is_some(),
+        },
+        token,
+    };
+    let policy = AuthPolicy::from_config_file_preferred(&config)?;
+    validate_listener_policy(&policy)?;
+    let mut root = read_config_table(config_path)?;
+    ensure_table(&mut root, "auth")?.insert(
+        "managed_principals".into(),
+        Value::try_from(&config.auth.managed_principals)?,
+    );
+    write_config_table(config_path, &root)?;
+    Ok((policy, receipt))
+}
+
 fn generate_owner_token() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).context("generate owner bearer token")?;
@@ -804,6 +984,25 @@ fn generate_owner_token() -> Result<String> {
 
 pub fn provider_secret(config: &Config, name: &str) -> Result<Option<String>> {
     provider_secret_with_reader(config, name, keyring_token)
+}
+
+pub fn local_owner_token(config: &Config) -> Result<String> {
+    let owner = config
+        .auth
+        .tokens
+        .iter()
+        .find(|token| token.principal == OWNER_PRINCIPAL)
+        .context("Cortana owner credential is not configured")?;
+    if config.auth.owner_token_native {
+        let id = config
+            .auth
+            .owner_keychain_id
+            .as_deref()
+            .context("native owner keychain ID is missing")?;
+        return keyring_token(&owner_keychain_account(id)?)?
+            .context("Cortana owner token is missing");
+    }
+    provider_secret(config, &owner.token_env)?.context("Cortana owner token is missing")
 }
 
 fn provider_secret_with_reader(

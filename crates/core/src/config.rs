@@ -376,6 +376,8 @@ pub struct AuthConfig {
     pub audit_max_events: usize,
     #[serde(default)]
     pub tokens: Vec<AuthTokenConfig>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub managed_principals: std::collections::BTreeMap<String, ManagedAuthPrincipal>,
     /// Principal names disabled at the next policy load/reload. Disabled
     /// entries do not require their former token environment value.
     #[serde(default)]
@@ -431,6 +433,15 @@ pub struct AuthTokenConfig {
     #[serde(default = "default_auth_scopes")]
     pub scopes: Vec<String>,
     #[serde(default)]
+    pub acl: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedAuthPrincipal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub scopes: Vec<String>,
     pub acl: Vec<String>,
 }
 
@@ -722,6 +733,7 @@ impl Default for AuthConfig {
         Self {
             audit_max_events: default_audit_max_events(),
             tokens: Vec::new(),
+            managed_principals: Default::default(),
             disabled_principals: Vec::new(),
             principal_expiry: HashMap::new(),
             allowed_hosts: Vec::new(),

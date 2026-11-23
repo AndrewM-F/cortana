@@ -69,6 +69,8 @@ pub const COMMANDS: &[&str] = &[
     "desktop_settings_get",
     "desktop_settings_save",
     "brain_status",
+    "brain_managed_principals",
+    "brain_edit_managed_principal",
     "brain_answer",
     "brain_context",
     "brain_reflect",
@@ -552,6 +554,26 @@ pub async fn dispatch(
         "brain_status" => {
             let NoArgs {} = parse_args(&command, args)?;
             return backend.status().await.map(Reply::Raw);
+        }
+        "brain_managed_principals" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            return backend.managed_principals().await.map(Reply::Raw);
+        }
+        "brain_edit_managed_principal" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ApprovedPrincipalEdit {
+                request: Value,
+                approved: bool,
+            }
+            let edit: ApprovedPrincipalEdit = parse_args(&command, args)?;
+            if !edit.approved {
+                return Err("A managed principal change requires explicit approval.".into());
+            }
+            return backend
+                .edit_managed_principal(edit.request)
+                .await
+                .map(Reply::Raw);
         }
         "brain_answer" => {
             let RequestArgs { request } =
