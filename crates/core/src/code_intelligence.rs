@@ -559,6 +559,8 @@ struct RelationCursor {
     after_id: Option<String>,
     corpus_revision: u64,
     scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
 }
 
 fn relation_cursor_scope(
@@ -578,6 +580,7 @@ fn relation_cursor_scope(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_relation_cursor(
     after_id: Option<String>,
     corpus_revision: u64,
@@ -586,15 +589,18 @@ pub fn encode_relation_cursor(
     acl: &[String],
     query: RelationQuery,
     depth: usize,
+    branch: Option<&str>,
 ) -> Result<String> {
     let cursor = RelationCursor {
         after_id,
         corpus_revision,
         scope: relation_cursor_scope(symbol_id, project, acl, query, depth),
+        branch: branch.map(str::to_owned),
     };
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor)?))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn decode_relation_cursor(
     cursor: &str,
     corpus_revision: u64,
@@ -603,6 +609,7 @@ pub fn decode_relation_cursor(
     acl: &[String],
     query: RelationQuery,
     depth: usize,
+    branch: Option<&str>,
 ) -> Result<Option<String>> {
     anyhow::ensure!(cursor.len() <= 2_048, "relation cursor is too large");
     let decoded = URL_SAFE_NO_PAD
@@ -615,7 +622,8 @@ pub fn decode_relation_cursor(
         "relation cursor is stale"
     );
     anyhow::ensure!(
-        decoded.scope == relation_cursor_scope(symbol_id, project, acl, query, depth),
+        decoded.scope == relation_cursor_scope(symbol_id, project, acl, query, depth)
+            && decoded.branch.as_deref() == branch,
         "relation cursor scope does not match"
     );
     Ok(decoded.after_id)
@@ -1777,6 +1785,7 @@ mod tests {
             &["work".into()],
             RelationQuery::Impact,
             3,
+            Some("feature"),
         )
         .expect("cursor");
         assert_eq!(
@@ -1788,6 +1797,7 @@ mod tests {
                 &["work".into()],
                 RelationQuery::Impact,
                 3,
+                Some("feature"),
             )
             .expect("decode"),
             Some("relation-50".into())
@@ -1801,6 +1811,7 @@ mod tests {
                 &["work".into()],
                 RelationQuery::Impact,
                 3,
+                Some("feature"),
             )
             .expect_err("stale cursor")
             .to_string()
@@ -1815,8 +1826,24 @@ mod tests {
                 &["personal".into()],
                 RelationQuery::Impact,
                 3,
+                Some("feature"),
             )
             .expect_err("ACL-changed cursor")
+            .to_string()
+            .contains("scope")
+        );
+        assert!(
+            decode_relation_cursor(
+                &cursor,
+                7,
+                "symbol",
+                Some("work"),
+                &["work".into()],
+                RelationQuery::Impact,
+                3,
+                None,
+            )
+            .expect_err("branch-changed cursor")
             .to_string()
             .contains("scope")
         );

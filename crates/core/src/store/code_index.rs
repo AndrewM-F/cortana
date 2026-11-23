@@ -19,12 +19,15 @@ impl Store {
         // The scan-budget count and the scan read one snapshot.
         let connection = reader.unchecked_transaction()?;
         let scope = document_scope_filter(project, source);
+        let code_branch = self.code_branch.as_ref();
+        let branch = CodeBranch::name(code_branch);
+        let branch_filter = CodeBranch::filter(code_branch, 3);
         let index_count: i64 = connection.query_row(
             &format!(
                 "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
-                 WHERE {scope}"
+                 WHERE {scope} AND {branch_filter}"
             ),
-            params![project, source],
+            params![project, source, branch],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
@@ -48,10 +51,10 @@ impl Store {
         let mut statement = connection.prepare(&format!(
             "SELECT ci.document_id,ci.output_json,d.acl_json FROM code_indexes ci
              JOIN documents d ON d.id=ci.document_id
-             WHERE {scope} AND (?3 IS NULL OR ci.output_json LIKE ?3)"
+             WHERE {scope} AND {branch_filter} AND (?4 IS NULL OR ci.output_json LIKE ?4)"
         ))?;
         let pattern = prefilter.then(|| format!("%{query}%"));
-        let mut rows = statement.query(params![project, source, pattern])?;
+        let mut rows = statement.query(params![project, source, branch, pattern])?;
         let mut acl_decisions = HashMap::<String, Option<bool>>::new();
         let mut matches = Vec::new();
         let mut scanned = 0_usize;
@@ -141,12 +144,15 @@ impl Store {
         // The scan-budget count and the scan read one snapshot.
         let connection = reader.unchecked_transaction()?;
         let scope = document_scope_filter(project, None);
+        let code_branch = self.code_branch.as_ref();
+        let branch = CodeBranch::name(code_branch);
+        let branch_filter = CodeBranch::filter(code_branch, 3);
         let index_count: i64 = connection.query_row(
             &format!(
                 "SELECT COUNT(*) FROM code_indexes ci JOIN documents d ON d.id=ci.document_id
-                 WHERE {scope}"
+                 WHERE {scope} AND {branch_filter}"
             ),
-            params![project, Option::<&str>::None],
+            params![project, Option::<&str>::None, branch],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
@@ -155,9 +161,9 @@ impl Store {
         );
         let mut statement = connection.prepare(&format!(
             "SELECT ci.document_id,ci.output_json,d.acl_json FROM code_indexes ci
-             JOIN documents d ON d.id=ci.document_id WHERE {scope}"
+             JOIN documents d ON d.id=ci.document_id WHERE {scope} AND {branch_filter}"
         ))?;
-        let mut rows = statement.query(params![project, Option::<&str>::None])?;
+        let mut rows = statement.query(params![project, Option::<&str>::None, branch])?;
         let mut acl_decisions = HashMap::<String, Option<bool>>::new();
         let mut relations = Vec::<CodeRelation>::new();
         let mut symbols = HashMap::<(Option<String>, Option<String>, String), Vec<String>>::new();

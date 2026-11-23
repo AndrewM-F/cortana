@@ -425,6 +425,7 @@ struct SearchRequest {
 struct CodeSymbolRequest {
     query: String,
     project: Option<String>,
+    branch: Option<String>,
     source: Option<String>,
     repository_id: Option<String>,
     revision: Option<String>,
@@ -440,6 +441,7 @@ struct CodeSymbolRequest {
 struct CodeRelationQuery {
     symbol_id: String,
     project: Option<String>,
+    branch: Option<String>,
     #[serde(default)]
     query: RelationQuery,
     #[serde(default = "default_relation_depth")]

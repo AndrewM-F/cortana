@@ -699,6 +699,34 @@ fn code_symbol_projection_is_revision_aware_ambiguous_and_acl_scoped() {
         Some("repo-private")
     );
 
+    private.metadata["code"]["branch"] = serde_json::json!("feature/a");
+    private.metadata["code"]["default_branch"] = serde_json::json!("main");
+    store
+        .upsert(&private, &[(private.content.clone(), vec![1.0])])
+        .expect("feature index");
+    let projection = |store: &Store| {
+        store
+            .search_code_symbols(
+                "shared_symbol",
+                Some("demo"),
+                Some("code"),
+                &CodeSymbolFilters::default(),
+                &["*".into()],
+                10,
+            )
+            .expect("branch lookup")
+    };
+    assert_eq!(
+        projection(&store.for_code_branch(None))[0].symbol.id,
+        updated[0].symbol.id
+    );
+    assert!(!projection(&store.for_code_branch(None))[0].ambiguous);
+    assert_eq!(
+        projection(&store.for_code_branch(Some("feature/a"))).len(),
+        1
+    );
+    assert!(projection(&store.for_code_branch(Some("feature"))).is_empty());
+
     let old_source_id = work.source_id.clone();
     work.source_id = "repo:src/renamed.rs".into();
     store

@@ -67,10 +67,22 @@ pub struct DomainSearchParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct CodeSearchParams {
+    query: String,
+    project: Option<String>,
+    limit: Option<usize>,
+    /// Exact branch name. If omitted, searches each repository's default branch.
+    branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CodeSymbolParams {
     #[serde(default)]
     query: String,
     project: Option<String>,
+    /// Exact branch name. If omitted, searches each repository's default branch.
+    branch: Option<String>,
     repository_id: Option<String>,
     revision: Option<String>,
     language: Option<String>,
@@ -85,6 +97,8 @@ pub struct CodeRelationParams {
     #[serde(default)]
     symbol_id: String,
     project: Option<String>,
+    /// Exact branch name. If omitted, searches each repository's default branch.
+    branch: Option<String>,
     query: Option<RelationQuery>,
     depth: Option<usize>,
     cursor: Option<String>,
@@ -796,9 +810,18 @@ impl BrainServer {
     #[tool(
         description = "Search configured code and filesystem indexes with hybrid retrieval and bounded neighboring context"
     )]
-    async fn search_code(&self, Parameters(params): Parameters<DomainSearchParams>) -> ToolResult {
-        self.domain_search("mcp.search_code", &self.code_sources, params)
-            .await
+    async fn search_code(&self, Parameters(params): Parameters<CodeSearchParams>) -> ToolResult {
+        self.domain_search(
+            "mcp.search_code",
+            &self.code_sources,
+            DomainSearchParams {
+                query: params.query,
+                project: params.project,
+                limit: params.limit,
+            },
+            Some(params.branch.as_deref()),
+        )
+        .await
     }
 
     #[tool(
@@ -872,6 +895,7 @@ impl BrainServer {
         for (name, value, max) in [
             ("repository_id", params.repository_id.as_deref(), 128),
             ("revision", params.revision.as_deref(), 256),
+            ("branch", params.branch.as_deref(), 256),
             ("file", params.file.as_deref(), 1_024),
             ("qualified_name", params.qualified_name.as_deref(), 1_024),
         ] {
@@ -917,8 +941,10 @@ impl BrainServer {
             let query = params.query.clone();
             let project = params.project.clone();
             let limit = params.limit.unwrap_or(20).min(retrieval::MAX_RESULT_LIMIT);
+            let branch = params.branch.clone();
             self.on_store(move |store| {
                 store
+                    .for_code_branch(branch.as_deref())
                     .search_code_symbols(&query, project.as_deref(), None, &filters, &acl, limit)
                     .map(|results| (results, store.corpus_revision()))
             })
@@ -1075,6 +1101,18 @@ impl BrainServer {
             );
             return Err(code_error("invalid_request", &error.to_string(), false));
         }
+        if let Err(error) = validate_code_filter("branch", params.branch.as_deref(), 256) {
+            self.audit_principal(
+                &principal,
+                "mcp.code_relations",
+                params.project.as_deref(),
+                None,
+                "invalid",
+                None,
+                started,
+            );
+            return Err(code_error("invalid_request", &error, false));
+        }
         let query = params.query.unwrap_or_default();
         let depth = params.depth.unwrap_or(1);
         let corpus_revision = match self.store.corpus_revision() {
@@ -1102,6 +1140,7 @@ impl BrainServer {
                 &acl,
                 query,
                 depth,
+                params.branch.as_deref(),
             ) {
                 Ok(cursor) => cursor,
                 Err(error) => {
@@ -1124,8 +1163,9 @@ impl BrainServer {
             let project = params.project.clone();
             let acl = acl.clone();
             let limit = params.limit.unwrap_or(20).min(retrieval::MAX_RESULT_LIMIT);
+            let branch = params.branch.clone();
             self.on_store(move |store| {
-                store.code_relations(
+                store.for_code_branch(branch.as_deref()).code_relations(
                     &symbol_id,
                     project.as_deref(),
                     &acl,
@@ -1148,6 +1188,7 @@ impl BrainServer {
                         &acl,
                         query,
                         depth,
+                        params.branch.as_deref(),
                     ) {
                         Ok(cursor) => Some(cursor),
                         Err(_) => {
@@ -1221,7 +1262,7 @@ impl BrainServer {
         &self,
         Parameters(params): Parameters<DomainSearchParams>,
     ) -> ToolResult {
-        self.domain_search("mcp.search_messages", &self.message_sources, params)
+        self.domain_search("mcp.search_messages", &self.message_sources, params, None)
             .await
     }
 
@@ -1229,7 +1270,7 @@ impl BrainServer {
         description = "Find communication evidence about people who may know a subject; returns cited source records rather than inferred profiles"
     )]
     async fn who_knows(&self, Parameters(params): Parameters<DomainSearchParams>) -> ToolResult {
-        self.domain_search("mcp.who_knows", &self.message_sources, params)
+        self.domain_search("mcp.who_knows", &self.message_sources, params, None)
             .await
     }
 
@@ -2423,6 +2464,7 @@ impl BrainServer {
         action: &str,
         sources: &[String],
         params: DomainSearchParams,
+        code_branch: Option<Option<&str>>,
     ) -> ToolResult {
         let started = Instant::now();
         let principal = match self.resolve_principal() {
@@ -2464,9 +2506,24 @@ impl BrainServer {
             );
             return Err(format!("invalid request: {error}"));
         }
+        let requested_branch = code_branch.flatten();
+        if let Err(error) = validate_code_filter("branch", requested_branch, 256) {
+            self.audit_principal(
+                &principal,
+                action,
+                params.project.as_deref(),
+                None,
+                "invalid",
+                None,
+                started,
+            );
+            return Err(format!("invalid request: {error}"));
+        }
+        let scoped_store = code_branch.map(|branch| self.store.for_code_branch(branch));
+        let store = scoped_store.as_ref().unwrap_or(&self.store);
         let acl = principal.visible_acl();
         match retrieval::retrieve_sources_scoped_with_reranker(
-            &self.store,
+            store,
             &self.embedder,
             &params.query,
             params.project.as_deref(),
@@ -3250,6 +3307,7 @@ mod tests {
         let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::new(16));
         for (source, source_id, content) in [
             ("code-index", "repository", "shared symbol implementation"),
+            ("code-index", "feature", "shared symbol implementation"),
             ("slack-work", "thread", "Avery knows the cache architecture"),
             ("notes", "private-note", "shared symbol personal reminder"),
         ] {
@@ -3270,7 +3328,11 @@ mod tests {
                         updated_at: Utc::now(),
                         project: "demo".into(),
                         acl: Vec::new(),
-                        metadata: serde_json::json!({}),
+                        metadata: if source_id == "feature" {
+                            serde_json::json!({"code": {"branch": "feature/a", "default_branch": "main"}})
+                        } else {
+                            serde_json::json!({})
+                        },
                     },
                     &[(content, vector)],
                 )
@@ -3283,7 +3345,8 @@ mod tests {
 
         let code: Vec<Evidence> = serde_json::from_str(
             &server
-                .search_code(Parameters(DomainSearchParams {
+                .search_code(Parameters(CodeSearchParams {
+                    branch: None,
                     query: "shared symbol".into(),
                     project: Some("demo".into()),
                     limit: Some(10),
@@ -3294,6 +3357,21 @@ mod tests {
         .expect("code evidence");
         assert_eq!(code.len(), 1);
         assert_eq!(code[0].source, "code-index");
+
+        let feature: Vec<Evidence> = serde_json::from_str(
+            &server
+                .search_code(Parameters(CodeSearchParams {
+                    branch: Some("feature/a".into()),
+                    query: "shared symbol".into(),
+                    project: Some("demo".into()),
+                    limit: Some(1),
+                }))
+                .await
+                .text(),
+        )
+        .expect("feature evidence");
+        assert_eq!(feature.len(), 1);
+        assert_eq!(feature[0].source_id, "feature");
 
         let people: Vec<Evidence> = serde_json::from_str(
             &server
@@ -4208,7 +4286,16 @@ mod model_reranking_tests {
                             }))
                             .await
                     }
-                    "code" => server.search_code(domain()).await,
+                    "code" => {
+                        server
+                            .search_code(Parameters(CodeSearchParams {
+                                query: "deployment guidance".into(),
+                                project: Some("work".into()),
+                                limit: Some(1),
+                                branch: None,
+                            }))
+                            .await
+                    }
                     "messages" => server.search_messages(domain()).await,
                     _ => server.who_knows(domain()).await,
                 }

@@ -87,8 +87,7 @@ pub(super) trait VectorIndex: Send + Sync {
     fn scan_exact(
         &self,
         connection: &Connection,
-        project: Option<&str>,
-        source: Option<&str>,
+        scope: (Option<&str>, Option<&str>, Option<&CodeBranch>),
         query: ExactQuery<'_>,
         visible: &mut dyn FnMut(&str, &str) -> Result<bool>,
         visit: &mut dyn FnMut(&str, f32),
@@ -392,28 +391,29 @@ impl VectorIndex for SqliteVectorIndex {
     fn scan_exact(
         &self,
         connection: &Connection,
-        project: Option<&str>,
-        source: Option<&str>,
+        scope: (Option<&str>, Option<&str>, Option<&CodeBranch>),
         query: ExactQuery<'_>,
         visible: &mut dyn FnMut(&str, &str) -> Result<bool>,
         visit: &mut dyn FnMut(&str, f32),
     ) -> Result<()> {
-        let unscoped = project.is_none() && source.is_none();
+        let (project, source, branch) = scope;
+        let unscoped = project.is_none() && source.is_none() && branch.is_none();
         let sql = if unscoped {
             "SELECT c.id,c.embedding_blob,c.document_id FROM chunks c".to_owned()
         } else {
             format!(
                 "SELECT c.id,c.embedding_blob,d.acl_json
                  FROM chunks c JOIN documents d ON d.id=c.document_id
-                 WHERE {}",
-                document_scope_filter(project, source)
+                 WHERE {} AND {}",
+                document_scope_filter(project, source),
+                CodeBranch::filter(branch, 3)
             )
         };
         let mut statement = connection.prepare_cached(&sql)?;
         let mut rows = if unscoped {
             statement.query([])?
         } else {
-            statement.query(params![project, source])?
+            statement.query(params![project, source, CodeBranch::name(branch)])?
         };
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
@@ -501,15 +501,17 @@ impl SqliteVectorIndex {
         connection: &Connection,
         project: Option<&str>,
         source: Option<&str>,
+        branch: Option<&CodeBranch>,
     ) -> Result<Vec<i64>> {
         let mut statement = connection.prepare_cached(&format!(
             "SELECT v.chunk_rowid FROM documents d
          CROSS JOIN chunk_vectors v ON v.document_rowid=d.rowid
-         WHERE {}",
-            document_scope_filter(project, source)
+         WHERE {} AND {}",
+            document_scope_filter(project, source),
+            CodeBranch::filter(branch, 3)
         ))?;
         let mut rowids = Vec::new();
-        let mut rows = statement.query(params![project, source])?;
+        let mut rows = statement.query(params![project, source, CodeBranch::name(branch)])?;
         while let Some(row) = rows.next()? {
             rowids.push(row.get::<_, i64>(0)?);
         }
