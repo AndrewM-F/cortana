@@ -290,7 +290,7 @@ pub(crate) async fn capture(
     Ok(output.stdout)
 }
 
-fn create_data_directory(data: &Path) -> Result<(), String> {
+pub(crate) fn create_data_directory(data: &Path) -> Result<(), String> {
     for path in data.ancestors().collect::<Vec<_>>().into_iter().rev() {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => continue,

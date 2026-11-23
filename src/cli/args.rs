@@ -1243,6 +1243,8 @@ pub(crate) enum RuntimeAction {
         archive: Vec<PathBuf>,
         #[arg(long)]
         accept_plan: String,
+        #[arg(long, hide = true)]
+        cancel_file: Option<PathBuf>,
     },
     /// Remove the owned native runtime identified by an approved removal plan.
     NativeUninstall {

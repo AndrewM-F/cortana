@@ -43,15 +43,37 @@ pub(super) async fn manage(action: &RuntimeAction) -> Result<()> {
             backend,
             archive,
             accept_plan,
+            cancel_file,
         } => {
             let (plan, report) = installation_plan(data_dir, *backend).await?;
             approve(&report, accept_plan)?;
+            if let Some(path) = cancel_file {
+                let nonce = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix(".native-cancel-"));
+                ensure!(
+                    path.parent() == Some(data_dir.as_path())
+                        && nonce.is_some_and(|value| value.len() == 32
+                            && value.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                    "native_runtime_cancel_file_invalid"
+                );
+            }
             let data_dir = data_dir.clone();
             let archive = archive.clone();
+            let cancel_file = cancel_file.clone();
             let cancelled = Arc::new(AtomicBool::new(false));
             let flag = cancelled.clone();
             let mut installation = tokio::task::spawn_blocking(move || {
-                install_runtime(&plan, &archive, &data_dir, || flag.load(Ordering::Acquire))
+                install_runtime(&plan, &archive, &data_dir, || {
+                    flag.load(Ordering::Acquire)
+                        || cancel_file.as_ref().is_some_and(|path| {
+                            std::fs::symlink_metadata(path).map_or_else(
+                                |error| error.kind() != std::io::ErrorKind::NotFound,
+                                |_| true,
+                            )
+                        })
+                })
             });
             let installed = tokio::select! {
                 result = &mut installation => result,
