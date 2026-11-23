@@ -1,5 +1,8 @@
 use super::*;
-use crate::auth::{ManagedPrincipalEdit, edit_managed_principal, managed_principals};
+use crate::auth::{
+    ManagedPrincipalEdit, edit_managed_principal, managed_principals, validate_managed_user,
+};
+use axum::extract::Query;
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(super) struct AuthReloadResponse {
@@ -86,9 +89,21 @@ pub(super) async fn reload_auth(
     }))
 }
 
-pub(super) async fn list_principals(State(state): State<AppState>) -> Result<Response, ApiError> {
+#[derive(serde::Deserialize)]
+pub(super) struct ManagedPrincipalFilter {
+    user: Option<String>,
+}
+
+pub(super) async fn list_principals(
+    State(state): State<AppState>,
+    Query(filter): Query<ManagedPrincipalFilter>,
+) -> Result<Response, ApiError> {
+    if let Some(user) = filter.user.as_deref() {
+        validate_managed_user(user)
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    }
     let path = principal_config_path(&state)?;
-    let principals =
+    let mut principals =
         run_store(move || Config::load(Some(&path)).map(|config| managed_principals(&config)))
             .await
             .map_err(|_| {
@@ -97,6 +112,9 @@ pub(super) async fn list_principals(State(state): State<AppState>) -> Result<Res
                     "could not read managed principals".into(),
                 )
             })?;
+    if let Some(user) = filter.user.as_deref() {
+        principals.retain(|principal| principal.user.as_deref() == Some(user));
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(principals)).into_response())
 }
 

@@ -540,6 +540,8 @@ pub struct SourceSyncStats {
 pub struct AuditEvent {
     pub timestamp: String,
     pub principal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub action: String,
     pub project: Option<String>,
     pub source: Option<String>,
@@ -710,7 +712,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS audit_events(
                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
                principal TEXT NOT NULL, action TEXT NOT NULL, project TEXT, source TEXT,
-               outcome TEXT NOT NULL, result_count INTEGER, latency_ms INTEGER NOT NULL);
+               outcome TEXT NOT NULL, result_count INTEGER, latency_ms INTEGER NOT NULL,
+               user TEXT);
              CREATE TABLE IF NOT EXISTS sync_journal(
                journal_id INTEGER PRIMARY KEY AUTOINCREMENT,
                object_kind TEXT NOT NULL,
@@ -880,6 +883,7 @@ impl Store {
             [],
         )?;
         ensure_document_content_column(&connection)?;
+        ensure_column(&connection, "audit_events", "user", "TEXT")?;
         ensure_column(&connection, "chunks", "chunk_key", "TEXT")?;
         ensure_column(&connection, "chunks", "strategy", "TEXT")?;
         ensure_column(&connection, "chunks", "parent_key", "TEXT")?;

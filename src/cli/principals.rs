@@ -10,10 +10,15 @@ use cortana::{
 #[derive(Debug, Subcommand)]
 pub(crate) enum PrincipalAction {
     /// Show managed principals without credentials.
-    List,
+    List {
+        #[arg(long)]
+        user: Option<String>,
+    },
     /// Create a principal and print its token once.
     Mint {
         principal: String,
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long = "scope", value_delimiter = ',', default_values = ["query", "status"])]
         scopes: Vec<String>,
         #[arg(long = "acl", value_delimiter = ',')]
@@ -23,6 +28,8 @@ pub(crate) enum PrincipalAction {
     Rotate { principal: String },
     /// Revoke an active token immediately.
     Revoke { principal: String },
+    /// Revoke all of a user's managed tokens in one change.
+    RevokeUser { user: String },
 }
 
 pub(crate) async fn manage(
@@ -31,13 +38,15 @@ pub(crate) async fn manage(
     action: &PrincipalAction,
 ) -> Result<()> {
     let edit = match action {
-        PrincipalAction::List => None,
+        PrincipalAction::List { .. } => None,
         PrincipalAction::Mint {
             principal,
+            user,
             scopes,
             acl,
         } => Some(ManagedPrincipalEdit::Mint {
             principal: principal.clone(),
+            user: user.clone(),
             scopes: scopes.clone(),
             acl: acl.clone(),
         }),
@@ -47,8 +56,15 @@ pub(crate) async fn manage(
         PrincipalAction::Revoke { principal } => Some(ManagedPrincipalEdit::Revoke {
             principal: principal.clone(),
         }),
+        PrincipalAction::RevokeUser { user } => {
+            Some(ManagedPrincipalEdit::RevokeUser { user: user.clone() })
+        }
     };
-    let result = request(config_path, address, edit).await?;
+    let user = match action {
+        PrincipalAction::List { user } => user.as_deref(),
+        _ => None,
+    };
+    let result = request(config_path, address, edit, user).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -57,6 +73,7 @@ pub(crate) async fn request(
     config_path: Option<&Path>,
     address: SocketAddr,
     edit: Option<ManagedPrincipalEdit>,
+    user: Option<&str>,
 ) -> Result<serde_json::Value> {
     ensure!(
         address.ip().is_loopback(),
@@ -70,7 +87,10 @@ pub(crate) async fn request(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
-    let endpoint = format!("http://{address}/v1/auth/principals");
+    let mut endpoint = reqwest::Url::parse(&format!("http://{address}/v1/auth/principals"))?;
+    if let Some(user) = user {
+        endpoint.query_pairs_mut().append_pair("user", user);
+    }
     let response = match edit {
         Some(edit) => client.post(endpoint).json(&edit),
         None => client.get(endpoint),

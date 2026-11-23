@@ -2635,8 +2635,9 @@ impl BrainServer {
         count: Option<usize>,
         started: Instant,
     ) {
-        if let Err(error) = self.store.record_audit(
+        if let Err(error) = self.store.record_audit_as(
             &principal.name,
+            principal.user.as_deref(),
             action,
             project,
             source,

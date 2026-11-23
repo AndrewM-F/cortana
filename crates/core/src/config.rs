@@ -440,6 +440,8 @@ pub struct AuthTokenConfig {
 #[serde(deny_unknown_fields)]
 pub struct ManagedAuthPrincipal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     pub scopes: Vec<String>,
     pub acl: Vec<String>,

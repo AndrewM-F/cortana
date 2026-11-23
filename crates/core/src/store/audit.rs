@@ -19,6 +19,32 @@ impl Store {
         latency_ms: u64,
         max_events: usize,
     ) -> Result<bool> {
+        self.record_audit_as(
+            principal,
+            None,
+            action,
+            project,
+            source,
+            outcome,
+            result_count,
+            latency_ms,
+            max_events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_as(
+        &self,
+        principal: &str,
+        user: Option<&str>,
+        action: &str,
+        project: Option<&str>,
+        source: Option<&str>,
+        outcome: &str,
+        result_count: Option<usize>,
+        latency_ms: u64,
+        max_events: usize,
+    ) -> Result<bool> {
         self.configure_audit_limit(max_events);
         if max_events == 0 {
             return Ok(false);
@@ -27,6 +53,7 @@ impl Store {
             AuditRow {
                 timestamp: Utc::now().to_rfc3339(),
                 principal: principal.to_string(),
+                user: user.map(str::to_string),
                 action: action.to_string(),
                 project: project.map(str::to_string),
                 source: source.map(str::to_string),
@@ -89,7 +116,7 @@ impl Store {
         self.flush_audit()?;
         let connection = self.reader();
         let mut statement = connection.prepare(
-            "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms
+            "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms,user
              FROM audit_events ORDER BY id DESC LIMIT ?1",
         )?;
         statement
@@ -103,6 +130,7 @@ impl Store {
                     outcome: row.get(5)?,
                     result_count: row.get(6)?,
                     latency_ms: row.get(7)?,
+                    user: row.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -118,7 +146,7 @@ impl Store {
         self.flush_audit()?;
         let connection = self.reader();
         let mut statement = connection.prepare(
-            "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms
+            "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms,user
              FROM audit_events ORDER BY id DESC LIMIT ?1",
         )?;
         let mut events = statement
@@ -132,6 +160,7 @@ impl Store {
                     outcome: row.get(5)?,
                     result_count: row.get(6)?,
                     latency_ms: row.get(7)?,
+                    user: row.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -193,6 +222,7 @@ const AUDIT_MAX_PENDING: usize = 256;
 pub(super) struct AuditRow {
     timestamp: String,
     principal: String,
+    user: Option<String>,
     action: String,
     project: Option<String>,
     source: Option<String>,
@@ -308,8 +338,8 @@ impl AuditLedger {
             {
                 let mut insert = transaction.prepare_cached(
                     "INSERT INTO audit_events(
-                       timestamp,principal,action,project,source,outcome,result_count,latency_ms)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                       timestamp,principal,action,project,source,outcome,result_count,latency_ms,user)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 )?;
                 for row in &rows {
                     insert.execute(params![
@@ -321,6 +351,7 @@ impl AuditLedger {
                         row.outcome,
                         row.result_count,
                         row.latency_ms,
+                        row.user,
                     ])?;
                 }
             }
