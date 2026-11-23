@@ -158,18 +158,9 @@ impl Store {
             current == from,
             "embedding generation changed while preparing rebuild (expected: {from}; actual: {current})"
         );
-        let chunks: i64 =
-            transaction.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
-        transaction.execute(
-            "CREATE TABLE IF NOT EXISTS embedding_rebuild(
-               chunk_id TEXT PRIMARY KEY,
-               embedding_blob BLOB NOT NULL
-             )",
-            [],
-        )?;
-        transaction.execute("DELETE FROM embedding_rebuild", [])?;
+        let chunks = self.vector_index.begin_rebuild(&transaction)?;
         transaction.commit()?;
-        Ok(usize::try_from(chunks).unwrap_or(usize::MAX))
+        Ok(chunks)
     }
 
     /// Return a stable, bounded page of chunk text for an embedding rebuild.
@@ -196,23 +187,7 @@ impl Store {
     pub fn stage_embedding_rebuild(&self, vectors: &[(String, Vec<f32>)]) -> Result<()> {
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
-        for (chunk_id, embedding) in vectors {
-            anyhow::ensure!(
-                !embedding.is_empty(),
-                "embedding rebuild produced an empty vector"
-            );
-            let exists: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM chunks WHERE id=?1)",
-                [chunk_id],
-                |row| row.get(0),
-            )?;
-            anyhow::ensure!(exists, "embedding rebuild referenced an unknown chunk");
-            transaction.execute(
-                "INSERT INTO embedding_rebuild(chunk_id,embedding_blob) VALUES(?1,?2)
-                 ON CONFLICT(chunk_id) DO UPDATE SET embedding_blob=excluded.embedding_blob",
-                params![chunk_id, encode_embedding(embedding)],
-            )?;
-        }
+        self.vector_index.stage_rebuild(&transaction, vectors)?;
         transaction.commit()?;
         Ok(())
     }
@@ -232,33 +207,7 @@ impl Store {
             current.as_deref() == Some(from),
             "embedding generation changed while committing rebuild"
         );
-        let total: i64 =
-            transaction.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
-        // Count chunks without a staged vector. Comparing row counts is not
-        // enough: vectors staged for chunks deleted since would hide chunks
-        // added since, which the UPDATE below would then leave without a
-        // vector.
-        let unstaged: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM chunks c
-             WHERE NOT EXISTS(SELECT 1 FROM embedding_rebuild r WHERE r.chunk_id=c.id)",
-            [],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            unstaged == 0,
-            "embedding rebuild is incomplete: {unstaged} of {total} chunks are not staged"
-        );
-        let changed = transaction.execute(
-            "UPDATE chunks SET embedding_json='[]',embedding_blob=(
-                 SELECT embedding_blob FROM embedding_rebuild
-                 WHERE embedding_rebuild.chunk_id=chunks.id
-             )",
-            [],
-        )?;
-        anyhow::ensure!(
-            i64::try_from(changed).unwrap_or(i64::MAX) == total,
-            "embedding rebuild updated an unexpected number of chunks"
-        );
+        let total = self.vector_index.install_rebuild(&transaction)?;
         let generation_changed = transaction.execute(
             "UPDATE meta SET value=?1 WHERE key='embedding_fingerprint' AND value=?2",
             params![to, from],
@@ -270,16 +219,16 @@ impl Store {
         transaction.execute("DELETE FROM embedding_cache", [])?;
         transaction.execute("DELETE FROM query_cache", [])?;
         bump_corpus_revision(&transaction)?;
-        transaction.execute("DROP TABLE embedding_rebuild", [])?;
+        self.vector_index.drop_rebuild(&transaction)?;
         quantize_pending_vectors(&transaction)?;
         transaction.commit()?;
-        Ok(usize::try_from(total).unwrap_or(usize::MAX))
+        Ok(total)
     }
 
     /// Remove a staged rebuild after a provider or validation failure.
     pub fn discard_embedding_rebuild(&self) -> Result<()> {
         let connection = self.writer();
-        connection.execute("DROP TABLE IF EXISTS embedding_rebuild", [])?;
+        self.vector_index.drop_rebuild(&connection)?;
         Ok(())
     }
 

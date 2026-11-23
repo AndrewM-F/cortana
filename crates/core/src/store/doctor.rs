@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Store, embedding_is_compatible, lock_recovering, row_to_chunk};
+use super::{SqliteVectorIndex, Store, embedding_is_compatible, lock_recovering, row_to_chunk};
 
 const DOCTOR_SAMPLE_LIMIT: i64 = 32;
 const MAX_DOCTOR_METADATA_BYTES: i64 = 1024;
@@ -23,25 +23,9 @@ const DOCTOR_SQLITE_EXECUTION_TIMEOUT: Duration = Duration::from_secs(2);
 const DOCTOR_SQLITE_PROGRESS_OPS: i32 = 1000;
 const MAX_DOCTOR_INTEGRITY_BYTES: i64 = 128 * 1024 * 1024;
 const MAX_DOCTOR_INTEGRITY_VALUE_BYTES: i32 = 1024 * 1024;
-const DOCTOR_SAMPLE_QUERY: &str = "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,
-       d.acl_json,c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,c.parent_key,
-       c.previous_key,c.next_key,d.metadata_json
-FROM chunks c LEFT JOIN documents d ON d.id=c.document_id
-ORDER BY c.rowid LIMIT ?1";
-
 const DOCTOR_METADATA_QUERY: &str = "SELECT key,typeof(value),length(CAST(value AS BLOB)),
        CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=?1 THEN value END
 FROM meta WHERE key IN ('corpus_revision','embedding_fingerprint') LIMIT 2";
-
-const DOCTOR_VECTOR_QUERY: &str = "SELECT typeof(embedding_blob),length(embedding_blob),
-       CASE WHEN embedding_blob IS NULL OR
-                 (typeof(embedding_blob)='blob' AND length(embedding_blob)<=?1)
-            THEN embedding_blob END,
-       typeof(embedding_json),length(CAST(embedding_json AS BLOB)),
-       CASE WHEN typeof(embedding_json)='text' AND
-                 length(CAST(embedding_json AS BLOB))<=?1
-            THEN embedding_json END
-FROM chunks ORDER BY rowid LIMIT ?2";
 
 /// Stable result code for a bounded, read-only store doctor probe.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -580,8 +564,8 @@ fn read_doctor_vectors(
     indexed_dimension: Option<usize>,
 ) -> std::result::Result<usize, DoctorProbeFailure> {
     let sample_invalid = DoctorProbeFailure::SampleInvalid(indexed_dimension);
-    let mut statement = connection
-        .prepare(DOCTOR_VECTOR_QUERY)
+    let mut statement = SqliteVectorIndex
+        .doctor_vector_query(connection)
         .map_err(|error| sqlite_probe_failure(error, sample_invalid))?;
     let mut rows = statement
         .query(params![MAX_DOCTOR_VECTOR_BYTES, DOCTOR_SAMPLE_LIMIT])
@@ -679,7 +663,7 @@ impl Store {
         }
         let expected_dimension = configured_dimension.or(fingerprint_dimension);
 
-        let mut statement = connection.prepare_cached(DOCTOR_SAMPLE_QUERY)?;
+        let mut statement = SqliteVectorIndex.doctor_chunk_query(&connection)?;
         let mut rows = statement.query(params![DOCTOR_SAMPLE_LIMIT])?;
         let mut checked = 0;
         while let Some(row) = rows.next()? {

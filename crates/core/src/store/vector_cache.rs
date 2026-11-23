@@ -19,6 +19,7 @@
 use std::sync::{TryLockError, Weak};
 use std::time::Instant;
 
+use super::vector_index::{SnapshotKey, SqliteVectorIndex, VectorIndex};
 use super::*;
 
 /// The default idle period after which a loaded cache is released.
@@ -49,17 +50,6 @@ impl RecoverAfterPanic for CacheState {
         // Only an optimisation: start over.
         self.snapshot = None;
     }
-}
-
-/// Everything that changes when the vectors or their documents change.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SnapshotKey {
-    corpus_revision: Option<String>,
-    embedding_fingerprint: Option<String>,
-    max_chunk_rowid: Option<i64>,
-    max_vector_rowid: Option<i64>,
-    max_document_rowid: Option<i64>,
-    pending_vectors: bool,
 }
 
 /// (chunk rowid, dense document index, a quantized vector of another
@@ -205,30 +195,6 @@ fn reap_when_idle(cache: &Weak<VectorCache>) {
     }
 }
 
-impl SnapshotKey {
-    fn read(connection: &Connection) -> Result<Self> {
-        Ok(connection
-            .prepare_cached(
-                "SELECT (SELECT value FROM meta WHERE key='corpus_revision'),
-                        (SELECT value FROM meta WHERE key='embedding_fingerprint'),
-                        (SELECT max(rowid) FROM chunks),
-                        (SELECT max(chunk_rowid) FROM chunk_vectors),
-                        (SELECT max(rowid) FROM documents),
-                        EXISTS(SELECT 1 FROM chunk_vectors WHERE quantized IS NULL)",
-            )?
-            .query_row([], |row| {
-                Ok(Self {
-                    corpus_revision: row.get(0)?,
-                    embedding_fingerprint: row.get(1)?,
-                    max_chunk_rowid: row.get(2)?,
-                    max_vector_rowid: row.get(3)?,
-                    max_document_rowid: row.get(4)?,
-                    pending_vectors: row.get(5)?,
-                })
-            })?)
-    }
-}
-
 fn intern(table: &mut HashMap<String, u32>, value: &str) -> u32 {
     if let Some(id) = table.get(value) {
         return *id;
@@ -275,37 +241,33 @@ impl VectorSnapshot {
         let mut norms = Vec::new();
         let mut irregular: Vec<IrregularRow> = Vec::new();
         {
-            let mut statement = connection
-                .prepare("SELECT chunk_rowid,document_rowid,quantized FROM chunk_vectors")?;
-            let mut result = statement.query([])?;
             let mut zeros = Vec::new();
-            while let Some(row) = result.next()? {
-                let chunk_rowid: i64 = row.get(0)?;
-                let document = match row.get::<_, Option<i64>>(1)? {
+            SqliteVectorIndex.scan_quantized(connection, None, None, &mut |row| {
+                let document = match row.document_rowid {
                     None => NO_DOCUMENT,
                     Some(rowid) => document_index
                         .get(&rowid)
                         .copied()
                         .unwrap_or(UNKNOWN_DOCUMENT),
                 };
-                match row.get_ref(2)? {
-                    ValueRef::Blob(blob) if !blob.is_empty() => {
+                match row.quantized {
+                    Some(blob) if !blob.is_empty() => {
                         if dimension == 0 {
                             dimension = blob.len();
                             zeros = vec![0.0_f32; dimension];
                         }
                         if blob.len() == dimension {
-                            rows.push((chunk_rowid, document));
+                            rows.push((row.chunk_rowid, document));
                             quantized.extend(blob.iter().map(|value| *value as i8));
-                            // The scan's own lanes, so the score is bit-identical.
                             norms.push(quantized_norm(&zeros, blob));
                         } else {
-                            irregular.push((chunk_rowid, document, Some(blob.into())));
+                            irregular.push((row.chunk_rowid, document, Some(blob.into())));
                         }
                     }
-                    _ => irregular.push((chunk_rowid, document, None)),
+                    _ => irregular.push((row.chunk_rowid, document, None)),
                 }
-            }
+                Ok(())
+            })?;
         }
         let resident_bytes = document_index.capacity() * (8 + 4 + 8)
             + document_project.capacity() * 4 * 3

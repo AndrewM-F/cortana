@@ -121,12 +121,11 @@ impl Store {
         let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         delete_document_chunk_fts(&transaction, &id)?;
-        transaction
-            .prepare_cached("DELETE FROM chunks WHERE document_id=?1")?
-            .execute([&id])?;
+        self.vector_index.delete_chunks(&transaction, &id)?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
             insert_ordinal_chunk(
+                self.vector_index.as_ref(),
                 &transaction,
                 &id,
                 ordinal,
@@ -176,7 +175,7 @@ impl Store {
                 "embedding model differs from this index (configured fingerprint: {expected_fingerprint})"
             );
         }
-        if Self::preembedded_upsert_is_unchanged(&transaction, &id, &hash, document, chunks)? {
+        if self.preembedded_upsert_is_unchanged(&transaction, &id, &hash, document, chunks)? {
             if let Some(fingerprint) = embedding_fingerprint {
                 for (content, embedding) in chunks {
                     cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
@@ -189,7 +188,8 @@ impl Store {
         let existing_chunks = if chunks.is_empty() {
             None
         } else {
-            stored_chunks_with_matching_content(&transaction, &id, chunks)?
+            self.vector_index
+                .stored_chunks_with_matching_content(&transaction, &id, chunks)?
         };
         if let Some(existing_chunks) = existing_chunks {
             // The pre-embedded format carries ordered text and vectors, but no
@@ -212,16 +212,8 @@ impl Store {
             }
             for (existing, (content, embedding)) in existing_chunks.iter().zip(chunks) {
                 if !same_embedding_bits(&existing.embedding, embedding) {
-                    transaction.execute(
-                        "UPDATE chunks SET embedding_json='[]',embedding_blob=?2 WHERE id=?1",
-                        params![existing.id, encode_embedding(embedding)],
-                    )?;
-                    transaction
-                        .prepare_cached(
-                            "UPDATE chunk_vectors SET quantized=?2
-                             WHERE chunk_rowid=(SELECT rowid FROM chunks WHERE id=?1)",
-                        )?
-                        .execute(params![existing.id, quantize_embedding(embedding)])?;
+                    self.vector_index
+                        .replace(&transaction, &existing.id, embedding)?;
                 }
                 if let Some(fingerprint) = embedding_fingerprint {
                     cache_embedding_with_connection(&transaction, fingerprint, content, embedding)?;
@@ -238,12 +230,11 @@ impl Store {
         // this import contract, so replace the complete derived chunk set.
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         delete_document_chunk_fts(&transaction, &id)?;
-        transaction
-            .prepare_cached("DELETE FROM chunks WHERE document_id=?1")?
-            .execute([&id])?;
+        self.vector_index.delete_chunks(&transaction, &id)?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (ordinal, (content, embedding)) in chunks.iter().enumerate() {
             insert_ordinal_chunk(
+                self.vector_index.as_ref(),
                 &transaction,
                 &id,
                 ordinal,
@@ -263,6 +254,7 @@ impl Store {
     }
 
     fn preembedded_upsert_is_unchanged(
+        &self,
         connection: &Connection,
         id: &str,
         hash: &str,
@@ -284,7 +276,9 @@ impl Store {
         // mutations update chunks and FTS in one transaction; identical
         // imports rely on that invariant, and externally damaged FTS is not
         // repaired by this no-op path.
-        let Some(existing_chunks) = stored_chunks_with_matching_content(connection, id, chunks)?
+        let Some(existing_chunks) = self
+            .vector_index
+            .stored_chunks_with_matching_content(connection, id, chunks)?
         else {
             return Ok(false);
         };
@@ -333,6 +327,7 @@ impl Store {
                 )?;
             }
             insert_ordinal_chunk(
+                self.vector_index.as_ref(),
                 &transaction,
                 &id,
                 0,
@@ -368,34 +363,14 @@ impl Store {
         let transaction = connection.transaction()?;
         Self::enforce_tenant_quota(&transaction, &id, document.content.len() as u64)?;
         delete_document_chunk_fts(&transaction, &id)?;
-        transaction
-            .prepare_cached("DELETE FROM chunks WHERE document_id=?1")?
-            .execute([&id])?;
+        self.vector_index.delete_chunks(&transaction, &id)?;
         write_document_and_links(&transaction, &id, &hash, document)?;
         for (spec, embedding) in chunks {
             let chunk_id = format!("{id}:{}", spec.key);
-            transaction.prepare_cached(
-                "INSERT INTO chunks(
-                   id,document_id,ordinal,content,embedding_json,embedding_blob,
-                   chunk_key,strategy,parent_key,previous_key,next_key,start_byte,end_byte,policy_version
-                 ) VALUES(?1,?2,?3,?4,'[]',?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            )?
-            .execute(params![
-                    chunk_id,
-                    id,
-                    spec.ordinal as i64,
-                    &spec.content,
-                    encode_embedding(embedding),
-                    &spec.key,
-                    spec.strategy.as_str(),
-                    &spec.parent_key,
-                    spec.previous_key.as_deref(),
-                    spec.next_key.as_deref(),
-                    spec.start_byte as i64,
-                    spec.end_byte as i64,
-                    spec.policy_version,
-                ])?;
+            self.vector_index
+                .insert_structured(&transaction, &chunk_id, &id, spec, embedding)?;
             index_inserted_chunk(
+                self.vector_index.as_ref(),
                 &transaction,
                 &id,
                 &chunk_id,
@@ -1080,17 +1055,7 @@ impl Store {
         source: Option<&str>,
     ) -> Result<Vec<StoredChunk>> {
         let connection = self.reader();
-        let mut statement = connection.prepare(&format!(
-            "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
-                    c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,
-                    c.parent_key,c.previous_key,c.next_key,d.metadata_json
-             FROM chunks c JOIN documents d ON d.id=c.document_id
-             WHERE {}",
-            document_scope_filter(project, source)
-        ))?;
-        let rows = statement.query_map(params![project, source], row_to_chunk)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        self.vector_index.all_chunks(&connection, project, source)
     }
 
     pub fn public_acl_summary(&self) -> Result<Vec<PublicAclSummary>> {
@@ -1396,6 +1361,7 @@ impl PendingChunkFtsDeletes {
 /// row that a damaged index might still hold for a reused rowid instead of
 /// failing the ingest.
 fn index_inserted_chunk(
+    vector_index: &dyn VectorIndex,
     connection: &Connection,
     document_id: &str,
     chunk_id: &str,
@@ -1410,17 +1376,12 @@ fn index_inserted_chunk(
              VALUES(?1,?2,?3,?4)",
         )?
         .execute(params![rowid, chunk_id, title, content])?;
-    connection
-        .prepare_cached(
-            "INSERT OR REPLACE INTO chunk_vectors(chunk_rowid,document_rowid,quantized)
-             VALUES(?1,(SELECT rowid FROM documents WHERE id=?2),?3)",
-        )?
-        .execute(params![rowid, document_id, quantize_embedding(embedding)])?;
-    Ok(())
+    vector_index.put(connection, rowid, document_id, embedding)
 }
 
 /// Insert one ordinal-keyed chunk (`{document_id}:{ordinal}`) and its FTS row.
 fn insert_ordinal_chunk(
+    vector_index: &dyn VectorIndex,
     connection: &Connection,
     document_id: &str,
     ordinal: usize,
@@ -1429,20 +1390,16 @@ fn insert_ordinal_chunk(
     embedding: &[f32],
 ) -> Result<()> {
     let chunk_id = format!("{document_id}:{ordinal}");
-    connection
-        .prepare_cached(
-            "INSERT INTO chunks(
-               id,document_id,ordinal,content,embedding_json,embedding_blob
-             ) VALUES(?1,?2,?3,?4,'[]',?5)",
-        )?
-        .execute(params![
-            chunk_id,
-            document_id,
-            i64::try_from(ordinal).unwrap_or(i64::MAX),
-            content,
-            encode_embedding(embedding)
-        ])?;
+    vector_index.insert_ordinal(
+        connection,
+        &chunk_id,
+        document_id,
+        ordinal,
+        content,
+        embedding,
+    )?;
     index_inserted_chunk(
+        vector_index,
         connection,
         document_id,
         &chunk_id,

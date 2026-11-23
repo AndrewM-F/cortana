@@ -2720,7 +2720,7 @@ fn status_source_stats_use_covering_indexes() {
         ),
         (
             "chunks",
-            CHUNK_COUNTS_QUERY,
+            vector_index::CHUNK_COUNTS_QUERY,
             "USING COVERING INDEX idx_chunk_vectors_document",
         ),
     ] {
