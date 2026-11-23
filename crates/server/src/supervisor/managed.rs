@@ -10,6 +10,8 @@ use cortana_core::{
 };
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
+pub(crate) mod native;
+
 #[derive(Clone)]
 pub(super) struct ManagedRequest {
     config: ManagedRuntimeConfig,
@@ -29,7 +31,30 @@ pub(super) struct ManagedLaunch {
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<OsString, OsString>,
     pub _binding: VerifiedRuntimeBinding,
-    pub _worker: VerifiedModelEnvironment,
+    pub _worker: WorkerLease,
+}
+
+pub(crate) enum WorkerLease {
+    Python {
+        _environment: VerifiedModelEnvironment,
+    },
+    #[cfg(unix)]
+    Native(cortana_core::runtime_install::RuntimeUseLease),
+}
+
+#[cfg(unix)]
+impl WorkerLease {
+    pub(super) fn inherited_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        match self {
+            Self::Python { _environment } => _environment.as_raw_fd(),
+            Self::Native(worker) => worker.as_raw_fd(),
+        }
+    }
+
+    pub(super) fn is_native(&self) -> bool {
+        matches!(self, Self::Native(_))
+    }
 }
 
 impl ManagedRequest {
@@ -144,10 +169,11 @@ impl ManagedRequest {
         keys: &[cortana_core::addon::TrustedAddonKey],
         cancellation: &DownloadCancellation,
     ) -> Result<ManagedLaunch> {
-        let (profile, device) =
-            python_backend(self.config.selection.backend, self.config.device_index)?;
         ensure!(
-            self.config.selection.runtime == "sentence-transformers",
+            matches!(
+                self.config.selection.runtime.as_str(),
+                "sentence-transformers" | "llama-cpp"
+            ),
             "managed_runtime_engine_unavailable"
         );
         let store = ModelDownloadStore::open(&self.data, 0)?;
@@ -170,11 +196,22 @@ impl ManagedRequest {
                 .is_none_or(|revision| revision == &binding.identity().source_revision),
             "managed_runtime_revision_mismatch"
         );
+        if self.config.native.is_some() {
+            return native::launch(self, binding).await;
+        }
+        let (profile, device) =
+            python_backend(self.config.selection.backend, self.config.device_index)?;
         let worker = VerifiedModelEnvironment::open(
             &self.data,
-            &self.config.environment,
+            self.config
+                .environment
+                .as_deref()
+                .context("managed_runtime_environment_missing")?,
             profile,
-            &self.config.adapter_sha256,
+            self.config
+                .adapter_sha256
+                .as_deref()
+                .context("managed_runtime_adapter_missing")?,
         )?;
         let mut environment = BTreeMap::new();
         // Inherit only platform essentials; source credentials and Python injection variables stay out.
@@ -249,7 +286,9 @@ impl ManagedRequest {
             ],
             environment,
             _binding: binding,
-            _worker: worker,
+            _worker: WorkerLease::Python {
+                _environment: worker,
+            },
         })
     }
 }
@@ -433,7 +472,7 @@ mod tests {
         managed.selection.catalog_digest = catalog.digest().into();
         managed.selection.model_id = model.id.clone();
         managed.selection.context_tokens = 32;
-        managed.adapter_sha256 = adapter_digest;
+        managed.adapter_sha256 = Some(adapter_digest);
         let identity = ManagedModelIdentity {
             contract_version: model_runtime::IDENTITY_CONTRACT.into(),
             catalog_digest: catalog.digest().into(),

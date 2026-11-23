@@ -50,33 +50,66 @@ async fn inspect_with_probe(
             let Ok(binding) = supervisor::managed_binding_digest(managed, alias, endpoint) else {
                 return check("runtime_config_invalid", DoctorState::Failed);
             };
-            if managed.selection.runtime != "sentence-transformers" {
-                return check("runtime_engine_unavailable", DoctorState::NotChecked);
-            }
-            let Ok((backend, _)) =
-                supervisor::managed_python_backend(managed.selection.backend, managed.device_index)
-            else {
-                return check("runtime_backend_unavailable", DoctorState::NotChecked);
-            };
-            let data = config.data_dir.clone();
-            let environment = managed.environment.clone();
-            let adapter = managed.adapter_sha256.clone();
-            let worker = tokio::task::spawn_blocking(move || {
-                match std::fs::symlink_metadata(data.join("python-environments").join(&environment))
+            let _worker = if managed.native.is_some() {
+                #[cfg(unix)]
                 {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(check("runtime_environment_missing", DoctorState::Failed));
+                    match supervisor::open_native_worker(managed, &config.data_dir).await {
+                        Ok(Some((lease, _))) => supervisor::WorkerLease::Native(lease),
+                        Ok(None) => {
+                            return check(
+                                "runtime_native_installation_missing",
+                                DoctorState::Failed,
+                            );
+                        }
+                        Err(_) => {
+                            return check(
+                                "runtime_native_installation_unverified",
+                                DoctorState::NotChecked,
+                            );
+                        }
                     }
-                    _ => {}
                 }
-                VerifiedModelEnvironment::open(&data, &environment, backend, &adapter)
-                    .map_err(|_| check("runtime_environment_unverified", DoctorState::NotChecked))
-            })
-            .await;
-            let _worker = match worker {
-                Ok(Ok(worker)) => worker,
-                Ok(Err(check)) => return check,
-                Err(_) => return check("runtime_environment_unverified", DoctorState::NotChecked),
+                #[cfg(not(unix))]
+                return check("runtime_engine_unavailable", DoctorState::NotChecked);
+            } else {
+                if managed.selection.runtime != "sentence-transformers" {
+                    return check("runtime_engine_unavailable", DoctorState::NotChecked);
+                }
+                let Ok((backend, _)) = supervisor::managed_python_backend(
+                    managed.selection.backend,
+                    managed.device_index,
+                ) else {
+                    return check("runtime_backend_unavailable", DoctorState::NotChecked);
+                };
+                let (Some(environment), Some(adapter)) =
+                    (managed.environment.clone(), managed.adapter_sha256.clone())
+                else {
+                    return check("runtime_config_invalid", DoctorState::Failed);
+                };
+                let data = config.data_dir.clone();
+                let worker = tokio::task::spawn_blocking(move || {
+                    match std::fs::symlink_metadata(
+                        data.join("python-environments").join(&environment),
+                    ) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(check("runtime_environment_missing", DoctorState::Failed));
+                        }
+                        _ => {}
+                    }
+                    VerifiedModelEnvironment::open(&data, &environment, backend, &adapter).map_err(
+                        |_| check("runtime_environment_unverified", DoctorState::NotChecked),
+                    )
+                })
+                .await;
+                match worker {
+                    Ok(Ok(worker)) => supervisor::WorkerLease::Python {
+                        _environment: worker,
+                    },
+                    Ok(Err(check)) => return check,
+                    Err(_) => {
+                        return check("runtime_environment_unverified", DoctorState::NotChecked);
+                    }
+                }
             };
             let Ok(Ok(status)) = &status else {
                 return check("runtime_status_unavailable", DoctorState::NotChecked);
@@ -202,11 +235,11 @@ mod tests {
         let mut config = config(directory.path());
         let managed = config.embedding.service.managed.as_mut().unwrap();
         let adapter = b"synthetic non-executable adapter";
-        managed.adapter_sha256 = cortana_core::util::sha256_hex(adapter);
+        managed.adapter_sha256 = Some(cortana_core::util::sha256_hex(adapter));
         let environment = directory
             .path()
             .join("python-environments")
-            .join(&managed.environment);
+            .join(managed.environment.as_deref().unwrap());
         let relative = if cfg!(windows) {
             "environment/Scripts/python.exe"
         } else {
@@ -258,13 +291,15 @@ mod tests {
         assert_eq!(check.state, DoctorState::Passed);
         assert_eq!(roles[0].code, "runtime_healthy");
         let environment = directory.path().join("python-environments").join(
-            &config
+            config
                 .embedding
                 .service
                 .managed
                 .as_ref()
                 .unwrap()
-                .environment,
+                .environment
+                .as_deref()
+                .unwrap(),
         );
         assert!(!environment.join("cache").exists());
         assert_eq!(std::fs::read(&path).unwrap(), before);
