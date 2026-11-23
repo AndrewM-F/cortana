@@ -76,6 +76,9 @@ pub struct DoctorStoreReport {
     pub full_integrity: DoctorIntegrityState,
     #[serde(default)]
     pub embedding_generation: DoctorGenerationState,
+    /// The read-only snapshot proved an unrecorded index safe to initialize.
+    #[serde(skip)]
+    pub unrecorded_generation_is_empty: bool,
 }
 
 /// Open an existing database read-only and validate only small metadata and a
@@ -209,6 +212,7 @@ fn probe_database_with_deadline(
                 Some(snapshot.sampled_chunks),
             );
             report.embedding_generation = snapshot.embedding_generation;
+            report.unrecorded_generation_is_empty = snapshot.unrecorded_generation_is_empty;
             report
         }
         Err(DoctorProbeFailure::TimedOut) => doctor_report(
@@ -319,6 +323,7 @@ fn doctor_report(
         corpus_revision,
         full_integrity: DoctorIntegrityState::NotChecked,
         embedding_generation: DoctorGenerationState::NotChecked,
+        unrecorded_generation_is_empty: false,
     }
 }
 
@@ -354,6 +359,7 @@ struct DoctorSnapshot {
     indexed_dimension: Option<usize>,
     sampled_chunks: usize,
     embedding_generation: DoctorGenerationState,
+    unrecorded_generation_is_empty: bool,
 }
 
 fn check_read_only_database(
@@ -414,6 +420,9 @@ fn check_read_only_database_with(
     }
     let expected_dimension = configured_dimension.or(indexed_dimension);
     let sampled_chunks = read_doctor_vectors(&snapshot, expected_dimension, indexed_dimension)?;
+    let unrecorded_generation_is_empty = embedding_generation == DoctorGenerationState::Unrecorded
+        && super::embeddings::embedding_generation_has_data(&snapshot)
+            .is_ok_and(|populated| !populated);
     if let Some(deadline) = integrity_deadline {
         check_sqlite_integrity(&snapshot, deadline, MAX_DOCTOR_INTEGRITY_BYTES)?;
     }
@@ -422,6 +431,7 @@ fn check_read_only_database_with(
         indexed_dimension,
         sampled_chunks,
         embedding_generation,
+        unrecorded_generation_is_empty,
     })
 }
 
@@ -1259,6 +1269,7 @@ mod tests {
                 indexed_dimension: Some(16),
                 sampled_chunks: 1,
                 embedding_generation: DoctorGenerationState::Matching,
+                unrecorded_generation_is_empty: false,
             }
         );
         let writer = store.writer();
