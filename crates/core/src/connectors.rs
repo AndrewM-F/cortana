@@ -12,6 +12,8 @@ use serde_json::json;
 use crate::code_intelligence::{inspect_repository, is_generated_or_vendor};
 use crate::model::Document;
 
+mod starlight;
+
 const TEXT_EXTENSIONS: &[&str] = &[
     "c", "cc", "cpp", "cs", "css", "go", "h", "hpp", "html", "java", "js", "jsx", "json", "kt",
     "md", "mdx", "mjs", "py", "rb", "rs", "rst", "sh", "sol", "sql", "swift", "toml", "ts", "tsx",
@@ -199,6 +201,7 @@ pub fn filesystem_document_iter_with_options(
     let filter_excludes = excludes.to_vec();
     let document_root = canonical_root.clone();
     let repository = inspect_repository(&canonical_root)?;
+    let starlight = starlight::StarlightSite::detect(&canonical_root);
     let source = source.to_string();
     let project = project.to_string();
     let iterator = WalkBuilder::new(&canonical_root)
@@ -221,7 +224,14 @@ pub fn filesystem_document_iter_with_options(
         .filter_map(move |entry| match entry {
             Err(error) => Some(Err(error.into())),
             Ok(entry) => {
-                match filesystem_document(&entry, &document_root, &source, &project, &repository) {
+                match filesystem_document(
+                    &entry,
+                    &document_root,
+                    &source,
+                    &project,
+                    &repository,
+                    starlight.as_ref(),
+                ) {
                     Ok(Some(document)) => Some(Ok(document)),
                     Ok(None) => None,
                     Err(error) => Some(Err(error)),
@@ -237,6 +247,7 @@ fn filesystem_document(
     source: &str,
     project: &str,
     repository: &crate::code_intelligence::RepositoryIdentity,
+    starlight: Option<&starlight::StarlightSite>,
 ) -> Result<Option<Document>> {
     let path = entry.path();
     if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_text(path) {
@@ -304,6 +315,13 @@ fn filesystem_document(
         code["vendor"] = json!(vendor);
         document_metadata["code"] = code;
     }
+    let title = if let Some(page) = starlight.and_then(|site| site.page(relative, &content)) {
+        uri = page.url;
+        document_metadata["starlight"] = page.metadata;
+        page.title
+    } else {
+        relative_text.clone()
+    };
     Ok(Some(Document {
         source: source.to_string(),
         source_id: if is_code {
@@ -311,7 +329,7 @@ fn filesystem_document(
         } else {
             relative_text.clone()
         },
-        title: relative_text,
+        title,
         content,
         uri: Some(uri.to_string()),
         updated_at,
