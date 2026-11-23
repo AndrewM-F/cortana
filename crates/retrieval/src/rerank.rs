@@ -13,7 +13,7 @@ const MAX_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct RerankedDocument {
     pub index: usize,
     pub score: f32,
@@ -28,6 +28,7 @@ pub trait Reranker: Send + Sync {
 pub struct LocalReranker {
     client: Client,
     endpoint: Url,
+    protocol: RerankProtocol,
     model: String,
     fingerprint: String,
     token: String,
@@ -45,6 +46,45 @@ struct Response {
 struct Score {
     index: usize,
     relevance_score: f32,
+}
+
+enum RerankProtocol {
+    LlamaCpp,
+    Tei,
+}
+
+impl RerankProtocol {
+    fn request_body(&self, query: &str, model: &str, documents: &[String]) -> serde_json::Value {
+        match self {
+            Self::LlamaCpp => serde_json::json!({
+                "model": model, "query": query, "documents": documents, "top_n": documents.len(),
+            }),
+            Self::Tei => serde_json::json!({
+                "query": query, "texts": documents, "return_text": false,
+            }),
+        }
+    }
+
+    fn decode_scores(&self, body: &[u8], model: &str) -> Result<Vec<RerankedDocument>> {
+        match self {
+            Self::LlamaCpp => {
+                let response: Response = serde_json::from_slice(body)?;
+                ensure!(
+                    response.model == model,
+                    "local reranker returned the wrong model"
+                );
+                Ok(response
+                    .results
+                    .into_iter()
+                    .map(|score| RerankedDocument {
+                        index: score.index,
+                        score: score.relevance_score,
+                    })
+                    .collect())
+            }
+            Self::Tei => Ok(serde_json::from_slice(body)?),
+        }
+    }
 }
 
 pub fn configured_reranker(
@@ -102,11 +142,16 @@ impl LocalReranker {
                 && address.is_ok_and(|ip| ip.is_loopback())
                 && endpoint.username().is_empty()
                 && endpoint.password().is_none()
-                && endpoint.path() == "/v1/rerank"
+                && matches!(endpoint.path(), "/v1/rerank" | "/rerank")
                 && endpoint.query().is_none()
                 && endpoint.fragment().is_none(),
             "local reranker requires an unambiguous loopback endpoint"
         );
+        let protocol = if endpoint.path() == "/rerank" {
+            RerankProtocol::Tei
+        } else {
+            RerankProtocol::LlamaCpp
+        };
         ensure!(
             !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
             "local reranker model identity is invalid"
@@ -144,6 +189,7 @@ impl LocalReranker {
                 .timeout(timeout)
                 .build()?,
             endpoint,
+            protocol,
             model: model.into(),
             fingerprint,
             token,
@@ -154,9 +200,7 @@ impl LocalReranker {
 
     async fn request(&self, query: &str, documents: &[String]) -> Result<Vec<RerankedDocument>> {
         let _permit = self.concurrency.acquire().await?;
-        let body = serde_json::to_vec(
-            &serde_json::json!({"model":self.model,"query":query,"documents":documents,"top_n":documents.len()}),
-        )?;
+        let body = serde_json::to_vec(&self.protocol.request_body(query, &self.model, documents))?;
         ensure!(
             body.len() <= MAX_REQUEST_BYTES,
             "local reranker request exceeds its limit"
@@ -187,25 +231,18 @@ impl LocalReranker {
             );
             body.extend_from_slice(&chunk);
         }
-        let response: Response = serde_json::from_slice(&body)?;
+        let mut results = self.protocol.decode_scores(&body, &self.model)?;
         ensure!(
-            response.model == self.model && response.results.len() == documents.len(),
-            "local reranker returned the wrong model or result count"
+            results.len() == documents.len(),
+            "local reranker returned the wrong result count"
         );
         let mut seen = [false; MAX_DOCUMENTS];
-        let mut results = Vec::with_capacity(response.results.len());
-        for score in response.results {
+        for score in &results {
             ensure!(
-                score.index < documents.len()
-                    && !seen[score.index]
-                    && score.relevance_score.is_finite(),
+                score.index < documents.len() && !seen[score.index] && score.score.is_finite(),
                 "local reranker returned invalid scores or indices"
             );
             seen[score.index] = true;
-            results.push(RerankedDocument {
-                index: score.index,
-                score: score.relevance_score,
-            });
         }
         results.sort_by(|a, b| {
             b.score
@@ -302,6 +339,40 @@ mod tests {
 
     const TOKEN: &str = "synthetic_only_reranking_fixture_not_a_live_key_1234";
     const REVISION: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn tei_protocol_uses_texts_and_reads_native_ranks() {
+        let texts = ["weak match".to_string(), "strong match".to_string()];
+        let protocol = RerankProtocol::Tei;
+        let body = protocol.request_body("release", "fixture", &texts);
+        assert_eq!(
+            body,
+            json!({
+                "query": "release", "texts": texts, "return_text": false,
+            })
+        );
+        let ranks = protocol
+            .decode_scores(
+                br#"[{"index":1,"score":0.92},{"index":0,"score":0.12}]"#,
+                "fixture",
+            )
+            .unwrap();
+        assert_eq!(
+            ranks[0],
+            RerankedDocument {
+                index: 1,
+                score: 0.92
+            }
+        );
+        assert!(
+            protocol
+                .decode_scores(
+                    br#"{"model":"fixture","results":[{"index":0,"relevance_score":0.1}]}"#,
+                    "fixture"
+                )
+                .is_err()
+        );
+    }
 
     struct Server(tokio::task::JoinHandle<()>);
     impl Drop for Server {
