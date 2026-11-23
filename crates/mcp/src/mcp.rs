@@ -286,6 +286,7 @@ struct ValidationState {
 #[derive(Clone)]
 enum PrincipalSource {
     Static(Principal),
+    AuthorizedHttp(Principal),
     Reloadable {
         config_path: PathBuf,
         token_env: String,
@@ -352,7 +353,9 @@ fn policy_stamps(
 impl PrincipalSource {
     fn resolve(&self) -> anyhow::Result<(Principal, Option<crate::config::AuthRateLimitConfig>)> {
         match self {
-            Self::Static(principal) => Ok((principal.clone(), None)),
+            Self::Static(principal) | Self::AuthorizedHttp(principal) => {
+                Ok((principal.clone(), None))
+            }
             Self::Reloadable {
                 config_path,
                 token_env,
@@ -445,6 +448,12 @@ impl BrainServer {
         self
     }
 
+    /// Used by the HTTP transport after shared bearer authentication and rate limiting.
+    pub fn with_authorized_http_principal(mut self, principal: Principal) -> Self {
+        self.principal = PrincipalSource::AuthorizedHttp(principal);
+        self
+    }
+
     pub fn with_memory_defaults(mut self, confidence: f32, importance: f32) -> Self {
         self.memory_defaults = crate::memory::MemoryDefaults {
             confidence,
@@ -481,6 +490,9 @@ impl BrainServer {
     }
 
     fn resolve_principal(&self) -> anyhow::Result<Principal> {
+        if let PrincipalSource::AuthorizedHttp(principal) = &self.principal {
+            return Ok(principal.clone());
+        }
         let (principal, rate_limit) = self.principal.resolve()?;
         if let Some(rate_limit) = rate_limit {
             self.rate_limiter.reconfigure(rate_limit)?;

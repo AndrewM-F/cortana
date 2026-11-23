@@ -67,6 +67,44 @@ mod cli;
 
 use cli::*;
 
+fn configured_mcp(
+    config: &Config,
+    store: Store,
+    embedder: std::sync::Arc<dyn Embedder>,
+    reranker: Option<std::sync::Arc<dyn cortana::rerank::Reranker>>,
+) -> mcp::BrainServer {
+    let (code_sources, message_sources) = mcp_source_groups(config);
+    let mut configured_sources = config
+        .sources
+        .iter()
+        .map(|source| source_status::configured_source_status(config, source))
+        .collect::<Vec<_>>();
+    let validation_fingerprints = source_status::validation_fingerprints(config);
+    if let Err(message) = source_status::refresh_source_validations(
+        &mut configured_sources,
+        &config.data_dir,
+        config.ingestion.validation_max_age_hours,
+        &validation_fingerprints,
+    ) {
+        tracing::warn!(%message, "failed to load source validation state for MCP status");
+    }
+    mcp::BrainServer::new(store, embedder)
+        .with_audit_limit(config.auth.audit_max_events)
+        .with_memory_defaults(
+            config.memory.default_confidence,
+            config.memory.default_importance,
+        )
+        .with_retrieval_tuning(config.query.retrieval_tuning())
+        .with_reranker(reranker)
+        .with_source_groups(code_sources, message_sources)
+        .with_configured_sources(configured_sources)
+        .with_validation_state(
+            config.data_dir.clone(),
+            config.ingestion.validation_max_age_hours,
+            validation_fingerprints,
+        )
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CONNECTOR_SUPERVISOR_ARG))
@@ -958,8 +996,10 @@ async fn run(cli: Cli) -> Result<()> {
                 query_model,
                 config.query.clone(),
             );
+            let brain = configured_mcp(&config, store.clone(), embedder.clone(), reranker.clone());
             api::serve(
                 api::AppState::new(store, embedder)
+                    .with_mcp(brain)
                     .with_config(&config, service::sync_job_installed())
                     .with_answer_engine(answer)
                     .with_reranker(reranker)
@@ -973,21 +1013,6 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Some(Command::Mcp { token_env }) => {
-            let (code_sources, message_sources) = mcp_source_groups(&config);
-            let mut configured_sources = config
-                .sources
-                .iter()
-                .map(|source| source_status::configured_source_status(&config, source))
-                .collect::<Vec<_>>();
-            let validation_fingerprints = source_status::validation_fingerprints(&config);
-            if let Err(message) = source_status::refresh_source_validations(
-                &mut configured_sources,
-                &config.data_dir,
-                config.ingestion.validation_max_age_hours,
-                &validation_fingerprints,
-            ) {
-                tracing::warn!(%message, "failed to load source validation state for MCP status");
-            }
             let reloadable_token_env = token_env.clone();
             let principal = if let Some(name) = token_env {
                 let token = config
@@ -1003,23 +1028,9 @@ async fn run(cli: Cli) -> Result<()> {
                 cortana::auth::Principal::local("local-mcp")
             };
             let reranker = cortana::rerank::configured_reranker_from_config(&config)?;
-            let server = mcp::BrainServer::new(store, embedder)
+            let server = configured_mcp(&config, store, embedder, reranker)
                 .with_principal(principal)
-                .with_rate_limit(config.auth.rate_limit.clone())?
-                .with_audit_limit(config.auth.audit_max_events)
-                .with_memory_defaults(
-                    config.memory.default_confidence,
-                    config.memory.default_importance,
-                )
-                .with_retrieval_tuning(config.query.retrieval_tuning())
-                .with_reranker(reranker)
-                .with_source_groups(code_sources, message_sources)
-                .with_configured_sources(configured_sources)
-                .with_validation_state(
-                    config.data_dir.clone(),
-                    config.ingestion.validation_max_age_hours,
-                    validation_fingerprints,
-                );
+                .with_rate_limit(config.auth.rate_limit.clone())?;
             let server = if let Some(token_env) = reloadable_token_env {
                 server.with_reloadable_principal(config_path.clone(), token_env)
             } else {
