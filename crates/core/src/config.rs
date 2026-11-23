@@ -29,6 +29,7 @@ const SUPPORTED_SOURCE_KINDS: &[&str] = &[
     "google-calendar",
     "github",
     "gitlab",
+    "gitlab-activity",
     "slack",
     "discord",
     "external",
@@ -1029,7 +1030,7 @@ fn validate_source_definitions(config: &Config) -> Result<()> {
                 );
             }
         }
-        if source.kind == "gitlab" && source.enabled {
+        if matches!(source.kind.as_str(), "gitlab" | "gitlab-activity") && source.enabled {
             anyhow::ensure!(
                 !source.repositories.is_empty(),
                 "source `{}` requires at least one GitLab project",

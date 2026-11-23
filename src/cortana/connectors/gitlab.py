@@ -379,7 +379,12 @@ def _get(
                     next_page = None
                     if link is not None:
                         # Only reuse the pagination cursor. Provider links never select our host or path.
-                        next_page = httpx.URL(link["url"]).params.get("page_token")
+                        field = (
+                            "page_token"
+                            if params and params.get("pagination") == "keyset"
+                            else "page"
+                        )
+                        next_page = httpx.URL(link["url"]).params.get(field)
                         if not next_page or len(next_page) > 4096:
                             raise RuntimeError("GitLab API pagination cursor is invalid")
                     return bytes(body), next_page
