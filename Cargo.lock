@@ -775,6 +775,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "cc",
  "chrono",
  "cortana-core",
  "cortana-process-job",
