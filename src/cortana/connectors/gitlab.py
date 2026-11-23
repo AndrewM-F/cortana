@@ -9,8 +9,9 @@ import re
 import sqlite3
 import time
 from collections.abc import Iterator
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import quote
 
 import httpx
@@ -40,6 +41,117 @@ _MAX_BRANCHES = 8
 _PAGE_SIZE = 100
 _JSON_LIMIT = 2 * 1024 * 1024
 _MAX_CACHE_TREE_BYTES = 32 * 1024 * 1024
+_MAX_MEMBER_PAGES = 100
+
+
+class ProjectMember(TypedDict):
+    user_id: int
+    expires_at: str | None
+
+
+class ProjectMembership(TypedDict):
+    issuer: str
+    project_id: int
+    visibility: str
+    members: list[ProjectMember]
+
+
+def project_membership(
+    repository: str,
+    project_id: int,
+    *,
+    token_env: str = "GITLAB_TOKEN",
+    token_path: Path | None = None,
+    client: httpx.Client | None = None,
+) -> ProjectMembership:
+    selected = _selectors([repository])
+    path = next(iter(selected))
+    if type(project_id) is not int or project_id <= 0:
+        raise RuntimeError("GitLab permission refresh requires a positive numeric project identity")
+    token = _access_token(token_path, token_env, "GitLab")
+    if not token or not token.isascii():
+        raise RuntimeError("GitLab permission refresh requires a valid read_api token")
+    if client is not None:
+        return _project_membership(client, token, path, project_id)
+    with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as transport:
+        return _project_membership(transport, token, path, project_id)
+
+
+def _project_membership(
+    client: httpx.Client, token: str, path: str, project_id: int
+) -> ProjectMembership:
+    identity, _ = _get_json(client, token, "/user")
+    reader_id = identity.get("id") if isinstance(identity, dict) else None
+    if type(reader_id) is not int or reader_id <= 0:
+        raise RuntimeError("GitLab permission reader identity is invalid")
+    project, _ = _get_json(client, token, f"/projects/{quote(path, safe='')}")
+    if (
+        not isinstance(project, dict)
+        or type(project.get("id")) is not int
+        or project["id"] != project_id
+    ):
+        raise RuntimeError(
+            "GitLab project identity does not match the registered permission source"
+        )
+    visibility = project.get("visibility")
+    if visibility not in ("private", "internal", "public"):
+        raise RuntimeError("GitLab project visibility is invalid")
+
+    users: set[int] = set()
+    members: list[ProjectMember] = []
+    authorized_reader = False
+    today = datetime.now(UTC).date()
+    for page in range(1, _MAX_MEMBER_PAGES + 1):
+        rows, following = _get_json(
+            client,
+            token,
+            f"/projects/{project_id}/members/all",
+            {"page": page, "per_page": _PAGE_SIZE},
+        )
+        if not isinstance(rows, list) or len(rows) > _PAGE_SIZE or (not rows and following):
+            raise RuntimeError("GitLab membership page is invalid")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError("GitLab member is invalid")
+            user_id, level, state = row.get("id"), row.get("access_level"), row.get("state")
+            if (
+                type(user_id) is not int
+                or user_id <= 0
+                or user_id in users
+                or type(level) is not int
+                or not isinstance(state, str)
+                or "expires_at" not in row
+            ):
+                raise RuntimeError("GitLab member identity, access level or expiry is invalid")
+            users.add(user_id)
+            expires_at = row["expires_at"]
+            try:
+                expiry = None if expires_at is None else date.fromisoformat(expires_at)
+            except (TypeError, ValueError):
+                raise RuntimeError("GitLab member expiry is invalid") from None
+            if (
+                state != "active"
+                or row.get("membership_state", "active") != "active"
+                or (expiry is not None and expiry <= today)
+            ):
+                continue
+            if level in {20, 30, 40, 50}:
+                members.append(
+                    {"user_id": user_id, "expires_at": expiry.isoformat() if expiry else None}
+                )
+                authorized_reader |= user_id == reader_id and level in {40, 50}
+        if following is not None and following != str(page + 1):
+            raise RuntimeError("GitLab membership pagination did not advance")
+        if following is None and len(rows) < _PAGE_SIZE:
+            if not authorized_reader:
+                raise RuntimeError("GitLab permission reader must be an active project maintainer")
+            return {
+                "issuer": _ORIGIN,
+                "project_id": project_id,
+                "visibility": visibility,
+                "members": sorted(members, key=lambda entry: entry["user_id"]),
+            }
+    raise RuntimeError("GitLab project membership exceeds the page limit")
 
 
 def fetch(

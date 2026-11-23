@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -61,6 +61,9 @@ pub struct Config {
     pub workspaces: Vec<WorkspaceConfig>,
     #[serde(default, deserialize_with = "deserialize_sources")]
     pub sources: Vec<SourceConfig>,
+    /// Explicit upstream permission bindings keyed by configured source name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gitlab_projects: BTreeMap<String, GitLabProjectBinding>,
     #[serde(skip)]
     pub environment: HashMap<String, String>,
 }
@@ -442,9 +445,35 @@ pub struct ManagedAuthPrincipal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitlab_user: Option<GitLabUserIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     pub scopes: Vec<String>,
     pub acl: Vec<String>,
+}
+
+/// The upstream identity supported by the built-in GitLab connector.
+pub const GITLAB_ISSUER: &str = "https://gitlab.com";
+pub const GITLAB_ACL_PREFIX: &str = "gitlab-project:";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitLabUserIdentity {
+    pub issuer: String,
+    pub user_id: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitLabProjectBinding {
+    pub issuer: String,
+    pub project_id: i64,
+}
+
+impl GitLabProjectBinding {
+    pub fn acl(&self) -> String {
+        format!("{GITLAB_ACL_PREFIX}{}:{}", self.issuer, self.project_id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -781,6 +810,7 @@ impl Default for Config {
             runtime: RuntimeConfig::default(),
             workspaces: Vec::new(),
             sources: Vec::new(),
+            gitlab_projects: BTreeMap::new(),
             environment: HashMap::new(),
         }
     }
@@ -819,7 +849,66 @@ impl Config {
             *env_file = config_dir.join(&*env_file);
         }
         validate_source_definitions(&config)?;
+        config.validate_gitlab_projects()?;
         Ok(config)
+    }
+
+    pub fn validate_gitlab_projects(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.sources.iter().all(|source| source
+                .acl
+                .iter()
+                .all(|label| !label.starts_with(GITLAB_ACL_PREFIX))),
+            "GitLab project ACLs are reserved for verified membership"
+        );
+        if !self.gitlab_projects.is_empty() {
+            anyhow::ensure!(
+                !self.auth.allow_unauthenticated_loopback,
+                "GitLab permission deployments require authenticated HTTP"
+            );
+            anyhow::ensure!(
+                self.sources.iter().all(|source| !source.enabled
+                    || !matches!(source.kind.as_str(), "gitlab" | "gitlab-activity")
+                    || self.gitlab_projects.contains_key(&source.name)),
+                "every enabled GitLab source in a team deployment requires a permission binding"
+            );
+        }
+        anyhow::ensure!(
+            self.gitlab_projects.len() <= 128,
+            "too many GitLab permission bindings"
+        );
+        let mut indexed = HashSet::new();
+        for (name, binding) in &self.gitlab_projects {
+            let source = self
+                .sources
+                .iter()
+                .find(|source| &source.name == name)
+                .with_context(|| format!("unknown source in GitLab permission binding: {name}"))?;
+            anyhow::ensure!(
+                binding.issuer == GITLAB_ISSUER
+                    && binding.project_id > 0
+                    && matches!(source.kind.as_str(), "gitlab" | "gitlab-activity"),
+                "invalid GitLab permission binding for source {name}"
+            );
+            let repositories = source
+                .repositories
+                .iter()
+                .map(|entry| {
+                    entry
+                        .split_once('@')
+                        .map_or(entry.as_str(), |(path, _)| path)
+                })
+                .collect::<HashSet<_>>();
+            anyhow::ensure!(
+                repositories.len() == 1 && source.acl.is_empty(),
+                "GitLab permission source {name} must select one project and delegate its ACL to GitLab"
+            );
+            anyhow::ensure!(
+                indexed.insert((&source.kind, binding.project_id)),
+                "a team may index each GitLab project once per source kind"
+            );
+        }
+        Ok(())
     }
 
     pub fn database_path(&self) -> PathBuf {

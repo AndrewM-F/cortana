@@ -158,6 +158,7 @@ pub(crate) async fn configure(config_path: Option<&Path>, args: &ConnectArgs) ->
         let edit = ManagedPrincipalEdit::Mint {
             principal: principal.clone(),
             user: None,
+            gitlab_user: None,
             scopes: vec!["query".into(), "status".into()],
             acl: args.acl.clone(),
         };

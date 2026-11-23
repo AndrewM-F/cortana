@@ -16,7 +16,10 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::{
-    config::{AuthRateLimitConfig, Config, ManagedAuthPrincipal},
+    config::{
+        AuthRateLimitConfig, Config, GITLAB_ACL_PREFIX, GITLAB_ISSUER, GitLabUserIdentity,
+        ManagedAuthPrincipal,
+    },
     oauth_common,
 };
 
@@ -36,6 +39,8 @@ const MAX_RATE_LIMIT_BURST: u32 = 10_000;
 pub struct Principal {
     pub name: String,
     pub user: Option<String>,
+    gitlab_user: Option<GitLabUserIdentity>,
+    active_gitlab_acls: Arc<HashSet<String>>,
     scopes: HashSet<String>,
     acl: HashSet<String>,
     trusted_local_owner: bool,
@@ -46,6 +51,8 @@ impl Principal {
         Self {
             name: name.into(),
             user: None,
+            gitlab_user: None,
+            active_gitlab_acls: Arc::default(),
             scopes: [QUERY_SCOPE, STATUS_SCOPE, ADMIN_SCOPE, MEMORY_SCOPE]
                 .into_iter()
                 .map(str::to_string)
@@ -57,6 +64,23 @@ impl Principal {
 
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scopes.contains(scope)
+    }
+
+    pub fn gitlab_identity(&self) -> Option<&GitLabUserIdentity> {
+        self.gitlab_user.as_ref()
+    }
+
+    pub(crate) fn clear_gitlab_projects(&mut self) {
+        self.acl
+            .retain(|label| !label.starts_with(GITLAB_ACL_PREFIX));
+    }
+
+    pub(crate) fn grant_gitlab_projects(&mut self, labels: impl IntoIterator<Item = String>) {
+        self.acl.extend(
+            labels
+                .into_iter()
+                .filter(|label| self.active_gitlab_acls.contains(label)),
+        );
     }
 
     /// Admin credentials can inspect the complete local brain, including
@@ -166,6 +190,16 @@ impl AuthPolicy {
             disabled.len() == config.auth.disabled_principals.len(),
             "disabled auth principals must be unique"
         );
+        config.validate_gitlab_projects()?;
+        let active_gitlab_acls = Arc::new(
+            config
+                .sources
+                .iter()
+                .filter(|source| source.enabled)
+                .filter_map(|source| config.gitlab_projects.get(&source.name))
+                .map(|binding| binding.acl())
+                .collect::<HashSet<_>>(),
+        );
         for token in &config.auth.tokens {
             anyhow::ensure!(
                 !token.principal.trim().is_empty(),
@@ -191,6 +225,10 @@ impl AuthPolicy {
                 !acl.contains("*"),
                 "auth principal {} cannot use reserved acl \"*\"",
                 token.principal
+            );
+            anyhow::ensure!(
+                !acl.iter().any(|label| label.starts_with(GITLAB_ACL_PREFIX)),
+                "GitLab project ACLs come from verified membership"
             );
             if disabled.contains(&token.principal) {
                 continue;
@@ -246,6 +284,8 @@ impl AuthPolicy {
                 principal: Principal {
                     name: token.principal.clone(),
                     user: None,
+                    gitlab_user: None,
+                    active_gitlab_acls: Arc::default(),
                     scopes,
                     acl,
                     trusted_local_owner: false,
@@ -270,6 +310,7 @@ impl AuthPolicy {
             if let Some(user) = &managed.user {
                 validate_managed_user(user)?;
             }
+            validate_gitlab_user(managed.user.as_deref(), managed.gitlab_user.as_ref())?;
             anyhow::ensure!(
                 principals.insert(name.clone()),
                 "duplicate auth principal {name}"
@@ -285,6 +326,8 @@ impl AuthPolicy {
                     principal: Principal {
                         name: name.clone(),
                         user: managed.user.clone(),
+                        gitlab_user: managed.gitlab_user.clone(),
+                        active_gitlab_acls: active_gitlab_acls.clone(),
                         scopes: managed.scopes.iter().cloned().collect(),
                         acl: managed.acl.iter().cloned().collect(),
                         trusted_local_owner: false,
@@ -839,6 +882,16 @@ pub fn validate_managed_user(user: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_gitlab_user(user: Option<&str>, identity: Option<&GitLabUserIdentity>) -> Result<()> {
+    if let Some(identity) = identity {
+        anyhow::ensure!(
+            user.is_some() && identity.issuer == GITLAB_ISSUER && identity.user_id > 0,
+            "GitLab identity requires a managed user, a supported issuer and a positive numeric ID"
+        );
+    }
+    Ok(())
+}
+
 fn validate_managed_principal(name: &str, scopes: &[String], acl: &[String]) -> Result<()> {
     anyhow::ensure!(
         valid_managed_id(name) && name != OWNER_PRINCIPAL,
@@ -869,6 +922,8 @@ pub enum ManagedPrincipalEdit {
         principal: String,
         #[serde(default)]
         user: Option<String>,
+        #[serde(default)]
+        gitlab_user: Option<GitLabUserIdentity>,
         scopes: Vec<String>,
         acl: Vec<String>,
     },
@@ -899,6 +954,8 @@ pub struct ManagedPrincipalView {
     pub principal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitlab_user: Option<GitLabUserIdentity>,
     pub scopes: Vec<String>,
     pub acl: Vec<String>,
     pub active: bool,
@@ -909,6 +966,7 @@ impl ManagedPrincipalView {
         Self {
             principal,
             user: record.user.clone(),
+            gitlab_user: record.gitlab_user.clone(),
             scopes: record.scopes.clone(),
             acl: record.acl.clone(),
             active: record.digest.is_some(),
@@ -962,6 +1020,7 @@ pub fn edit_managed_principal(
         ManagedPrincipalEdit::Mint {
             principal,
             user,
+            gitlab_user,
             scopes,
             acl,
         } => {
@@ -969,6 +1028,7 @@ pub fn edit_managed_principal(
             if let Some(user) = &user {
                 validate_managed_user(user)?;
             }
+            validate_gitlab_user(user.as_deref(), gitlab_user.as_ref())?;
             anyhow::ensure!(
                 !records.contains_key(&principal),
                 "managed principal already exists"
@@ -980,6 +1040,7 @@ pub fn edit_managed_principal(
                 .or_insert(ManagedAuthPrincipal {
                     digest,
                     user,
+                    gitlab_user,
                     scopes,
                     acl,
                 });
@@ -1220,6 +1281,8 @@ mod tests {
         let wildcard_named = Principal {
             name: "wildcard-agent".into(),
             user: None,
+            gitlab_user: None,
+            active_gitlab_acls: Arc::default(),
             scopes: vec![QUERY_SCOPE.to_string()].into_iter().collect(),
             acl: vec!["*".to_string()].into_iter().collect(),
             trusted_local_owner: false,
@@ -1418,6 +1481,8 @@ mod tests {
         let principal = |name: &str, owner: bool| Principal {
             name: name.into(),
             user: None,
+            gitlab_user: None,
+            active_gitlab_acls: Arc::default(),
             scopes: if owner {
                 [ADMIN_SCOPE.to_string()].into_iter().collect()
             } else {
@@ -1444,6 +1509,8 @@ mod tests {
         let configured_admin_named_local_mcp = Principal {
             name: "local-mcp".into(),
             user: None,
+            gitlab_user: None,
+            active_gitlab_acls: Arc::default(),
             scopes: [ADMIN_SCOPE.to_string()].into_iter().collect(),
             acl: HashSet::new(),
             trusted_local_owner: false,

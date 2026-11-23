@@ -38,6 +38,7 @@ mod code_index;
 mod doctor;
 mod documents;
 mod embeddings;
+mod gitlab_permissions;
 mod locking;
 mod memories;
 mod memory_candidates;
@@ -47,6 +48,8 @@ mod stats;
 mod sync_state;
 mod vector_cache;
 mod vector_index;
+
+pub use gitlab_permissions::{GitLabMembershipSnapshot, GitLabPermissionRefresh};
 
 pub use self::audit::DEFAULT_AUDIT_MAX_EVENTS;
 pub use self::doctor::{
@@ -714,6 +717,12 @@ impl Store {
                principal TEXT NOT NULL, action TEXT NOT NULL, project TEXT, source TEXT,
                outcome TEXT NOT NULL, result_count INTEGER, latency_ms INTEGER NOT NULL,
                user TEXT);
+             CREATE TABLE IF NOT EXISTS gitlab_permission_snapshots(
+               acl TEXT PRIMARY KEY, issuer TEXT NOT NULL, attempt TEXT NOT NULL,
+               visibility TEXT, expires_at INTEGER);
+             CREATE TABLE IF NOT EXISTS gitlab_permission_members(
+               acl TEXT NOT NULL REFERENCES gitlab_permission_snapshots(acl) ON DELETE CASCADE,
+               user_id INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(user_id, acl));
              CREATE TABLE IF NOT EXISTS sync_journal(
                journal_id INTEGER PRIMARY KEY AUTOINCREMENT,
                object_kind TEXT NOT NULL,

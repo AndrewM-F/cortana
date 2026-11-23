@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use cortana::{
     auth::{ManagedPrincipalEdit, local_owner_token},
-    config::Config,
+    config::{Config, GITLAB_ISSUER, GitLabUserIdentity},
 };
 
 #[derive(Debug, Subcommand)]
@@ -19,6 +19,10 @@ pub(crate) enum PrincipalAction {
         principal: String,
         #[arg(long)]
         user: Option<String>,
+        #[arg(long, requires = "user")]
+        gitlab_user_id: Option<i64>,
+        #[arg(long, requires = "gitlab_user_id")]
+        gitlab_issuer: Option<String>,
         #[arg(long = "scope", value_delimiter = ',', default_values = ["query", "status"])]
         scopes: Vec<String>,
         #[arg(long = "acl", value_delimiter = ',')]
@@ -42,11 +46,19 @@ pub(crate) async fn manage(
         PrincipalAction::Mint {
             principal,
             user,
+            gitlab_user_id,
+            gitlab_issuer,
             scopes,
             acl,
         } => Some(ManagedPrincipalEdit::Mint {
             principal: principal.clone(),
             user: user.clone(),
+            gitlab_user: gitlab_user_id.map(|user_id| GitLabUserIdentity {
+                issuer: gitlab_issuer
+                    .clone()
+                    .unwrap_or_else(|| GITLAB_ISSUER.into()),
+                user_id,
+            }),
             scopes: scopes.clone(),
             acl: acl.clone(),
         }),

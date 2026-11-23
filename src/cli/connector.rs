@@ -372,10 +372,24 @@ pub(super) async fn run_connector_to_spool(
     document_cap: Option<usize>,
     no_cache: bool,
 ) -> Result<(PathBuf, PathBuf)> {
+    let command = configured_connector_command(config, source, document_cap, no_cache)?;
+    run_spooled_command(config, source, control, command).await
+}
+
+pub(super) async fn run_spooled_command(
+    config: &Config,
+    source: &SourceConfig,
+    control: &SourceControl<'_>,
+    mut command: Vec<String>,
+) -> Result<(PathBuf, PathBuf)> {
+    anyhow::ensure!(
+        !command.is_empty(),
+        "connector command for {} is empty",
+        source.name
+    );
     let timeout = Duration::from_secs(config.connectors.timeout_seconds.max(1))
         .min(control.remaining(&source.name)?);
     let started = std::time::Instant::now();
-    let mut command = configured_connector_command(config, source, document_cap, no_cache)?;
     let staging = prepare_connector_staging(&config.data_dir, true)?;
     let identifier = uuid::Uuid::new_v4();
     let spool = staging.join(format!("connector-{identifier}.jsonl"));

@@ -114,6 +114,17 @@ impl Store {
             let backup =
                 rusqlite::backup::Backup::new(&source_connection, &mut staging_connection)?;
             backup.run_to_completion(128, Duration::from_millis(10), None)?;
+            drop(backup);
+            let has_membership: bool = staging_connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                               WHERE type='table' AND name='gitlab_permission_snapshots')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_membership {
+                staging_connection
+                    .execute("UPDATE gitlab_permission_snapshots SET expires_at=NULL", [])?;
+            }
         }
         drop(source_connection);
         if source_sync.self_device.is_some() {
