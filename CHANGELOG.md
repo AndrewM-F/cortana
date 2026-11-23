@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.91.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.90.0...v0.91.0) (2026-11-23)
+
+
+### Features
+
+* **acl:** enforce GitLab membership on shared reads ([27a4f48](https://gitlab.com/adea-ai/ade/cortana/commit/27a4f48e5f0226a91c39c8506d021db84b5ec42f))
+* **agents:** add client setup and generated HTTP reference ([d3fe521](https://gitlab.com/adea-ai/ade/cortana/commit/d3fe52154258ba9696fd4fa470aef85d83d74f42)), refs [#183](https://gitlab.com/adea-ai/ade/cortana/issues/183)
+* **auth:** attribute managed principals to users ([40568dc](https://gitlab.com/adea-ai/ade/cortana/commit/40568dca9b91999698797718b9a127c5c63a5a03))
+* **auth:** manage hashed agent principal tokens ([8c455f6](https://gitlab.com/adea-ai/ade/cortana/commit/8c455f602a70a2566ac2908af91e6cab6641ec2f))
+* **deploy:** package Cortana for headless Linux ([aa2fa69](https://gitlab.com/adea-ai/ade/cortana/commit/aa2fa69d1746e0ba80b1a1a84fd0a442ed521a06))
+* **knowledge:** review stack, documents and memory ([3c7a038](https://gitlab.com/adea-ai/ade/cortana/commit/3c7a0383af03239e9740647cf48303b954cb824e))
+* **mcp:** bound encoded tool responses ([5969762](https://gitlab.com/adea-ai/ade/cortana/commit/596976244100a6e379e42b604722b83d50faf258))
+* **mcp:** serve authenticated streamable HTTP ([8e81a7d](https://gitlab.com/adea-ai/ade/cortana/commit/8e81a7dfb4e7a96ff8ef0339a91b6d035ab62f20))
+
+
+### Bug Fixes
+
+* **api:** require an explicit override for remote plaintext ([73825e0](https://gitlab.com/adea-ai/ade/cortana/commit/73825e0ebab5780ccb5d7cded2cf84c186829790))
+* **build:** select production mode for web bundles ([b08062f](https://gitlab.com/adea-ai/ade/cortana/commit/b08062f2a2229d58970e1832860d7cf02d6a2d46))
+* **desktop:** diagnose macOS smoke keychain availability ([b9ca529](https://gitlab.com/adea-ai/ade/cortana/commit/b9ca529949416474efc5341910159308a4db3e9e))
+* **desktop:** smoke-test the packaged macOS launcher ([2eaa41d](https://gitlab.com/adea-ai/ade/cortana/commit/2eaa41d28337c9f2a33173ecf7aaff783bc2e787))
+* **release:** install the macOS aws CLI from its pkg, not Homebrew ([f011fbf](https://gitlab.com/adea-ai/ade/cortana/commit/f011fbf62d31e254cdaf7f6ea3b1d7df2ebb69bb))
+* **retrieval:** preserve lexical search during vector outages ([e109660](https://gitlab.com/adea-ai/ade/cortana/commit/e109660154e0cc25d519ce9bc7ec0ff02f74dfb0))
+
+
+### Documentation
+
+* **design:** capture guided embedding setup ([e21f739](https://gitlab.com/adea-ai/ade/cortana/commit/e21f739b12b09a67cd2cf0ad2fe3996fd84c3b1a))
+
+
+### Tests
+
+* **release:** verify the headless OCI workflow ([67ae7fd](https://gitlab.com/adea-ai/ade/cortana/commit/67ae7fdffc22bfc725acd3dd67e31d091194575c))
+
 ## [0.90.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.89.0...v0.90.0) (2026-11-23)
 
 
