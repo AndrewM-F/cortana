@@ -48,6 +48,8 @@ export const BRIDGE_COMMANDS = [
   'desktop_native_runtime_uninstall',
   'desktop_hardware_probe',
   'desktop_model_setup_plan',
+  'desktop_model_activation_plan',
+  'desktop_model_activate',
   'desktop_model_license_accept',
   'desktop_model_license_status',
   'desktop_model_verify',
@@ -96,6 +98,8 @@ const SERVICE_RUN_MS = 5 * MINUTE
 export const BRIDGE_CALL_TIMEOUT_MS: Readonly<Partial<Record<string, number>>> = {
   desktop_hardware_probe: 20_000,
   desktop_model_setup_plan: 25_000,
+  desktop_model_activation_plan: 65_000,
+  desktop_model_activate: 65_000,
   desktop_model_license_accept: 40_000,
   desktop_model_license_status: 15_000,
   desktop_runtime_environment_list: 20_000,

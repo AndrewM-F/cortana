@@ -1176,6 +1176,11 @@ pub(crate) enum ModelAction {
         #[arg(long, help = "Destination directory; no files are created")]
         data_dir: PathBuf,
     },
+    /// Verify an installed pair for guided activation without changing settings.
+    ActivationPlan {
+        #[command(flatten)]
+        selection: ModelActivationArgs,
+    },
     /// Record explicit acceptance of the named model's signed license identity.
     AcceptLicense {
         model: String,
@@ -1204,6 +1209,24 @@ pub(crate) enum ModelAction {
         #[command(flatten)]
         selection: ModelSelection,
     },
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ModelActivationArgs {
+    #[arg(long)]
+    pub(crate) data_dir: PathBuf,
+    #[arg(long)]
+    pub(crate) resources: PathBuf,
+    #[arg(long)]
+    pub(crate) embedding_model: String,
+    #[arg(long)]
+    pub(crate) embedding_quantization: String,
+    #[arg(long, value_enum)]
+    pub(crate) embedding_backend: NativeRuntimeBackend,
+    #[arg(long)]
+    pub(crate) reranker_model: String,
+    #[arg(long)]
+    pub(crate) reranker_quantization: String,
 }
 
 #[derive(Debug, clap::Args)]

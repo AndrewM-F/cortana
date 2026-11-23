@@ -4,7 +4,8 @@ use cortana_core::{
     hardware::{self, Availability},
     runtime_install::{
         RuntimeArchitecture, RuntimeBackend, RuntimeHostProfile, RuntimeInspectionPlan,
-        RuntimeInstallPlan, RuntimeOperatingSystem, RuntimeRegistry, install_runtime,
+        RuntimeInstallPlan, RuntimeOperatingSystem, RuntimeRegistry, RuntimeUseLease,
+        install_runtime,
     },
     util::sha256_hex,
 };
@@ -112,6 +113,16 @@ pub(super) async fn manage(action: &RuntimeAction) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+pub(super) async fn installed_package(
+    data_dir: &Path,
+    backend: NativeRuntimeBackend,
+) -> Result<(RuntimeInstallPlan, RuntimeUseLease)> {
+    let (plan, _) = installation_plan(data_dir, backend).await?;
+    let lease =
+        RuntimeUseLease::open(&plan, data_dir)?.context("managed_native_installation_missing")?;
+    Ok((plan, lease))
 }
 
 async fn installation_plan(
