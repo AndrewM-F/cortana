@@ -30,6 +30,9 @@ const MAX_PORTABLE_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
 const PORTABLE_SETTINGS_VERSION: u32 = 1;
 const OWNER_PRINCIPAL: &str = "owner";
 const OWNER_TOKEN_ENV: &str = "CORTANA_OWNER_TOKEN";
+const MANAGED_EMBEDDING_ENV_PREFIX: &str = "CORTANA_MANAGED_EMBEDDING_";
+const MANAGED_RERANKER_ENV_PREFIX: &str = "CORTANA_MANAGED_RERANKER_";
+const MANAGED_ENV_SUFFIX_LEN: usize = 24;
 const SOURCE_KINDS: &[&str] = &[
     "filesystem",
     "apple-notes",
@@ -346,8 +349,9 @@ pub(crate) fn apply_model_activation(
     secret_scope.update(b"\0");
     secret_scope.update(data.as_os_str().as_encoded_bytes());
     let key = format!("{:x}", secret_scope.finalize());
-    let embed_key = format!("CORTANA_MANAGED_EMBEDDING_{}", &key[..24]);
-    let rerank_key = format!("CORTANA_MANAGED_RERANKER_{}", &key[..24]);
+    let scope = &key[..MANAGED_ENV_SUFFIX_LEN];
+    let embed_key = format!("{MANAGED_EMBEDDING_ENV_PREFIX}{scope}");
+    let rerank_key = format!("{MANAGED_RERANKER_ENV_PREFIX}{scope}");
     let names = [&embed_key, &rerank_key];
     let mut root = read_config(config)?;
     validate_mutable_sections(&root)?;
@@ -3653,6 +3657,19 @@ fn validate_optional_env(value: &Option<String>) -> Result<(), String> {
 }
 
 fn validate_env_name(value: &str) -> Result<(), String> {
+    // Model activation derives case-sensitive keychain names from lowercase hashes.
+    if value
+        .strip_prefix(MANAGED_EMBEDDING_ENV_PREFIX)
+        .or_else(|| value.strip_prefix(MANAGED_RERANKER_ENV_PREFIX))
+        .is_some_and(|suffix| {
+            suffix.len() == MANAGED_ENV_SUFFIX_LEN
+                && suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    {
+        return Ok(());
+    }
     if value.is_empty()
         || value.len() > 64
         || !value.chars().all(|character| {
@@ -5513,6 +5530,24 @@ scopes = ["status"]
             .expect("configure finished after the lock was released")
             .expect("configure connector command");
         worker.join().expect("worker");
+    }
+
+    #[test]
+    fn accepts_generated_managed_credential_names() {
+        for name in [
+            "CORTANA_MANAGED_EMBEDDING_0123456789abcdef01234567",
+            "CORTANA_MANAGED_RERANKER_abcdef0123456789abcdef01",
+            "CORTANA_USER_API_KEY",
+        ] {
+            assert!(validate_env_name(name).is_ok(), "rejected {name}");
+        }
+        for name in [
+            "CORTANA_MANAGED_EMBEDDING_0123456789abcdef0123456",
+            "CORTANA_MANAGED_RERANKER_abcdef0123456789abcdef0g",
+            "CORTANA_USER_KEY_lowercase",
+        ] {
+            assert!(validate_env_name(name).is_err(), "accepted {name}");
+        }
     }
 
     #[test]
