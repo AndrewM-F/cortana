@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.90.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.89.0...v0.90.0) (2026-11-23)
+
+
+### Features
+
+* **connectors:** extract text from folder PDFs and DOCX ([f38d0d0](https://gitlab.com/adea-ai/ade/cortana/commit/f38d0d08d73003a3483ded2838750f855742ed03)), refs [#171](https://gitlab.com/adea-ai/ade/cortana/issues/171)
+* **connectors:** index GitLab issues and merge request activity ([4a235de](https://gitlab.com/adea-ai/ade/cortana/commit/4a235de9dcd11a99f5a052358dd7f9c16fc52a07))
+* **connectors:** index Starlight page metadata ([4659018](https://gitlab.com/adea-ai/ade/cortana/commit/46590189d867234ffd63581890722c15bcf87d90)), refs [#174](https://gitlab.com/adea-ai/ade/cortana/issues/174)
+* **connectors:** sync GitLab repository branches incrementally ([728ca53](https://gitlab.com/adea-ai/ade/cortana/commit/728ca5301d8d7cf7d90b4a391620427a189d3c4b))
+* **desktop:** bundle and manage the pinned native runtime ([b72f0bb](https://gitlab.com/adea-ai/ade/cortana/commit/b72f0bbf2729a6d6837a187ceee0bbe5afd17c0a))
+* **desktop:** guide local model installation and activation ([01930f2](https://gitlab.com/adea-ai/ade/cortana/commit/01930f2aa57dbd54be8d3c326f939d0e62022fbb))
+* **retrieval:** add an opt-in context score floor ([5bb89a7](https://gitlab.com/adea-ai/ade/cortana/commit/5bb89a774edbe80f0fcc9bfa53f9ee1fc8a354ec)), refs [#168](https://gitlab.com/adea-ai/ade/cortana/issues/168)
+* **retrieval:** scope code tools to repository branches ([a8c7c04](https://gitlab.com/adea-ai/ade/cortana/commit/a8c7c04770267fd2ad0e4539bbd3d502b9674d94)), refs [#175](https://gitlab.com/adea-ai/ade/cortana/issues/175)
+* **retrieval:** support TEI reranking and heuristic fallback ([fee134f](https://gitlab.com/adea-ai/ade/cortana/commit/fee134f060fcdbadc72b5e61215aae215598fbcd))
+* **runtime:** add approval-bound native installer commands ([6e06855](https://gitlab.com/adea-ai/ade/cortana/commit/6e06855ca7b6eb0a0ce7406ca21fbff7e151d5da))
+* **runtime:** report macOS graphics memory accounting ([8b5620e](https://gitlab.com/adea-ai/ade/cortana/commit/8b5620e0c92a05eb947075141b7335a62d20c1bf))
+* **runtime:** supervise pinned native embedding workers ([66a82b1](https://gitlab.com/adea-ai/ade/cortana/commit/66a82b10fc003667d6cd0172df86b90df574f3b6))
+
+
+### Bug Fixes
+
+* **desktop:** accept generated model credential names ([7ace51f](https://gitlab.com/adea-ai/ade/cortana/commit/7ace51fb7f53d9eb480c299ff108881ad5860744))
+* **desktop:** allow model setup on an empty index ([8d72877](https://gitlab.com/adea-ai/ade/cortana/commit/8d72877ba8930e11430fbc5bbcff5f1b86324556))
+* **linux:** render systemd working directories as paths ([01d74a5](https://gitlab.com/adea-ai/ade/cortana/commit/01d74a5eec7eef39344f437f4b27d9f7b9739fb3))
+* **runtime:** install the pinned Linux Python bootstrap ([05e825b](https://gitlab.com/adea-ai/ade/cortana/commit/05e825bf67540c42a8a776c6daff07cf5a3dacff))
+* **store:** migrate chunk vectors to blob-only storage ([f2cfcc6](https://gitlab.com/adea-ai/ade/cortana/commit/f2cfcc6b9349995eed79eef902d6d469f3bfafcf)), refs [#170](https://gitlab.com/adea-ai/ade/cortana/issues/170)
+* **windows:** qualify the native Cortana installer ([c31b285](https://gitlab.com/adea-ai/ade/cortana/commit/c31b285de85a87e3b0f9049e60ee55c0a98a39ff))
+
+
+### Performance
+
+* **retrieval:** bound interactive cross-encoder ranking ([bb0cb3a](https://gitlab.com/adea-ai/ade/cortana/commit/bb0cb3aa88b5262e19c1616d67a720f82b9f2c50))
+
+
+### Tests
+
+* **retrieval:** compare native agent search with Cortana ([da45bd7](https://gitlab.com/adea-ai/ade/cortana/commit/da45bd799535b7b2166c81e6f2a3012579d630c6))
+* **retrieval:** gate quality on a pinned Adea corpus ([f4d1993](https://gitlab.com/adea-ai/ade/cortana/commit/f4d1993ae6f6cc9efbc8a6d1c3cf8ad2a4cf79bc))
+
+
+### Maintenance
+
+* **store:** isolate SQLite vector storage and scans ([40a4e5f](https://gitlab.com/adea-ai/ade/cortana/commit/40a4e5fa89fc0259d4b151c46e7be4d6850b0ea4)), refs [#169](https://gitlab.com/adea-ai/ade/cortana/issues/169)
+
 ## [0.89.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.88.0...v0.89.0) (2026-11-22)
 
 
