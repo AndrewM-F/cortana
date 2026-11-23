@@ -865,8 +865,8 @@ fn connector_arguments(command: &mut Vec<String>, source: &SourceConfig) -> Resu
         source.name
     );
     anyhow::ensure!(
-        source.kind != "github" || !source.repositories.is_empty(),
-        "source {} requires at least one GitHub repository",
+        !matches!(source.kind.as_str(), "github" | "gitlab") || !source.repositories.is_empty(),
+        "source {} requires at least one repository",
         source.name
     );
     Ok(())
