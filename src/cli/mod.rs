@@ -14,6 +14,7 @@ mod maintenance;
 mod memory;
 mod model_activation;
 mod models;
+pub(crate) mod principals;
 mod query;
 mod runtime;
 mod runtime_environment;
