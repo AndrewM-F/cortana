@@ -1451,18 +1451,30 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 const AUDIT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServeMode {
+    Local,
+    LoopbackProxy,
+    PlaintextRemote,
+}
+
 pub async fn serve(
     state: AppState,
     address: &str,
     web_dir: Option<&Path>,
-    allow_remote: bool,
+    mode: ServeMode,
 ) -> Result<()> {
     let socket: std::net::SocketAddr = address.parse()?;
+    let allow_remote = mode != ServeMode::Local;
     let policy = state.auth_snapshot().policy;
     let authenticated = policy.requires_token();
     anyhow::ensure!(
         socket.ip().is_loopback() || allow_remote,
         "refusing non-loopback bind without --allow-remote"
+    );
+    anyhow::ensure!(
+        socket.ip().is_loopback() || mode == ServeMode::PlaintextRemote,
+        "refusing unencrypted non-loopback HTTP without --allow-plaintext-remote; bind to loopback behind an HTTPS proxy"
     );
     anyhow::ensure!(
         !allow_remote || (authenticated && policy.allowed_hosts().next().is_some()),
@@ -1476,8 +1488,8 @@ pub async fn serve(
         "unauthenticated loopback HTTP is disabled; configure an owner bearer token or explicitly set auth.allow_unauthenticated_loopback = true"
     );
     state.set_remote_listener(allow_remote)?;
-    if allow_remote {
-        tracing::warn!(%socket, "serving a bearer-authenticated remote endpoint; terminate TLS upstream");
+    if mode == ServeMode::PlaintextRemote && !socket.ip().is_loopback() {
+        tracing::warn!(%socket, "serving unencrypted HTTP on a non-loopback address by explicit override");
     }
     let listener = tokio::net::TcpListener::bind(address).await?;
     // Audit rows are buffered in memory; background tasks can keep a store

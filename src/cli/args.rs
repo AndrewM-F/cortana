@@ -390,9 +390,15 @@ pub(crate) enum Command {
         no_web: bool,
         #[arg(
             long,
-            help = "Permit a bearer-authenticated non-loopback bind; terminate TLS upstream"
+            help = "Require remote authentication and Host checks behind a loopback HTTPS proxy"
         )]
         allow_remote: bool,
+        #[arg(
+            long,
+            requires = "allow_remote",
+            help = "Allow unencrypted HTTP on a non-loopback address"
+        )]
+        allow_plaintext_remote: bool,
         #[arg(
             long,
             help = "Run as the App Library add-on installed under this data root (loopback lane)"
