@@ -999,25 +999,41 @@ impl Store {
         project: Option<&str>,
         principal_acl: &[String],
     ) -> Result<Option<Document>> {
+        self.code_document_in_source_scoped(source_id, project, None, principal_acl)
+    }
+
+    pub fn code_document_in_source_scoped(
+        &self,
+        source_id: &str,
+        project: Option<&str>,
+        source: Option<&str>,
+        principal_acl: &[String],
+    ) -> Result<Option<Document>> {
         let connection = self.reader();
-        let mut statement = connection.prepare_cached(
+        let branch = self.code_branch.as_ref();
+        let branch_filter = CodeBranch::filter(branch, 4);
+        let mut statement = connection.prepare_cached(&format!(
             "SELECT source,source_id,title,uri,updated_at,project,acl_json,metadata_json,content
-             FROM documents WHERE source_id=?1 AND (?2 IS NULL OR project=?2)
-             ORDER BY updated_at DESC LIMIT 8",
+             FROM documents d WHERE d.source_id=?1 AND (?2 IS NULL OR d.project=?2)
+             AND (?3 IS NULL OR d.source=?3) AND {branch_filter}
+             ORDER BY updated_at DESC LIMIT 8"
+        ))?;
+        let rows = statement.query_map(
+            params![source_id, project, source, CodeBranch::name(branch)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
         )?;
-        let rows = statement.query_map(params![source_id, project], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-            ))
-        })?;
         for row in rows {
             let (
                 source,
