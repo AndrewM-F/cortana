@@ -8,8 +8,10 @@ use crate::config::Config;
 mod managed;
 mod runtime;
 
+#[cfg(unix)]
+pub(crate) use managed::native::open as open_native_worker;
 pub(crate) use managed::{
-    binding_digest as managed_binding_digest, platform as current_model_platform,
+    WorkerLease, binding_digest as managed_binding_digest, platform as current_model_platform,
     python_backend as managed_python_backend,
 };
 pub(crate) use runtime::bounded_command_output;

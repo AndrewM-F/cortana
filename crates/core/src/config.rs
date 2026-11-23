@@ -142,26 +142,65 @@ pub struct EmbeddingServiceConfig {
 #[serde(deny_unknown_fields)]
 pub struct ManagedRuntimeConfig {
     pub selection: crate::model_runtime::ManagedModelSelection,
-    pub environment: String,
-    pub adapter_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
     #[serde(default)]
     pub device_index: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<ManagedNativeRuntime>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedNativeRuntime {
+    pub package_id: String,
+    pub version: String,
 }
 
 impl ManagedRuntimeConfig {
     pub fn validate(&self) -> Result<()> {
-        for digest in [
-            &self.environment,
-            &self.adapter_sha256,
-            &self.selection.catalog_digest,
-        ] {
-            anyhow::ensure!(
-                digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                "managed runtime digest is invalid"
-            );
+        let is_digest = |digest: &str| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        anyhow::ensure!(
+            is_digest(&self.selection.catalog_digest),
+            "managed runtime digest is invalid"
+        );
+        match (self.selection.runtime.as_str(), &self.native) {
+            ("llama-cpp", Some(native)) => {
+                let is_identifier = |value: &str, limit: usize| {
+                    !value.is_empty()
+                        && value.len() <= limit
+                        && value.as_bytes()[0].is_ascii_alphanumeric()
+                        && value.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'-' | b'_' | b'.')
+                        })
+                        && !value.contains("..")
+                };
+                anyhow::ensure!(
+                    self.environment.is_none()
+                        && self.adapter_sha256.is_none()
+                        && self.device_index.is_none()
+                        && is_identifier(&native.package_id, 128)
+                        && is_identifier(&native.version, 32),
+                    "managed native runtime descriptor is invalid"
+                );
+            }
+            ("sentence-transformers" | "mlx", None) => {
+                anyhow::ensure!(
+                    self.environment.as_deref().is_some_and(is_digest)
+                        && self.adapter_sha256.as_deref().is_some_and(is_digest),
+                    "managed runtime digest is invalid"
+                );
+            }
+            _ => anyhow::bail!("managed runtime engine descriptor is invalid"),
         }
         anyhow::ensure!(
             (1..=crate::model_runtime::MAX_MANAGED_CONTEXT_TOKENS)
@@ -1513,7 +1552,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .environment,
-            "b".repeat(64)
+            Some("b".repeat(64))
         );
         assert!(Config::default().embedding.service.managed.is_none());
         assert!(
@@ -1524,6 +1563,32 @@ mod tests {
                 .managed
                 .is_none()
         );
+    }
+
+    #[test]
+    fn managed_worker_uses_exactly_one_runtime_descriptor() {
+        let mut config = serde_json::json!({
+            "selection": {
+                "catalog_digest": "a".repeat(64), "model_id": "synthetic/embedding",
+                "quantization": "q8_0", "runtime": "llama-cpp", "backend": "metal",
+                "task": "embed", "context_tokens": 512
+            },
+            "native": {"package_id": "llama.cpp-macos-aarch64-metal", "version": "b12374"}
+        });
+        let validate = |value: &serde_json::Value| {
+            serde_json::from_value::<ManagedRuntimeConfig>(value.clone())
+                .map_err(anyhow::Error::from)
+                .and_then(|parsed| parsed.validate())
+        };
+        validate(&config).unwrap();
+        config["native"]["package_id"] = serde_json::json!("llama.cpp-linux-x86_64-cpu");
+        config["selection"]["backend"] = serde_json::json!("cpu");
+        validate(&config).unwrap();
+        config["adapter_sha256"] = serde_json::json!("b".repeat(64));
+        assert!(validate(&config).is_err());
+        config.as_object_mut().unwrap().remove("adapter_sha256");
+        config["native"]["package_id"] = serde_json::json!("../llama-server");
+        assert!(validate(&config).is_err());
     }
 
     #[test]

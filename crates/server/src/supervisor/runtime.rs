@@ -561,17 +561,17 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
                     update_state(&spec, &status, "starting", pid, restarts, None, last_exit_code, rss, gpu, None, Some(&log));
                     if sampled {
                         status.update_resources(spec.name, rss, gpu, committed);
-                    }
-                    if memory_limit_unavailable(spec.memory_limit_mb, rss) {
-                        resource_enforcement_unavailable = true;
-                        log.record("memory enforcement unavailable; child stopped");
-                        exit_message = Some("configured memory limit cannot be enforced because process-tree RSS is unavailable".into());
-                        break;
-                    }
-                    if over_memory_limit(spec.memory_limit_mb, rss) {
-                        log.record("memory limit exceeded; restart scheduled");
-                        exit_message = Some("child exceeded its configured memory limit".into());
-                        break;
+                        if memory_limit_unavailable(spec.memory_limit_mb, rss) {
+                            resource_enforcement_unavailable = true;
+                            log.record("memory enforcement unavailable; child stopped");
+                            exit_message = Some("configured memory limit cannot be enforced because process-tree RSS is unavailable".into());
+                            break;
+                        }
+                        if over_memory_limit(spec.memory_limit_mb, rss) {
+                            log.record("memory limit exceeded; restart scheduled");
+                            exit_message = Some("child exceeded its configured memory limit".into());
+                            break;
+                        }
                     }
                     if probe(&client, &spec, true).await {
                         ready = true;
@@ -884,7 +884,7 @@ async fn spawn_with_shutdown(
         command.envs(lease.command_environment()?);
     }
     #[cfg(unix)]
-    let liveness = managed_launch
+    let mut liveness = managed_launch
         .as_ref()
         .map(|_| std::os::unix::net::UnixStream::pair())
         .transpose()?;
@@ -895,16 +895,21 @@ async fn spawn_with_shutdown(
         if let Some(launch) = &mut managed_launch {
             let mut descriptors = vec![
                 launch._binding.inherited_lease_fd(),
-                launch._worker.as_raw_fd(),
+                launch._worker.inherited_fd(),
             ];
             if let Some((_, inherited)) = &liveness {
-                let descriptor = inherited.as_raw_fd();
-                anyhow::ensure!(
-                    descriptor >= 3,
-                    "managed_runtime_liveness_descriptor_invalid"
-                );
-                command.env("CORTANA_MODEL_PARENT_LIVENESS_FD", descriptor.to_string());
-                descriptors.push(descriptor);
+                if launch._worker.is_native() {
+                    let input: std::os::fd::OwnedFd = inherited.try_clone()?.into();
+                    command.stdin(Stdio::from(input));
+                } else {
+                    let descriptor = inherited.as_raw_fd();
+                    anyhow::ensure!(
+                        descriptor >= 3,
+                        "managed_runtime_liveness_descriptor_invalid"
+                    );
+                    command.env("CORTANA_MODEL_PARENT_LIVENESS_FD", descriptor.to_string());
+                    descriptors.push(descriptor);
+                }
             }
             // SAFETY: only async-signal-safe fcntl runs after fork; all descriptors
             // are held until spawn completes and remain owned by the running child.
@@ -950,6 +955,19 @@ async fn spawn_with_shutdown(
     let mut child = command
         .spawn()
         .with_context(|| format!("start {} runtime", spec.name))?;
+    #[cfg(unix)]
+    if managed_launch
+        .as_ref()
+        .is_some_and(|launch| launch._worker.is_native())
+    {
+        use std::io::Write;
+        let (parent, _) = liveness
+            .as_mut()
+            .context("managed_native_liveness_missing")?;
+        parent
+            .write_all(b"start\n")
+            .context("release managed native startup gate")?;
+    }
     #[cfg(windows)]
     let owner = {
         let assignment = child
