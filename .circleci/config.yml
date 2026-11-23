@@ -30,7 +30,10 @@ commands:
             # there replaces PATH (node_modules/.bin, or the tools in another directory, go missing).
             echo "export PATH=\"$("$HOME/.local/bin/mise" bin-paths | paste -sd: -):\$PATH\"" >> "$BASH_ENV"
             if ! command -v aws >/dev/null; then
-              if [ "$(uname -s)" = Darwin ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install awscli
+              if [ "$(uname -s)" = Darwin ]; then
+                # The official pkg: Homebrew's awscli can fail to link its dependencies in the image.
+                curl -fsSL -o /tmp/AWSCLIV2.pkg https://awscli.amazonaws.com/AWSCLIV2.pkg
+                sudo installer -pkg /tmp/AWSCLIV2.pkg -target /
               else
                 curl -fsSL -o /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"
                 unzip -q /tmp/awscli.zip -d /tmp && sudo /tmp/aws/install
