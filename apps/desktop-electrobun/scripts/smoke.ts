@@ -158,31 +158,49 @@ async function main() {
   }
 }
 
+/** Query only the default's presence; never print its path or alter keychain state. */
+function macDefaultKeychain(env: NodeJS.ProcessEnv): 'available' | 'unavailable' | 'inconclusive' {
+  const result = spawnSync('/usr/bin/security', ['default-keychain', '-d', 'user'], {
+    env,
+    stdio: 'ignore',
+    timeout: 2000,
+  })
+  if (result.error || result.status === null) return 'inconclusive'
+  return result.status === 0 ? 'available' : 'unavailable'
+}
+
 async function runSmoke(launcher: string, timeoutMs: number, reportToFile: boolean) {
   const home = mkdtempSync(join(tmpdir(), 'cortana-electrobun-smoke-'))
   // The stable Windows launcher deliberately starts its worker without inherited I/O.
   const resultFile = reportToFile ? join(home, 'desktop-smoke-result.txt') : undefined
   for (const directory of ['local', 'roaming', 'data', 'config', 'cache'])
     mkdirSync(join(home, directory), { recursive: true })
+  const env = {
+    ...process.env,
+    [SMOKE_ENV]: '1',
+    [SMOKE_RESULT_FILE_ENV]: resultFile,
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: join(home, 'local'),
+    APPDATA: join(home, 'roaming'),
+    XDG_DATA_HOME: join(home, 'data'),
+    XDG_CONFIG_HOME: join(home, 'config'),
+    XDG_CACHE_HOME: join(home, 'cache'),
+    CORTANA_CONFIG: join(home, 'config', 'cortana', 'config.toml'),
+  }
+  if (process.platform === 'darwin') {
+    // A scratch HOME does not guarantee that the per-user login keychain exists.
+    const runner = macDefaultKeychain(process.env)
+    const scratch = macDefaultKeychain(env)
+    console.log(`macOS smoke default user keychain: runner=${runner} scratch=${scratch}`)
+  }
   console.log(`Launching ${launcher} (timeout ${timeoutMs} ms)`)
   const child = spawn(launcher, [], {
     cwd: dirname(launcher),
     detached: process.platform !== 'win32',
     windowsHide: false,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      [SMOKE_ENV]: '1',
-      [SMOKE_RESULT_FILE_ENV]: resultFile,
-      HOME: home,
-      USERPROFILE: home,
-      LOCALAPPDATA: join(home, 'local'),
-      APPDATA: join(home, 'roaming'),
-      XDG_DATA_HOME: join(home, 'data'),
-      XDG_CONFIG_HOME: join(home, 'config'),
-      XDG_CACHE_HOME: join(home, 'cache'),
-      CORTANA_CONFIG: join(home, 'config', 'cortana', 'config.toml'),
-    },
+    env,
   })
   let output = ''
   const capture = (stream: NodeJS.ReadableStream, sink: NodeJS.WriteStream) =>
