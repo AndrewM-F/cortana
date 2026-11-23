@@ -6,10 +6,15 @@ use std::time::Duration;
 use std::time::Instant;
 
 use rmcp::{
-    ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ServerCapabilities,
+        ServerConfig,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,8 @@ use crate::{
 type ToolResult = Result<String, String>;
 
 const MAX_SCOPE_BYTES: usize = 256;
+const MAX_TOOL_RESULT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXPORT_MEMORY_ROWS: usize = 128;
 const STATS_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -2143,8 +2150,9 @@ impl BrainServer {
         }
         let limit = params
             .limit
-            .unwrap_or(10_000)
-            .min(crate::memory::MAX_MEMORY_EXPORT_LIMIT);
+            .unwrap_or(MAX_EXPORT_MEMORY_ROWS)
+            .min(MAX_EXPORT_MEMORY_ROWS);
+        let scan_limit = limit + usize::from(limit == MAX_EXPORT_MEMORY_ROWS);
         let exported = {
             let project = params.project.clone();
             let kind = params.kind;
@@ -2159,7 +2167,7 @@ impl BrainServer {
                     content_type.as_deref(),
                     retention_tier.as_deref(),
                     scope.as_deref(),
-                    limit,
+                    scan_limit,
                 ),
                 Some(visible_acl) => store.export_memories_with_axes(
                     project.as_deref(),
@@ -2167,7 +2175,7 @@ impl BrainServer {
                     content_type.as_deref(),
                     retention_tier.as_deref(),
                     scope.as_deref(),
-                    limit,
+                    scan_limit,
                     &visible_acl,
                 ),
             })
@@ -2175,15 +2183,25 @@ impl BrainServer {
         };
         match exported {
             Ok(memories) => {
+                let exceeds_scan_limit = memories.len() > limit;
                 self.audit_principal(
                     &principal,
                     "mcp.memory_export",
                     params.project.as_deref(),
                     None,
-                    "succeeded",
+                    if exceeds_scan_limit {
+                        "truncated"
+                    } else {
+                        "succeeded"
+                    },
                     Some(memories.len()),
                     started,
                 );
+                if exceeds_scan_limit {
+                    return Err(truncated_tool_result(
+                        "try a smaller export limit or narrower filters",
+                    ));
+                }
                 json_output(&memories)
             }
             Err(error) => {
@@ -2634,11 +2652,67 @@ impl BrainServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BrainServer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        match self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await?
+        {
+            CallToolResponse::Complete(result) => Ok(cap_tool_result(result).into()),
+            response => Ok(response),
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Call context before answering questions about the user or their work. Use recall for durable agent memory, remember only explicit conclusions with provenance, and forget when a memory is withdrawn. Prefer search_code, search_messages, or who_knows for narrow discovery.",
         )
     }
+}
+
+pub fn tool_reference() -> serde_json::Value {
+    serde_json::json!({
+        "max_response_bytes": MAX_TOOL_RESULT_BYTES,
+        "max_export_memory_rows": MAX_EXPORT_MEMORY_ROWS,
+        "tools": BrainServer::tool_router().list_all(),
+    })
+}
+
+fn truncated_tool_result(message: &str) -> String {
+    serde_json::json!({
+        "code": "response_too_large",
+        "truncated": true,
+        "max_response_bytes": MAX_TOOL_RESULT_BYTES,
+        "message": message,
+    })
+    .to_string()
+}
+
+fn cap_tool_result(result: CallToolResult) -> CallToolResult {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    if serde_json::to_writer(Budget(MAX_TOOL_RESULT_BYTES), &result).is_ok() {
+        return result;
+    }
+    CallToolResult::error(vec![ContentBlock::text(truncated_tool_result(
+        "Cortana tool response exceeded its byte budget; narrow the request and retry",
+    ))])
 }
 
 fn normalized_sources(sources: Vec<String>) -> Vec<String> {
@@ -4338,5 +4412,21 @@ mod model_reranking_tests {
                 if fail { 5 } else { 0 }
             );
         }
+    }
+    #[test]
+    fn tool_cap_counts_the_encoded_result_and_preserves_small_responses() {
+        let short = CallToolResult::success(vec![ContentBlock::text("small")]);
+        let short = cap_tool_result(short);
+        assert_eq!(short.content[0].as_text().unwrap().text, "small");
+        let escaped = CallToolResult::success(vec![ContentBlock::text(
+            "\u{0000}".repeat(MAX_TOOL_RESULT_BYTES / 3),
+        )]);
+        let bounded = cap_tool_result(escaped);
+        assert_eq!(bounded.is_error, Some(true));
+        let marker: serde_json::Value =
+            serde_json::from_str(&bounded.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(marker["truncated"], true);
+        assert_eq!(marker["max_response_bytes"], MAX_TOOL_RESULT_BYTES);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_TOOL_RESULT_BYTES);
     }
 }
