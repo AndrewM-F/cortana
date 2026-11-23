@@ -139,6 +139,7 @@ test('the release hooks parse and never trace the add-on key', () => {
 test('release runs on main only; acceptance workflows stay paused', () => {
   assert.deepEqual(Object.keys(config.workflows).toSorted(), [
     'desktop-release',
+    'headless-release',
     'model-offline-acceptance',
     'release',
     'windows-acceptance',
@@ -146,6 +147,21 @@ test('release runs on main only; acceptance workflows stay paused', () => {
   assert.deepEqual(config.workflows.release.when, { equal: ['main', '<< pipeline.git.branch >>'] })
   for (const name of ['model-offline-acceptance', 'windows-acceptance'])
     assert.equal(config.workflows[name].when, false, name)
+  const headless = config.workflows['headless-release']
+  assert.deepEqual(headless.when, workflow.when)
+  assert.deepEqual(headless.jobs, [
+    {
+      'headless-image': {
+        filters: { tags: { only: entry('desktop-daily-linux').filters.tags.only } },
+      },
+    },
+  ])
+  const image = config.jobs['headless-image']
+  assert.match(
+    commands(image).join('\n'),
+    /--output type=oci,dest=artifacts\/headless\/cortana-linux-amd64\.oci\.tar/
+  )
+  assert.ok(image.steps.some((step) => step.store_artifacts?.path === 'artifacts/headless'))
 })
 
 test('Cortana MR and train jobs disable test suites and retain Desktop static checks', () => {
