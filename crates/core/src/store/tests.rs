@@ -4219,7 +4219,15 @@ fn fingerprint_mismatch_explains_the_required_generation_change() {
 #[test]
 fn managed_generation_initializes_an_empty_index_and_preserves_a_matching_generation() {
     let directory = tempdir().unwrap();
-    let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).unwrap();
+    let preview = probe_database_integrity_with_generation(&path, Some(2), "managed-model:2");
+    assert_eq!(
+        preview.embedding_generation,
+        DoctorGenerationState::Unrecorded
+    );
+    assert!(preview.unrecorded_generation_is_empty);
+    assert_eq!(store.stats().unwrap().embedding_fingerprint, None);
     store.ensure_managed_fingerprint("managed-model:2").unwrap();
     store
         .upsert(
@@ -4241,7 +4249,8 @@ fn managed_generation_initializes_an_empty_index_and_preserves_a_matching_genera
 fn managed_generation_refuses_unrecorded_legacy_data_without_changing_it() {
     for scenario in ["document", "vectors", "embedding_cache", "query_cache"] {
         let directory = tempdir().unwrap();
-        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
         match scenario {
             "document" => {
                 store
@@ -4269,6 +4278,12 @@ fn managed_generation_refuses_unrecorded_legacy_data_without_changing_it() {
             _ => unreachable!(),
         }
         let before = store.stats().unwrap();
+        let preview = probe_database_integrity_with_generation(&path, Some(2), "managed-model:2");
+        assert_eq!(
+            preview.embedding_generation,
+            DoctorGenerationState::Unrecorded
+        );
+        assert!(!preview.unrecorded_generation_is_empty, "{scenario}");
         let error = store
             .ensure_managed_fingerprint("managed-model:2")
             .unwrap_err();

@@ -182,15 +182,25 @@ fn check_generation(database: &Path, embedding: &EmbeddingConfig) -> Result<()> 
     let store =
         probe_database_integrity_with_generation(database, Some(embedding.dimension), &fingerprint);
     ensure!(
-        allows_generation(store.code, store.embedding_generation),
+        allows_generation(
+            store.code,
+            store.embedding_generation,
+            store.unrecorded_generation_is_empty,
+        ),
         "model_activation_generation_conflict: choose a new data directory or review a generation migration"
     );
     Ok(())
 }
 
-fn allows_generation(code: DoctorStoreCode, state: DoctorGenerationState) -> bool {
+fn allows_generation(
+    code: DoctorStoreCode,
+    state: DoctorGenerationState,
+    unrecorded_is_empty: bool,
+) -> bool {
     code == DoctorStoreCode::Missing
-        || (code == DoctorStoreCode::SampleOk && state == DoctorGenerationState::Matching)
+        || (code == DoctorStoreCode::SampleOk
+            && (state == DoctorGenerationState::Matching
+                || (state == DoctorGenerationState::Unrecorded && unrecorded_is_empty)))
 }
 
 #[cfg(test)]
@@ -201,23 +211,33 @@ mod tests {
     fn activation_preserves_the_existing_embedding_generation() {
         assert!(allows_generation(
             DoctorStoreCode::Missing,
-            DoctorGenerationState::NotChecked
+            DoctorGenerationState::NotChecked,
+            false,
         ));
         assert!(allows_generation(
             DoctorStoreCode::SampleOk,
-            DoctorGenerationState::Matching
+            DoctorGenerationState::Matching,
+            false,
         ));
         assert!(!allows_generation(
             DoctorStoreCode::SampleOk,
-            DoctorGenerationState::Mismatch
+            DoctorGenerationState::Mismatch,
+            false,
         ));
         assert!(!allows_generation(
             DoctorStoreCode::SampleOk,
-            DoctorGenerationState::Unrecorded
+            DoctorGenerationState::Unrecorded,
+            false,
+        ));
+        assert!(allows_generation(
+            DoctorStoreCode::SampleOk,
+            DoctorGenerationState::Unrecorded,
+            true,
         ));
         assert!(!allows_generation(
             DoctorStoreCode::Unreadable,
-            DoctorGenerationState::Matching
+            DoctorGenerationState::Matching,
+            false,
         ));
     }
 }

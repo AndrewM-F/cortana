@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn embedding_generation_has_data(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM documents)
+             OR EXISTS(SELECT 1 FROM chunks)
+             OR EXISTS(SELECT 1 FROM embedding_cache)
+             OR EXISTS(SELECT 1 FROM query_cache)",
+        [],
+        |row| row.get(0),
+    )
+}
+
 impl Store {
     /// Check the configured embedding generation against the index and
     /// record it when the index has none yet.
@@ -45,20 +56,10 @@ impl Store {
                 Err(mismatch(&current))
             };
         }
-        if require_empty {
-            let populated: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM documents)
-                     OR EXISTS(SELECT 1 FROM chunks)
-                     OR EXISTS(SELECT 1 FROM embedding_cache)
-                     OR EXISTS(SELECT 1 FROM query_cache)",
-                [],
-                |row| row.get(0),
-            )?;
-            anyhow::ensure!(
-                !populated,
-                "managed_embedding_generation_adoption_required: use an empty index or review a generation migration"
-            );
-        }
+        anyhow::ensure!(
+            !require_empty || !embedding_generation_has_data(&transaction)?,
+            "managed_embedding_generation_adoption_required: use an empty index or review a generation migration"
+        );
         transaction.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('embedding_fingerprint',?1)",
             [fingerprint],
