@@ -114,16 +114,30 @@ async function main() {
     throw new Error('The Linux smoke test needs a display; run it under xvfb-run')
   const packageRoot = resolve(import.meta.dir, '..')
   const buildDirectory = buildDirectoryName(process.platform, process.arch, environment)
+  const mac = process.platform === 'darwin'
+  const windows = process.platform === 'win32'
   const packagePayload =
-    process.platform === 'win32' && environment === 'stable'
+    (mac || windows) && environment === 'stable'
       ? mkdtempSync(join(tmpdir(), 'cortana-stable-payload-'))
       : undefined
   const buildRoot = packagePayload ?? join(packageRoot, 'build', buildDirectory)
   try {
     if (packagePayload) {
-      const archive = join(packageRoot, 'artifacts', `${buildDirectory}-Cortana.tar.zst`)
-      const systemTar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
-      const extraction = spawnSync(systemTar, ['-xf', archive, '-C', packagePayload], {
+      const filename = mac
+        ? `${buildDirectory}-Cortana.app.tar.zst`
+        : `${buildDirectory}-Cortana.tar.zst`
+      const archive = join(packageRoot, 'artifacts', filename)
+      let tarInput = archive
+      if (mac) {
+        // The stable build tree holds the self-extractor. It hands off through
+        // Launch Services, which is unavailable in the test runner's session.
+        tarInput = join(packagePayload, 'Cortana.tar')
+        await Bun.write(tarInput, Bun.zstdDecompressSync(await Bun.file(archive).bytes()))
+      }
+      const systemTar = mac
+        ? '/usr/bin/tar'
+        : join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+      const extraction = spawnSync(systemTar, ['-xf', tarInput, '-C', packagePayload], {
         encoding: 'utf8',
         timeout: 120_000,
         windowsHide: true,
@@ -138,7 +152,7 @@ async function main() {
     } catch {
       throw new Error(`Missing ${buildRoot}; build the ${environment} desktop payload first`)
     }
-    await runSmoke(findLauncher(paths), timeoutMs, packagePayload !== undefined)
+    await runSmoke(findLauncher(paths), timeoutMs, windows && packagePayload !== undefined)
   } finally {
     if (packagePayload) rmSync(packagePayload, { recursive: true, force: true, maxRetries: 20 })
   }
