@@ -967,6 +967,12 @@
             "format": "uint",
             "minimum": 0
           },
+          "score_floor_omitted": {
+            "description": "Retrieved evidence omitted because its fused score was below the configured minimum.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
           "source_tokens": {
             "description": "Estimated tokens in the untruncated evidence/memory payload before\ncontext budgeting. This is a size metric only; no content is emitted.",
             "type": "integer",

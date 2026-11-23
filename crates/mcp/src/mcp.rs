@@ -757,13 +757,14 @@ impl BrainServer {
                     corpus_revision.map_err(|error| format!("context contract error: {error}"))?;
                 let memory_revision =
                     memory_revision.map_err(|error| format!("context contract error: {error}"))?;
-                let bundle = context::build_with_retrieval_and_memory(
+                let bundle = context::build_with_score_floor(
                     &params.query,
                     &retrieval.evidence,
                     &memories,
                     max_tokens,
                     retrieval.mode.as_str(),
                     retrieval.warning.as_deref(),
+                    self.retrieval_tuning.minimum_fused_score,
                 )
                 .with_metadata(context::metadata(context::ContextMetadataInput {
                     token_budget: max_tokens,

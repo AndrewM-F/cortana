@@ -254,13 +254,14 @@ async fn build_lane_bundle(
     let (evidence, memory) = tokio::join!(evidence_work, memory_work);
     let (evidence, mode, warning) = evidence?;
     let (memories, memory_revision, corpus_revision) = memory?;
-    Ok(context_bundle::build_with_retrieval_and_memory(
+    Ok(context_bundle::build_with_score_floor(
         &scope.query,
         &evidence,
         &memories,
         scope.maximum_tokens,
         &mode,
         warning.as_deref(),
+        state.retrieval_tuning.minimum_fused_score,
     )
     .with_metadata(context_bundle::metadata(
         context_bundle::ContextMetadataInput {

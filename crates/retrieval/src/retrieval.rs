@@ -1681,6 +1681,7 @@ mod tests {
             idf_weight: f32::NAN,
             recency_weight: 2.0,
             reranker_enabled: true,
+            minimum_fused_score: None,
         }
         .bounded();
         assert_eq!(tuning.candidate_multiplier, 32);

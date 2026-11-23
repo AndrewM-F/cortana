@@ -857,6 +857,7 @@ export type ContextBundle = {
     retrieved: number
     included: number
     omitted: number
+    score_floor_omitted?: number
     memories_retrieved?: number
     memories_included?: number
     memories_omitted?: number

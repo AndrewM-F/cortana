@@ -250,6 +250,10 @@ pub struct QueryConfig {
     /// evaluation demonstrates a quality win within the latency budget.
     #[serde(default)]
     pub reranker_enabled: bool,
+    /// Minimum fused retrieval score for evidence in agent context bundles.
+    /// Omit this setting to keep all retrieved evidence eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_fused_score: Option<f32>,
     #[serde(default = "default_query_context_tokens")]
     pub context_tokens: usize,
     #[serde(default = "default_query_output_tokens")]
@@ -578,6 +582,7 @@ impl Default for QueryConfig {
             idf_weight: default_query_idf_weight(),
             recency_weight: default_query_recency_weight(),
             reranker_enabled: false,
+            minimum_fused_score: None,
             context_tokens: default_query_context_tokens(),
             output_tokens: default_query_output_tokens(),
             request_timeout_seconds: default_query_timeout(),
@@ -604,6 +609,8 @@ pub struct RetrievalTuning {
     /// Apply the bounded, deterministic local reranker after hybrid fusion.
     /// It never calls a provider and remains disabled by default.
     pub reranker_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_fused_score: Option<f32>,
 }
 
 impl Default for RetrievalTuning {
@@ -615,6 +622,7 @@ impl Default for RetrievalTuning {
             idf_weight: 0.08,
             recency_weight: 0.1,
             reranker_enabled: false,
+            minimum_fused_score: None,
         }
     }
 }
@@ -628,6 +636,7 @@ impl RetrievalTuning {
             idf_weight: bounded_weight(self.idf_weight, 0.08, 1.0),
             recency_weight: bounded_weight(self.recency_weight, 0.1, 1.0),
             reranker_enabled: self.reranker_enabled,
+            minimum_fused_score: self.minimum_fused_score.filter(|score| score.is_finite()),
         }
     }
 }
@@ -651,6 +660,7 @@ impl QueryConfig {
             idf_weight: self.idf_weight,
             recency_weight: self.recency_weight,
             reranker_enabled: self.reranker_enabled,
+            minimum_fused_score: self.minimum_fused_score,
         }
         .bounded()
     }

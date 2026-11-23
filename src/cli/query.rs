@@ -69,13 +69,14 @@ pub(crate) async fn context_bundle(
             tracing::warn!(%error, "native memory recall unavailable while building CLI context");
             Vec::new()
         });
-    Ok(context::build_with_retrieval_and_memory(
+    Ok(context::build_with_score_floor(
         query,
         &retrieved.evidence,
         &memories,
         max_tokens,
         retrieved.mode.as_str(),
         retrieved.warning.as_deref(),
+        tuning.minimum_fused_score,
     )
     .with_metadata(context::metadata(context::ContextMetadataInput {
         token_budget: max_tokens,
