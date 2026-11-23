@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 const MAX_DOCUMENTS: usize = 128;
+pub(crate) const MODEL_CANDIDATE_LIMIT: usize = 8;
+const MODEL_TITLE_BYTES: usize = 128;
+const MODEL_SNIPPET_BYTES: usize = 512;
+const MODEL_RANK_OFFSET: usize = 4;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -176,7 +180,7 @@ impl LocalReranker {
             "local reranker timeout exceeds the interactive budget"
         );
         let fingerprint = format!(
-            "cortana.local-reranker.v1:{}",
+            "cortana.local-reranker.v2:{}",
             Sha256::digest(serde_json::to_vec(&(endpoint.as_str(), model, revision))?)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
@@ -283,6 +287,7 @@ impl Reranker for LocalReranker {
     }
 }
 
+/// Rerank the full window chosen by callers with an explicit evidence budget.
 pub async fn rerank_evidence(
     reranker: &dyn Reranker,
     query: &str,
@@ -301,15 +306,86 @@ pub async fn rerank_evidence(
         .iter()
         .map(|item| item.content.clone())
         .collect::<Vec<_>>();
-    let mut ranked = reranker.rerank(query, &documents).await?;
+    let ranked = validated_model_ranks(reranker, query, &documents).await?;
+    reorder_evidence(evidence, ranked.into_iter().map(|item| item.index), limit);
+    Ok(())
+}
+
+pub(crate) async fn rerank_interactive_evidence(
+    reranker: &dyn Reranker,
+    query: &str,
+    evidence: &mut Vec<crate::model::Evidence>,
+    limit: usize,
+) -> Result<()> {
+    if evidence.is_empty() || limit == 0 {
+        evidence.truncate(limit);
+        return Ok(());
+    }
+    let documents = evidence
+        .iter()
+        .take(MODEL_CANDIDATE_LIMIT)
+        .map(|item| {
+            let title = item.title.rsplit('/').next().unwrap_or(&item.title);
+            format!(
+                "{}\n{}",
+                text_prefix(title, MODEL_TITLE_BYTES),
+                text_prefix(&item.content, MODEL_SNIPPET_BYTES)
+            )
+        })
+        .collect::<Vec<_>>();
+    let ranked = validated_model_ranks(reranker, query, &documents).await?;
+    // Blend two ranks rather than comparing the independent score scales.
+    // Candidates outside the model's window keep their original order.
+    let mut positions = ranked
+        .iter()
+        .enumerate()
+        .map(|(model_rank, candidate)| {
+            let prior = 1.0 / (MODEL_RANK_OFFSET + candidate.index) as f64;
+            let model = 1.0 / (MODEL_RANK_OFFSET + model_rank) as f64;
+            (candidate.index, prior + model, model_rank)
+        })
+        .collect::<Vec<_>>();
+    let verified_definition = |index: usize| {
+        evidence[index].score >= crate::retrieval::EXACT_CODE_SCORE_BONUS
+            && evidence[index].metadata["code_evidence"]["exact"].as_bool() == Some(true)
+            && evidence[index].metadata["code_evidence"]["ambiguous"].as_bool() == Some(false)
+    };
+    positions.sort_by(|left, right| {
+        verified_definition(right.0)
+            .cmp(&verified_definition(left.0))
+            .then_with(|| right.1.total_cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    let order = positions
+        .into_iter()
+        .map(|(index, _, _)| index)
+        .chain(documents.len()..evidence.len());
+    reorder_evidence(evidence, order, limit);
+    Ok(())
+}
+
+fn text_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+async fn validated_model_ranks(
+    reranker: &dyn Reranker,
+    query: &str,
+    documents: &[String],
+) -> Result<Vec<RerankedDocument>> {
+    let mut ranked = reranker.rerank(query, documents).await?;
     ensure!(
-        ranked.len() == evidence.len(),
+        ranked.len() == documents.len(),
         "reranking result count is invalid"
     );
     let mut seen = [false; MAX_DOCUMENTS];
     for item in &ranked {
         ensure!(
-            item.index < evidence.len() && !seen[item.index] && item.score.is_finite(),
+            item.index < documents.len() && !seen[item.index] && item.score.is_finite(),
             "reranking indices or scores are invalid"
         );
         seen[item.index] = true;
@@ -319,16 +395,23 @@ pub async fn rerank_evidence(
             .total_cmp(&a.score)
             .then_with(|| a.index.cmp(&b.index))
     });
+    Ok(ranked)
+}
+
+fn reorder_evidence(
+    evidence: &mut Vec<crate::model::Evidence>,
+    order: impl IntoIterator<Item = usize>,
+    limit: usize,
+) {
     let mut original = std::mem::take(evidence)
         .into_iter()
         .map(Some)
         .collect::<Vec<_>>();
-    *evidence = ranked
+    *evidence = order
         .into_iter()
         .take(limit)
-        .filter_map(|item| original[item.index].take())
+        .filter_map(|index| original[index].take())
         .collect();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -339,6 +422,67 @@ mod tests {
 
     const TOKEN: &str = "synthetic_only_reranking_fixture_not_a_live_key_1234";
     const REVISION: &str = "1111111111111111111111111111111111111111";
+
+    struct FixtureReranker;
+
+    #[async_trait]
+    impl Reranker for FixtureReranker {
+        async fn rerank(
+            &self,
+            _query: &str,
+            documents: &[String],
+        ) -> Result<Vec<RerankedDocument>> {
+            assert_eq!(documents.len(), 8);
+            assert!(documents.iter().all(|text| text.len() <= 641));
+            assert!(documents[0].starts_with("page-0.md\n"));
+            Ok((0..documents.len())
+                .rev()
+                .map(|index| RerankedDocument {
+                    index,
+                    score: index as f32,
+                })
+                .collect())
+        }
+
+        fn fingerprint(&self) -> String {
+            "fixture".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn model_rank_is_fused_with_the_original_order_and_keeps_the_tail() {
+        let content = "é".repeat(512);
+        let mut evidence: Vec<_> = (0..10)
+            .map(|index| crate::model::Evidence {
+                chunk_id: index.to_string(),
+                source: "fixture".into(),
+                source_id: index.to_string(),
+                title: format!("docs/page-{index}.md"),
+                uri: None,
+                content: content.clone(),
+                score: 1.0,
+                semantic_rank: None,
+                lexical_rank: None,
+                updated_at: chrono::Utc::now(),
+                metadata: Value::Null,
+            })
+            .collect();
+        let mut with_definition = evidence.clone();
+        with_definition[1].score = crate::retrieval::EXACT_CODE_SCORE_BONUS;
+        with_definition[1].metadata = json!({"code_evidence": {"exact": true, "ambiguous": false}});
+        rerank_interactive_evidence(&FixtureReranker, "query", &mut with_definition, 10)
+            .await
+            .unwrap();
+        assert_eq!(with_definition[0].source_id, "1");
+        rerank_interactive_evidence(&FixtureReranker, "query", &mut evidence, 10)
+            .await
+            .unwrap();
+        assert_eq!(evidence[0].source_id, "7");
+        assert_eq!(evidence[1].source_id, "0");
+        assert_eq!(evidence[8].source_id, "8");
+        assert_eq!(evidence[9].source_id, "9");
+        assert!(evidence.iter().all(|row| row.content == content));
+    }
 
     #[test]
     fn tei_protocol_uses_texts_and_reads_native_ranks() {

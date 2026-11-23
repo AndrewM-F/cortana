@@ -13,6 +13,7 @@ use crate::store::Store;
 const INTERACTIVE_EMBEDDING_TIMEOUT: Duration = Duration::from_secs(5);
 const INTERACTIVE_RERANKING_TIMEOUT: Duration = Duration::from_secs(5);
 const NEIGHBOR_RADIUS: usize = 1;
+pub(crate) const EXACT_CODE_SCORE_BONUS: f32 = 10.0;
 const MAX_EXPANDED_CONTENT_BYTES: usize = 16 * 1024;
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
 /// Bump this when ranking inputs or weights change. It is included in query
@@ -130,6 +131,7 @@ pub async fn retrieve_scoped_with_status(
         INTERACTIVE_EMBEDDING_TIMEOUT,
         principal_acl,
         RetrievalTuning::default(),
+        false,
     )
     .await
 }
@@ -168,6 +170,32 @@ pub async fn retrieve_sources_scoped_with_status(
     limit: usize,
     principal_acl: &[String],
     tuning: RetrievalTuning,
+) -> Result<RetrievalOutcome> {
+    retrieve_sources_with_symbol_policy(
+        store,
+        embedder,
+        query,
+        project,
+        sources,
+        limit,
+        principal_acl,
+        tuning,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retrieve_sources_with_symbol_policy(
+    store: &Store,
+    embedder: &Arc<dyn Embedder>,
+    query: &str,
+    project: Option<&str>,
+    sources: &[String],
+    limit: usize,
+    principal_acl: &[String],
+    tuning: RetrievalTuning,
+    allow_leading_identifier: bool,
 ) -> Result<RetrievalOutcome> {
     validate_query(query)?;
     let mut unique_sources = sources
@@ -249,6 +277,7 @@ pub async fn retrieve_sources_scoped_with_status(
                 &principal_acl,
                 result_limit,
                 rows.0,
+                allow_leading_identifier,
             )?;
             add_ranked(&mut fused, evidence);
         }
@@ -295,6 +324,7 @@ pub async fn retrieve_scoped_with_status_tuned(
         INTERACTIVE_EMBEDDING_TIMEOUT,
         principal_acl,
         tuning,
+        false,
     )
     .await
 }
@@ -311,7 +341,7 @@ pub async fn retrieve_scoped_with_reranker(
     tuning: RetrievalTuning,
     reranker: Option<&dyn crate::rerank::Reranker>,
 ) -> Result<RetrievalOutcome> {
-    retrieve_scoped_with_reranker_within(
+    retrieve_scoped_with_reranking_policy(
         store,
         embedder,
         query,
@@ -323,6 +353,7 @@ pub async fn retrieve_scoped_with_reranker(
         reranker,
         INTERACTIVE_EMBEDDING_TIMEOUT,
         INTERACTIVE_RERANKING_TIMEOUT,
+        true,
     )
     .await
 }
@@ -341,25 +372,71 @@ pub async fn retrieve_scoped_with_reranker_within(
     embedding_budget: Duration,
     reranking_budget: Duration,
 ) -> Result<RetrievalOutcome> {
+    retrieve_scoped_with_reranking_policy(
+        store,
+        embedder,
+        query,
+        project,
+        source,
+        limit,
+        principal_acl,
+        tuning,
+        reranker,
+        embedding_budget,
+        reranking_budget,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retrieve_scoped_with_reranking_policy(
+    store: &Store,
+    embedder: &Arc<dyn Embedder>,
+    query: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    limit: usize,
+    principal_acl: &[String],
+    tuning: RetrievalTuning,
+    reranker: Option<&dyn crate::rerank::Reranker>,
+    embedding_budget: Duration,
+    reranking_budget: Duration,
+    interactive: bool,
+) -> Result<RetrievalOutcome> {
     let limit = limit.min(MAX_RESULT_LIMIT);
     let candidates = if reranker.is_some() && limit > 0 {
-        MAX_RESULT_LIMIT
+        if interactive {
+            limit.max(crate::rerank::MODEL_CANDIDATE_LIMIT)
+        } else {
+            MAX_RESULT_LIMIT
+        }
     } else {
         limit
     };
-    let outcome = retrieve_scoped_within(
+    let outcome = retrieve_with_timeout_status(
         store,
         embedder,
         query,
         project,
         source,
         candidates,
+        embedding_budget.min(INTERACTIVE_EMBEDDING_TIMEOUT),
         principal_acl,
         tuning,
-        embedding_budget,
+        reranker.is_some() && interactive,
     )
     .await?;
-    finish_model_reranking(query, outcome, limit, reranker, reranking_budget, tuning).await
+    finish_model_reranking(
+        query,
+        outcome,
+        limit,
+        reranker,
+        reranking_budget,
+        tuning,
+        interactive,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,11 +453,11 @@ pub async fn retrieve_sources_scoped_with_reranker(
 ) -> Result<RetrievalOutcome> {
     let limit = limit.min(MAX_RESULT_LIMIT);
     let candidates = if reranker.is_some() && limit > 0 {
-        MAX_RESULT_LIMIT
+        limit.max(crate::rerank::MODEL_CANDIDATE_LIMIT)
     } else {
         limit
     };
-    let outcome = retrieve_sources_scoped_with_status(
+    let outcome = retrieve_sources_with_symbol_policy(
         store,
         embedder,
         query,
@@ -389,6 +466,7 @@ pub async fn retrieve_sources_scoped_with_reranker(
         candidates,
         principal_acl,
         tuning,
+        reranker.is_some(),
     )
     .await?;
     finish_model_reranking(
@@ -398,6 +476,7 @@ pub async fn retrieve_sources_scoped_with_reranker(
         reranker,
         INTERACTIVE_RERANKING_TIMEOUT,
         tuning,
+        true,
     )
     .await
 }
@@ -409,17 +488,34 @@ async fn finish_model_reranking(
     reranker: Option<&dyn crate::rerank::Reranker>,
     reranking_budget: Duration,
     tuning: RetrievalTuning,
+    interactive: bool,
 ) -> Result<RetrievalOutcome> {
     if let Some(reranker) = reranker.filter(|_| !outcome.evidence.is_empty() && limit > 0) {
-        let succeeded = !reranking_budget.is_zero()
-            && matches!(
-                tokio::time::timeout(
-                    reranking_budget.min(INTERACTIVE_RERANKING_TIMEOUT),
-                    crate::rerank::rerank_evidence(reranker, query, &mut outcome.evidence, limit),
+        let succeeded = {
+            let rerank = async {
+                if interactive {
+                    crate::rerank::rerank_interactive_evidence(
+                        reranker,
+                        query,
+                        &mut outcome.evidence,
+                        limit,
+                    )
+                    .await
+                } else {
+                    crate::rerank::rerank_evidence(reranker, query, &mut outcome.evidence, limit)
+                        .await
+                }
+            };
+            !reranking_budget.is_zero()
+                && matches!(
+                    tokio::time::timeout(
+                        reranking_budget.min(INTERACTIVE_RERANKING_TIMEOUT),
+                        rerank,
+                    )
+                    .await,
+                    Ok(Ok(()))
                 )
-                .await,
-                Ok(Ok(()))
-            );
+        };
         if !succeeded {
             if !tuning.reranker_enabled || outcome.mode == RetrievalMode::LexicalFallback {
                 heuristic_rerank_evidence(query, &mut outcome.evidence);
@@ -465,6 +561,7 @@ pub async fn retrieve_scoped_within(
         embedding_budget.min(INTERACTIVE_EMBEDDING_TIMEOUT),
         principal_acl,
         tuning,
+        false,
     )
     .await
 }
@@ -480,6 +577,7 @@ async fn retrieve_with_timeout_status(
     embedding_timeout: Duration,
     principal_acl: &[String],
     tuning: RetrievalTuning,
+    allow_leading_identifier: bool,
 ) -> Result<RetrievalOutcome> {
     validate_query(query)?;
     let (query_embedding, warning) = query_embedding(embedder, query, embedding_timeout).await;
@@ -527,6 +625,7 @@ async fn retrieve_with_timeout_status(
             &principal_acl,
             limit,
             evidence,
+            allow_leading_identifier,
         )?;
         Ok((evidence, diagnostics, warning))
     })
@@ -573,6 +672,28 @@ fn could_name_a_symbol(query: &str) -> bool {
             .any(|character| character.is_alphanumeric() || character == '_')
 }
 
+// Prose can start with a distinctive code identifier followed by context,
+// such as "build_index cache refresh". Ordinary words keep the hybrid rank.
+fn leading_code_identifier(query: &str) -> Option<&str> {
+    let identifier = query.split_whitespace().next()?.trim_matches('`');
+    let mut bytes = identifier.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || !could_name_a_symbol(identifier)
+    {
+        return None;
+    }
+    let mixed_case = identifier
+        .bytes()
+        .skip(1)
+        .any(|byte| byte.is_ascii_uppercase())
+        && identifier.bytes().any(|byte| byte.is_ascii_lowercase());
+    (identifier.contains('_') || mixed_case).then_some(identifier)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn promote_exact_code_symbols(
     store: &Store,
     query: &str,
@@ -581,13 +702,20 @@ fn promote_exact_code_symbols(
     principal_acl: &[String],
     limit: usize,
     mut evidence: Vec<Evidence>,
+    allow_leading_identifier: bool,
 ) -> Result<Vec<Evidence>> {
-    // Only a query equal to a symbol's name or qualified name is promoted, and
-    // symbol names never contain whitespace. Prose queries skip the symbol
-    // scan, which parses every visible code index.
-    if !could_name_a_symbol(query) {
-        return Ok(evidence);
-    }
+    let leading = !could_name_a_symbol(query);
+    let query = if leading {
+        let Some(identifier) = allow_leading_identifier
+            .then_some(query)
+            .and_then(leading_code_identifier)
+        else {
+            return Ok(evidence);
+        };
+        identifier
+    } else {
+        query
+    };
     // Promotion is an enhancement: a corpus past the symbol-scan budget, or
     // any other symbol-index failure, must not fail the retrieval itself.
     let hits = match store.search_code_symbols(
@@ -604,7 +732,15 @@ fn promote_exact_code_symbols(
             return Ok(evidence);
         }
     };
-    let exact = hits.into_iter().filter(|hit| hit.exact).collect::<Vec<_>>();
+    let exact = hits
+        .into_iter()
+        .filter(|hit| {
+            hit.exact
+                && (!leading
+                    || (!hit.ambiguous
+                        && hit.symbol.role == crate::code_intelligence::SymbolRole::Definition))
+        })
+        .collect::<Vec<_>>();
     if exact.is_empty() {
         return Ok(evidence);
     }
@@ -620,18 +756,35 @@ fn promote_exact_code_symbols(
             "exact": true,
             "ambiguous": hit.ambiguous,
         });
-        if let Some(position) = evidence.iter().position(|row| row.source_id == symbol.file) {
+        if let Some(position) = evidence.iter().position(|row| {
+            row.source_id == symbol.file
+                && (!leading
+                    || (row.metadata["code"]["repository_id"].as_str()
+                        == symbol.repository_id.as_deref()
+                        && row.metadata["code"]["revision"].as_str() == symbol.revision.as_deref()))
+        }) {
             let mut row = evidence.remove(position);
-            row.score += 10.0;
+            row.score += EXACT_CODE_SCORE_BONUS;
             row.metadata["code_evidence"] = marker;
             evidence.insert(0, row);
             continue;
         }
+        if leading {
+            continue;
+        }
         let Some(document) =
-            store.code_document_by_source_id_scoped(&symbol.file, project, principal_acl)?
+            store.code_document_in_source_scoped(&symbol.file, project, source, principal_acl)?
         else {
             continue;
         };
+        if symbol.span.end_byte > document.content.len()
+            || symbol.span.start_byte > symbol.span.end_byte
+            || document.metadata["code"]["repository_id"].as_str()
+                != symbol.repository_id.as_deref()
+            || document.metadata["code"]["revision"].as_str() != symbol.revision.as_deref()
+        {
+            continue;
+        }
         let mut start = symbol.span.start_byte.saturating_sub(512);
         while start > 0 && !document.content.is_char_boundary(start) {
             start -= 1;
@@ -655,7 +808,7 @@ fn promote_exact_code_symbols(
                 title: document.title,
                 uri: document.uri,
                 content: document.content[start..end].to_string(),
-                score: 10.0,
+                score: EXACT_CODE_SCORE_BONUS,
                 semantic_rank: None,
                 lexical_rank: None,
                 updated_at: document.updated_at,
@@ -1407,6 +1560,25 @@ mod tests {
     }
 
     #[test]
+    fn leading_code_identifier_leaves_ordinary_prose_unpinned() {
+        for (query, identifier) in [
+            ("CacheSnapshot refresh behavior", "CacheSnapshot"),
+            ("_read_blob validation path", "_read_blob"),
+            ("`build_index` retry behavior", "build_index"),
+        ] {
+            assert_eq!(leading_code_identifier(query), Some(identifier));
+        }
+        for query in [
+            "How does cache work?",
+            "HTTP transport",
+            "collect entries",
+            "",
+        ] {
+            assert_eq!(leading_code_identifier(query), None);
+        }
+    }
+
+    #[test]
     fn only_single_identifier_tokens_reach_the_symbol_scan() {
         for query in ["exact_symbol", "crate::store::Store", "Foo.bar", "x"] {
             assert!(could_name_a_symbol(query), "{query}");
@@ -1448,6 +1620,7 @@ mod tests {
             &["work".into()],
             10,
             evidence.clone(),
+            false,
         )
         .expect("promotion is best-effort");
         assert_eq!(promoted.len(), 1);
@@ -1639,6 +1812,7 @@ mod tests {
             Duration::from_millis(1),
             &["*".into()],
             RetrievalTuning::default(),
+            false,
         )
         .await
         .expect("timeout fallback")
