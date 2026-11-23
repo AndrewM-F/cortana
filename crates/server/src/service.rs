@@ -1233,6 +1233,7 @@ const SYSTEMD_TIMER_UNITS: [&str; 3] = [
 ];
 
 fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
+    let working_directory = systemd_working_directory(options.working_directory)?;
     ensure_systemd_available()?;
     anyhow::ensure!(
         options.config.is_file(),
@@ -1275,7 +1276,7 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
         let name = systemd_job_name(job.label)
             .with_context(|| format!("unsupported Cortana service label: {}", job.label))?;
         let path = unit_directory.join(systemd_service_unit(name));
-        let body = systemd_service_unit_body(config, job, name, options.working_directory);
+        let body = systemd_service_unit_body(config, job, name, &working_directory);
         atomic_write(&path, body.as_bytes())?;
         if matches!(name, "sync" | "backup" | "vault") {
             let seconds = match name {
@@ -1548,7 +1549,7 @@ fn systemd_service_unit_body(
     config: &Config,
     job: &Job,
     name: &str,
-    working_directory: &Path,
+    working_directory: &str,
 ) -> String {
     let arguments = job
         .arguments
@@ -1591,8 +1592,7 @@ fn systemd_service_unit_body(
         .map(|path| format!(" {}", systemd_quote(&path.display().to_string())))
         .collect::<String>();
     format!(
-        "[Unit]\nDescription={description}\nAfter={after}\n\n[Service]\nType={service_type}\nExecStart={arguments}\nWorkingDirectory={}\n{restart}UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={}{}{}\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n{}",
-        systemd_quote(&working_directory.display().to_string()),
+        "[Unit]\nDescription={description}\nAfter={after}\n\n[Service]\nType={service_type}\nExecStart={arguments}\nWorkingDirectory={working_directory}\n{restart}UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={}{}{}\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n{}",
         systemd_quote(&config.data_dir.display().to_string()),
         if home_cache.is_empty() {
             String::new()
@@ -1606,6 +1606,23 @@ fn systemd_service_unit_body(
             ""
         }
     )
+}
+
+fn systemd_working_directory(path: &Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .context("systemd working directory must be UTF-8")?;
+    anyhow::ensure!(
+        path.starts_with('/') && !path.contains(['\n', '\r', '\0']),
+        "systemd working directory must be an absolute single-line path"
+    );
+    // WorkingDirectory takes the whole path without shell-style quoting.
+    let mut value = path.replace('%', "%%");
+    if path.ends_with('\\') || path.trim_ascii_end() != path {
+        // Preserve the final character through unit-file trimming and line continuation.
+        value.push_str("/.");
+    }
+    Ok(value)
 }
 
 fn systemd_timer_unit_body(name: &str, seconds: u64) -> String {
@@ -1874,8 +1891,12 @@ mod tests {
         );
         assert_eq!(vault.writable_paths, [PathBuf::from("/tmp")]);
         assert!(matches!(vault.schedule, Schedule::Interval(3_600)));
-        let unit = systemd_service_unit_body(&Config::default(), vault, "vault", Path::new("/tmp"));
+        let working_directory =
+            systemd_working_directory(Path::new("/tmp/Derived Vault%")).unwrap();
+        let unit =
+            systemd_service_unit_body(&Config::default(), vault, "vault", &working_directory);
         assert!(unit.contains("Type=oneshot"));
+        assert!(unit.contains("WorkingDirectory=/tmp/Derived Vault%%\n"));
         assert!(unit.contains("ReadWritePaths="));
         assert!(unit.contains(" \"/tmp\""));
     }
@@ -2002,6 +2023,15 @@ mod tests {
         assert!(systemd_timer_unit_body("sync", 1).contains("OnUnitActiveSec=60s"));
         assert!(systemd_timer_unit_body("backup", 86_400).contains("OnUnitActiveSec=86400s"));
         assert_eq!(systemd_quote("/tmp/a b%$\"c"), "\"/tmp/a b%%$$\\\"c\"");
+        assert_eq!(
+            systemd_working_directory(Path::new("/tmp/a ")).unwrap(),
+            "/tmp/a /."
+        );
+        assert_eq!(
+            systemd_working_directory(Path::new("/tmp/b\\")).unwrap(),
+            "/tmp/b\\/."
+        );
+        assert!(systemd_working_directory(Path::new("/tmp/a\nDirective=bad")).is_err());
     }
 
     #[cfg(target_os = "windows")]
