@@ -127,6 +127,14 @@ fn main() -> Result<()> {
     configure_desktop_process_group()?;
     init_tracing();
     let cli = Cli::parse();
+    if let Some(Command::Mcp {
+        reference_json: true,
+        ..
+    }) = cli.command.as_ref()
+    {
+        println!("{}", serde_json::to_string_pretty(&mcp::tool_reference())?);
+        return Ok(());
+    }
     // A bare `cortana` only reports the version: no configuration, store or
     // embedding provider is needed, and a broken one must not fail it.
     if cli.command.is_none() {
@@ -1015,7 +1023,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Some(Command::Mcp { token_env }) => {
+        Some(Command::Mcp { token_env, .. }) => {
             let reloadable_token_env = token_env.clone();
             let principal = if let Some(name) = token_env {
                 let token = config

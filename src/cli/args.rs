@@ -397,6 +397,9 @@ pub(crate) enum Command {
     },
     /// Serve retrieval tools over MCP stdio.
     Mcp {
+        /// Print the tool schemas and response limits without starting a server.
+        #[arg(long, conflicts_with = "token_env")]
+        reference_json: bool,
         #[arg(
             long,
             help = "Environment variable containing a configured scoped agent token"
