@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import response, write_token
+from conftest import assert_private_path, response, write_token
 
 from cortana.connectors import google
 from cortana.connectors.google import (
@@ -401,7 +401,7 @@ def test_google_session_refreshes_and_secures_token_file(tmp_path: Path) -> None
 
     saved = json.loads(token.read_text(encoding="utf-8"))
     assert saved["token"] == "new-access"
-    assert token.stat().st_mode & 0o777 == 0o600
+    assert_private_path(token, 0o600)
 
 
 def test_google_session_retries_unauthorized_response(tmp_path: Path) -> None:

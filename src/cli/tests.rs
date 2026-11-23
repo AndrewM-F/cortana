@@ -13,11 +13,12 @@ use super::{
     SyncOverrides, SyncProgress, SyncRunStatus, cleanup_connector_spools,
     command_requires_sync_lock, configured_connector_command, context_bundle,
     ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings,
-    ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory, private_file,
-    require_sync_validation, run_connector_to_spool, sync_source_documents,
-    validate_configured_source, validate_connector_spool, validation_overrides,
-    write_bounded_candidate_json,
+    ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory,
+    require_sync_validation, sync_source_documents, validate_configured_source,
+    validate_connector_spool, validation_overrides, write_bounded_candidate_json,
 };
+#[cfg(unix)]
+use super::{private_file, run_connector_to_spool};
 use cortana::chunking::chunk_document;
 use cortana::config::{Config, SourceConfig};
 use cortana::embed::{DeterministicEmbedder, Embedder};

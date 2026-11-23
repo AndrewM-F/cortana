@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import response, write_token
+from conftest import assert_private_path, response, write_token
 
 from cortana.connectors import google
 from cortana.connectors.google import (
@@ -713,7 +713,7 @@ def test_google_drive_reuses_content_until_modified(tmp_path: Path) -> None:
 
     assert first == second
     assert content_requests == 1
-    assert (cache / "drive.sqlite3").stat().st_mode & 0o777 == 0o600
+    assert_private_path((cache / "drive.sqlite3"), 0o600)
 
 
 def test_google_drive_full_listing_refreshes_only_changed_cached_metadata(

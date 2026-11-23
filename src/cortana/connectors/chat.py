@@ -8,7 +8,6 @@ import socket
 import sqlite3
 import struct
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
@@ -849,27 +848,16 @@ def _write_private_json(path: Path, data: dict[str, Any], label: str) -> None:
     _cache_dir.reject_symlink_components(path, "Discord cache directory")
     parent = path.parent
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    parent.chmod(0o700)
-    if path.exists() and path.is_symlink():
+    if os.name != "nt":
+        parent.chmod(0o700)
+    if path.is_symlink():
         raise RuntimeError(f"{label} must not be a symlink")
-    temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=parent, prefix=".cortana-discord-", delete=False
-        ) as file:
-            temporary = Path(file.name)
-            file.write(json.dumps(data, indent=2, sort_keys=True))
-            file.write("\n")
-            file.flush()
-            os.fchmod(file.fileno(), 0o600)
-            os.fsync(file.fileno())
-        os.replace(temporary, path)
-        path.chmod(0o600)
+        _cache_dir.write_private_text(
+            path, json.dumps(data, indent=2, sort_keys=True) + "\n", prefix=".cortana-discord-"
+        )
     except OSError as error:
         raise RuntimeError(f"could not persist {label}") from error
-    finally:
-        if temporary is not None and temporary.exists():
-            temporary.unlink(missing_ok=True)
 
 
 def _read_private_json(path: Path, label: str) -> dict[str, Any]:

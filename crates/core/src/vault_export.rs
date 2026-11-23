@@ -614,6 +614,8 @@ fn preserve_obsidian_state(output: &Path, stage: &Path) -> Result<()> {
 }
 
 fn write_new_file(path: &Path, contents: &[u8], private: bool) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = private;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

@@ -584,7 +584,7 @@ def test_invalid_persona_fails_snapshot(tmp_path: Path, pubkey: str, created_at:
 
 
 def test_buzz_database_path_with_uri_characters(tmp_path: Path) -> None:
-    agents = tmp_path / "Buzz #1?" / "agents"
+    agents = tmp_path / ("Buzz #1%" if sys.platform == "win32" else "Buzz #1?") / "agents"
     agents.mkdir(parents=True)
     (agents / "logs").mkdir()
     with sqlite3.connect(agents / "retention.db") as connection:

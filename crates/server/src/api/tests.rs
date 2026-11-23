@@ -2599,8 +2599,8 @@ async fn status_reports_source_authorization_readiness_for_google_and_token_back
             kind = "google-drive"
             enabled = true
             project = "work"
-            oauth_client = "{oauth_client_path_display}"
-            token = "{token_path_display}"
+            oauth_client = {oauth_client_path_display}
+            token = {token_path_display}
             acl = ["work"]
 
             [[sources]]
@@ -2608,12 +2608,23 @@ async fn status_reports_source_authorization_readiness_for_google_and_token_back
             kind = "google-calendar"
             enabled = true
             project = "work"
-            oauth_client = "{incomplete_oauth_client_path_display}"
+            oauth_client = {incomplete_oauth_client_path_display}
             acl = ["work"]
             "##,
-        oauth_client_path_display = oauth_client_path.display(),
-        token_path_display = token_path.display(),
-        incomplete_oauth_client_path_display = incomplete_oauth_client_path.display(),
+        oauth_client_path_display = toml::Value::String(
+            oauth_client_path
+                .to_str()
+                .expect("UTF-8 fixture path")
+                .into()
+        ),
+        token_path_display =
+            toml::Value::String(token_path.to_str().expect("UTF-8 fixture path").into()),
+        incomplete_oauth_client_path_display = toml::Value::String(
+            incomplete_oauth_client_path
+                .to_str()
+                .expect("UTF-8 fixture path")
+                .into()
+        ),
     ))
     .expect("configuration");
     config.data_dir = directory.path().to_path_buf();
@@ -2679,10 +2690,11 @@ async fn status_does_not_leak_google_token_values() {
             kind = "google-drive"
             enabled = true
             project = "work"
-            token = "{token_path_display}"
+            token = {token_path_display}
             acl = ["work"]
             "#,
-        token_path_display = token_path.display(),
+        token_path_display =
+            toml::Value::String(token_path.to_str().expect("UTF-8 fixture path").into()),
     ))
     .expect("configuration");
     config.data_dir = directory.path().to_path_buf();

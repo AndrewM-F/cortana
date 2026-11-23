@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import response, write_token
+from conftest import assert_private_path, response, write_token
 
 from cortana.connectors import google
 from cortana.connectors.google import (
@@ -476,8 +476,8 @@ def test_google_gmail_reuses_private_message_cache(tmp_path: Path) -> None:
 
     assert first == second
     assert detail_requests == 1
-    assert (cache / "gmail.sqlite3").stat().st_mode & 0o777 == 0o600
-    assert cache.stat().st_mode & 0o777 == 0o700
+    assert_private_path((cache / "gmail.sqlite3"), 0o600)
+    assert_private_path(cache, 0o700)
 
 
 def test_google_gmail_converts_each_cached_message_once(

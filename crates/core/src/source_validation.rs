@@ -437,6 +437,8 @@ fn validate_open_file(file: &File, path: &Path) -> Result<()> {
 }
 
 fn set_owner_only(file: &File) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = file;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

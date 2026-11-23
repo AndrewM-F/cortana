@@ -7,7 +7,6 @@ import email.utils
 import hashlib
 import html
 import json
-import os
 import re
 import sqlite3
 import sys
@@ -490,18 +489,7 @@ class GoogleSession:
             dt.datetime.now(dt.UTC) + dt.timedelta(seconds=expires_in)
         ).isoformat()
         body = json.dumps(self.credentials, indent=2, sort_keys=True) + "\n"
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=f".{self.token_path.name}.", dir=self.token_path.parent
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                output.write(body)
-                output.flush()
-                os.fsync(output.fileno())
-            Path(temporary).chmod(0o600)
-            os.replace(temporary, self.token_path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        _cache_dir.write_private_text(self.token_path, body, prefix=f".{self.token_path.name}.")
 
     def _post_refresh(self, token_uri: str, data: dict[str, Any]) -> httpx.Response:
         """POST the refresh grant, retrying timeouts and transient statuses.

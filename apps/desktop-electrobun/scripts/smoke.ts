@@ -9,10 +9,10 @@
  * Usage: bun scripts/smoke.ts [--environment=dev|stable] [--timeout-ms=180000]
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { SMOKE_ENV, SMOKE_RESULT_PREFIX } from '../src/bun/smoke'
+import { SMOKE_ENV, SMOKE_RESULT_FILE_ENV, SMOKE_RESULT_PREFIX } from '../src/bun/smoke'
 
 /** Electrobun's selected build directory, e.g. `stable-win-x64`. */
 export function buildDirectoryName(
@@ -113,19 +113,41 @@ async function main() {
   if (process.platform === 'linux' && !process.env.DISPLAY)
     throw new Error('The Linux smoke test needs a display; run it under xvfb-run')
   const packageRoot = resolve(import.meta.dir, '..')
-  const buildRoot = join(
-    packageRoot,
-    'build',
-    buildDirectoryName(process.platform, process.arch, environment)
-  )
-  let paths: string[]
+  const buildDirectory = buildDirectoryName(process.platform, process.arch, environment)
+  const packagePayload =
+    process.platform === 'win32' && environment === 'stable'
+      ? mkdtempSync(join(tmpdir(), 'cortana-stable-payload-'))
+      : undefined
+  const buildRoot = packagePayload ?? join(packageRoot, 'build', buildDirectory)
   try {
-    paths = listFiles(buildRoot)
-  } catch {
-    throw new Error(`Missing ${buildRoot}; build the ${environment} desktop payload first`)
+    if (packagePayload) {
+      const archive = join(packageRoot, 'artifacts', `${buildDirectory}-Cortana.tar.zst`)
+      const systemTar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+      const extraction = spawnSync(systemTar, ['-xf', archive, '-C', packagePayload], {
+        encoding: 'utf8',
+        timeout: 120_000,
+        windowsHide: true,
+      })
+      if (extraction.status !== 0) {
+        throw new Error(`Could not extract ${archive}: ${extraction.error ?? extraction.stderr}`)
+      }
+    }
+    let paths: string[]
+    try {
+      paths = listFiles(buildRoot)
+    } catch {
+      throw new Error(`Missing ${buildRoot}; build the ${environment} desktop payload first`)
+    }
+    await runSmoke(findLauncher(paths), timeoutMs, packagePayload !== undefined)
+  } finally {
+    if (packagePayload) rmSync(packagePayload, { recursive: true, force: true, maxRetries: 20 })
   }
-  const launcher = findLauncher(paths)
+}
+
+async function runSmoke(launcher: string, timeoutMs: number, reportToFile: boolean) {
   const home = mkdtempSync(join(tmpdir(), 'cortana-electrobun-smoke-'))
+  // The stable Windows launcher deliberately starts its worker without inherited I/O.
+  const resultFile = reportToFile ? join(home, 'desktop-smoke-result.txt') : undefined
   for (const directory of ['local', 'roaming', 'data', 'config', 'cache'])
     mkdirSync(join(home, directory), { recursive: true })
   console.log(`Launching ${launcher} (timeout ${timeoutMs} ms)`)
@@ -137,6 +159,7 @@ async function main() {
     env: {
       ...process.env,
       [SMOKE_ENV]: '1',
+      [SMOKE_RESULT_FILE_ENV]: resultFile,
       HOME: home,
       USERPROFILE: home,
       LOCALAPPDATA: join(home, 'local'),
@@ -172,6 +195,11 @@ async function main() {
   let result: { code: number | null; signal: NodeJS.Signals | null }
   try {
     result = await exit
+    if (resultFile && existsSync(resultFile)) {
+      const report = readFileSync(resultFile, 'utf8')
+      output += `\n${report}`
+      process.stdout.write(report)
+    }
   } finally {
     clearTimeout(timer)
     // The launcher can exit before its children; never leave them behind.

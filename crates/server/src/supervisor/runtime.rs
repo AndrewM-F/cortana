@@ -799,7 +799,7 @@ impl OperationalLog {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn spawn(spec: &ChildSpec) -> Result<(Child, ProcessOwner)> {
     let (_sender, mut receiver) = watch::channel(false);
     spawn_with_shutdown(spec, &mut receiver).await
@@ -894,8 +894,8 @@ async fn spawn_with_shutdown(
         command.process_group(0);
         if let Some(launch) = &mut managed_launch {
             let mut descriptors = vec![
-                launch.binding.inherited_lease_fd(),
-                launch.worker.as_raw_fd(),
+                launch._binding.inherited_lease_fd(),
+                launch._worker.as_raw_fd(),
             ];
             if let Some((_, inherited)) = &liveness {
                 let descriptor = inherited.as_raw_fd();
@@ -1038,6 +1038,7 @@ fn should_restart_child(resource_enforcement_unavailable: bool, cleanup: &Cleanu
     !resource_enforcement_unavailable && *cleanup == CleanupOutcome::Complete
 }
 
+#[cfg(any(unix, test))]
 fn process_state_is_live(state: char) -> bool {
     !matches!(state, 'Z' | 'X')
 }
@@ -1411,8 +1412,8 @@ fn over_memory_limit(limit_mb: u64, rss_mb: Option<u64>) -> bool {
     {
         // The Job Object applies this ceiling in the kernel before resuming the
         // process. Its committed-memory accounting is distinct from RSS.
-        let _ = rss_mb;
-        limit_mb > 0 && false
+        let _ = (limit_mb, rss_mb);
+        false
     }
     #[cfg(not(windows))]
     {
@@ -2291,10 +2292,11 @@ mod tests {
 
     #[test]
     fn missing_resource_samples_stay_unknown_and_do_not_trigger_limits() {
-        assert!(memory_limit_unavailable(1024, None));
-        assert!(over_memory_limit(1024, None));
+        let polls_rss = !cfg!(windows);
+        assert_eq!(memory_limit_unavailable(1024, None), polls_rss);
+        assert_eq!(over_memory_limit(1024, None), polls_rss);
         assert!(!memory_limit_unavailable(1024, Some(512)));
-        assert!(over_memory_limit(1024, Some(1025)));
+        assert_eq!(over_memory_limit(1024, Some(1025)), polls_rss);
         assert!(!over_memory_limit(0, Some(u64::MAX)));
     }
 

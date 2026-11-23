@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -13,6 +14,38 @@ def response(
     return httpx.Response(
         status, json=payload, request=request or httpx.Request("GET", "https://example.test")
     )
+
+
+def assert_private_path(path: Path, mode: int) -> None:
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == mode
+        return
+    # Query access rules by SID because Get-Acl may display localized account names.
+    result = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            """
+            $ErrorActionPreference = 'Stop'
+            $acl = Get-Acl -LiteralPath $env:CORTANA_TEST_PRIVATE_PATH
+            $current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+            $allowed = @($current, 'S-1-5-18')
+            if ($rules.Count -ne 2 -or ($rules | Where-Object {
+                $_.AccessControlType -ne 'Allow' -or $_.IdentityReference.Value -notin $allowed
+            }) -or @($rules.IdentityReference.Value | Sort-Object -Unique).Count -ne 2) {
+                throw 'Expected access rules for exactly the test owner and SYSTEM'
+            }
+            """,
+        ],
+        env={**os.environ, "CORTANA_TEST_PRIVATE_PATH": str(path)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def write_token(path: Path, body: str) -> None:

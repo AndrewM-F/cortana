@@ -845,13 +845,14 @@ mod tests {
 
     #[test]
     fn uv_python_path_parser_accepts_only_an_absolute_path_line() {
+        let interpreter = if cfg!(windows) {
+            r"C:\Users\example\AppData\Local\uv\python\cpython-3.11\python.exe"
+        } else {
+            "/Users/example/.local/share/uv/python/cpython-3.11/bin/python3.11"
+        };
         assert_eq!(
-            parse_uv_python_path(
-                b"/Users/example/.local/share/uv/python/cpython-3.11/bin/python3.11\n"
-            ),
-            Some(PathBuf::from(
-                "/Users/example/.local/share/uv/python/cpython-3.11/bin/python3.11"
-            ))
+            parse_uv_python_path(format!("{interpreter}\n").as_bytes()),
+            Some(PathBuf::from(interpreter))
         );
         assert!(parse_uv_python_path(b"python3.11\n").is_none());
         assert!(parse_uv_python_path(b"\n\n").is_none());

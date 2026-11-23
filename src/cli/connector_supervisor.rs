@@ -368,6 +368,7 @@ pub(super) fn lock_connector_group_registry(registry: &Path) -> std::io::Result<
 
 /// The App Library host (Adea's desktop shell) names its own pid in `CORTANA_ADDON_PARENT_PID`.
 /// Only a plain pid above 1 counts; anything else turns the guard off.
+#[cfg(any(unix, test))]
 pub(crate) fn addon_parent_pid(value: Option<&str>) -> Option<i32> {
     let value = value?;
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {

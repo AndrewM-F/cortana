@@ -255,7 +255,7 @@ class _BlobCache:
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
         os.close(os.open(path, flags, 0o600))
-        path.chmod(0o600)
+        _cache_dir.restrict_private_path(path)
         connection = sqlite3.connect(path, timeout=30)
         try:
             connection.execute("PRAGMA synchronous=NORMAL")

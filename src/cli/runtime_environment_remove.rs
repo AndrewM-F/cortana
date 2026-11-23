@@ -262,12 +262,14 @@ fn remove_owned(root: &Path, intent: &Path, tombstone: &Path, removal: &Removal)
         sync_directory(root)?;
     }
     if !exists(tombstone)? {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(tombstone)?;
     }
     let source = root.join(&removal.environment);

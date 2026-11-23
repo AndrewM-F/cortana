@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import httpx
 import pytest
-from conftest import FakeDiscordRpc, FakeSlackClient, response, write_token
+from conftest import FakeDiscordRpc, FakeSlackClient, assert_private_path, response, write_token
 
 from cortana.connectors import chat
 from cortana.connectors.google import _private_cache
@@ -267,7 +267,7 @@ def test_discord_connector_refreshes_expired_desktop_rpc_tokens(
     refreshed = json.loads(token.read_text(encoding="utf-8"))
     assert refreshed["access_token"] == "fresh-access"
     assert refreshed["refresh_token"] == "fresh-refresh"
-    assert token.stat().st_mode & 0o777 == 0o600
+    assert_private_path(token, 0o600)
 
 
 def test_slack_message_pages_fail_closed_on_invalid_shapes() -> None:
@@ -427,8 +427,8 @@ def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
 
     assert [document.source_id for document in first] == ["99"]
     assert [document.source_id for document in second] == ["99", "100"]
-    assert (cache / "discord.sqlite3").stat().st_mode & 0o777 == 0o600
-    assert cache.stat().st_mode & 0o777 == 0o700
+    assert_private_path((cache / "discord.sqlite3"), 0o600)
+    assert_private_path(cache, 0o700)
 
 
 @pytest.mark.parametrize("split_pages", [False, True])
@@ -646,7 +646,7 @@ sys.stdin.readline()
         assert process.stdout.readline().strip() == "ready"
         journal = tmp_path / "slack.sqlite3-journal"
         assert journal.stat().st_size > 2_000_000
-        assert journal.stat().st_mode & 0o777 == 0o600
+        assert_private_path(journal, 0o600)
     finally:
         process.kill()
         process.communicate(timeout=10)
@@ -895,8 +895,8 @@ def test_slack_cache_uses_incremental_oldest_and_emits_complete_snapshots(
     assert [document.source_id for document in first] == ["C1:10.0"]
     assert [document.source_id for document in second] == ["C1:10.0", "C1:12.0"]
     assert oldest_values == [None, "10.0"]
-    assert (cache / "slack.sqlite3").stat().st_mode & 0o777 == 0o600
-    assert cache.stat().st_mode & 0o777 == 0o700
+    assert_private_path((cache / "slack.sqlite3"), 0o600)
+    assert_private_path(cache, 0o700)
 
     # A complete refresh removes a deleted parent without relying on a bounded
     # emission cap to decide what remains searchable.

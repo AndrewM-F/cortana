@@ -16,9 +16,9 @@ import {
 const SERVER_SCRIPT = fileURLToPath(new URL('./static-web-server.mjs', import.meta.url))
 
 test('static web server resolves only files inside the packaged web root', () => {
-  const root = '/runner/temp/cortana-web'
-  expect(resolveStaticFilePath(root, '/')).toBe(`${root}/index.html`)
-  expect(resolveStaticFilePath(root, '/assets/app.js')).toBe(`${root}/assets/app.js`)
+  const root = join(tmpdir(), 'cortana-web-fixture')
+  expect(resolveStaticFilePath(root, '/')).toBe(join(root, 'index.html'))
+  expect(resolveStaticFilePath(root, '/assets/app.js')).toBe(join(root, 'assets', 'app.js'))
   expect(() => resolveStaticFilePath(root, '/%2e%2e/secrets.txt')).toThrow(
     'static request escapes web root'
   )

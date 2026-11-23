@@ -748,9 +748,9 @@ fn normalize(mut values: Vec<f32>) -> Vec<f32> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
+    use axum::{Json, Router, body::Body, http::StatusCode, response::Response, routing::post};
     use tempfile::tempdir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::sync::{Barrier, Notify};
 
     use super::*;
@@ -1750,47 +1750,52 @@ mod tests {
             .await
             .expect("bind embedding retry server");
         let address = listener.local_addr().expect("embedding retry address");
-        tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.expect("accept embedding request");
-                let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
-                if attempt == 0 {
-                    let mut request = [0_u8; 4096];
-                    let _ = stream.read(&mut request).await;
-                    drop(stream);
-                    continue;
-                }
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept first request");
+            server_attempts.fetch_add(1, Ordering::SeqCst);
+            let mut first_byte = [0_u8; 1];
+            stream
+                .read_exact(&mut first_byte)
+                .await
+                .expect("read first request byte");
+            drop(stream);
 
-                let body = r#"{"data":[{"embedding":[0.5]}]}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write embedding response");
-                break;
-            }
+            let app = Router::new().route(
+                "/v1/embeddings",
+                post(move || {
+                    let server_attempts = server_attempts.clone();
+                    async move {
+                        server_attempts.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({"data": [{"embedding": [0.5]}]}))
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.expect("serve retry");
         });
 
         let embedder = OpenAiEmbedder::new(
             EmbeddingConfig {
                 base_url: format!("http://{address}/v1"),
                 dimension: 1,
+                request_timeout_seconds: 5,
                 ..EmbeddingConfig::default()
             },
             None,
         )
         .expect("embedding config");
-        let vectors = embedder
-            .embed(&["retry request transport".into()])
-            .await
-            .expect("request error should be retried");
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            embedder.embed(&["retry request transport".into()]),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
 
-        assert_eq!(vectors, vec![vec![0.5]]);
-        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            result.expect("retry deadline").expect("request retried"),
+            vec![vec![0.5]]
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

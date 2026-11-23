@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 from ._secure_fs import symlink_component
@@ -22,7 +24,44 @@ def prepare_private_cache_directory(path: Path, provider: str) -> None:
     reject_symlink_components(path, label)
     if not stat.S_ISDIR(path.lstat().st_mode):
         raise RuntimeError(f"{provider} cache path is not a directory: {path}")
-    path.chmod(0o700)
+    restrict_private_path(path, directory=True)
+
+
+def restrict_private_path(path: Path, *, directory: bool = False) -> None:
+    if os.name == "nt":
+        from ._windows_permissions import restrict_to_current_user
+
+        restrict_to_current_user(path, directory=directory)
+    else:
+        path.chmod(0o700 if directory else 0o600)
+
+
+def write_private_text(path: Path, body: str, *, prefix: str) -> None:
+    """Publish a private text file atomically on the same volume."""
+    parent = path.parent
+    staging = (
+        tempfile.TemporaryDirectory(dir=parent) if os.name == "nt" else nullcontext(str(parent))
+    )
+    temporary: Path | None = None
+    try:
+        with staging as staging_path:
+            if os.name == "nt":
+                restrict_private_path(Path(staging_path), directory=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=staging_path, prefix=prefix, delete=False
+            ) as output:
+                temporary = Path(output.name)
+                if os.name == "nt":
+                    restrict_private_path(temporary)
+                else:
+                    os.fchmod(output.fileno(), 0o600)
+                output.write(body)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def reject_symlink_components(path: Path, label: str) -> None:
@@ -46,7 +85,10 @@ def open_private_database(
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o600)
     try:
-        os.fchmod(descriptor, 0o600)
+        if os.name == "nt":
+            restrict_private_path(path)
+        else:
+            os.fchmod(descriptor, 0o600)
     finally:
         os.close(descriptor)
     connection = sqlite3.connect(path)
