@@ -204,6 +204,12 @@ try {
     }
   }
 
+  $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+  $gitBashDirectory = Join-Path (Split-Path -Parent (Split-Path -Parent $gitExe)) 'bin'
+  if (Test-Path -LiteralPath (Join-Path $gitBashDirectory 'bash.exe') -PathType Leaf) {
+    $env:PATH = "$gitBashDirectory;$env:PATH"
+  }
+
   Write-Output "Windows CI tools ready (mise $miseVersion; Node 24.22.2; Bun 1.4.4; Rust 1.99.0; uv 0.13.7)."
 } finally {
   Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

@@ -1237,7 +1237,15 @@ def test_windows_child_leases_outlive_parent_bindings_until_child_exit(tmp_path:
         child.wait(timeout=10)
         for path in paths:
             with path.open("r+b") as removal:
-                msvcrt.locking(removal.fileno(), msvcrt.LK_NBLCK, 1)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        msvcrt.locking(removal.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except PermissionError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
                 msvcrt.locking(removal.fileno(), msvcrt.LK_UNLCK, 1)
     finally:
         if child is not None:

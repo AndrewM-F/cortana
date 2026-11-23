@@ -3898,7 +3898,10 @@ mod tests {
         };
         fs::write(
             &config_path,
-            format!("[connectors]\ncommand = [\"{command}\"]\n"),
+            format!(
+                "[connectors]\ncommand = [{}]\n",
+                Value::String(command.into())
+            ),
         )
         .expect("configured command");
         assert!(connector_command_configured_at(&config_path));
@@ -4316,8 +4319,14 @@ api_key_env = "CORTANA_SHARED_RERANKER_TOKEN"
         fs::write(
             &config_path,
             format!(
-                "[runtime]\nenv_file = \"{}\"\n",
-                temp.path().join("external.env").display()
+                "[runtime]\nenv_file = {}\n",
+                Value::String(
+                    temp.path()
+                        .join("external.env")
+                        .to_str()
+                        .expect("UTF-8 fixture path")
+                        .into()
+                )
             ),
         )
         .expect("external secret config");

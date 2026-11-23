@@ -20,7 +20,11 @@ try {
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = $task.Definition.Principal.UserId
 if (($principal -ne $identity.User.Value) -and ($principal -ne $identity.Name)) {
-    throw 'Task principal does not match the current user'
+    $account = [System.Security.Principal.NTAccount]::new($principal)
+    $principalSid = $account.Translate([System.Security.Principal.SecurityIdentifier])
+    if ($principalSid -ne $identity.User) {
+        throw 'Task principal does not match the current user'
+    }
 }
 [pscustomobject]@{
     installed = $true

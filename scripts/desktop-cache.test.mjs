@@ -433,7 +433,11 @@ test('actual Git diffs preserve native validation across renames, deletions and 
     status: 0,
     output: 'desktop=false\nworktree_setup=true\n',
   })
-  write('apps/web/src/native\nbridge.ts', '// production bridge')
+  const bridgePath =
+    process.platform === 'win32'
+      ? 'apps/web/src/native bridge é.ts'
+      : 'apps/web/src/native\nbridge.ts'
+  write(bridgePath, '// production bridge')
   git('add', 'apps')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'bridge')
   const native = git('rev-parse', 'HEAD')
@@ -441,10 +445,7 @@ test('actual Git diffs preserve native validation across renames, deletions and 
     status: 0,
     output: 'desktop=true\nworktree_setup=false\n',
   })
-  renameSync(
-    join(root, 'apps/web/src/native\nbridge.ts'),
-    join(root, 'apps/web/src/Bridge.test.ts')
-  )
+  renameSync(join(root, bridgePath), join(root, 'apps/web/src/Bridge.test.ts'))
   git('add', 'apps')
   git(
     '-c',

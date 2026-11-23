@@ -30,8 +30,6 @@ use cortana::{
     api, buzz_communities, discord_rpc, github_oauth, google_oauth, mcp, migration,
     provider_models, service, slack_oauth, source_status, source_validation, supervisor,
 };
-#[cfg(windows)]
-use cortana_process_job::JobObject;
 use fs2::FileExt;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;

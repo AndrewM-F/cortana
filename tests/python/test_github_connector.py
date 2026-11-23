@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from conftest import assert_private_path
 
 from cortana.connectors import github
 
@@ -625,7 +626,7 @@ def test_github_blob_cache_skips_unchanged_blobs(
 
     first = run()
     assert len(_blob_requests(requests)) == 3
-    assert stat.S_IMODE((cache / "github-blobs.sqlite3").stat().st_mode) == 0o600
+    assert_private_path(cache / "github-blobs.sqlite3", 0o600)
     requests.clear()
     files["b.md"] = b"# b changed\n"
     second = run()

@@ -267,10 +267,15 @@ mod tests {
         assert!(validate_external_url("buzz://persona/npub123/").is_err());
         assert!(validate_external_url("buzz://persona/npub%2F123/session").is_err());
         assert!(validate_external_url("buzz://persona/npub%00/session").is_err());
-        assert!(validate_external_url("file:///tmp/cv.pdf").is_ok());
+        let local_path = if cfg!(windows) {
+            "file:///C:/Temp/cv.pdf"
+        } else {
+            "file:///tmp/cv.pdf"
+        };
+        assert!(validate_external_url(local_path).is_ok());
         assert!(validate_external_url("file://user@localhost/tmp/cv.pdf").is_err());
         assert!(validate_external_url("file://remote.example/cv.pdf").is_err());
-        assert!(validate_external_url("file:///tmp/cv.pdf?download=1").is_err());
+        assert!(validate_external_url(&format!("{local_path}?download=1")).is_err());
         assert!(validate_external_url("ftp://example.com").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
     }

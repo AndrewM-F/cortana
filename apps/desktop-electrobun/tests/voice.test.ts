@@ -12,6 +12,6 @@ test('a packaged shell uses the helpers beside its bundle', () => {
 test('a shell run from source falls back to the stage directory', () => {
   const source = '/synthetic/apps/desktop-electrobun/src/bun'
   expect(voiceHelpersDir(source, () => false)).toBe(
-    '/synthetic/apps/desktop-electrobun/build/voice-helpers'
+    join('/synthetic/apps/desktop-electrobun', 'build', 'voice-helpers')
   )
 })

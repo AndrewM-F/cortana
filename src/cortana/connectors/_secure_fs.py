@@ -192,11 +192,7 @@ def symlink_component(path: Path) -> Path | None:
             metadata: os.stat_result | None = current.lstat()
         except FileNotFoundError:
             metadata = None
-        if (
-            metadata is not None
-            and stat.S_ISLNK(metadata.st_mode)
-            and not _is_system_alias(current)
-        ):
+        if metadata is not None and _is_link_like(metadata) and not _is_system_alias(current):
             return current
         parent = current.parent
         if parent == current:

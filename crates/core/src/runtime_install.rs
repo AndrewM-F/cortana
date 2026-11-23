@@ -1453,7 +1453,7 @@ fn validate_archive_path(path: &str, is_directory: bool) -> Result<PathBuf> {
                 && segment.is_ascii()
                 && segment
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._- ()".contains(&byte))
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+ ()".contains(&byte))
                 && !segment.ends_with('.')
                 && !segment.ends_with(' ')
                 && !is_windows_reserved_name(segment),
@@ -1536,6 +1536,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn set_private_dir_permissions(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2569,6 +2571,7 @@ mod tests {
             );
         }
         assert!(validate_archive_path("models/module/export.onnx", false).is_ok());
+        assert!(validate_archive_path("python/Lib/zoneinfo/Etc/GMT+1", false).is_ok());
     }
 
     #[test]

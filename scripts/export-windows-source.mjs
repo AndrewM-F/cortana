@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { copyFile, lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const SCRIPT_DIRECTORY = dirname(fileURLToPath(import.meta.url))
@@ -193,7 +193,12 @@ export async function exportWindowsSource({
   const requestedTarget = resolve(outputDirectory)
   const parent = await canonicalDirectory(dirname(requestedTarget))
   const target = join(parent, basename(requestedTarget))
-  if (target === sourceRoot || target.startsWith(`${sourceRoot}/`)) {
+  const pathFromSource = relative(sourceRoot, target)
+  if (
+    !isAbsolute(pathFromSource) &&
+    pathFromSource !== '..' &&
+    !pathFromSource.startsWith(`..${sep}`)
+  ) {
     throw new Error('Windows source output must be outside the source checkout.')
   }
   if (

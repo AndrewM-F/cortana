@@ -109,7 +109,7 @@ test('a stable macOS build gates on the packaged Voice helpers', () => {
       return 1
     }
   )
-  expect(dir).toBe('/synthetic/app/artifacts/stable-macos-arm64-Cortana.app.tar.zst')
+  expect(dir).toBe(join(base.appRoot, 'artifacts', 'stable-macos-arm64-Cortana.app.tar.zst'))
   expect(calls).toEqual([
     { appRoot: base.appRoot, archive: dir, appName: 'Cortana', target: 'macos-arm64' },
   ])

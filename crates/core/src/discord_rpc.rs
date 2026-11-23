@@ -16,6 +16,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
@@ -23,9 +24,13 @@ use crate::{
     oauth_common::{self, ClientCredentials as ClientFile, MAX_CREDENTIAL_BYTES},
 };
 
+#[cfg(unix)]
 const RPC_VERSION: u32 = 1;
+#[cfg(unix)]
 const OP_HANDSHAKE: u32 = 0;
+#[cfg(unix)]
 const OP_FRAME: u32 = 1;
+#[cfg(unix)]
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_SNOWFLAKE_CHARS: usize = 20;
@@ -116,10 +121,13 @@ struct StoredToken {
 
 #[derive(Debug, Deserialize)]
 struct RpcResponse {
+    #[cfg(unix)]
     #[serde(default)]
     cmd: Option<String>,
+    #[cfg(unix)]
     #[serde(default)]
     evt: Option<String>,
+    #[cfg(unix)]
     #[serde(default)]
     nonce: Option<String>,
     #[serde(default)]

@@ -284,7 +284,7 @@ pub struct InstallOptions<'a> {
 pub fn install(config: &Config, options: InstallOptions<'_>) -> Result<()> {
     validate_vault_schedule(&options)?;
     #[cfg(target_os = "windows")]
-    {
+    if cfg!(target_os = "windows") {
         return install_windows(config, options);
     }
     if cfg!(target_os = "macos") {
@@ -512,14 +512,14 @@ fn install_windows(config: &Config, options: InstallOptions<'_>) -> Result<()> {
     // install while the previous tasks are still in place.
     let planned = jobs
         .iter()
-        .map(|job| windows_create_args(job).map(|args| (job, args)))
+        .map(|job| windows_task_plan(job).map(|plan| (job, plan)))
         .collect::<Result<Vec<_>>>()?;
 
     for label in LABELS {
         windows_delete_task(label)?;
     }
-    for (job, args) in planned {
-        windows_create_task(job, &args)?;
+    for (job, plan) in planned {
+        windows_create_task(plan)?;
         if matches!(job.schedule, Schedule::KeepAlive) {
             windows_run_task(job.label)?;
         }
@@ -529,77 +529,83 @@ fn install_windows(config: &Config, options: InstallOptions<'_>) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_create_args(job: &Job) -> Result<Vec<String>> {
-    let task = windows_task_name(job.label)?;
-    let command = windows_command_line(&job.arguments);
-    anyhow::ensure!(
-        command.len() <= WINDOWS_TASK_MAX_COMMAND_BYTES,
-        "Cortana service command is too long for Windows Task Scheduler"
-    );
-    let mut args = vec![
-        "/Create".to_string(),
-        "/TN".to_string(),
-        task.to_string(),
-        "/TR".to_string(),
-        command,
-        "/F".to_string(),
-        "/RL".to_string(),
-        "LIMITED".to_string(),
-    ];
-    args.extend(windows_schedule_args(job.schedule)?);
-    Ok(args)
-}
-
-/// The `schtasks /Create` schedule arguments for a job.
-///
-/// Task Scheduler accepts `/SC MINUTE /MO 1..1439` and `/SC DAILY /MO
-/// 1..365`; `/SC HOURLY` only covers 1..23 hours, which MINUTE already
-/// represents. Intervals of a day or more must therefore be whole days, and
-/// anything else is rejected rather than silently rounded.
-///
-/// Keep-alive jobs run at logon. `schtasks /Create` has no flag for the
-/// task's restart-on-failure setting (that needs an XML definition), so a
-/// crashed server task is not restarted until the next logon or an explicit
-/// `cortana service start server`.
-#[cfg(any(target_os = "windows", test))]
-fn windows_schedule_args(schedule: Schedule) -> Result<Vec<String>> {
-    const MINUTES_PER_DAY: u64 = 1_440;
-    let args: [String; 4] = match schedule {
-        Schedule::KeepAlive => {
-            return Ok(vec![
-                "/SC".into(),
-                "ONLOGON".into(),
-                "/DELAY".into(),
-                "0000:30".into(),
-            ]);
-        }
-        Schedule::Interval(seconds) => {
-            let minutes = seconds.div_ceil(60).max(1);
-            if minutes < MINUTES_PER_DAY {
-                [
-                    "/SC".into(),
-                    "MINUTE".into(),
-                    "/MO".into(),
-                    minutes.to_string(),
-                ]
-            } else {
-                let days = minutes / MINUTES_PER_DAY;
-                anyhow::ensure!(
-                    minutes % MINUTES_PER_DAY == 0 && days <= 365,
-                    "Windows Task Scheduler cannot run a job every {seconds} seconds; use an \
-                     interval under 1440 minutes or a whole number of days up to 365"
-                );
-                ["/SC".into(), "DAILY".into(), "/MO".into(), days.to_string()]
-            }
-        }
-    };
-    Ok(args.into())
+struct WindowsTaskPlan<'a> {
+    name: &'static str,
+    executable: &'a str,
+    arguments: String,
+    schedule: WindowsSchedule,
 }
 
 #[cfg(target_os = "windows")]
-fn windows_create_task(job: &Job, args: &[String]) -> Result<()> {
-    let task = windows_task_name(job.label)?;
-    let output = windows_schtasks(args)
+fn windows_task_plan(job: &Job) -> Result<WindowsTaskPlan<'_>> {
+    let name = windows_task_name(job.label)?;
+    let (executable, arguments) = job
+        .arguments
+        .split_first()
+        .context("Cortana service command is empty")?;
+    let arguments = windows_command_line(arguments);
+    anyhow::ensure!(
+        windows_quote(executable).len() + 1 + arguments.len() <= WINDOWS_TASK_MAX_COMMAND_BYTES,
+        "Cortana service command is too long for Windows Task Scheduler"
+    );
+    Ok(WindowsTaskPlan {
+        name,
+        executable,
+        arguments,
+        schedule: windows_schedule(job.schedule)?,
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsSchedule {
+    Logon,
+    Minutes(u64),
+    Days(u64),
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_schedule(schedule: Schedule) -> Result<WindowsSchedule> {
+    const MINUTES_PER_DAY: u64 = 24 * 60;
+    match schedule {
+        Schedule::KeepAlive => Ok(WindowsSchedule::Logon),
+        Schedule::Interval(seconds) => {
+            let minutes = seconds.div_ceil(60).max(1);
+            if minutes < MINUTES_PER_DAY {
+                return Ok(WindowsSchedule::Minutes(minutes));
+            }
+            let days = minutes / MINUTES_PER_DAY;
+            anyhow::ensure!(
+                minutes % MINUTES_PER_DAY == 0 && days <= 365,
+                "Windows Task Scheduler cannot run a job every {seconds} seconds; use an \
+                 interval under 1440 minutes or a whole number of days up to 365"
+            );
+            Ok(WindowsSchedule::Days(days))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_create_task(plan: WindowsTaskPlan<'_>) -> Result<()> {
+    let task = plan.name;
+    let (schedule, interval) = match plan.schedule {
+        WindowsSchedule::Logon => ("logon", 0),
+        WindowsSchedule::Minutes(minutes) => ("minutes", minutes),
+        WindowsSchedule::Days(days) => ("days", days),
+    };
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("service/windows_task_register.ps1"),
+        ])
+        .env("CORTANA_TASK_NAME", task.trim_start_matches('\\'))
+        .env("CORTANA_TASK_EXECUTABLE", plan.executable)
+        .env("CORTANA_TASK_ARGUMENTS", plan.arguments)
+        .env("CORTANA_TASK_SCHEDULE", schedule)
+        .env("CORTANA_TASK_INTERVAL", interval.to_string())
+        .output()
         .with_context(|| format!("install Windows Task Scheduler task {task}"))?;
     anyhow::ensure!(
         output.status.success(),
@@ -685,13 +691,27 @@ fn windows_action(name: &str, action: &str) -> Result<()> {
         windows_task_exists(label),
         "Cortana service is not installed: {name}"
     );
-    if matches!(action, "stop" | "restart") {
+    if action == "restart" {
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("service/windows_task_restart.ps1"),
+            ])
+            .env("CORTANA_TASK_NAME", task.trim_start_matches('\\'))
+            .output()
+            .with_context(|| format!("restart Windows Task Scheduler task {task}"))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "restart Windows Task Scheduler task {task} failed: {}",
+            bounded_command_error(&output.stderr)
+        );
+    } else if action == "stop" {
         let args = vec!["/End".to_string(), "/TN".to_string(), task.to_string()];
-        // Ending an already-idle task is harmless for the user-facing stop and
-        // restart actions; the subsequent run remains authoritative.
+        // Ending an already-idle task is harmless.
         let _ = windows_schtasks(&args);
-    }
-    if matches!(action, "start" | "restart") {
+    } else {
         windows_run_task(label)?;
     }
     Ok(())
@@ -788,15 +808,15 @@ fn windows_quote(value: &str) -> String {
             continue;
         }
         if character == '"' {
-            output.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+            output.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
             output.push('"');
         } else {
-            output.extend(std::iter::repeat('\\').take(backslashes));
+            output.extend(std::iter::repeat_n('\\', backslashes));
             output.push(character);
         }
         backslashes = 0;
     }
-    output.extend(std::iter::repeat('\\').take(backslashes * 2));
+    output.extend(std::iter::repeat_n('\\', backslashes * 2));
     output.push('"');
     output
 }
@@ -835,7 +855,7 @@ fn parse_windows_exit(value: &str) -> Option<i32> {
 
 pub fn uninstall() -> Result<()> {
     #[cfg(target_os = "windows")]
-    {
+    if cfg!(target_os = "windows") {
         return uninstall_windows();
     }
     if cfg!(target_os = "linux") {
@@ -856,7 +876,7 @@ pub fn uninstall() -> Result<()> {
 
 pub fn status() -> Result<ServiceReport> {
     #[cfg(target_os = "windows")]
-    {
+    if cfg!(target_os = "windows") {
         return status_windows();
     }
     if cfg!(target_os = "linux") {
@@ -915,7 +935,7 @@ pub fn status() -> Result<ServiceReport> {
 
 pub fn start(name: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
-    {
+    if cfg!(target_os = "windows") {
         return windows_action(name, "start");
     }
     if cfg!(target_os = "linux") {
@@ -933,7 +953,7 @@ pub fn start(name: &str) -> Result<()> {
 
 pub fn stop(name: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
-    {
+    if cfg!(target_os = "windows") {
         return windows_action(name, "stop");
     }
     if cfg!(target_os = "linux") {
@@ -947,7 +967,7 @@ pub fn stop(name: &str) -> Result<()> {
 
 pub fn restart(name: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
-    {
+    if cfg!(target_os = "windows") {
         return windows_action(name, "restart");
     }
     if cfg!(target_os = "linux") {
@@ -981,7 +1001,7 @@ pub fn sync_job_installed() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows_task_exists("ai.cortana.sync");
+        windows_task_exists("ai.cortana.sync")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -1681,21 +1701,22 @@ mod tests {
 
     #[test]
     fn windows_schedules_use_representable_task_scheduler_units() {
-        let args = |seconds| windows_schedule_args(Schedule::Interval(seconds));
-        assert_eq!(args(1).unwrap(), ["/SC", "MINUTE", "/MO", "1"]);
-        assert_eq!(args(300).unwrap(), ["/SC", "MINUTE", "/MO", "5"]);
-        assert_eq!(args(61).unwrap(), ["/SC", "MINUTE", "/MO", "2"]);
-        assert_eq!(args(1_439 * 60).unwrap(), ["/SC", "MINUTE", "/MO", "1439"]);
-        // The default backup and vault interval (one day) used to become the
-        // out-of-range `/SC MINUTE /MO 1440`.
-        assert_eq!(args(86_400).unwrap(), ["/SC", "DAILY", "/MO", "1"]);
-        assert_eq!(args(7 * 86_400).unwrap(), ["/SC", "DAILY", "/MO", "7"]);
-        assert_eq!(args(365 * 86_400).unwrap(), ["/SC", "DAILY", "/MO", "365"]);
-        assert!(args(86_400 + 60).is_err());
-        assert!(args(366 * 86_400).is_err());
+        let schedule = |seconds| windows_schedule(Schedule::Interval(seconds));
+        assert_eq!(schedule(1).unwrap(), WindowsSchedule::Minutes(1));
+        assert_eq!(schedule(300).unwrap(), WindowsSchedule::Minutes(5));
+        assert_eq!(schedule(61).unwrap(), WindowsSchedule::Minutes(2));
         assert_eq!(
-            windows_schedule_args(Schedule::KeepAlive).unwrap(),
-            ["/SC", "ONLOGON", "/DELAY", "0000:30"]
+            schedule(1_439 * 60).unwrap(),
+            WindowsSchedule::Minutes(1439)
+        );
+        assert_eq!(schedule(86_400).unwrap(), WindowsSchedule::Days(1));
+        assert_eq!(schedule(7 * 86_400).unwrap(), WindowsSchedule::Days(7));
+        assert_eq!(schedule(365 * 86_400).unwrap(), WindowsSchedule::Days(365));
+        assert!(schedule(86_400 + 60).is_err());
+        assert!(schedule(366 * 86_400).is_err());
+        assert_eq!(
+            windows_schedule(Schedule::KeepAlive).unwrap(),
+            WindowsSchedule::Logon
         );
     }
 

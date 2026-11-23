@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(all(windows, not(test)))]
+use cortana_process_job::JobObject;
 
 pub(super) fn cleanup_connector_spools(data_dir: &std::path::Path) -> Result<usize> {
     let staging = prepare_connector_staging(data_dir, false)?;

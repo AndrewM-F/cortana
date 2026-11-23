@@ -1,7 +1,7 @@
 use std::{
     future::Future,
     io,
-    mem::size_of,
+    mem::{offset_of, size_of},
     os::windows::io::{AsRawHandle, BorrowedHandle},
     thread,
     time::{Duration, Instant},
@@ -234,7 +234,9 @@ impl JobObject {
     /// different process if a PID exits and is reused during the query.
     pub fn resident_memory_mb(&self) -> io::Result<u64> {
         const MAX_JOB_PROCESSES: usize = 4096;
-        let mut storage = vec![0_usize; MAX_JOB_PROCESSES + 2];
+        const PROCESS_ID_START: usize =
+            offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+        let mut storage = vec![0_usize; PROCESS_ID_START + MAX_JOB_PROCESSES];
         let queried = unsafe {
             QueryInformationJobObject(
                 self.handle,
@@ -255,10 +257,8 @@ impl JobObject {
                 "Job Object process list is incomplete",
             ));
         }
-        let process_ids = unsafe { storage.as_ptr().add(2) };
         let mut working_set_bytes = 0_u64;
-        for index in 0..count {
-            let pid = unsafe { *process_ids.add(index) };
+        for &pid in &storage[PROCESS_ID_START..PROCESS_ID_START + count] {
             let Ok(pid) = u32::try_from(pid) else {
                 continue;
             };
@@ -286,19 +286,22 @@ impl JobObject {
                 cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
                 ..PROCESS_MEMORY_COUNTERS::default()
             };
-            let measured = unsafe {
+            let measured = if unsafe {
                 K32GetProcessMemoryInfo(
                     process,
                     &mut counters,
                     size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
                 )
-            } != 0;
+            } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
             unsafe {
                 CloseHandle(process);
             }
-            if !measured {
-                return Err(io::Error::last_os_error());
-            }
+            measured?;
             working_set_bytes = working_set_bytes.saturating_add(counters.WorkingSetSize as u64);
         }
         Ok(working_set_bytes.div_ceil(1024 * 1024))

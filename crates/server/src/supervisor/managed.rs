@@ -28,8 +28,8 @@ pub(super) struct ManagedLaunch {
     pub program: PathBuf,
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<OsString, OsString>,
-    pub binding: VerifiedRuntimeBinding,
-    pub worker: VerifiedModelEnvironment,
+    pub _binding: VerifiedRuntimeBinding,
+    pub _worker: VerifiedModelEnvironment,
 }
 
 impl ManagedRequest {
@@ -248,8 +248,8 @@ impl ManagedRequest {
                 worker.adapter().as_os_str().to_owned(),
             ],
             environment,
-            binding,
-            worker,
+            _binding: binding,
+            _worker: worker,
         })
     }
 }

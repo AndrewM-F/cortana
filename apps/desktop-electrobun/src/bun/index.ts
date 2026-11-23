@@ -1,5 +1,5 @@
 import { ApplicationMenu, BrowserWindow, Utils } from 'electrobun/bun'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { packagedLauncherPath, readPackagedVersion } from '@adea-ai/app-framework/app-bundle'
 import {
@@ -46,6 +46,7 @@ import { registerBridgeServices } from './desktop-services'
 import { startVoice } from './voice'
 import {
   SMOKE_RENDERER_PREFIX,
+  SMOKE_RESULT_FILE_ENV,
   SMOKE_RESULT_PREFIX,
   SMOKE_STAGE_PREFIX,
   createRendererWatch,
@@ -299,14 +300,22 @@ host.window.on('close', () => void stopBackground())
 
 if (smoke) {
   console.log(`${SMOKE_STAGE_PREFIX}window`)
+  const report: string[] = []
   const passed = await runDesktopSmoke({
     bridge,
     expectedVersion: version,
-    write: (line) => console.log(line),
+    write: (line) => {
+      report.push(line)
+      console.log(line)
+    },
   })
   // Reported for diagnosis only; the bridge reply is the smoke contract.
   const loaded = await renderer.wait(10_000)
-  console.log(`${SMOKE_RENDERER_PREFIX}${loaded ? 'loaded' : 'not-seen'}`)
+  const rendererReport = `${SMOKE_RENDERER_PREFIX}${loaded ? 'loaded' : 'not-seen'}`
+  console.log(rendererReport)
+  const resultFile = Bun.env[SMOKE_RESULT_FILE_ENV]
+  if (resultFile)
+    writeFileSync(resultFile, `${[...report, rendererReport].join('\n')}\n`, { flag: 'wx' })
   host.stop()
   await stopBackground()
   process.exit(passed ? 0 : 1)

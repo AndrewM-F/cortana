@@ -3667,6 +3667,9 @@ mod tests {
             &token_path,
             "{\"refresh_token\":\"refresh\",\"client_id\":\"client\"}",
         );
+        let toml_path = |path: &std::path::Path| {
+            toml::Value::String(path.to_str().expect("UTF-8 fixture path").into())
+        };
         let mut config: Config = toml::from_str(&format!(
             r#"
             [ingestion]
@@ -3677,7 +3680,7 @@ mod tests {
             kind = "google-drive"
             enabled = true
             project = "work"
-            token = "{token_path_display}"
+            token = {token_path_display}
             acl = ["work"]
 
             [[sources]]
@@ -3700,13 +3703,13 @@ mod tests {
             kind = "discord"
             enabled = true
             project = "work"
-            token = "{discord_token}"
-            oauth_client = "{discord_client}"
+            token = {discord_token}
+            oauth_client = {discord_client}
             acl = ["work"]
             "#,
-            token_path_display = token_path.display(),
-            discord_token = directory.path().join("discord-rpc-token.json").display(),
-            discord_client = directory.path().join("discord-rpc-client.json").display(),
+            token_path_display = toml_path(&token_path),
+            discord_token = toml_path(&directory.path().join("discord-rpc-token.json")),
+            discord_client = toml_path(&directory.path().join("discord-rpc-client.json")),
         ))
         .expect("configuration");
         config.data_dir = directory.path().to_path_buf();

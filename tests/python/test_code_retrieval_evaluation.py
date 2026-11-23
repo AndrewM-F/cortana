@@ -47,7 +47,9 @@ def test_declaration_is_located_by_fragment_regardless_of_line_shifts(tmp_path: 
     module = load_evaluator()
     source = tmp_path / "lib.rs"
     for padding in ("", "// moved\n// again\n"):
-        source.write_text(f"{padding}use std::fmt;\n\npub fn ünïcode_relations() {{}}\n")
+        source.write_text(
+            f"{padding}use std::fmt;\n\npub fn ünïcode_relations() {{}}\n", encoding="utf-8"
+        )
         manifest = _manifest_for(source, "pub fn ünïcode_relations", "ünïcode_relations")
         [document] = module.materialize_documents(manifest)
         assert document["line"] == padding.count("\n") + 3
