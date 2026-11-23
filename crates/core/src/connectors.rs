@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,6 +13,7 @@ use serde_json::json;
 use crate::code_intelligence::{inspect_repository, is_generated_or_vendor};
 use crate::model::Document;
 
+mod office_documents;
 mod starlight;
 
 const TEXT_EXTENSIONS: &[&str] = &[
@@ -118,11 +120,14 @@ pub fn filesystem_plan_with_options(
             max_duration.as_secs()
         );
         let entry = entry?;
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_text(entry.path()) {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
+        let Some(limit) = file_size_limit(entry.path()) else {
+            continue;
+        };
         let bytes = entry.metadata()?.len();
-        if bytes == 0 || bytes > 2_000_000 {
+        if bytes == 0 || bytes > limit {
             continue;
         }
         if sample {
@@ -250,19 +255,23 @@ fn filesystem_document(
     starlight: Option<&starlight::StarlightSite>,
 ) -> Result<Option<Document>> {
     let path = entry.path();
-    if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_text(path) {
+    if !entry.file_type().is_some_and(|kind| kind.is_file()) {
         return Ok(None);
     }
-    let metadata = path.metadata()?;
-    if metadata.len() > 2_000_000 {
+    let Some(limit) = file_size_limit(path) else {
         return Ok(None);
-    }
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read filesystem document {}", path.display()))?;
-    let content = match String::from_utf8(bytes) {
-        Ok(content) if !content.trim().is_empty() => content,
-        _ => return Ok(None),
     };
+    let metadata = path.metadata()?;
+    if metadata.len() > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("failed to read filesystem document {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
     // `sync-files` also accepts a single file as its root. In that case the
     // walker yields the root itself, so stripping the root produces an empty
     // path and would collapse every one-file import onto the same source ID.
@@ -279,6 +288,28 @@ fn filesystem_document(
         .map(DateTime::<Utc>::from)
         .unwrap_or_else(Utc::now);
     let relative_text = relative.to_string_lossy().into_owned();
+    let (content, extraction) = match office_documents::Format::for_path(path) {
+        Some(format) => match format.extract(&bytes) {
+            Ok(extracted) => {
+                let content = if extracted.content.is_empty() {
+                    // Make a scan discoverable by filename without inventing
+                    // source text. The metadata carries the no-text marker.
+                    relative_text.clone()
+                } else {
+                    extracted.content
+                };
+                (content, Some(extracted.metadata))
+            }
+            Err(_) => {
+                tracing::debug!(source, "skipping an unreadable or over-limit PDF or DOCX");
+                return Ok(None);
+            }
+        },
+        None => match String::from_utf8(bytes) {
+            Ok(content) if !content.trim().is_empty() => (content, None),
+            _ => return Ok(None),
+        },
+    };
     let is_code = crate::code_intelligence::detect_language(&relative_text)
         != crate::code_intelligence::Language::Unknown;
     // Code evidence uses repository-qualified identities; ordinary filesystem
@@ -308,6 +339,9 @@ fn filesystem_document(
         "extension": path.extension().and_then(|extension| extension.to_str()),
         "bytes": metadata.len(),
     });
+    if let Some(extraction) = extraction {
+        document_metadata["extraction"] = extraction;
+    }
     if is_code {
         let (generated, vendor) = is_generated_or_vendor(relative);
         let mut code = repository.metadata();
@@ -407,6 +441,14 @@ fn is_text(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
+}
+
+fn file_size_limit(path: &Path) -> Option<u64> {
+    if office_documents::Format::for_path(path).is_some() {
+        Some(office_documents::MAX_FILE_BYTES)
+    } else {
+        is_text(path).then_some(2_000_000)
+    }
 }
 
 fn is_generated(path: &Path, root: &Path) -> bool {
