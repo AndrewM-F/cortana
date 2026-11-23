@@ -60,6 +60,9 @@ pub struct ContextMetrics {
     pub retrieved: usize,
     pub included: usize,
     pub omitted: usize,
+    /// Retrieved evidence omitted because its fused score was below the configured minimum.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub score_floor_omitted: usize,
     pub memories_retrieved: usize,
     pub memories_included: usize,
     pub memories_omitted: usize,
@@ -75,6 +78,10 @@ pub struct ContextMetrics {
     /// Bounded source-to-context reduction ratio in the range 0.0–1.0.
     #[serde(default)]
     pub reduction_ratio: f32,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -198,6 +205,26 @@ pub fn build_with_retrieval_and_memory(
     retrieval_mode: &str,
     retrieval_warning: Option<&str>,
 ) -> ContextBundle {
+    build_with_score_floor(
+        query,
+        evidence,
+        memories,
+        max_tokens,
+        retrieval_mode,
+        retrieval_warning,
+        None,
+    )
+}
+
+pub fn build_with_score_floor(
+    query: &str,
+    evidence: &[Evidence],
+    memories: &[MemorySearchResult],
+    max_tokens: usize,
+    retrieval_mode: &str,
+    retrieval_warning: Option<&str>,
+    minimum_fused_score: Option<f32>,
+) -> ContextBundle {
     let max_tokens = max_tokens.clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS);
     let max_chars = max_tokens.saturating_mul(CHARS_PER_TOKEN);
     let source_tokens = estimate_source_tokens(query, evidence, memories);
@@ -257,7 +284,12 @@ pub fn build_with_retrieval_and_memory(
         }
     }
 
-    for item in evidence {
+    let meets_score_floor =
+        |item: &&Evidence| minimum_fused_score.is_none_or(|minimum| item.score >= minimum);
+    let score_floor_omitted = minimum_fused_score.map_or(0, |_| {
+        evidence.len() - evidence.iter().filter(meets_score_floor).count()
+    });
+    for item in evidence.iter().filter(meets_score_floor) {
         let index = included.len() + 1;
         let prefix = evidence_prefix(index, item);
         let separator = "\n\n";
@@ -310,6 +342,7 @@ pub fn build_with_retrieval_and_memory(
             retrieved: evidence.len(),
             included: included.len(),
             omitted: evidence.len().saturating_sub(included.len()),
+            score_floor_omitted,
             memories_retrieved: memories.len(),
             memories_included: included_memories.len(),
             memories_omitted: memories.len().saturating_sub(included_memories.len()),
@@ -490,6 +523,35 @@ mod tests {
         assert_eq!(bundle.evidence, rows);
         assert_eq!(bundle.retrieval_mode, "hybrid");
         assert!(bundle.retrieval_warning.is_none());
+    }
+
+    #[test]
+    fn reports_low_score_omissions_without_changing_default_context() {
+        let mut weak = evidence("Low-scoring content should not reach the prompt.");
+        weak.score = 0.02;
+        let mut strong = evidence("Strong source content.");
+        strong.score = 0.1;
+        let rows = [weak, strong];
+        let baseline = build("What happened?", &rows, 2_000);
+        let disabled =
+            build_with_score_floor("What happened?", &rows, &[], 2_000, "hybrid", None, None);
+        assert_eq!(disabled.evidence, rows);
+        assert_eq!(disabled.canonical_digest, baseline.canonical_digest);
+        let filtered = build_with_score_floor(
+            "What happened?",
+            &rows,
+            &[],
+            2_000,
+            "hybrid",
+            None,
+            Some(0.1),
+        );
+        assert_eq!(filtered.evidence, rows[1..]);
+        assert!(!filtered.context.contains("Low-scoring content"));
+        assert!(filtered.context.contains("### [1] Evidence"));
+        assert_eq!(filtered.metrics.retrieved, 2);
+        assert_eq!(filtered.metrics.omitted, 1);
+        assert_eq!(filtered.metrics.score_floor_omitted, 1);
     }
 
     #[test]
