@@ -126,7 +126,7 @@ impl VectorIndex for SqliteVectorIndex {
         chunks: &[(String, Vec<f32>)],
     ) -> Result<Option<Vec<ExistingImportChunk>>> {
         let mut statement = connection.prepare(
-            "SELECT id,ordinal,content,embedding_blob,embedding_json
+            "SELECT id,ordinal,content,embedding_blob
              FROM chunks WHERE document_id=?1 ORDER BY ordinal,id",
         )?;
         let rows = statement.query_map([document_id], |row| {
@@ -135,12 +135,11 @@ impl VectorIndex for SqliteVectorIndex {
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, String>(4)?,
             ))
         })?;
         let mut existing_chunks = Vec::with_capacity(chunks.len());
         for row in rows {
-            let (id, ordinal, content, embedding_blob, embedding_json) = row?;
+            let (id, ordinal, content, embedding_blob) = row?;
             let Some((expected_content, _)) = chunks.get(existing_chunks.len()) else {
                 return Ok(None);
             };
@@ -149,15 +148,10 @@ impl VectorIndex for SqliteVectorIndex {
             {
                 return Ok(None);
             }
-            let stored_embedding = match embedding_blob {
-                Some(blob) => match decode_embedding(&blob) {
-                    Ok(embedding) => embedding,
-                    Err(_) => return Ok(None),
-                },
-                None => match serde_json::from_str::<Vec<f32>>(&embedding_json) {
-                    Ok(embedding) => embedding,
-                    Err(_) => return Ok(None),
-                },
+            let Some(stored_embedding) =
+                embedding_blob.and_then(|blob| decode_embedding(&blob).ok())
+            else {
+                return Ok(None);
             };
             existing_chunks.push(ExistingImportChunk {
                 id,
@@ -178,7 +172,7 @@ impl VectorIndex for SqliteVectorIndex {
     ) -> Result<Vec<StoredChunk>> {
         let mut statement = connection.prepare(&format!(
             "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,d.acl_json,
-                    c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,
+                    c.embedding_blob,NULL,d.updated_at,c.strategy,
                     c.parent_key,c.previous_key,c.next_key,d.metadata_json
              FROM chunks c JOIN documents d ON d.id=c.document_id
              WHERE {}",
@@ -201,8 +195,8 @@ impl VectorIndex for SqliteVectorIndex {
         connection
             .prepare_cached(
                 "INSERT INTO chunks(
-                   id,document_id,ordinal,content,embedding_json,embedding_blob
-                 ) VALUES(?1,?2,?3,?4,'[]',?5)",
+                   id,document_id,ordinal,content,embedding_blob
+                 ) VALUES(?1,?2,?3,?4,?5)",
             )?
             .execute(params![
                 chunk_id,
@@ -224,9 +218,9 @@ impl VectorIndex for SqliteVectorIndex {
     ) -> Result<()> {
         connection.prepare_cached(
             "INSERT INTO chunks(
-               id,document_id,ordinal,content,embedding_json,embedding_blob,
+               id,document_id,ordinal,content,embedding_blob,
                chunk_key,strategy,parent_key,previous_key,next_key,start_byte,end_byte,policy_version
-             ) VALUES(?1,?2,?3,?4,'[]',?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         )?
         .execute(params![
             chunk_id,
@@ -268,7 +262,7 @@ impl VectorIndex for SqliteVectorIndex {
 
     fn replace(&self, connection: &Connection, chunk_id: &str, embedding: &[f32]) -> Result<()> {
         connection.execute(
-            "UPDATE chunks SET embedding_json='[]',embedding_blob=?2 WHERE id=?1",
+            "UPDATE chunks SET embedding_blob=?2 WHERE id=?1",
             params![chunk_id, encode_embedding(embedding)],
         )?;
         connection
@@ -340,7 +334,7 @@ impl VectorIndex for SqliteVectorIndex {
             "embedding rebuild is incomplete: {unstaged} of {total} chunks are not staged"
         );
         let changed = connection.execute(
-            "UPDATE chunks SET embedding_json='[]',embedding_blob=(
+            "UPDATE chunks SET embedding_blob=(
                  SELECT embedding_blob FROM embedding_rebuild
                  WHERE embedding_rebuild.chunk_id=chunks.id
              )",
@@ -406,10 +400,10 @@ impl VectorIndex for SqliteVectorIndex {
     ) -> Result<()> {
         let unscoped = project.is_none() && source.is_none();
         let sql = if unscoped {
-            "SELECT c.id,c.embedding_blob,c.embedding_json,c.document_id FROM chunks c".to_owned()
+            "SELECT c.id,c.embedding_blob,c.document_id FROM chunks c".to_owned()
         } else {
             format!(
-                "SELECT c.id,c.embedding_blob,c.embedding_json,d.acl_json
+                "SELECT c.id,c.embedding_blob,d.acl_json
                  FROM chunks c JOIN documents d ON d.id=c.document_id
                  WHERE {}",
                 document_scope_filter(project, source)
@@ -423,7 +417,7 @@ impl VectorIndex for SqliteVectorIndex {
         };
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
-            if visible(id, row.get_ref(3)?.as_str()?)? {
+            if visible(id, row.get_ref(2)?.as_str()?)? {
                 visit(id, exact_chunk_score(row, query.vector, query.norm)?);
             }
         }
@@ -439,7 +433,7 @@ impl VectorIndex for SqliteVectorIndex {
         visit: &mut dyn FnMut(&str, f32),
     ) -> Result<()> {
         let mut lookup = connection.prepare_cached(
-            "SELECT c.id,c.embedding_blob,c.embedding_json,d.rowid
+            "SELECT c.id,c.embedding_blob,d.rowid
              FROM chunks c JOIN documents d ON d.id=c.document_id
              WHERE c.rowid=?1",
         )?;
@@ -448,7 +442,7 @@ impl VectorIndex for SqliteVectorIndex {
             let Some(row) = rows.next()? else {
                 continue;
             };
-            if visible(row.get(3)?) {
+            if visible(row.get(2)?) {
                 visit(
                     row.get_ref(0)?.as_str()?,
                     exact_chunk_score(row, query.vector, query.norm)?,
@@ -464,13 +458,6 @@ fn exact_chunk_score(row: &rusqlite::Row<'_>, query: &[f32], query_norm: f32) ->
         ValueRef::Blob(blob) => cosine_with_encoded(query, query_norm, blob).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(1, Type::Blob, error.into())
         })?,
-        ValueRef::Null => {
-            let embedding =
-                serde_json::from_str::<Vec<f32>>(row.get_ref(2)?.as_str()?).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
-                })?;
-            cosine(query, &embedding)
-        }
         other => {
             return Err(rusqlite::Error::InvalidColumnType(
                 1,
@@ -571,7 +558,7 @@ impl SnapshotKey {
 pub(crate) fn quantize_pending_vectors(connection: &Connection) -> Result<usize> {
     let pending = {
         let mut statement = connection.prepare_cached(
-            "SELECT v.chunk_rowid,c.embedding_blob,c.embedding_json
+            "SELECT v.chunk_rowid,c.embedding_blob
              FROM chunk_vectors v JOIN chunks c ON c.rowid=v.chunk_rowid
              WHERE v.quantized IS NULL",
         )?;
@@ -582,9 +569,7 @@ pub(crate) fn quantize_pending_vectors(connection: &Connection) -> Result<usize>
                 ValueRef::Blob(blob) => decode_embedding(blob)
                     .map(|embedding| quantize_embedding(&embedding))
                     .unwrap_or_default(),
-                _ => serde_json::from_str::<Vec<f32>>(row.get_ref(2)?.as_str().unwrap_or(""))
-                    .map(|embedding| quantize_embedding(&embedding))
-                    .unwrap_or_default(),
+                _ => Vec::new(),
             };
             pending.push((row.get::<_, i64>(0)?, quantized));
         }
@@ -599,12 +584,12 @@ pub(crate) fn quantize_pending_vectors(connection: &Connection) -> Result<usize>
 }
 
 const DOCTOR_SAMPLE_QUERY: &str = "SELECT c.id,d.source,d.source_id,d.title,d.uri,c.content,
-       d.acl_json,c.embedding_blob,c.embedding_json,d.updated_at,c.strategy,c.parent_key,
+       d.acl_json,c.embedding_blob,NULL,d.updated_at,c.strategy,c.parent_key,
        c.previous_key,c.next_key,d.metadata_json
 FROM chunks c LEFT JOIN documents d ON d.id=c.document_id
 ORDER BY c.rowid LIMIT ?1";
 
-const DOCTOR_VECTOR_QUERY: &str = "SELECT typeof(embedding_blob),length(embedding_blob),
+const LEGACY_DOCTOR_VECTOR_QUERY: &str = "SELECT typeof(embedding_blob),length(embedding_blob),
        CASE WHEN embedding_blob IS NULL OR
                  (typeof(embedding_blob)='blob' AND length(embedding_blob)<=?1)
             THEN embedding_blob END,
@@ -614,12 +599,28 @@ const DOCTOR_VECTOR_QUERY: &str = "SELECT typeof(embedding_blob),length(embeddin
             THEN embedding_json END
 FROM chunks ORDER BY rowid LIMIT ?2";
 
+const DOCTOR_VECTOR_QUERY: &str = "SELECT typeof(embedding_blob),length(embedding_blob),
+       CASE WHEN typeof(embedding_blob)='blob' AND length(embedding_blob)<=?1
+            THEN embedding_blob END,
+       'text',0,NULL
+FROM chunks ORDER BY rowid LIMIT ?2";
+
 impl SqliteVectorIndex {
     pub(super) fn doctor_vector_query<'a>(
         &self,
         connection: &'a Connection,
     ) -> rusqlite::Result<rusqlite::Statement<'a>> {
-        connection.prepare(DOCTOR_VECTOR_QUERY)
+        let legacy = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='embedding_json')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let query = if legacy {
+            LEGACY_DOCTOR_VECTOR_QUERY
+        } else {
+            DOCTOR_VECTOR_QUERY
+        };
+        connection.prepare(query)
     }
 
     pub(super) fn doctor_chunk_query<'a>(

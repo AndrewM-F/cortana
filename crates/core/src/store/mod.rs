@@ -65,9 +65,9 @@ use self::documents::backfill_document_links;
 use self::locking::{ReadPool, read_pool_size};
 pub(crate) use self::memories::{delete_memory_fts, index_memory_fts};
 use self::migrations::{
-    column_exists, ensure_column, ensure_document_content_column, migrate_chunk_vectors,
-    migrate_embedding_blobs, migrate_fts_rowids, migrate_memory_axes, migrate_memory_candidates,
-    migrate_memory_dedupe_scope,
+    column_exists, ensure_column, ensure_document_content_column, migrate_blob_only_chunks,
+    migrate_chunk_vectors, migrate_embedding_blobs, migrate_fts_rowids, migrate_memory_axes,
+    migrate_memory_candidates, migrate_memory_dedupe_scope,
 };
 pub(crate) use self::vector_index::quantize_pending_vectors;
 use self::vector_index::{ExactQuery, SqliteVectorIndex, VectorIndex};
@@ -677,8 +677,8 @@ impl Store {
                PRIMARY KEY(document_id,target));
              CREATE TABLE IF NOT EXISTS chunks(
                id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-               ordinal INTEGER NOT NULL, content TEXT NOT NULL, embedding_json TEXT NOT NULL,
-               embedding_blob BLOB, chunk_key TEXT, strategy TEXT,
+               ordinal INTEGER NOT NULL, content TEXT NOT NULL, embedding_blob BLOB,
+               chunk_key TEXT, strategy TEXT,
                parent_key TEXT, previous_key TEXT, next_key TEXT,
                start_byte INTEGER, end_byte INTEGER, policy_version TEXT);
              CREATE TABLE IF NOT EXISTS code_indexes(
@@ -951,6 +951,7 @@ impl Store {
         ensure_column(&connection, "sync_conflicts", "remote_fingerprint", "TEXT")?;
         ensure_column(&connection, "sync_conflicts", "remote_changed_at", "TEXT")?;
         backfill_document_links(&mut connection)?;
+        migrate_blob_only_chunks(&mut connection)?;
         migrate_embedding_blobs(&mut connection)?;
         migrate_memory_axes(&mut connection)?;
         migrate_memory_dedupe_scope(&mut connection)?;
@@ -1383,7 +1384,7 @@ fn open_verified_database(path: &Path) -> Result<Connection> {
         ),
         (
             "chunks",
-            "SELECT id,document_id,ordinal,content,embedding_json FROM chunks LIMIT 0",
+            "SELECT id,document_id,ordinal,content FROM chunks LIMIT 0",
         ),
     ] {
         let present: bool = connection.query_row(
@@ -1396,6 +1397,11 @@ fn open_verified_database(path: &Path) -> Result<Connection> {
             .prepare(query)
             .with_context(|| format!("not a Cortana snapshot: incompatible {table} schema"))?;
     }
+    anyhow::ensure!(
+        column_exists(&connection, "chunks", "embedding_blob")?
+            || column_exists(&connection, "chunks", "embedding_json")?,
+        "not a Cortana snapshot: incompatible chunks schema"
+    );
     Ok(connection)
 }
 
@@ -1471,9 +1477,9 @@ pub(crate) fn readable_acl(acl_json: &str, document: &str) -> Option<Vec<String>
 fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChunk> {
     let mut chunk = row_to_chunk_without_embedding(row)?;
     let embedding_blob: Option<Vec<u8>> = row.get(7)?;
-    let embedding_json: String = row.get(8)?;
     let embedding = embedding_blob.map_or_else(
         || {
+            let embedding_json: String = row.get(8)?;
             serde_json::from_str(&embedding_json).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
             })
@@ -1676,6 +1682,7 @@ fn cosine_with_encoded(query: &[f32], query_norm: f32, encoded: &[u8]) -> Result
     Ok(cosine_from_parts(dot, query_norm, stored_norm))
 }
 
+#[cfg(test)]
 fn cosine(left: &[f32], right: &[f32]) -> f32 {
     if left.len() != right.len() || left.is_empty() {
         return 0.0;
