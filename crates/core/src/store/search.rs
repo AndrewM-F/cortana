@@ -529,21 +529,22 @@ impl Store {
 }
 
 /// The rowids of the chunks whose documents are in scope, for
-/// `cortana_lexical_scope`, or `None` when the FTS index or `chunk_vectors`
-/// may not be keyed by chunk rowid: an older binary wrote to the store since
-/// it was opened.
+/// `cortana_lexical_scope`, or `None` to join canonical documents by chunk ID.
+/// The faster path requires both indexes to align by rowid. A vector outage
+/// can disable that optimization without taking the lexical index offline.
 fn lexical_scope_rowids(
     connection: &Connection,
     project: Option<&str>,
     source: Option<&str>,
     branch: Option<&CodeBranch>,
 ) -> Result<Option<RowidSet>> {
-    if !chunk_vectors_aligned(connection)? || !chunk_fts_aligned(connection)? {
+    if !matches!(chunk_vectors_aligned(connection), Ok(true)) || !chunk_fts_aligned(connection)? {
         return Ok(None);
     }
-    Ok(Some(RowidSet::new(SqliteVectorIndex.scope_chunk_rowids(
-        connection, project, source, branch,
-    )?)))
+    Ok(SqliteVectorIndex
+        .scope_chunk_rowids(connection, project, source, branch)
+        .ok()
+        .map(RowidSet::new))
 }
 
 /// Whether the newest FTS row belongs to the chunk with its rowid, as the
