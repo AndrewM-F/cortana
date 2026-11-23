@@ -74,6 +74,7 @@ mod code;
 mod documents;
 mod graph;
 mod health;
+mod mcp_http;
 mod memory;
 mod search;
 mod sync;
@@ -95,6 +96,7 @@ pub struct AppState {
     answer: AnswerEngine,
     retrieval_tuning: retrieval::RetrievalTuning,
     memory_defaults: crate::memory::MemoryDefaults,
+    mcp: Option<cortana_mcp::mcp::BrainServer>,
     audit_max_events: usize,
     auth_config_path: Option<std::path::PathBuf>,
     runtime_status_path: Option<std::path::PathBuf>,
@@ -159,6 +161,7 @@ impl AppState {
             answer,
             retrieval_tuning: retrieval::RetrievalTuning::default(),
             memory_defaults: crate::memory::MemoryDefaults::default(),
+            mcp: None,
             audit_max_events: crate::config::AuthConfig::default().audit_max_events,
             auth_config_path: None,
             runtime_status_path: None,
@@ -197,6 +200,11 @@ impl AppState {
     pub fn with_reranker(mut self, reranker: Option<Arc<dyn crate::rerank::Reranker>>) -> Self {
         self.answer = self.answer.with_reranker(reranker.clone());
         self.reranker = reranker;
+        self
+    }
+
+    pub fn with_mcp(mut self, mcp: cortana_mcp::mcp::BrainServer) -> Self {
+        self.mcp = Some(mcp);
         self
     }
 
@@ -848,7 +856,18 @@ impl IngestionStatus {
 }
 
 pub fn router(state: AppState) -> Router {
+    let brain = state.mcp.clone().unwrap_or_else(|| {
+        cortana_mcp::mcp::BrainServer::new(state.store.clone(), state.embedder.clone())
+            .with_audit_limit(state.audit_max_events)
+            .with_retrieval_tuning(state.retrieval_tuning)
+            .with_reranker(state.reranker.clone())
+            .with_memory_defaults(
+                state.memory_defaults.confidence,
+                state.memory_defaults.importance,
+            )
+    });
     Router::new()
+        .route_service(mcp_http::PATH, mcp_http::service(brain))
         .route("/healthz", get(|| async { Json(Health { status: "ok" }) }))
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
@@ -969,7 +988,8 @@ async fn authorize(
     if path == "/healthz" || (path == "/readyz" && !auth.remote_listener) {
         return next.run(request).await;
     }
-    let principal = if auth.policy.requires_token() {
+    let is_mcp = path == mcp_http::PATH;
+    let principal = if auth.policy.requires_token() || is_mcp {
         request
             .headers()
             .get(header::AUTHORIZATION)
@@ -1015,6 +1035,11 @@ async fn authorize(
             );
         }
         return rate_limited_error(retry_after);
+    }
+    if is_mcp {
+        // Individual tools check the same scopes and ACLs as their HTTP equivalents.
+        request.extensions_mut().insert(principal);
+        return next.run(request).await;
     }
     let required_scope = match path {
         "/metrics" | "/v1/audit" | "/v1/auth/reload" | "/v1/runtime" => ADMIN_SCOPE,
