@@ -5,6 +5,8 @@
 //! only document content and non-secret metadata, so equal inputs always
 //! produce equal output without contacting a provider.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -102,6 +104,15 @@ pub fn chunk_document_with_policy(document: &Document, policy: ChunkingPolicy) -
         ChunkStrategy::CodeSymbol => code_chunks(document, policy),
         ChunkStrategy::Generic => generic_chunks(&document.content, policy),
     };
+    // Section strategies produce relative keys before placing each chunk at
+    // its document offset. Identical sections can therefore share a key.
+    // Keep the first key and disambiguate repeats before creating links.
+    let mut keys = HashSet::with_capacity(chunks.len());
+    for chunk in &mut chunks {
+        if !keys.insert(chunk.key.clone()) {
+            chunk.key = stable_hash(&format!("{}:at:{}", chunk.key, chunk.start_byte));
+        }
+    }
     link_chunks(&mut chunks);
     chunks
 }
@@ -500,6 +511,24 @@ mod tests {
             Some(chunks[0].key.as_str())
         );
         assert_eq!(chunks[0].parent_key, chunks[0].parent_key.clone());
+    }
+
+    #[test]
+    fn identical_sections_have_distinct_keys_and_valid_neighbor_links() {
+        let document = document(
+            "docs",
+            "# Repeated\nThis is the same text.\n# Repeated\nThis is the same text.\n",
+            serde_json::json!({"format": "markdown"}),
+        );
+        let chunks = chunk_document(&document);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].content, chunks[1].content);
+        assert_ne!(chunks[0].key, chunks[1].key);
+        assert_eq!(chunks[0].next_key.as_deref(), Some(chunks[1].key.as_str()));
+        assert_eq!(
+            chunks[1].previous_key.as_deref(),
+            Some(chunks[0].key.as_str())
+        );
     }
 
     #[test]
