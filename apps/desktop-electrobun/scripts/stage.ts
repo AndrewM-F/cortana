@@ -7,6 +7,7 @@
  *                      land at Resources/app/sidecars, where
  *                      packagedSidecarPath finds them
  *   build/sidecars/mlx <- Apple Silicon release helper and its Metal resources
+ *   build/native-runtimes <- the verified archive for the target's native runtime
  *   build/cortana-connectors <- the connector workspace (pyproject.toml and
  *                      src/cortana), written by
  *                      scripts/prepare-desktop-resources.mjs; the bridge's
@@ -38,6 +39,7 @@ import { stageAppVoiceHelpers } from '@adea-ai/app-framework/voice-build'
 import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
 import { recentChangelog } from '../src/bun/changelog'
 import { builtExecutable } from './cargo-executable'
+import { stageNativeRuntime } from './stage-native-runtime'
 
 const extra = process.argv.slice(2).filter((argument) => argument !== '--release')
 if (extra.length) throw new Error(`Unknown arguments: ${extra.join(' ')}`)
@@ -115,6 +117,7 @@ const [binaries] = await Promise.all([
     ],
     'connector workspace preparation failed'
   ),
+  stageNativeRuntime(join(packageRoot, 'build/native-runtimes')),
 ])
 const connectorDirectory = join(packageRoot, 'build/cortana-connectors')
 const clientDirectory = join(packageRoot, 'build/client')

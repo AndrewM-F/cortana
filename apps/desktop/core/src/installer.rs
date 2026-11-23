@@ -19,6 +19,7 @@ use tokio::{io::AsyncReadExt, process::Command, sync::Notify};
 
 use crate::{
     cli::{drain, sanitize_log},
+    native_runtime::{self, Backend, ReportKind},
     settings,
     tools::{self, find_executable},
     unix_now,
@@ -209,6 +210,80 @@ impl Installer {
                 .await
                 .map(|summary| (Some(0), summary));
             state.complete(&config, &id, result, cancelled.is_cancelled());
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn start_native_runtime(
+        &self,
+        cli: &crate::cli::CortanaCli,
+        config_path: &Path,
+        workspace: Option<&Path>,
+        backend: Backend,
+        accepted: &str,
+        approved: bool,
+    ) -> Result<InstallJobSnapshot, String> {
+        if !approved {
+            return Err("installation requires explicit approval".into());
+        }
+        let plan = native_runtime::load(cli, config_path, backend, ReportKind::Install).await?;
+        if !plan.approved(accepted) {
+            return Err("native runtime installation requires approval for this exact plan".into());
+        }
+        if !plan.value["installation"].is_null() {
+            return Err("A native runtime is already installed for this package. Check its status before continuing.".into());
+        }
+        let archive = plan.bundled_archive(workspace)?;
+        let (snapshot, cancelled) =
+            self.reserve("native-runtime", "Set up local native runtime".into(), true)?;
+        let state = self.clone();
+        let id = snapshot.id.clone();
+        let cli = cli.clone();
+        let config = config_path.to_path_buf();
+        let accepted = accepted.to_owned();
+        tokio::spawn(async move {
+            let result = native_runtime::install(&cli, &plan, archive, &accepted, &cancelled)
+                .await
+                .map(|summary| (Some(0), summary));
+            state.complete(&config, &id, result, cancelled.is_cancelled());
+        });
+        audit(config_path, &snapshot, "started");
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn start_native_runtime_removal(
+        &self,
+        cli: &crate::cli::CortanaCli,
+        config_path: &Path,
+        backend: Backend,
+        accepted: &str,
+        approved: bool,
+    ) -> Result<InstallJobSnapshot, String> {
+        if !approved {
+            return Err("runtime removal requires explicit approval".into());
+        }
+        let plan = native_runtime::load(cli, config_path, backend, ReportKind::Uninstall).await?;
+        if !plan.approved(accepted) || plan.value["installation"].is_null() {
+            return Err(
+                "native runtime removal requires approval for this installed package".into(),
+            );
+        }
+        let (snapshot, _) = self.reserve(
+            "native-runtime-removal",
+            "Remove local native runtime".into(),
+            false,
+        )?;
+        let state = self.clone();
+        let id = snapshot.id.clone();
+        let cli = cli.clone();
+        let config = config_path.to_path_buf();
+        let accepted = accepted.to_owned();
+        tokio::spawn(async move {
+            let result = native_runtime::uninstall(&cli, &plan, &accepted)
+                .await
+                .map(|summary| (Some(0), summary));
+            state.complete(&config, &id, result, false);
         });
         audit(config_path, &snapshot, "started");
         Ok(snapshot)

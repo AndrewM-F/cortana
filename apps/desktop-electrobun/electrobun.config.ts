@@ -34,6 +34,7 @@ export default {
       'build/client': 'client',
       'build/sidecars': 'sidecars',
       'build/cortana-connectors': 'cortana-connectors',
+      'build/native-runtimes': 'native-runtimes',
       'build/voice-helpers': 'voice-helpers',
       // The packaged updater's startup checks read the bundled release trust.
       'release-config.json': 'release-config.json',

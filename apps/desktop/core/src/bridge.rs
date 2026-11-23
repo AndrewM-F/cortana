@@ -40,7 +40,9 @@ use crate::{
     cli::CortanaCli,
     info,
     installer::Installer,
-    links, provider_models, readiness,
+    links,
+    native_runtime::{self, ReportKind},
+    provider_models, readiness,
     runtime::{
         BackendClient, DocumentListRequest, GraphRequest, MemoryListRequest, RetrievalRequest,
     },
@@ -99,6 +101,11 @@ pub const COMMANDS: &[&str] = &[
     "desktop_installer_start",
     "desktop_runtime_bootstrap_plan",
     "desktop_runtime_bootstrap_install",
+    "desktop_native_runtime_plan",
+    "desktop_native_runtime_install",
+    "desktop_native_runtime_status",
+    "desktop_native_runtime_uninstall_plan",
+    "desktop_native_runtime_uninstall",
     "desktop_hardware_probe",
     "desktop_model_setup_plan",
     "desktop_model_license_accept",
@@ -321,6 +328,22 @@ struct InstallArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BootstrapInstallArgs {
+    accept_plan: String,
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRuntimeArgs {
+    #[serde(default)]
+    backend: native_runtime::Backend,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRuntimeApprovalArgs {
+    #[serde(default)]
+    backend: native_runtime::Backend,
     accept_plan: String,
     approved: bool,
 }
@@ -728,6 +751,52 @@ pub async fn dispatch(
                         &accept_plan,
                         approved,
                     )
+                    .await?,
+            )
+        }
+        "desktop_native_runtime_plan"
+        | "desktop_native_runtime_status"
+        | "desktop_native_runtime_uninstall_plan" => {
+            let NativeRuntimeArgs { backend } = parse_args(&command, args)?;
+            let kind = match command.as_str() {
+                "desktop_native_runtime_plan" => ReportKind::Install,
+                "desktop_native_runtime_status" => ReportKind::Status,
+                _ => ReportKind::Uninstall,
+            };
+            let report = native_runtime::load(cli, config_path, backend, kind).await?;
+            if matches!(kind, ReportKind::Install) {
+                report.bundled_archive(connector_workspace.as_deref())?;
+            }
+            Ok(report.value)
+        }
+        "desktop_native_runtime_install" => {
+            let NativeRuntimeApprovalArgs {
+                backend,
+                accept_plan,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(
+                installer
+                    .start_native_runtime(
+                        cli,
+                        config_path,
+                        connector_workspace.as_deref(),
+                        backend,
+                        &accept_plan,
+                        approved,
+                    )
+                    .await?,
+            )
+        }
+        "desktop_native_runtime_uninstall" => {
+            let NativeRuntimeApprovalArgs {
+                backend,
+                accept_plan,
+                approved,
+            } = parse_args(&command, args)?;
+            to_value(
+                installer
+                    .start_native_runtime_removal(cli, config_path, backend, &accept_plan, approved)
                     .await?,
             )
         }
