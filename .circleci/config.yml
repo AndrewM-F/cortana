@@ -59,6 +59,29 @@ commands:
           paths: [~/.bun/install/cache]
 
 jobs:
+  headless-image:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    steps:
+      - checkout
+      - run:
+          name: Build the Linux x64 OCI image
+          no_output_timeout: 20m
+          command: |
+            set -euo pipefail
+            mkdir -p artifacts/headless
+            docker buildx create --driver docker-container --use
+            docker buildx build --platform linux/amd64 \
+              --file packaging/team/Dockerfile \
+              --tag "cortana:$CIRCLE_TAG" \
+              --output type=oci,dest=artifacts/headless/cortana-linux-amd64.oci.tar .
+            cd artifacts/headless
+            sha256sum cortana-linux-amd64.oci.tar > SHA256SUMS
+      - store_artifacts:
+          path: artifacts/headless
+          destination: headless
+
   model-offline-acceptance:
     machine:
       image: ubuntu-2404:current
@@ -261,6 +284,17 @@ workflows:
     jobs:
       - desktop-release-lane:
           serial-group: << pipeline.project.slug >>/desktop-release
+          filters:
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
+
+  headless-release:
+    when:
+      matches:
+        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+        value: << pipeline.git.tag >>
+    jobs:
+      - headless-image:
           filters:
             tags:
               only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
