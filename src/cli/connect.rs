@@ -157,11 +157,12 @@ pub(crate) async fn configure(config_path: Option<&Path>, args: &ConnectArgs) ->
         let principal = format!("{}-{}", args.client.name(), uuid::Uuid::new_v4().simple());
         let edit = ManagedPrincipalEdit::Mint {
             principal: principal.clone(),
+            user: None,
             scopes: vec!["query".into(), "status".into()],
             acl: args.acl.clone(),
         };
         let receipt =
-            super::principals::request(Some(&config_path), args.address, Some(edit)).await?;
+            super::principals::request(Some(&config_path), args.address, Some(edit), None).await?;
         let token = receipt["token"]
             .as_str()
             .context("missing issued token")?
@@ -193,6 +194,7 @@ pub(crate) async fn configure(config_path: Option<&Path>, args: &ConnectArgs) ->
                 Some(ManagedPrincipalEdit::Revoke {
                     principal: principal.clone(),
                 }),
+                None,
             )
             .await;
             if rollback.is_err() {

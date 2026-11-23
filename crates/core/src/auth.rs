@@ -35,6 +35,7 @@ const MAX_RATE_LIMIT_BURST: u32 = 10_000;
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub name: String,
+    pub user: Option<String>,
     scopes: HashSet<String>,
     acl: HashSet<String>,
     trusted_local_owner: bool,
@@ -44,6 +45,7 @@ impl Principal {
     pub fn local(name: &str) -> Self {
         Self {
             name: name.into(),
+            user: None,
             scopes: [QUERY_SCOPE, STATUS_SCOPE, ADMIN_SCOPE, MEMORY_SCOPE]
                 .into_iter()
                 .map(str::to_string)
@@ -243,6 +245,7 @@ impl AuthPolicy {
                 digest,
                 principal: Principal {
                     name: token.principal.clone(),
+                    user: None,
                     scopes,
                     acl,
                     trusted_local_owner: false,
@@ -264,6 +267,9 @@ impl AuthPolicy {
         );
         for (name, managed) in &config.auth.managed_principals {
             validate_managed_principal(name, &managed.scopes, &managed.acl)?;
+            if let Some(user) = &managed.user {
+                validate_managed_user(user)?;
+            }
             anyhow::ensure!(
                 principals.insert(name.clone()),
                 "duplicate auth principal {name}"
@@ -278,6 +284,7 @@ impl AuthPolicy {
                     digest,
                     principal: Principal {
                         name: name.clone(),
+                        user: managed.user.clone(),
                         scopes: managed.scopes.iter().cloned().collect(),
                         acl: managed.acl.iter().cloned().collect(),
                         trusted_local_owner: false,
@@ -819,16 +826,22 @@ fn ensure_table<'a>(
         .with_context(|| format!("configuration section `{name}` must be a table"))
 }
 
+fn valid_managed_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub fn validate_managed_user(user: &str) -> Result<()> {
+    anyhow::ensure!(valid_managed_id(user), "invalid managed user identity");
+    Ok(())
+}
+
 fn validate_managed_principal(name: &str, scopes: &[String], acl: &[String]) -> Result<()> {
-    let valid_id = |value: &str| {
-        !value.is_empty()
-            && value.len() <= 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    };
     anyhow::ensure!(
-        valid_id(name) && name != OWNER_PRINCIPAL,
+        valid_managed_id(name) && name != OWNER_PRINCIPAL,
         "invalid managed principal name"
     );
     anyhow::ensure!(
@@ -842,7 +855,7 @@ fn validate_managed_principal(name: &str, scopes: &[String], acl: &[String]) -> 
     );
     anyhow::ensure!(
         acl.len() <= 64
-            && acl.iter().all(|label| valid_id(label))
+            && acl.iter().all(|label| valid_managed_id(label))
             && acl.iter().collect::<HashSet<_>>().len() == acl.len(),
         "managed principals require distinct bounded ACL labels"
     );
@@ -854,6 +867,8 @@ fn validate_managed_principal(name: &str, scopes: &[String], acl: &[String]) -> 
 pub enum ManagedPrincipalEdit {
     Mint {
         principal: String,
+        #[serde(default)]
+        user: Option<String>,
         scopes: Vec<String>,
         acl: Vec<String>,
     },
@@ -863,6 +878,9 @@ pub enum ManagedPrincipalEdit {
     Revoke {
         principal: String,
     },
+    RevokeUser {
+        user: String,
+    },
 }
 
 impl ManagedPrincipalEdit {
@@ -871,6 +889,7 @@ impl ManagedPrincipalEdit {
             Self::Mint { .. } => "auth.principal.mint",
             Self::Rotate { .. } => "auth.principal.rotate",
             Self::Revoke { .. } => "auth.principal.revoke",
+            Self::RevokeUser { .. } => "auth.principal.revoke_user",
         }
     }
 }
@@ -878,9 +897,23 @@ impl ManagedPrincipalEdit {
 #[derive(serde::Serialize)]
 pub struct ManagedPrincipalView {
     pub principal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub scopes: Vec<String>,
     pub acl: Vec<String>,
     pub active: bool,
+}
+
+impl ManagedPrincipalView {
+    fn new(principal: String, record: &ManagedAuthPrincipal) -> Self {
+        Self {
+            principal,
+            user: record.user.clone(),
+            scopes: record.scopes.clone(),
+            acl: record.acl.clone(),
+            active: record.digest.is_some(),
+        }
+    }
 }
 
 pub fn managed_principals(config: &Config) -> Vec<ManagedPrincipalView> {
@@ -888,21 +921,32 @@ pub fn managed_principals(config: &Config) -> Vec<ManagedPrincipalView> {
         .auth
         .managed_principals
         .iter()
-        .map(|(principal, record)| ManagedPrincipalView {
-            principal: principal.clone(),
-            scopes: record.scopes.clone(),
-            acl: record.acl.clone(),
-            active: record.digest.is_some(),
-        })
+        .map(|(principal, record)| ManagedPrincipalView::new(principal.clone(), record))
         .collect()
 }
 
 #[derive(serde::Serialize)]
-pub struct ManagedPrincipalReceipt {
-    #[serde(flatten)]
-    pub principal: ManagedPrincipalView,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
+#[serde(untagged)]
+pub enum ManagedPrincipalReceipt {
+    Principal {
+        #[serde(flatten)]
+        principal: ManagedPrincipalView,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    User {
+        user: String,
+        revoked: Vec<String>,
+    },
+}
+
+impl ManagedPrincipalReceipt {
+    fn principal(name: String, record: &ManagedAuthPrincipal, token: Option<String>) -> Self {
+        Self::Principal {
+            principal: ManagedPrincipalView::new(name, record),
+            token,
+        }
+    }
 }
 
 pub fn edit_managed_principal(
@@ -914,13 +958,17 @@ pub fn edit_managed_principal(
     let mut config = Config::load(Some(config_path))?;
     config.load_environment()?;
     let records = &mut config.auth.managed_principals;
-    let (name, record, token) = match edit {
+    let receipt = match edit {
         ManagedPrincipalEdit::Mint {
             principal,
+            user,
             scopes,
             acl,
         } => {
             validate_managed_principal(&principal, &scopes, &acl)?;
+            if let Some(user) = &user {
+                validate_managed_user(user)?;
+            }
             anyhow::ensure!(
                 !records.contains_key(&principal),
                 "managed principal already exists"
@@ -931,10 +979,11 @@ pub fn edit_managed_principal(
                 .entry(principal.clone())
                 .or_insert(ManagedAuthPrincipal {
                     digest,
+                    user,
                     scopes,
                     acl,
                 });
-            (principal, record, Some(token))
+            ManagedPrincipalReceipt::principal(principal, record, Some(token))
         }
         ManagedPrincipalEdit::Rotate { principal } => {
             let record = records
@@ -943,7 +992,7 @@ pub fn edit_managed_principal(
                 .context("active managed principal not found")?;
             let token = generate_owner_token()?;
             record.digest = Some(URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())));
-            (principal, record, Some(token))
+            ManagedPrincipalReceipt::principal(principal, record, Some(token))
         }
         ManagedPrincipalEdit::Revoke { principal } => {
             let record = records
@@ -951,17 +1000,18 @@ pub fn edit_managed_principal(
                 .filter(|record| record.digest.is_some())
                 .context("active managed principal not found")?;
             record.digest = None;
-            (principal, record, None)
+            ManagedPrincipalReceipt::principal(principal, record, None)
         }
-    };
-    let receipt = ManagedPrincipalReceipt {
-        principal: ManagedPrincipalView {
-            principal: name,
-            scopes: record.scopes.clone(),
-            acl: record.acl.clone(),
-            active: record.digest.is_some(),
-        },
-        token,
+        ManagedPrincipalEdit::RevokeUser { user } => {
+            validate_managed_user(&user)?;
+            let mut revoked = Vec::new();
+            for (name, record) in records {
+                if record.user.as_ref() == Some(&user) && record.digest.take().is_some() {
+                    revoked.push(name.clone());
+                }
+            }
+            ManagedPrincipalReceipt::User { user, revoked }
+        }
     };
     let policy = AuthPolicy::from_config_file_preferred(&config)?;
     validate_listener_policy(&policy)?;
@@ -1169,6 +1219,7 @@ mod tests {
 
         let wildcard_named = Principal {
             name: "wildcard-agent".into(),
+            user: None,
             scopes: vec![QUERY_SCOPE.to_string()].into_iter().collect(),
             acl: vec!["*".to_string()].into_iter().collect(),
             trusted_local_owner: false,
@@ -1366,6 +1417,7 @@ mod tests {
         let limiter = PrincipalRateLimiter::new(config.clone()).expect("limiter");
         let principal = |name: &str, owner: bool| Principal {
             name: name.into(),
+            user: None,
             scopes: if owner {
                 [ADMIN_SCOPE.to_string()].into_iter().collect()
             } else {
@@ -1391,6 +1443,7 @@ mod tests {
         }
         let configured_admin_named_local_mcp = Principal {
             name: "local-mcp".into(),
+            user: None,
             scopes: [ADMIN_SCOPE.to_string()].into_iter().collect(),
             acl: HashSet::new(),
             trusted_local_owner: false,

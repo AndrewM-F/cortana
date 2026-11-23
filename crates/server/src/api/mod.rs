@@ -1370,8 +1370,9 @@ fn record_audit(
     count: Option<usize>,
     started: Instant,
 ) {
-    if let Err(error) = state.store.record_audit(
+    if let Err(error) = state.store.record_audit_as(
         &principal.name,
+        principal.user.as_deref(),
         action,
         project,
         source,
