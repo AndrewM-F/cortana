@@ -1,0 +1,14 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		strict_sni_host on
+	}
+}
+
+{$CORTANA_HTTPS_ORIGIN:https://localhost} {
+	bind {$CORTANA_PROXY_BIND:127.0.0.1}
+	tls internal
+	reverse_proxy {$CORTANA_HTTP_UPSTREAM:127.0.0.1:7331}
+}

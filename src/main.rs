@@ -948,6 +948,7 @@ async fn run(cli: Cli) -> Result<()> {
             web_dir,
             no_web,
             allow_remote,
+            allow_plaintext_remote,
             addon_root,
         }) => {
             if cortana::auth::ensure_default_owner_auth(&config_path, &config)? {
@@ -1015,6 +1016,13 @@ async fn run(cli: Cli) -> Result<()> {
                 config.query.clone(),
             );
             let brain = configured_mcp(&config, store.clone(), embedder.clone(), reranker.clone());
+            let mode = if allow_plaintext_remote {
+                api::ServeMode::PlaintextRemote
+            } else if allow_remote {
+                api::ServeMode::LoopbackProxy
+            } else {
+                api::ServeMode::Local
+            };
             api::serve(
                 api::AppState::new(store, embedder)
                     .with_mcp(brain)
@@ -1026,7 +1034,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .with_addon_root_option(addon_root),
                 &address,
                 web_dir.as_deref(),
-                allow_remote,
+                mode,
             )
             .await
         }

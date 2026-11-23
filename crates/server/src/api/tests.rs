@@ -1820,7 +1820,7 @@ async fn readiness_stats_probe_fails_closed_when_store_stats_stall() {
 #[tokio::test]
 async fn remote_bind_requires_a_configured_bearer_token() {
     let (_directory, state) = test_state();
-    let error = serve(state, "0.0.0.0:0", None, true)
+    let error = serve(state, "0.0.0.0:0", None, ServeMode::PlaintextRemote)
         .await
         .expect_err("remote bind without configured auth must fail closed");
     assert!(
