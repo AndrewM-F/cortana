@@ -214,11 +214,13 @@ fn measure_after<T>(
     samples.sort();
     let median = samples[samples.len() / 2];
     let p90 = samples[(samples.len() * 9 / 10).min(samples.len() - 1)];
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
     println!(
-        "BENCH {label:<40} median {:>9.3} ms   min {:>9.3} ms   p90 {:>9.3} ms   (n={iterations})",
+        "BENCH {label:<40} median {:>9.3} ms   min {:>9.3} ms   p90 {:>9.3} ms   p95 {:>9.3} ms   (n={iterations})",
         millis(median),
         millis(samples[0]),
-        millis(p90)
+        millis(p90),
+        millis(p95)
     );
 }
 

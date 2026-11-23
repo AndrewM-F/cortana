@@ -46,6 +46,7 @@ mod search;
 mod stats;
 mod sync_state;
 mod vector_cache;
+mod vector_index;
 
 pub use self::audit::DEFAULT_AUDIT_MAX_EVENTS;
 pub use self::doctor::{
@@ -68,6 +69,8 @@ use self::migrations::{
     migrate_embedding_blobs, migrate_fts_rowids, migrate_memory_axes, migrate_memory_candidates,
     migrate_memory_dedupe_scope,
 };
+pub(crate) use self::vector_index::quantize_pending_vectors;
+use self::vector_index::{ExactQuery, SqliteVectorIndex, VectorIndex};
 #[cfg(test)]
 use self::{
     backup::{publish_verified_backup, publish_verified_backup_with_unlink},
@@ -196,6 +199,7 @@ pub struct Store {
     audit: Arc<audit::AuditLedger>,
     /// Opt-in in-memory vector scan inputs; see `vector_cache`.
     vector_cache: Arc<vector_cache::VectorCache>,
+    vector_index: Arc<dyn VectorIndex>,
 }
 
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
@@ -389,31 +393,12 @@ const DOCUMENT_ACLS_QUERY: &str = "SELECT id,acl_json FROM documents";
 /// [`acl_allows`], once per distinct ACL.
 const DOCUMENT_STATS_QUERY: &str = "SELECT source,project,updated_at,rowid,acl_json FROM documents";
 
-/// Chunks per document rowid, in rowid order, from the integer index on
-/// `chunk_vectors`. The scoped statistics used to evaluate every document's
-/// ACL with nested `json_each` scans plus a correlated chunk count per
-/// document (16k documents: 50 -> 17 ms). Grouping the chunk index by its
-/// 64-character document ids instead read 10 MB of index for 32k documents
-/// and matched them through a map of owned id strings.
-const CHUNK_COUNTS_QUERY: &str = "SELECT document_rowid,COUNT(*) FROM chunk_vectors
-     GROUP BY document_rowid ORDER BY document_rowid";
-
-/// [`CHUNK_COUNTS_QUERY`] read from `chunks` itself, joining each chunk to its
-/// document; chunks without a document report a NULL rowid.
-const UNALIGNED_CHUNK_COUNTS_QUERY: &str = "SELECT d.rowid,COUNT(*)
-     FROM chunks c LEFT JOIN documents d ON d.id=c.document_id
-     GROUP BY d.rowid ORDER BY d.rowid";
-
 /// Whether every chunk has its `chunk_vectors` row. This binary writes both
 /// in one transaction and triggers remove rows with their chunks, so the
 /// only gap is chunks appended by another writer: they sit above the
 /// highest rowid with a vector row. Two rowid lookups.
 pub(crate) fn chunk_vectors_aligned(connection: &Connection) -> Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT (SELECT max(rowid) FROM chunks) IS (SELECT max(chunk_rowid) FROM chunk_vectors)",
-        )?
-        .query_row([], |row| row.get(0))?)
+    SqliteVectorIndex.aligned(connection)
 }
 
 /// Per-(source, project) document and chunk counts, restricted to documents
@@ -495,12 +480,7 @@ fn source_stats(
     // Chunks another process inserted without vector rows (an older binary,
     // or a direct SQLite write) are counted through the wide chunk index
     // until the next open fills them in.
-    let aligned = chunk_vectors_aligned(connection)?;
-    let mut statement = connection.prepare(if aligned {
-        CHUNK_COUNTS_QUERY
-    } else {
-        UNALIGNED_CHUNK_COUNTS_QUERY
-    })?;
+    let mut statement = SqliteVectorIndex.document_chunk_counts(connection)?;
     let mut rows = statement.query([])?;
     let mut total_chunks = 0_i64;
     let mut next = 0_usize;
@@ -1062,6 +1042,7 @@ impl Store {
             probe_connection: Arc::new(Mutex::new(probe_connection)),
             memory_max_active: Arc::new(AtomicUsize::new(memory::DEFAULT_MEMORY_MAX_ACTIVE)),
             vector_cache: Arc::new(vector_cache::VectorCache::new()),
+            vector_index: Arc::new(SqliteVectorIndex),
         })
     }
 
@@ -1664,39 +1645,6 @@ fn quantized_norm(zeros: &[f32], quantized: &[u8]) -> f32 {
     dot_and_stored_norm(zeros, quantized, |value| f32::from(value as i8)).1
 }
 
-/// Quantize every pending chunk vector (`quantized IS NULL`): chunks
-/// re-embedded since, by this binary or an older one, or rows the open-time
-/// migration backfilled. The partial index finds them without a scan.
-pub(crate) fn quantize_pending_vectors(connection: &Connection) -> Result<usize> {
-    let pending = {
-        let mut statement = connection.prepare_cached(
-            "SELECT v.chunk_rowid,c.embedding_blob,c.embedding_json
-             FROM chunk_vectors v JOIN chunks c ON c.rowid=v.chunk_rowid
-             WHERE v.quantized IS NULL",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut pending = Vec::new();
-        while let Some(row) = rows.next()? {
-            let quantized = match row.get_ref(1)? {
-                ValueRef::Blob(blob) => decode_embedding(blob)
-                    .map(|embedding| quantize_embedding(&embedding))
-                    .unwrap_or_default(),
-                _ => serde_json::from_str::<Vec<f32>>(row.get_ref(2)?.as_str().unwrap_or(""))
-                    .map(|embedding| quantize_embedding(&embedding))
-                    .unwrap_or_default(),
-            };
-            pending.push((row.get::<_, i64>(0)?, quantized));
-        }
-        pending
-    };
-    let mut update =
-        connection.prepare_cached("UPDATE chunk_vectors SET quantized=?2 WHERE chunk_rowid=?1")?;
-    for (rowid, quantized) in &pending {
-        update.execute(params![rowid, quantized])?;
-    }
-    Ok(pending.len())
-}
-
 fn embedding_is_compatible(embedding: &[f32], expected_dimension: Option<usize>) -> bool {
     !embedding.is_empty()
         && expected_dimension.is_none_or(|dimension| embedding.len() == dimension)
@@ -1866,60 +1814,6 @@ fn write_document_and_links(
         insert_link.execute(params![id, target])?;
     }
     Ok(())
-}
-
-/// Return stored chunk IDs and vectors only when the imported text still maps
-/// one-to-one to the same stored ordinals. The import format has no explicit
-/// chunk IDs, so matching text/order lets updates preserve richer stored
-/// identity and lineage metadata.
-fn stored_chunks_with_matching_content(
-    connection: &Connection,
-    document_id: &str,
-    chunks: &[(String, Vec<f32>)],
-) -> Result<Option<Vec<ExistingImportChunk>>> {
-    let mut statement = connection.prepare(
-        "SELECT id,ordinal,content,embedding_blob,embedding_json
-         FROM chunks WHERE document_id=?1 ORDER BY ordinal,id",
-    )?;
-    let rows = statement.query_map([document_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<Vec<u8>>>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-    let mut existing_chunks = Vec::with_capacity(chunks.len());
-    for row in rows {
-        let (id, ordinal, content, embedding_blob, embedding_json) = row?;
-        let Some((expected_content, _)) = chunks.get(existing_chunks.len()) else {
-            return Ok(None);
-        };
-        if ordinal != i64::try_from(existing_chunks.len()).unwrap_or(i64::MAX)
-            || content != *expected_content
-        {
-            return Ok(None);
-        }
-        let stored_embedding = match embedding_blob {
-            Some(blob) => match decode_embedding(&blob) {
-                Ok(embedding) => embedding,
-                Err(_) => return Ok(None),
-            },
-            None => match serde_json::from_str::<Vec<f32>>(&embedding_json) {
-                Ok(embedding) => embedding,
-                Err(_) => return Ok(None),
-            },
-        };
-        existing_chunks.push(ExistingImportChunk {
-            id,
-            embedding: stored_embedding,
-        });
-    }
-    if existing_chunks.len() != chunks.len() {
-        return Ok(None);
-    }
-    Ok(Some(existing_chunks))
 }
 
 fn same_embedding_bits(left: &[f32], right: &[f32]) -> bool {
