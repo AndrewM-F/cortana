@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "disposition": "protected",
+  "reason": "Cortana's runtime, server, retrieval, MCP and desktop bridge are Rust, with Python connectors in src/cortana. Its TypeScript is the Solid client, Electrobun shell and tooling. These boundaries must remain free of direct Effect dependencies and imports.",
+  "protected": [
+    {
+      "id": "web",
+      "root": "apps/web",
+      "reason": "Solid client and its integration with the Rust runtime."
+    },
+    {
+      "id": "desktop-shell",
+      "root": "apps/desktop-electrobun",
+      "reason": "TypeScript Electrobun shell and entry points for the native Rust bridge."
+    },
+    {
+      "id": "tooling",
+      "root": "scripts",
+      "reason": "TypeScript build and integration tooling outside the shipped runtime."
+    }
+  ]
+}

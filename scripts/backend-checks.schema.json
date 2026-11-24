@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adea.dev/docs/handbook/backend-checks/schema.json",
+  "title": "Adea backend-checks map",
+  "description": "Repository-owned map at .adea/backend-checks.json. Read by scripts/check-backend. Managed by adea-ai/misc/template.",
+  "type": "object",
+  "required": ["version"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "disposition": {
+      "enum": ["backend", "protected", "non-runtime"],
+      "description": "Defaults to backend when targets is present; otherwise required."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required for protected and non-runtime. One sentence a reviewer can check."
+    },
+    "targets": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/target" }
+    },
+    "protected": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/protectedRoot" }
+    },
+    "commands": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "exceptions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/exception" }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["disposition"],
+        "properties": { "disposition": { "enum": ["protected", "non-runtime"] } }
+      },
+      "then": {
+        "required": ["reason"],
+        "not": { "required": ["targets"] }
+      }
+    },
+    {
+      "if": { "not": { "required": ["disposition"] } },
+      "then": { "required": ["targets"] }
+    }
+  ],
+  "$defs": {
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\\\]+$",
+      "not": { "pattern": "^(/|[A-Za-z]:|.*(^|/)\\.\\.(/|$))" },
+      "description": "Repository-relative path. No leading slash, no drive letter, no .. segment."
+    },
+    "target": {
+      "type": "object",
+      "required": ["id", "root", "runtime", "tsconfig", "effect"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+        "root": { "$ref": "#/$defs/relativePath" },
+        "runtime": { "enum": ["node", "bun", "worker", "portable"] },
+        "tsconfig": { "$ref": "#/$defs/relativePath" },
+        "effect": { "type": "boolean" }
+      }
+    },
+    "protectedRoot": {
+      "type": "object",
+      "required": ["id", "root", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+        "root": { "$ref": "#/$defs/relativePath" },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "exception": {
+      "type": "object",
+      "required": ["rule", "path", "reason", "issue"],
+      "additionalProperties": false,
+      "properties": {
+        "rule": { "enum": ["protected-dependency", "protected-import"] },
+        "path": { "$ref": "#/$defs/relativePath" },
+        "reason": { "type": "string", "minLength": 1 },
+        "issue": { "type": "string", "pattern": "^\\S+#[0-9]+$|^https://\\S+$" }
+      }
+    }
+  }
+}

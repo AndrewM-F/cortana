@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Check the repository's backend map and the Effect boundaries it declares.
+
+The map is `.adea/backend-checks.json`; the contract is the handbook page "Backend checks". This
+script:
+
+1. fails when the map is missing or breaks the rules in scripts/backend-checks.schema.json (the same
+   rules are enforced here, so no JSON Schema library is needed);
+2. for every protected root, and for the whole repository when the disposition is non-runtime,
+   fails when a package.json declares `effect` or `@effect/*`, or a source file imports one;
+3. for backend repositories, fails when there is no target or no command, when a target root or
+   tsconfig is missing, or when a listed command is not a package.json script. It then runs each
+   command with `bun run <name>` from the repository root and stops at the first nonzero exit.
+
+Every failure is reported as `path: rule: message`. Nothing is skipped silently: a check that cannot
+run is a failure. Commands run only when the static checks pass.
+
+Usage (from the repository root, or pass --root):
+
+    scripts/check-backend [--json] [--root DIR]
+
+`targets[].root` and `targets[].tsconfig` and `protected[].root` are relative to the repository root.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+
+MAP_PATH = ".adea/backend-checks.json"
+VERSION = 1
+DISPOSITIONS = ("backend", "protected", "non-runtime")
+RUNTIMES = ("node", "bun", "worker", "portable")
+EXCEPTION_RULES = ("protected-dependency", "protected-import")
+TOP_KEYS = {"version", "disposition", "reason", "targets", "protected", "commands", "exceptions"}
+TARGET_KEYS = {"id", "root", "runtime", "tsconfig", "effect"}
+PROTECTED_KEYS = {"id", "root", "reason"}
+EXCEPTION_KEYS = {"rule", "path", "reason", "issue"}
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+ISSUE_RE = re.compile(r"\S+#[0-9]+|https://\S+")
+SOURCE_SUFFIXES = (".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts")
+SKIP_DIRS = {".git", "node_modules", "dist"}
+DEP_FIELDS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+# Module specifiers in static import, export-from, dynamic import() and require() forms.
+EFFECT_IMPORT = re.compile(r"""\b(?:from|import|require)\s*\(?\s*(['"])(@effect/[^'"]*|effect(?:/[^'"]*)?)\1""")
+
+
+class Finding:
+    """One failure: the file it concerns, the rule it broke, and what to change."""
+
+    def __init__(self, path: str, rule: str, message: str) -> None:
+        self.path = path
+        self.rule = rule
+        self.message = message
+
+    def render(self) -> str:
+        return f"{self.path}: {self.rule}: {self.message}"
+
+    def as_dict(self) -> dict[str, str]:
+        return {"path": self.path, "rule": self.rule, "message": self.message}
+
+
+def is_relpath(value: object) -> bool:
+    """A repository-relative path: no leading slash, no drive letter, no backslash, no .. segment."""
+    if not isinstance(value, str) or not value or "\\" in value or value.startswith("/"):
+        return False
+    if re.match(r"^[A-Za-z]:", value):
+        return False
+    return ".." not in PurePosixPath(value).parts
+
+
+def nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_object(value: object, pointer: str, keys: set[str], errors: list[str]) -> bool:
+    if not isinstance(value, dict):
+        errors.append(f"{pointer}: must be an object")
+        return False
+    for key in sorted(set(value) - keys):
+        errors.append(f"{pointer}.{key}: unknown property")
+    missing = sorted(keys - set(value))
+    for key in missing:
+        errors.append(f"{pointer}.{key}: required")
+    return not missing
+
+
+def validate_map(data: object) -> list[str]:
+    """Return one `pointer: message` string per rule the map breaks. Empty means valid."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["$: must be a JSON object"]
+    for key in sorted(set(data) - TOP_KEYS):
+        errors.append(f"{key}: unknown property")
+    version = data.get("version")
+    if "version" not in data or type(version) is not int or version != VERSION:
+        errors.append("version: must be 1")
+    if "disposition" in data and data["disposition"] not in DISPOSITIONS:
+        errors.append(f"disposition: must be one of {', '.join(DISPOSITIONS)}")
+    if "disposition" not in data and "targets" not in data:
+        errors.append("disposition: required when targets is absent")
+    if "reason" in data and not nonempty_str(data["reason"]):
+        errors.append("reason: must be a non-empty string")
+
+    effective = data.get("disposition", "backend")
+    if effective in ("protected", "non-runtime"):
+        if not nonempty_str(data.get("reason")):
+            errors.append(f"reason: required when disposition is {effective}")
+        if "targets" in data:
+            errors.append(f"targets: not allowed when disposition is {effective}")
+
+    if "targets" in data:
+        targets = data["targets"]
+        if not isinstance(targets, list):
+            errors.append("targets: must be an array")
+        else:
+            ids: list[str] = []
+            for index, target in enumerate(targets):
+                pointer = f"targets[{index}]"
+                if not check_object(target, pointer, TARGET_KEYS, errors):
+                    continue
+                if not (isinstance(target["id"], str) and ID_RE.fullmatch(target["id"])):
+                    errors.append(f"{pointer}.id: must be lowercase kebab-case")
+                else:
+                    ids.append(target["id"])
+                for field in ("root", "tsconfig"):
+                    if not is_relpath(target[field]):
+                        errors.append(f"{pointer}.{field}: must be a repository-relative path")
+                if target["runtime"] not in RUNTIMES:
+                    errors.append(f"{pointer}.runtime: must be one of {', '.join(RUNTIMES)}")
+                if type(target["effect"]) is not bool:
+                    errors.append(f"{pointer}.effect: must be a boolean")
+            if len(ids) != len(set(ids)):
+                errors.append("targets: ids must be unique")
+
+    if "protected" in data:
+        protected = data["protected"]
+        if not isinstance(protected, list):
+            errors.append("protected: must be an array")
+        else:
+            ids = []
+            for index, entry in enumerate(protected):
+                pointer = f"protected[{index}]"
+                if not check_object(entry, pointer, PROTECTED_KEYS, errors):
+                    continue
+                if not (isinstance(entry["id"], str) and ID_RE.fullmatch(entry["id"])):
+                    errors.append(f"{pointer}.id: must be lowercase kebab-case")
+                else:
+                    ids.append(entry["id"])
+                if not is_relpath(entry["root"]):
+                    errors.append(f"{pointer}.root: must be a repository-relative path")
+                if not nonempty_str(entry["reason"]):
+                    errors.append(f"{pointer}.reason: must be a non-empty string")
+            if len(ids) != len(set(ids)):
+                errors.append("protected: ids must be unique")
+
+    if "commands" in data:
+        commands = data["commands"]
+        if not isinstance(commands, list):
+            errors.append("commands: must be an array")
+        else:
+            for index, name in enumerate(commands):
+                if not nonempty_str(name):
+                    errors.append(f"commands[{index}]: must be a non-empty string")
+            if len(commands) != len({str(c) for c in commands}):
+                errors.append("commands: entries must be unique")
+
+    if "exceptions" in data:
+        exceptions = data["exceptions"]
+        if not isinstance(exceptions, list):
+            errors.append("exceptions: must be an array")
+        else:
+            for index, entry in enumerate(exceptions):
+                pointer = f"exceptions[{index}]"
+                if not check_object(entry, pointer, EXCEPTION_KEYS, errors):
+                    continue
+                if entry["rule"] not in EXCEPTION_RULES:
+                    errors.append(f"{pointer}.rule: must be one of {', '.join(EXCEPTION_RULES)}")
+                if not is_relpath(entry["path"]):
+                    errors.append(f"{pointer}.path: must be a repository-relative path")
+                if not nonempty_str(entry["reason"]):
+                    errors.append(f"{pointer}.reason: must be a non-empty string")
+                if not (isinstance(entry["issue"], str) and ISSUE_RE.fullmatch(entry["issue"])):
+                    errors.append(f"{pointer}.issue: must be a tracking issue (group/project#N or an https URL)")
+    return errors
+
+
+def load_map(root: Path) -> tuple[dict | None, list[Finding]]:
+    path = root / MAP_PATH
+    if not path.is_file():
+        return None, [
+            Finding(
+                MAP_PATH,
+                "map-missing",
+                "no backend map; add it with disposition non-runtime or protected and a reason",
+            )
+        ]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return None, [Finding(MAP_PATH, "map-json", f"not valid JSON: {error}")]
+    errors = validate_map(data)
+    return (data if not errors else None), [Finding(MAP_PATH, "schema", error) for error in errors]
+
+
+def effect_dependencies(package: dict) -> list[tuple[str, str]]:
+    found = []
+    for field in DEP_FIELDS:
+        block = package.get(field)
+        if isinstance(block, dict):
+            for name in sorted(block):
+                if name == "effect" or name.startswith("@effect/"):
+                    found.append((field, name))
+    return found
+
+
+def boundary_findings(root: Path, scopes: list[tuple[str, str]], waived: set[tuple[str, str]]) -> list[Finding]:
+    """Scan each scope (root-relative directory, reason) for effect dependencies and imports."""
+    findings: list[Finding] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(finding: Finding, key: str) -> None:
+        marker = (finding.path, finding.rule, key)
+        if marker not in seen:
+            seen.add(marker)
+            findings.append(finding)
+
+    for scope_root, reason in scopes:
+        base = root / scope_root
+        if not base.is_dir():
+            add(Finding(scope_root, "protected-root", "directory not found, so the boundary cannot be checked"), "")
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for name in sorted(filenames):
+                path = Path(dirpath) / name
+                rel = path.relative_to(root).as_posix()
+                if name == "package.json" and ("protected-dependency", rel) not in waived:
+                    try:
+                        package = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                        add(Finding(rel, "package-json", f"not valid JSON: {error}"), "")
+                        continue
+                    if not isinstance(package, dict):
+                        continue
+                    for field, dep in effect_dependencies(package):
+                        add(
+                            Finding(
+                                rel,
+                                "protected-dependency",
+                                f"{dep} in {field}; a protected or non-runtime scope must not depend on effect or @effect/* ({reason})",
+                            ),
+                            dep,
+                        )
+                elif name.endswith(SOURCE_SUFFIXES) and ("protected-import", rel) not in waived:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    for match in EFFECT_IMPORT.finditer(text):
+                        spec = match.group(2)
+                        add(
+                            Finding(
+                                rel,
+                                "protected-import",
+                                f"imports {spec}; a protected or non-runtime scope must not import effect or @effect/* ({reason})",
+                            ),
+                            spec,
+                        )
+    return findings
+
+
+def backend_findings(root: Path, data: dict) -> list[Finding]:
+    findings: list[Finding] = []
+    targets = data.get("targets", [])
+    if not targets:
+        findings.append(
+            Finding(MAP_PATH, "backend-targets", "a backend repository needs at least one target in targets[]")
+        )
+    for target in targets:
+        if not (root / target["root"]).is_dir():
+            findings.append(
+                Finding(MAP_PATH, "target-root", f"target {target['id']!r} root {target['root']!r} is not a directory")
+            )
+        if not (root / target["tsconfig"]).is_file():
+            findings.append(
+                Finding(MAP_PATH, "target-tsconfig", f"target {target['id']!r} tsconfig {target['tsconfig']!r} is not a file")
+            )
+    if not data.get("commands"):
+        findings.append(
+            Finding(MAP_PATH, "backend-commands", "a backend repository lists at least the Effect type check in commands[]")
+        )
+    return findings
+
+
+def command_findings(root: Path, commands: list[str]) -> list[Finding]:
+    """Every listed command must be a package.json script; a missing one is a failure, never a skip."""
+    if not commands:
+        return []
+    package_path = root / "package.json"
+    if not package_path.is_file():
+        return [Finding(MAP_PATH, "command-missing", "package.json not found, so no command can run")]
+    try:
+        package = json.loads(package_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return [Finding("package.json", "package-json", f"not valid JSON: {error}")]
+    scripts = package.get("scripts") if isinstance(package, dict) else None
+    scripts = scripts if isinstance(scripts, dict) else {}
+    return [
+        Finding(MAP_PATH, "command-missing", f"commands[] lists {name!r} but package.json has no such script")
+        for name in commands
+        if name not in scripts
+    ]
+
+
+def run_commands(root: Path, commands: list[str], capture: bool) -> tuple[list[dict], Finding | None]:
+    results: list[dict] = []
+    for name in commands:
+        if not capture:
+            print(f"check-backend: bun run {name}", file=sys.stderr)
+        try:
+            completed = subprocess.run(
+                ["bun", "run", name], cwd=root, capture_output=capture, text=capture, check=False
+            )
+        except FileNotFoundError:
+            return results, Finding(MAP_PATH, "command-failed", "bun is not on PATH; install it with mise")
+        tail = ""
+        if capture:
+            tail = (completed.stdout or "")[-2000:] + (completed.stderr or "")[-2000:]
+        results.append({"name": name, "exit_code": completed.returncode, "output_tail": tail})
+        if completed.returncode != 0:
+            return results, Finding(
+                "package.json", "command-failed", f"bun run {name} exited {completed.returncode}"
+            )
+    return results, None
+
+
+def report(findings: list[Finding], results: list[dict], disposition: str, as_json: bool) -> int:
+    ok = not findings
+    if as_json:
+        payload = {
+            "ok": ok,
+            "disposition": disposition,
+            "findings": [f.as_dict() for f in findings],
+            "commands": results,
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        for finding in findings:
+            print(finding.render(), file=sys.stderr)
+        if ok:
+            print(f"check-backend: ok ({disposition}, {len(results)} command(s) run)")
+        else:
+            print(f"check-backend: failed ({len(findings)} finding(s))", file=sys.stderr)
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check the backend map and Effect boundaries.")
+    parser.add_argument("--json", action="store_true", help="print a JSON report instead of text")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root (default: current directory)")
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+
+    data, findings = load_map(root)
+    if data is None:
+        return report(findings, [], "unknown", args.json)
+
+    disposition = data.get("disposition", "backend")
+    waived = {(entry["rule"], entry["path"]) for entry in data.get("exceptions", [])}
+    scopes = [(entry["root"], entry["reason"]) for entry in data.get("protected", [])]
+    if disposition == "non-runtime":
+        scopes.append((".", data["reason"]))
+    findings += boundary_findings(root, scopes, waived)
+    if disposition == "backend":
+        findings += backend_findings(root, data)
+    commands = data.get("commands", [])
+    findings += command_findings(root, commands)
+    if findings:
+        return report(findings, [], disposition, args.json)
+
+    results, failure = run_commands(root, commands, capture=args.json)
+    return report([failure] if failure else [], results, disposition, args.json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

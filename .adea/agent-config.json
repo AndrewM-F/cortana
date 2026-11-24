@@ -1,5 +1,7 @@
 {
   "scripts": {
+    "scripts/backend-checks.schema.json": "7cf0ac3795eeb568861b745e46f2a2eca824e3cb28b0b612764271a776f1f2b6",
+    "scripts/check-backend": "e8d90988892ae905251bedf49c6fc1bd4aadcca258f64f969486f3a7cc6e73d8",
     "scripts/doctor": "96153e05d9d1d33fdabf91f764c4c57eafe150333bc384b779857051253a9475",
     "scripts/hooks/commit-msg": "2825db51f1a27b68c1e1669242b8f5985c1f7119a9d883e21939cc4cd3891b4b",
     "scripts/hooks/pre-push": "b41096ed16401b1be1bffecf2d83045fb5bd892088bb5e644d282cb247bdd607",
