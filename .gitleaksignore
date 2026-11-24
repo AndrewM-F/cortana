@@ -1,0 +1,3 @@
+# The packaging key fingerprint is public, and the tree no longer carries it. This only covers the
+# branch commit that introduced it before the switch to deriving the fingerprint from the key.
+5f5d208410231d2db3ae3f26011b9ca61f4a0991:apps/desktop-electrobun/release-config.json:generic-api-key:85
