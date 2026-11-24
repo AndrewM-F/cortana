@@ -1,7 +1,7 @@
 include:
   - project: adea-ai/misc/ci-templates
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
-    ref: f71d2a862a9d564b531a9098569ab148515eeb79
+    ref: 021908ab716c76cad7d612bec3592a3f4f080157
     file:
       - templates/base.yml
       - templates/security.yml
@@ -78,7 +78,7 @@ python-lint:
 mr-admission:
   stage: static
   image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
-  tags: [linux-arm64, light]
+  tags: [linux-x64, light]
   variables:
     GIT_STRATEGY: none
   before_script: []
@@ -131,7 +131,7 @@ variables:
 release-consistency-guard:
   stage: static
   image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
-  tags: [linux-arm64, light]
+  tags: [linux-x64, light]
   before_script: []
   after_script: []
   timeout: 5m
