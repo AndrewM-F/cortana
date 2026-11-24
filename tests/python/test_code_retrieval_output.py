@@ -127,11 +127,11 @@ def test_failed_write_leaves_new_partial_file_for_inspection(
     manifest = tmp_path / "manifest.json"
     manifest.write_text("{}")
     output = tmp_path / "report.json"
-    original_open = Path.open
+    original_open = evaluator.open_report_output
 
     class FailedWrite:
         def __enter__(self):
-            self.stream = original_open(output, "x", encoding="utf-8")
+            self.stream = original_open(output)
             self.stream.write("partial")
             return self
 
@@ -141,12 +141,12 @@ def test_failed_write_leaves_new_partial_file_for_inspection(
         def __exit__(self, *_args: object) -> None:
             self.stream.close()
 
-    def fail_open(path: Path, *args: object, **kwargs: object):
-        if path == output and args == ("x",):
+    def fail_open(path: Path):
+        if path == output:
             return FailedWrite()
-        return original_open(path, *args, **kwargs)
+        return original_open(path)
 
-    monkeypatch.setattr(Path, "open", fail_open)
+    monkeypatch.setattr(evaluator, "open_report_output", fail_open)
     with pytest.raises(OSError, match="synthetic write error"):
         invoke(monkeypatch, evaluator, manifest, output)
     assert output.read_text() == "partial"
