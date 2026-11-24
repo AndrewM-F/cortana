@@ -22,6 +22,7 @@ import type {
   DesktopSourceJob,
   ReflectResponse,
 } from '../types'
+import { isContextBundleV1 } from './contracts'
 import {
   assertArray,
   assertRecord,
@@ -109,6 +110,16 @@ export function parseAnswerResponse(value: unknown): AnswerResponse {
 
 export function parseContextBundle(value: unknown): ContextBundle {
   const record = assertRecord(value, 'Context bundle')
+  if (
+    (record['contract_version'] !== undefined ||
+      record['retrieval_contract_version'] !== undefined) &&
+    !isContextBundleV1(record)
+  ) {
+    throw new ResponseShapeError(
+      'Context bundle',
+      'unsupported version or invalid pinning metadata'
+    )
+  }
   requireString(record, 'query', 'Context bundle')
   requireString(record, 'context', 'Context bundle')
   assertArray(record['evidence'], 'Context bundle', 'evidence')
