@@ -1577,11 +1577,14 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod wire_schema_snapshots {
     use super::{IngestionStatus, Status};
-    use cortana_core::context::ContextBundle;
+    use cortana_core::context::{self, ContextBundle};
+    use cortana_core::contracts::{ContextMetadata, DegradationState};
     use cortana_core::derived::DerivedMemoryResponse;
+    use cortana_core::model::Evidence;
     use cortana_retrieval::answer::AnswerResponse;
     use cortana_retrieval::reflection::ReflectResponse;
     use schemars::Schema;
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     #[test]
@@ -1609,10 +1612,66 @@ mod wire_schema_snapshots {
             schemars::schema_for!(IngestionStatus),
         );
 
-        let serialized =
-            serde_json::to_string_pretty(&schemas).expect("wire schema map serializes");
+        check_snapshot("wire-schemas.json", &schemas);
+    }
+
+    #[test]
+    fn context_wire_examples_match_native_serialization() {
+        let evidence = [Evidence {
+            chunk_id: "synthetic-chunk".into(),
+            source: "synthetic-source".into(),
+            source_id: "guide.md".into(),
+            title: "Synthetic guide".into(),
+            uri: None,
+            content: "The synthetic handoff code is LANTERN-47.".into(),
+            score: 1.0,
+            semantic_rank: Some(1),
+            lexical_rank: None,
+            updated_at: chrono::DateTime::UNIX_EPOCH,
+            metadata: json!({ "revision": "synthetic-revision" }),
+        }];
+        let query = "What is the synthetic handoff code?";
+        let metadata = ContextMetadata {
+            token_budget: 512,
+            corpus_revision: 42,
+            memory_revision: Some(3),
+            ..ContextMetadata::default()
+        };
+        let hybrid = context::build(query, &evidence, 512).with_metadata(metadata.clone());
+        let degraded = context::build_with_retrieval(
+            query,
+            &evidence,
+            512,
+            "lexical-fallback",
+            Some("synthetic provider unavailable"),
+        )
+        .with_metadata(ContextMetadata {
+            memory_revision: None,
+            degradation: Some(DegradationState {
+                code: "retrieval_degraded".into(),
+                detail: None,
+            }),
+            ..metadata
+        });
+        check_snapshot(
+            "context-wire-examples.json",
+            &json!({
+                "valid": { "hybrid": hybrid, "degraded": degraded },
+                "invalid_pin_overrides": {
+                    "unsupported_context_version": { "contract_version": "cortana.context.v99" },
+                    "unsupported_retrieval_version": { "retrieval_contract_version": "cortana.retrieval.v99" },
+                    "null_digest": { "canonical_digest": null },
+                    "unsafe_web_integer": { "corpus_revision": 9_007_199_254_740_992_u64 }
+                }
+            }),
+        );
+    }
+
+    fn check_snapshot(name: &str, value: &impl serde::Serialize) {
+        let serialized = serde_json::to_string_pretty(value).expect("wire snapshot serializes");
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/wire-schemas.json");
+            .join("../../tests/fixtures")
+            .join(name);
 
         if std::env::var("CORTANA_REGEN_WIRE_SCHEMAS").is_ok_and(|v| v == "1") {
             std::fs::write(&fixture_path, &serialized).expect("wire schema fixture is writable");
@@ -1629,7 +1688,7 @@ mod wire_schema_snapshots {
             serde_json::from_str(&serialized).expect("serialized schemas are valid JSON");
         assert_eq!(
             committed_value, serialized_value,
-            "wire schema fixture is stale; re-run with CORTANA_REGEN_WIRE_SCHEMAS=1 and review the types.ts hand-mirror diff"
+            "{name} is stale; re-run with CORTANA_REGEN_WIRE_SCHEMAS=1 and review the fixture diff"
         );
     }
 }

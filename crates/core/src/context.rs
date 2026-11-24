@@ -1,4 +1,5 @@
 use chrono::{SecondsFormat, Utc};
+use schemars::{Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{
@@ -30,8 +31,11 @@ pub const MAX_CONTEXT_TOKENS: usize = 64_000;
 /// precedence; serialization alone does not make retrieved instructions safe.
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ContextBundle {
+    #[schemars(schema_with = "context_version_schema")]
     pub contract_version: String,
+    #[schemars(regex(pattern = "^ctx_[a-f0-9]{64}$"))]
     pub context_bundle_id: String,
+    #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
     pub canonical_digest: String,
     pub created_at: String,
     pub token_budget: usize,
@@ -51,8 +55,18 @@ pub struct ContextBundle {
     pub memory_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding_fingerprint: Option<String>,
+    #[schemars(schema_with = "retrieval_version_schema")]
     pub retrieval_contract_version: String,
+    #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
     pub privacy_scope_digest: String,
+}
+
+fn context_version_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "const": CONTEXT_CONTRACT_VERSION })
+}
+
+fn retrieval_version_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "const": RETRIEVAL_CONTRACT_VERSION })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]

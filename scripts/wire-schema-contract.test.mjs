@@ -1,9 +1,17 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import {
+  CONTEXT_CONTRACT_VERSION,
+  RETRIEVAL_CONTRACT_VERSION,
+} from '../apps/web/src/api/contracts.ts'
+import { parseContextBundle } from '../apps/web/src/api/responseParsers.ts'
 
 const root = resolve(import.meta.dir, '..')
 const fixture = JSON.parse(readFileSync(resolve(root, 'tests/fixtures/wire-schemas.json'), 'utf8'))
+const examples = JSON.parse(
+  readFileSync(resolve(root, 'tests/fixtures/context-wire-examples.json'), 'utf8')
+)
 const typesSource = readFileSync(resolve(root, 'apps/web/src/types.ts'), 'utf8')
 
 // Extract the property names of each `export type X = { ... }` block in the
@@ -59,3 +67,31 @@ test('wire schema fixture covers every audited wire type', () => {
     ].toSorted()
   )
 })
+
+test('native ContextBundle schema pins the versions emitted by Cortana', () => {
+  const { properties, required } = fixture.ContextBundle
+  expect(properties.contract_version.const).toBe(CONTEXT_CONTRACT_VERSION)
+  expect(properties.retrieval_contract_version.const).toBe(RETRIEVAL_CONTRACT_VERSION)
+  expect(required).toContain('contract_version')
+  expect(required).toContain('retrieval_contract_version')
+})
+
+test('the live client decodes native hybrid and degraded context examples', () => {
+  const hybrid = parseContextBundle(examples.valid.hybrid)
+  expect(hybrid.evidence[0].metadata.revision).toBe('synthetic-revision')
+  expect(hybrid.evidence[0].lexical_rank).toBeNull()
+  expect(hybrid.memory_revision).toBe(3)
+
+  const degraded = parseContextBundle(examples.valid.degraded)
+  expect(degraded.retrieval_mode).toBe('lexical-fallback')
+  expect(degraded.degradation).toEqual({ code: 'retrieval_degraded' })
+  expect(degraded.memory_revision).toBeUndefined()
+})
+
+for (const [name, overrides] of Object.entries(examples.invalid_pin_overrides)) {
+  test(`the live client rejects the native context example with ${name}`, () => {
+    expect(() => parseContextBundle({ ...examples.valid.hybrid, ...overrides })).toThrow(
+      'Context bundle'
+    )
+  })
+}
