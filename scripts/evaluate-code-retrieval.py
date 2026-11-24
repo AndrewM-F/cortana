@@ -7,14 +7,16 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import statistics
 import subprocess
+import sys
 import time
 import tracemalloc
 from array import array
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
 def tokens(value: str) -> list[str]:
@@ -308,6 +310,49 @@ def evaluate(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def open_report_output(path: Path) -> TextIO:
+    if sys.platform != "win32":
+        return path.open("x", encoding="utf-8")
+
+    import ctypes
+    import ctypes.wintypes as types
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [
+        types.LPCWSTR,
+        types.DWORD,
+        types.DWORD,
+        types.LPVOID,
+        types.DWORD,
+        types.DWORD,
+        types.HANDLE,
+    ]
+    create_file.restype = types.HANDLE
+    generic_write = 0x40000000
+    create_new = 1
+    open_reparse_point = 0x00200000
+    # The Windows C runtime's exclusive open can still follow a dangling symlink.
+    handle = create_file(str(path), generic_write, 0, None, create_new, open_reparse_point, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        raise OSError(0, ctypes.FormatError(error), path, error)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        close_handle = kernel.CloseHandle
+        close_handle.argtypes = [types.HANDLE]
+        close_handle.restype = types.BOOL
+        close_handle(handle)
+        raise
+    try:
+        return os.fdopen(descriptor, "w", encoding="utf-8")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, default=Path("eval/code-retrieval-v1.json"))
@@ -319,7 +364,7 @@ def main() -> int:
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if arguments.output:
         try:
-            output = arguments.output.open("x", encoding="utf-8")
+            output = open_report_output(arguments.output)
         except FileExistsError:
             parser.exit(1, f"error: report output already exists: {arguments.output}\n")
         with output:
