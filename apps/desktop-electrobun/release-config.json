@@ -22,6 +22,48 @@
     "windows-x64": ["Cortana-{tag}-windows-x64-Setup.zip", "Cortana-{tag}-windows-x64.tar.zst"],
     "linux-x64": ["Cortana-{tag}-linux-x64-Setup.tar.gz", "Cortana-{tag}-linux-x64.tar.zst"]
   },
+  "archPackage": {
+    "pkgname": "cortana-bin",
+    "pkgdesc": "Local-first knowledge stack with hybrid retrieval and an agent knowledge base",
+    "maintainer": "Cortana <release at adea dot dev>",
+    "url": "https://adea.dev",
+    "license": ["Apache-2.0"],
+    "depends": [
+      "glibc",
+      "gcc-libs",
+      "gtk3",
+      "webkit2gtk-4.1",
+      "libayatana-appindicator",
+      "librsvg",
+      "dbus",
+      "xdg-utils",
+      "hicolor-icon-theme"
+    ],
+    "optdepends": [],
+    "provides": ["cortana"],
+    "conflicts": ["cortana"],
+    "executable": "cortana-desktop",
+    "setuid": [],
+    "desktop": {
+      "name": "Cortana",
+      "comment": "Your own knowledge stack, managed",
+      "categories": ["Utility"]
+    },
+    "icon": "Resources/app/client/app-icon.svg",
+    "licenseSource": "https://gitlab.com/adea-ai/ade/cortana/-/raw/{tag}/LICENSE",
+    "links": [
+      {
+        "name": "cortana",
+        "target": "Resources/app/sidecars/cortana"
+      }
+    ],
+    "channel": "daily",
+    "repository": {
+      "name": "cortana",
+      "base": "https://adea.dev/releases/arch/cortana/",
+      "publicKey": "https://adea.dev/releases/arch/cortana/x86_64/adea.gpg"
+    }
+  },
   "releaseAssets": [
     "daily-macos-arm64.json",
     "daily-windows-x64.json",
