@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import errno
 import gc
 import os
@@ -20,7 +21,7 @@ from cortana.connectors.model import Document
 
 
 def empty_persona_database(path: Path) -> None:
-    with sqlite3.connect(path) as connection:
+    with contextlib.closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
             "CREATE TABLE persona_events (kind, pubkey, d_tag, content, created_at, raw_event)"
         )
@@ -243,24 +244,37 @@ def test_database_renamed_between_main_and_wal_open_is_not_mixed(
     persona_database(replacement, "replacement-persona")
     real_open = os.open
     wal_opens = 0
+    replacement_refused = False
 
     def wrapper(path: Any, *args: Any, **kwargs: Any) -> int:
-        nonlocal wal_opens
+        nonlocal wal_opens, replacement_refused
         if is_source_wal(path):
             wal_opens += 1
             if wal_opens == 1:
                 # The main file is already held; the WAL is opened next.
-                os.replace(replacement, agents / "retention.db")
+                try:
+                    os.replace(replacement, agents / "retention.db")
+                except PermissionError as error:
+                    # On Windows an open CRT descriptor can prevent replacement.
+                    if os.name != "nt" or getattr(error, "winerror", None) not in {5, 32}:
+                        raise
+                    replacement_refused = True
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", wrapper)
     documents = list(buzz.fetch(root))
 
-    # The mismatched first attempt is discarded and a stable one is used.
-    assert wal_opens == 4
-    assert [d.content for d in documents if d.source_id.startswith("persona:")] == [
-        "replacement-persona"
-    ]
+    personas = [d.content for d in documents if d.source_id.startswith("persona:")]
+    if replacement_refused:
+        # The OS rejected the swap: one snapshot of the original is safe.
+        assert wal_opens == 2
+        assert replacement.is_file()
+        assert personas == ["original-persona"]
+    else:
+        # The mismatched first attempt is discarded and a stable one is used.
+        assert wal_opens == 4
+        assert not replacement.exists()
+        assert personas == ["replacement-persona"]
 
 
 def test_hot_rollback_journal_is_not_copied_as_a_snapshot(tmp_path: Path) -> None:

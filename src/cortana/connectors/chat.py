@@ -664,9 +664,14 @@ class _DiscordRpc:
     def connect(cls, client_id: str, access_token: str) -> _DiscordRpc:
         last_error: str | None = None
         for path in _discord_socket_paths():
+            family = getattr(socket, "AF_UNIX", None)
+            if family is None:
+                raise RuntimeError(
+                    "Discord Desktop RPC is unavailable; this Python build lacks Unix sockets"
+                )
             connection: socket.socket | None = None
             try:
-                connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                connection = socket.socket(family, socket.SOCK_STREAM)
                 connection.settimeout(30)
                 connection.connect(path)
                 rpc = cls(connection)
