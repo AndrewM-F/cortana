@@ -23,6 +23,9 @@
     "apps/desktop-electrobun": {
       "entry": ["src/bun/index.ts", "electrobun.config.ts", "scripts/*.ts", "tests/**/*.ts"],
       "project": ["src/**/*.ts", "scripts/*.ts"],
+      // The release tools are never imported by name: app-framework's release
+      // subpaths and release-*-cli bins load them from the app's node_modules.
+      "ignoreDependencies": ["@adea-ai/app-framework-release-tools"],
     },
   },
   "ignoreIssues": {
