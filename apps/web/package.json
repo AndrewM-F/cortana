@@ -1,10 +1,10 @@
 {
   "name": "@cortana/web",
-  "version": "0.91.0",
+  "version": "0.90.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun check && bun ../../scripts/check-web-ui-contract.mjs && NODE_ENV=production vite build && bun ../../scripts/check-web-bundle-budget.mjs",
+    "build": "bun check && bun ../../scripts/check-web-ui-contract.mjs && bun ../../scripts/run-with-defaults.mjs NODE_ENV=production -- vite build && bun ../../scripts/check-web-bundle-budget.mjs",
     "dev": "vite",
     "preview": "vite preview",
     "typecheck": "bun check --no-pretty && bun check --no-pretty -p tsconfig.node.json"
