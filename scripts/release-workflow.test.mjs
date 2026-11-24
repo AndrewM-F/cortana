@@ -61,6 +61,42 @@ test('the generic release updater can advance both Bun workspace versions', () =
   }
 })
 
+test('the app and release tools resolve to the verified published pins', () => {
+  const pins = {
+    '@adea-ai/app-framework': {
+      version: '0.55.0',
+      integrity:
+        'sha512-s79p2EH7Dktj92yrVW+Q2xv16Rq2hRD1QePXRTtfL1P0ccwIrXeRSW65P1y+PDtOGs7wWyPsSqP7IpvLJ8oAMA==',
+    },
+    '@adea-ai/app-framework-release-tools': {
+      version: '0.6.0',
+      integrity:
+        'sha512-52o8UNDBuyfeg/zHf63XTH94iKPBVaBt38KwPInLuj+mAj3noKtMtGhDfkgV+aeP4Zrx8R53bSne8PRqKW+cYQ==',
+    },
+  }
+  const manifests = [
+    'package.json',
+    'apps/web/package.json',
+    'apps/desktop-electrobun/package.json',
+  ]
+  const lock = Bun.JSONC.parse(read('bun.lock'))
+  for (const [name, pin] of Object.entries(pins)) {
+    for (const manifest of manifests) {
+      const source = JSON.parse(read(manifest))
+      for (const field of ['dependencies', 'devDependencies']) {
+        const spec = source[field]?.[name]
+        if (spec !== undefined) assert.equal(spec, pin.version, `${manifest} must pin ${name}`)
+      }
+    }
+    const entries = Object.entries(lock.packages).filter(
+      ([key, entry]) =>
+        (key === name || key.endsWith(`/${name}`)) && entry[0] === `${name}@${pin.version}`
+    )
+    assert.ok(entries.length > 0, `lock must resolve ${name}@${pin.version}`)
+    for (const [, entry] of entries) assert.equal(entry[3], pin.integrity, `${name} integrity`)
+  }
+})
+
 test('source version automation defers publication to desktop release finalization', () => {
   const source = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
   assert.match(source, /defer-publication: true/)
