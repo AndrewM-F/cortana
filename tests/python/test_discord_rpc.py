@@ -96,6 +96,7 @@ def test_discord_rpc_connects_and_completes_fragmented_request_frames(
     unavailable = RpcSocket(connect_error=True)
     connected = RpcSocket()
     sockets = iter([unavailable, connected])
+    monkeypatch.setattr(chat.socket, "AF_UNIX", 1, raising=False)
     monkeypatch.setattr(chat, "_discord_socket_paths", lambda: ["/missing", "/ready"])
     monkeypatch.setattr(chat.socket, "socket", lambda *_args: next(sockets))
 
@@ -118,6 +119,7 @@ def test_discord_rpc_connect_reports_last_handshake_failure_and_closes_socket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     socket = RpcSocket(handshake_event={"evt": "NOT_READY"})
+    monkeypatch.setattr(chat.socket, "AF_UNIX", 1, raising=False)
     monkeypatch.setattr(chat, "_discord_socket_paths", lambda: ["/bad-handshake"])
     monkeypatch.setattr(chat.socket, "socket", lambda *_args: socket)
 
@@ -133,6 +135,20 @@ def test_discord_rpc_reports_unavailable_when_no_socket_paths_exist(
     monkeypatch.setattr(chat, "_discord_socket_paths", lambda: [])
 
     with pytest.raises(RuntimeError, match="Discord Desktop RPC is unavailable; start Discord"):
+        chat._DiscordRpc.connect("fixture-client", "fixture-token")
+
+
+def test_discord_rpc_reports_unavailable_without_unix_socket_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(chat.socket, "AF_UNIX", raising=False)
+    monkeypatch.setattr(chat, "_discord_socket_paths", lambda: ["/synthetic"])
+
+    def socket_must_not_open(*_args: object) -> None:
+        pytest.fail("RPC must not open a socket without Unix-socket support")
+
+    monkeypatch.setattr(chat.socket, "socket", socket_must_not_open)
+    with pytest.raises(RuntimeError, match="this Python build lacks Unix sockets"):
         chat._DiscordRpc.connect("fixture-client", "fixture-token")
 
 

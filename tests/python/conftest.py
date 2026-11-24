@@ -27,8 +27,9 @@ def assert_private_path(path: Path, mode: int) -> None:
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            """
+            r"""
             $ErrorActionPreference = 'Stop'
+            Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
             $acl = Get-Acl -LiteralPath $env:CORTANA_TEST_PRIVATE_PATH
             $current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
             $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))

@@ -38,6 +38,8 @@ def synthetic_apple_silicon_host(monkeypatch: pytest.MonkeyPatch) -> None:
 def write_helper(
     tmp_path: Path, *, mode: str = "normal", dimension: int = 2, context: int = 16
 ) -> tuple[Path, Path, Path]:
+    if os.name != "posix":
+        pytest.skip("the synthetic MLX helper needs POSIX executable scripts and process groups")
     model_dir = tmp_path / "verified-model"
     model_dir.mkdir(exist_ok=True)
     marker = tmp_path / "helper-process.json"

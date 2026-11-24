@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 from pathlib import Path
@@ -204,18 +205,31 @@ def test_buzz_rejects_symlinked_retention_files_and_logs(tmp_path: Path) -> None
         list(buzz.fetch(tmp_path, max_documents=1))
 
 
+def directory_symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except NotImplementedError:
+        pytest.skip("directory symlinks are unavailable")
+    except OSError as error:
+        if error.errno in {errno.EPERM, errno.ENOSYS, getattr(errno, "ENOTSUP", None)} or getattr(
+            error, "winerror", None
+        ) in {50, 1314}:
+            pytest.skip("directory symlinks are unsupported or not permitted")
+        raise
+
+
 def test_buzz_rejects_symlinked_source_directories(tmp_path: Path) -> None:
     external_root = tmp_path / "external-root"
     external_root.mkdir()
     linked_root = tmp_path / "linked-root"
-    linked_root.symlink_to(external_root, target_is_directory=True)
+    directory_symlink_or_skip(linked_root, external_root)
     with pytest.raises(RuntimeError, match="root must not be a symlink"):
         list(buzz.fetch(linked_root))
 
     agents = tmp_path / "agents"
     external_agents = tmp_path / "external-agents"
     external_agents.mkdir()
-    agents.symlink_to(external_agents, target_is_directory=True)
+    directory_symlink_or_skip(agents, external_agents)
     with pytest.raises(RuntimeError, match="agents directory must not be a symlink"):
         list(buzz.fetch(tmp_path))
 
@@ -223,7 +237,7 @@ def test_buzz_rejects_symlinked_source_directories(tmp_path: Path) -> None:
     agents.mkdir()
     external_logs = tmp_path / "external-logs"
     external_logs.mkdir()
-    (agents / "logs").symlink_to(external_logs, target_is_directory=True)
+    directory_symlink_or_skip(agents / "logs", external_logs)
     with pytest.raises(RuntimeError, match="logs directory must not be a symlink"):
         list(buzz.fetch(tmp_path))
 
