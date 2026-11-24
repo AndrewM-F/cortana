@@ -853,16 +853,19 @@
     "type": "object",
     "properties": {
       "canonical_digest": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
       },
       "context": {
         "type": "string"
       },
       "context_bundle_id": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^ctx_[a-f0-9]{64}$"
       },
       "contract_version": {
-        "type": "string"
+        "type": "string",
+        "const": "cortana.context.v1"
       },
       "corpus_revision": {
         "type": "integer",
@@ -906,13 +909,15 @@
         "$ref": "#/$defs/ContextMetrics"
       },
       "privacy_scope_digest": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
       },
       "query": {
         "type": "string"
       },
       "retrieval_contract_version": {
-        "type": "string"
+        "type": "string",
+        "const": "cortana.retrieval.v2"
       },
       "retrieval_mode": {
         "type": "string"
