@@ -1,7 +1,7 @@
 include:
   - project: adea-ai/misc/ci-templates
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
-    ref: 2046e033aedb1175402f24b9952efd6fc9ae9c10
+    ref: f71d2a862a9d564b531a9098569ab148515eeb79
     file:
       - templates/base.yml
       - templates/security.yml
@@ -315,3 +315,15 @@ hardware-linux-x64:
       scripts/cargo-test-junit.sh hardware-cli -p cortana --test hardware_cli --locked || failed="$failed hardware-cli"
       scripts/cargo-test-junit.sh hardware-runtime-bootstrap -p cortana --test runtime_bootstrap_cli --locked || failed="$failed hardware-runtime-bootstrap"
       if [ -n "$failed" ]; then echo "Failed suites:$failed"; exit 1; fi
+
+# Fleet qualification dispatches the reviewed test jobs. Run backend checks in product CI.
+backend-check:
+  rules:
+    - if: $SHADOW_EXPECTED_SHA
+      when: never
+    - !reference [.adea-bun-lane, rules]
+
+# Test-suite owns these tests and runs them outside product CI.
+shared-scripts-tests:
+  rules:
+    - when: never
