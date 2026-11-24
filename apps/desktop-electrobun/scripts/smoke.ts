@@ -9,7 +9,16 @@
  * Usage: bun scripts/smoke.ts [--environment=dev|stable] [--timeout-ms=180000]
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { SMOKE_ENV, SMOKE_RESULT_FILE_ENV, SMOKE_RESULT_PREFIX } from '../src/bun/smoke'
@@ -79,6 +88,42 @@ export function parseSmokeOptions(argv: readonly string[]): {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600_000)
     throw new Error('--timeout-ms must be between 1000 and 600000')
   return { environment, timeoutMs }
+}
+
+/** Give the smoke profile a real native credential store under its own home. */
+function prepareMacSmokeKeychain(home: string): void {
+  // Security.framework writes the user domain preferences here. With no
+  // Preferences directory, setting a default can succeed without persisting it.
+  const preferences = join(home, 'Library', 'Preferences')
+  const keychains = join(home, 'Library', 'Keychains')
+  for (const directory of [preferences, keychains])
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+
+  const env = { ...process.env, HOME: home }
+  const security = (args: string[]) =>
+    spawnSync('/usr/bin/security', args, {
+      env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5_000,
+    })
+  const defaultArgs = ['default-keychain', '-d', 'user']
+  if (security(defaultArgs).status !== 1)
+    throw new Error('Expected the macOS smoke profile to have no default Keychain')
+
+  const keychain = join(keychains, 'cortana-smoke.keychain-db')
+  const password = randomBytes(24).toString('hex')
+  for (const args of [
+    ['create-keychain', '-p', password, keychain],
+    ['list-keychains', '-d', 'user', '-s', keychain],
+    [...defaultArgs, '-s', keychain],
+    ['unlock-keychain', '-p', password, keychain],
+  ]) {
+    if (security(args).status !== 0) throw new Error('Could not provision the macOS smoke Keychain')
+  }
+  const result = security(defaultArgs)
+  if (result.status !== 0 || result.stdout.trim() !== `"${keychain}"`)
+    throw new Error('The macOS smoke profile did not select its disposable Keychain')
 }
 
 function killTree(pid: number, home: string): void {
@@ -170,7 +215,18 @@ function macDefaultKeychain(env: NodeJS.ProcessEnv): 'available' | 'unavailable'
 }
 
 async function runSmoke(launcher: string, timeoutMs: number, reportToFile: boolean) {
-  const home = mkdtempSync(join(tmpdir(), 'cortana-electrobun-smoke-'))
+  const mac = process.platform === 'darwin'
+  const home = mkdtempSync(
+    join(mac ? realpathSync(tmpdir()) : tmpdir(), 'cortana-electrobun-smoke-')
+  )
+  if (mac) {
+    try {
+      prepareMacSmokeKeychain(home)
+    } catch (error) {
+      rmSync(home, { recursive: true, force: true })
+      throw error
+    }
+  }
   // The stable Windows launcher deliberately starts its worker without inherited I/O.
   const resultFile = reportToFile ? join(home, 'desktop-smoke-result.txt') : undefined
   for (const directory of ['local', 'roaming', 'data', 'config', 'cache'])
