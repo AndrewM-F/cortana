@@ -106,6 +106,8 @@ function fixture() {
   mkdirSync(profiles, { recursive: true })
   const platforms = {
     'macos-aarch64': 'aarch64-apple-darwin',
+    'macos-x86_64': 'x86_64-apple-darwin',
+    'linux-aarch64': 'aarch64-unknown-linux-gnu',
     'linux-x86_64': 'x86_64-unknown-linux-gnu',
     'windows-x86_64': 'x86_64-pc-windows-msvc',
   }
@@ -143,17 +145,38 @@ test('selects exactly the published native Desktop target', () => {
   const { manifest } = fixture()
   for (const [platform, arch, expected] of [
     ['darwin', 'arm64', 'macos-aarch64'],
+    ['darwin', 'x64', 'macos-x86_64'],
+    ['linux', 'arm64', 'linux-aarch64'],
     ['linux', 'x64', 'linux-x86_64'],
     ['win32', 'x64', 'windows-x86_64'],
   ])
     expect(selectPythonBootstrap(manifest, platform, arch).platform).toBe(expected)
   for (const [platform, arch] of [
-    ['darwin', 'x64'],
-    ['linux', 'arm64'],
+    ['darwin', 'ia32'],
+    ['linux', 'ia32'],
     ['win32', 'arm64'],
   ]) {
     expect(() => selectPythonBootstrap(manifest, platform, arch)).toThrow('unavailable')
   }
+})
+
+test('uses the reviewed upstream Python archives for Intel Mac and Linux ARM64', () => {
+  const manifest = JSON.parse(
+    readFileSync(
+      new URL('../packaging/runtimes/python/distributions-v1.json', import.meta.url),
+      'utf8'
+    )
+  )
+  expect(selectPythonBootstrap(manifest, 'darwin', 'x64').archive).toMatchObject({
+    name: 'cpython-3.11.18+20261110-x86_64-apple-darwin-install_only.tar.gz',
+    size_bytes: 27_011_510,
+    sha256: '9ff3ea8df9037e692939a3f2348f5fd760239ab8eb9d0d2d11d099457dda63a0',
+  })
+  expect(selectPythonBootstrap(manifest, 'linux', 'arm64').archive).toMatchObject({
+    name: 'cpython-3.11.18+20261110-aarch64-unknown-linux-gnu-install_only.tar.gz',
+    size_bytes: 49_469_868,
+    sha256: '623a370be4489d8c35c7a274be02f3007a030618cda29025780beb416c6c8861',
+  })
 })
 
 test('publisher, release, host archive and checksum metadata are validated', () => {
