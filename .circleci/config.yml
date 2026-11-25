@@ -6,6 +6,9 @@
 version: 2.1
 
 parameters:
+  activate-cortana-pacman-091:
+    type: boolean
+    default: false
   release_tooling_ref:
     type: string
     # ci-templates commit that last changed circleci/release-please-gitlab.mjs (there is no v1 branch).
@@ -59,6 +62,27 @@ commands:
           paths: [~/.bun/install/cache]
 
 jobs:
+  cortana-pacman-091-prepare:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    steps:
+      - checkout:
+          method: full
+      - run: bash scripts/private-cortana-pacman-retry.sh prepare
+      - persist_to_workspace:
+          root: /tmp/pacman-first-activation
+          paths: [staged]
+  cortana-pacman-091-activate:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    steps:
+      - checkout:
+          method: full
+      - attach_workspace:
+          at: /tmp/pacman-first-activation
+      - run: bash scripts/private-cortana-pacman-retry.sh activate
   headless-image:
     machine:
       image: ubuntu-2404:current
@@ -262,6 +286,22 @@ job-groups:
           filters: *release-tags
 
 workflows:
+  cortana-pacman-091-once:
+    when:
+      and:
+        - equal: [main, << pipeline.git.branch >>]
+        - equal: ['', << pipeline.git.tag >>]
+        - << pipeline.parameters.activate-cortana-pacman-091 >>
+    jobs:
+      - cortana-pacman-091-prepare
+      - approve-pacman-first-activation:
+          type: approval
+          requires: [cortana-pacman-091-prepare]
+      - cortana-pacman-091-activate:
+          context: [release-feed]
+          requires: [approve-pacman-first-activation]
+          serial-group: << pipeline.project.slug >>/desktop-release
+
   windows-acceptance:
     when: false
     jobs:
@@ -271,7 +311,9 @@ workflows:
 
   release:
     when:
-      equal: [main, << pipeline.git.branch >>]
+      and:
+        - equal: [main, << pipeline.git.branch >>]
+        - not: << pipeline.parameters.activate-cortana-pacman-091 >>
     jobs:
       - release:
           context: release-please
