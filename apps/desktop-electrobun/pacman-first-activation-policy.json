@@ -1,0 +1,18 @@
+{
+  "schema": "pacman-first-activation/v1",
+  "app": "cortana",
+  "appId": "ai.cortana.desktop.electrobun",
+  "repository": "adea-ai/cortana",
+  "packageName": "cortana-bin",
+  "pacmanRepo": "cortana",
+  "bucket": "adea-releases",
+  "prefix": "arch/cortana/",
+  "keyFile": "adea.gpg",
+  "keyFingerprint": "E15A193599C3C24DCCD4215DFBC3062429902659",
+  "keySha256": "c83468b0b7c7cfc0167765be39f7c51d1c082ab544798aeac979f60cd95e3870",
+  "tag": "v0.91.0",
+  "sourceSha": "fce793413e8d6ce7a5a03c54b1f8887994815f58",
+  "descriptorSha256": "1b048c1c95e8a3095daf3aa8d2556baa98406edcf23e313e33f1d2174e52a55b",
+  "archiveName": "Cortana-v0.91.0-linux-x64.tar.zst",
+  "archiveSha256": "a2014ed1ed857eb24154b12598fa26b7cc1a3609cdccca9a1884773148582856"
+}
