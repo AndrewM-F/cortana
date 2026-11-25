@@ -3,9 +3,9 @@ set -euo pipefail
 
 # This is an inert, public, one-use VCS permit. A GitLab protected-main push
 # with its reviewed first-parent merge is the only source of package authority.
-subject="Merge branch 'ci/cortana-pacman-091-permit' into 'main'"
-permit=.circleci/permits/cortana-pacman-091
-expected=$(printf '%s\n' 'cortana-pacman-091-first-activation-v1' | git hash-object --stdin)
+subject="Merge branch 'ci/cortana-pacman-091-retry-permit' into 'main'"
+permit=.circleci/permits/cortana-pacman-091-retry
+expected=$(printf '%s\n' 'cortana-pacman-091-first-activation-v2' | git hash-object --stdin)
 sha=${1:?expected checkout SHA}
 [[ ${CIRCLECI:-} == true && ${CIRCLE_BRANCH:-} == main && -z ${CIRCLE_TAG:-} &&
    "$sha" =~ ^[a-f0-9]{40}$ && "$sha" == "${CIRCLE_SHA1:?}" && "$sha" == "$(git rev-parse HEAD)" &&
