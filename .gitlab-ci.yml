@@ -174,7 +174,7 @@ rust-test:
       needs: []
     - when: never
   variables:
-    ADEA_RUNNER_SIZE: size-large
+    ADEA_RUNNER_SIZE: size-medium-plus
     ADEA_TMPFS_TMPDIR: '1'
     RUST_TEST_THREADS: '2'
     CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
