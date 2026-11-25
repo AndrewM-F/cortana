@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
-// `bun run lint`: the web UI contract, Oxlint and Knip. Oxlint's shared UI rules read the
-// generated Tailwind sources, so generation runs before Oxlint; the contract and Knip read
-// neither and run beside that chain. Each step's output is buffered and printed in a fixed
-// order, every step runs even when another fails, and the exit code is the first failure's.
+// `bun run lint`: the web UI contract, the privacy guard, Oxlint and Knip. Oxlint's shared UI
+// rules read the generated Tailwind sources, so generation runs before Oxlint; the contract, the
+// privacy guard and Knip read neither and run beside that chain. Each step's output is buffered
+// and printed in a fixed order, every step runs even when another fails, and the exit code is the
+// first failure's.
 import { spawn } from 'node:child_process'
 import { delimiter, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -55,6 +56,7 @@ const results = (
       ['oxlint', ['--deny-warnings']]
     ),
     chain(['bun', ['scripts/check-web-ui-contract.mjs']]),
+    chain(['bun', ['scripts/check-privacy.mjs']]),
     chain(['knip', []]),
   ])
 ).flat()
