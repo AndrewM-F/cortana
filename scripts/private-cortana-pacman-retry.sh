@@ -20,7 +20,7 @@ esac
 [[ ${CIRCLECI:-} == true && ${CIRCLE_BRANCH:-} == main && -z ${CIRCLE_TAG:-} && $(git rev-parse HEAD) == "${CIRCLE_SHA1:?}" && $(uname -m) == x86_64 ]]
 bash scripts/assert-cortana-pacman-permit.sh "$CIRCLE_SHA1"
 # Immutable protected App Framework commit containing the normal reviewed publisher.
-framework_sha=4febb77f143a776ccdbb645cc601e0c900ef1491
+framework_sha=d1ee46272655272e7227f12b86fcb8cadad96fb0
 [[ $framework_sha =~ ^[a-f0-9]{40}$ ]] || { echo 'Pacman activation requires reviewed Framework protected SHA'; exit 1; }
 private=$(mktemp -d)
 trap 'rm -rf -- "$private"' EXIT
@@ -31,7 +31,7 @@ safe=(env -i "PATH=$PATH" "HOME=$private/home" CI=true MISE_YES=1 MISE_DISABLE_T
 # merge is allowed; withdrawal of the permit or policy changes fail closed.
 "${safe[@]}" git fetch --no-tags https://gitlab.com/adea-ai/ade/cortana.git refs/heads/main
 git merge-base --is-ancestor "$CIRCLE_SHA1" FETCH_HEAD
-git diff --quiet "$CIRCLE_SHA1" FETCH_HEAD -- .circleci/config.yml .circleci/permits/cortana-pacman-091 \
+git diff --quiet "$CIRCLE_SHA1" FETCH_HEAD -- .circleci/config.yml .circleci/permits/cortana-pacman-091-retry \
   scripts/assert-cortana-pacman-permit.sh scripts/private-cortana-pacman-retry.sh \
   apps/desktop-electrobun/pacman-first-activation-policy.json apps/desktop-electrobun/release-config.json
 

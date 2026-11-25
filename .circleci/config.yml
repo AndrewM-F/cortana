@@ -290,7 +290,7 @@ workflows:
         - equal: ['', << pipeline.git.tag >>]
         - << pipeline.git.branch.is_default >>
         - equal:
-            - "Merge branch 'ci/cortana-pacman-091-permit' into 'main'"
+            - "Merge branch 'ci/cortana-pacman-091-retry-permit' into 'main'"
             - << pipeline.git.commit.subject >>
     jobs:
       - cortana-pacman-091-prepare
@@ -315,7 +315,7 @@ workflows:
         - equal: [main, << pipeline.git.branch >>]
         - not:
             equal:
-              - "Merge branch 'ci/cortana-pacman-091-permit' into 'main'"
+              - "Merge branch 'ci/cortana-pacman-091-retry-permit' into 'main'"
               - << pipeline.git.commit.subject >>
     jobs:
       - release:
