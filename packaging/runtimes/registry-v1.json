@@ -54,6 +54,56 @@
       ]
     },
     {
+      "id": "llama.cpp-macos-x86_64-cpu",
+      "version": "b12374",
+      "release_channel": "upstream-prerelease",
+      "publisher": "ggml-org/llama.cpp",
+      "platform": {
+        "os": "macos",
+        "architecture": "x86_64"
+      },
+      "backend": "cpu",
+      "backend_abi": "cpu",
+      "minimum_driver_major": null,
+      "installable": true,
+      "unsupported_reason": null,
+      "archives": [
+        {
+          "name": "llama-b12374-bin-macos-x64.tar.gz",
+          "size_bytes": 12664849,
+          "sha256": "78df86a6c143722bd5b3c35163f3f9685687423cd3d3caf6081bc205d9645846",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12374/llama-b12374-bin-macos-x64.tar.gz",
+          "format": "tar_gz",
+          "role": "runtime"
+        }
+      ]
+    },
+    {
+      "id": "llama.cpp-linux-aarch64-cpu",
+      "version": "b12374",
+      "release_channel": "upstream-prerelease",
+      "publisher": "ggml-org/llama.cpp",
+      "platform": {
+        "os": "linux",
+        "architecture": "aarch64"
+      },
+      "backend": "cpu",
+      "backend_abi": "cpu",
+      "minimum_driver_major": null,
+      "installable": true,
+      "unsupported_reason": null,
+      "archives": [
+        {
+          "name": "llama-b12374-bin-ubuntu-arm64.tar.gz",
+          "size_bytes": 18963646,
+          "sha256": "40a104de1eadfce04dde5af655ce65187224751b39a894b2782eefe0d3433b69",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12374/llama-b12374-bin-ubuntu-arm64.tar.gz",
+          "format": "tar_gz",
+          "role": "runtime"
+        }
+      ]
+    },
+    {
       "id": "llama.cpp-linux-x86_64-cpu",
       "version": "b12374",
       "release_channel": "upstream-prerelease",

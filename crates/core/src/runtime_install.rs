@@ -173,6 +173,16 @@ impl RuntimeInstallPlan {
                 "aarch64-apple-darwin",
                 "python/bin/python3.11",
             ),
+            (RuntimeOperatingSystem::Macos, RuntimeArchitecture::X86_64) => (
+                "macos-x86_64",
+                "x86_64-apple-darwin",
+                "python/bin/python3.11",
+            ),
+            (RuntimeOperatingSystem::Linux, RuntimeArchitecture::Aarch64) => (
+                "linux-aarch64",
+                "aarch64-unknown-linux-gnu",
+                "python/bin/python3.11",
+            ),
             (RuntimeOperatingSystem::Linux, RuntimeArchitecture::X86_64) => (
                 "linux-x86_64",
                 "x86_64-unknown-linux-gnu",
@@ -927,7 +937,7 @@ fn validate_registry(document: &RuntimeRegistryDocument) -> Result<()> {
         "runtime registry release metadata is invalid"
     );
     ensure!(
-        document.packages.len() == 12,
+        document.packages.len() == 14,
         "runtime registry does not contain the complete pinned llama.cpp asset set"
     );
     let mut package_ids = BTreeSet::new();
@@ -1763,6 +1773,18 @@ mod tests {
                 "python/bin/python3.11",
             ),
             (
+                RuntimeOperatingSystem::Macos,
+                RuntimeArchitecture::X86_64,
+                27_011_510,
+                "python/bin/python3.11",
+            ),
+            (
+                RuntimeOperatingSystem::Linux,
+                RuntimeArchitecture::Aarch64,
+                49_469_868,
+                "python/bin/python3.11",
+            ),
+            (
                 RuntimeOperatingSystem::Linux,
                 RuntimeArchitecture::X86_64,
                 49_244_720,
@@ -1789,14 +1811,7 @@ mod tests {
         }
         assert!(
             RuntimeInstallPlan::python_bootstrap(
-                RuntimeOperatingSystem::Macos,
-                RuntimeArchitecture::X86_64
-            )
-            .is_err()
-        );
-        assert!(
-            RuntimeInstallPlan::python_bootstrap(
-                RuntimeOperatingSystem::Linux,
+                RuntimeOperatingSystem::Windows,
                 RuntimeArchitecture::Aarch64
             )
             .is_err()
@@ -2339,16 +2354,46 @@ mod tests {
     }
 
     #[test]
+    fn intel_macos_and_arm_linux_resolve_their_own_cpu_archives_only() {
+        let registry = RuntimeRegistry::bundled().unwrap();
+        for (os, architecture, id, size_bytes) in [
+            (
+                RuntimeOperatingSystem::Macos,
+                RuntimeArchitecture::X86_64,
+                "llama.cpp-macos-x86_64-cpu",
+                12_664_849,
+            ),
+            (
+                RuntimeOperatingSystem::Linux,
+                RuntimeArchitecture::Aarch64,
+                "llama.cpp-linux-aarch64-cpu",
+                18_963_646,
+            ),
+        ] {
+            let host = RuntimeHostProfile {
+                os,
+                architecture,
+                verified_backend_abi: None,
+                driver_major: None,
+            };
+            let plan = registry.resolve(&host, RuntimeBackend::Cpu).unwrap();
+            assert_eq!(plan.id(), id);
+            assert_eq!(plan.archives().next().unwrap().size_bytes, size_bytes);
+            assert!(registry.resolve(&host, RuntimeBackend::Metal).is_err());
+        }
+    }
+
+    #[test]
     fn bundled_registry_resolves_only_host_compatible_pinned_packages() {
         let registry = RuntimeRegistry::bundled().expect("validate bundled registry");
-        assert_eq!(registry.packages.len(), 12);
+        assert_eq!(registry.packages.len(), 14);
         assert_eq!(
             registry
                 .packages
                 .iter()
                 .map(|package| package.archives.len())
                 .sum::<usize>(),
-            14
+            16
         );
         let cpu = registry
             .resolve(

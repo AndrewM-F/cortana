@@ -8,6 +8,8 @@ type ArchivePin = { name: string; url: string; size_bytes: number; sha256: strin
 
 const hostTargets: Record<string, string> = {
   'darwin/arm64': 'macos-aarch64',
+  'darwin/x64': 'macos-x86_64',
+  'linux/arm64': 'linux-aarch64',
   'linux/x64': 'linux-x86_64',
   'win32/x64': 'windows-x86_64',
 }
@@ -38,7 +40,7 @@ export function nativeArchivePin(platform: string, architecture: string): Archiv
   ) {
     throw new Error('No valid pinned native CPU runtime for this desktop target')
   }
-  if (platform === 'darwin') {
+  if (platform === 'darwin' && architecture === 'arm64') {
     const metal = registry.packages.find((entry) => entry.id === `llama.cpp-${target}-metal`)
     if (!metal?.installable || JSON.stringify(metal.archives) !== JSON.stringify(cpu.archives))
       throw new Error('Apple Silicon CPU and Metal runtime archive pins differ')
