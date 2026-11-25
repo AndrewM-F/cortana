@@ -6,9 +6,6 @@
 version: 2.1
 
 parameters:
-  activate-cortana-pacman-091:
-    type: boolean
-    default: false
   release_tooling_ref:
     type: string
     # ci-templates commit that last changed circleci/release-please-gitlab.mjs (there is no v1 branch).
@@ -291,7 +288,10 @@ workflows:
       and:
         - equal: [main, << pipeline.git.branch >>]
         - equal: ['', << pipeline.git.tag >>]
-        - << pipeline.parameters.activate-cortana-pacman-091 >>
+        - << pipeline.git.branch.is_default >>
+        - equal:
+            - "Merge branch 'ci/cortana-pacman-091-permit' into 'main'"
+            - << pipeline.git.commit.subject >>
     jobs:
       - cortana-pacman-091-prepare
       - approve-pacman-first-activation:
@@ -313,7 +313,10 @@ workflows:
     when:
       and:
         - equal: [main, << pipeline.git.branch >>]
-        - not: << pipeline.parameters.activate-cortana-pacman-091 >>
+        - not:
+            equal:
+              - "Merge branch 'ci/cortana-pacman-091-permit' into 'main'"
+              - << pipeline.git.commit.subject >>
     jobs:
       - release:
           context: release-please

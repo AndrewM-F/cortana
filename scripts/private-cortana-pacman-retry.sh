@@ -18,6 +18,7 @@ case "$mode" in
   *) exit 1 ;;
 esac
 [[ ${CIRCLECI:-} == true && ${CIRCLE_BRANCH:-} == main && -z ${CIRCLE_TAG:-} && $(git rev-parse HEAD) == "${CIRCLE_SHA1:?}" && $(uname -m) == x86_64 ]]
+bash scripts/assert-cortana-pacman-permit.sh "$CIRCLE_SHA1"
 # Immutable protected App Framework commit containing the normal reviewed publisher.
 framework_sha=4febb77f143a776ccdbb645cc601e0c900ef1491
 [[ $framework_sha =~ ^[a-f0-9]{40}$ ]] || { echo 'Pacman activation requires reviewed Framework protected SHA'; exit 1; }
@@ -26,6 +27,14 @@ trap 'rm -rf -- "$private"' EXIT
 mkdir "$private/home" "$private/bin" "$private/cli" "$private/app"
 repo=$PWD
 safe=(env -i "PATH=$PATH" "HOME=$private/home" CI=true MISE_YES=1 MISE_DISABLE_TOOLS=java)
+# Check the canonical protected ref before both legs. An intervening unrelated
+# merge is allowed; withdrawal of the permit or policy changes fail closed.
+"${safe[@]}" git fetch --no-tags https://gitlab.com/adea-ai/ade/cortana.git refs/heads/main
+git merge-base --is-ancestor "$CIRCLE_SHA1" FETCH_HEAD
+git diff --quiet "$CIRCLE_SHA1" FETCH_HEAD -- .circleci/config.yml .circleci/permits/cortana-pacman-091 \
+  scripts/assert-cortana-pacman-permit.sh scripts/private-cortana-pacman-retry.sh \
+  apps/desktop-electrobun/pacman-first-activation-policy.json apps/desktop-electrobun/release-config.json
+
 # shellcheck disable=SC2016 # The child Bash receives the install path as its first argument.
 "${safe[@]}" bash -o pipefail -c 'curl --proto "=https" -fsSL https://mise.run | MISE_VERSION=v2026.11.5 MISE_INSTALL_PATH="$1" bash' _ "$private/bin/mise"
 "${safe[@]}" git init -q "$private/framework"
