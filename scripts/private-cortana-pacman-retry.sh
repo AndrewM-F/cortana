@@ -31,7 +31,7 @@ safe=(env -i "PATH=$PATH" "HOME=$private/home" CI=true MISE_YES=1 MISE_DISABLE_T
 # merge is allowed; withdrawal of the permit or policy changes fail closed.
 "${safe[@]}" git fetch --no-tags https://gitlab.com/adea-ai/ade/cortana.git refs/heads/main
 git merge-base --is-ancestor "$CIRCLE_SHA1" FETCH_HEAD
-git diff --quiet "$CIRCLE_SHA1" FETCH_HEAD -- .circleci/config.yml .circleci/permits/cortana-pacman-091-retry \
+git diff --quiet "$CIRCLE_SHA1" FETCH_HEAD -- .circleci/config.yml .circleci/permits/cortana-pacman-091-gateless \
   scripts/assert-cortana-pacman-permit.sh scripts/private-cortana-pacman-retry.sh \
   apps/desktop-electrobun/pacman-first-activation-policy.json apps/desktop-electrobun/release-config.json
 

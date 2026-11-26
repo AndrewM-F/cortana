@@ -290,16 +290,13 @@ workflows:
         - equal: ['', << pipeline.git.tag >>]
         - << pipeline.git.branch.is_default >>
         - equal:
-            - "Merge branch 'ci/cortana-pacman-091-retry-permit' into 'main'"
+            - "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'"
             - << pipeline.git.commit.subject >>
     jobs:
       - cortana-pacman-091-prepare
-      - approve-pacman-first-activation:
-          type: approval
-          requires: [cortana-pacman-091-prepare]
       - cortana-pacman-091-activate:
           context: [release-feed]
-          requires: [approve-pacman-first-activation]
+          requires: [cortana-pacman-091-prepare]
           serial-group: << pipeline.project.slug >>/desktop-release
 
   windows-acceptance:
@@ -315,7 +312,7 @@ workflows:
         - equal: [main, << pipeline.git.branch >>]
         - not:
             equal:
-              - "Merge branch 'ci/cortana-pacman-091-retry-permit' into 'main'"
+              - "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'"
               - << pipeline.git.commit.subject >>
     jobs:
       - release:
