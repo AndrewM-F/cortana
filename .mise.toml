@@ -1,5 +1,5 @@
 [tools]
-node = "24.22.2"
+node = "24.22.3"
 bun = "1.4.4"
 rust = { version = "1.99.0", profile = "minimal", components = ["clippy", "rustfmt"] }
 uv = "0.13.7"

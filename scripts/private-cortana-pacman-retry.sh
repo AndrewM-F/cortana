@@ -77,10 +77,10 @@ if [[ $mode == prepare ]]; then
   mkdir /tmp/pacman-first-activation
   "${safe[@]}" CIRCLECI=true CIRCLE_BRANCH=main "CIRCLE_SHA1=$CIRCLE_SHA1" "CIRCLE_WORKFLOW_ID=${CIRCLE_WORKFLOW_ID:?}" \
     ADEA_PACMAN_MODE=prepare ADEA_PACMAN_STAGE_DIR=/tmp/pacman-first-activation/staged \
-    "$private/bin/mise" exec bun@1.4.4 node@24.22.2 -- bash "$private/framework/ci/pacman-repo.sh" v0.91.0 "$private/cli"
+    "$private/bin/mise" exec bun@1.4.4 node@24.22.3 -- bash "$private/framework/ci/pacman-repo.sh" v0.91.0 "$private/cli"
 else
   [[ -n ${ADEA_PACKAGING_GPG_KEY_B64:-} && -n ${R2_ACCESS_KEY_ID:-} && -n ${R2_SECRET_ACCESS_KEY:-} ]]
   export HOME="$private/home" MISE_YES=1 MISE_DISABLE_TOOLS=java
   ADEA_PACMAN_MODE=activate ADEA_PACMAN_STAGE_DIR=/tmp/pacman-first-activation/staged \
-    "$private/bin/mise" exec bun@1.4.4 node@24.22.2 -- bash "$private/framework/ci/pacman-repo.sh" v0.91.0 "$private/cli"
+    "$private/bin/mise" exec bun@1.4.4 node@24.22.3 -- bash "$private/framework/ci/pacman-repo.sh" v0.91.0 "$private/cli"
 fi
