@@ -59,9 +59,50 @@ test('desktop release runs on release tags only, serialized', () => {
     assert.equal(settings.filters.tags.only, '/^v[0-9]+\\.[0-9]+\\.[0-9]+$/')
   }
   // Jobs that write the feed's shared files run one after another, never side by side.
-  assert.deepEqual(entry('desktop-daily-linux').requires, [
-    { 'desktop-daily-macos': ['success', 'failed', 'canceled'] },
-  ])
+  assert.deepEqual(entry('desktop-daily-linux').requires, [{ 'desktop-daily-macos': 'terminal' }])
+})
+
+test('the tagged MLX producer gets no credentials and hands off only one closed workspace', () => {
+  const prep = config.jobs['desktop-prepare-mlx-macos']
+  assert.equal(prep.macos.xcode, '26.6.0')
+  assert.match(prep.resource_class, /^m4pro/)
+  assert.equal(entry('desktop-prepare-mlx-macos').context, undefined)
+  assert.deepEqual(commands(prep), ['bash scripts/prepare-mlx-release-workspace.sh'])
+  assert.deepEqual(prep.steps.at(-1).persist_to_workspace, {
+    root: '/tmp/cortana-mlx-export',
+    paths: ['cortana-mlx'],
+  })
+  assert.ok(!prep.steps.some((step) => 'store_artifacts' in step || 'add_ssh_keys' in step))
+  assert.deepEqual(entry('desktop-daily-macos').requires, ['desktop-prepare-mlx-macos'])
+  assert.deepEqual(config.jobs['desktop-daily-macos'].steps[1], {
+    attach_workspace: { at: '/tmp/cortana-mlx-input' },
+  })
+  assert.match(
+    commands(config.jobs['desktop-daily-macos'])[0],
+    /^CORTANA_MLX_STAGE_WORKSPACE=\S+ node_modules\//
+  )
+  assert.ok(
+    !commands(config.jobs['desktop-daily-macos']).some((c) =>
+      /CORTANA_MLX_PINNED_MACRO_APPROVAL/.test(c)
+    )
+  )
+  assert.ok(entry('desktop-stable').requires.includes('desktop-daily-macos'))
+  const producer = read('scripts/prepare-mlx-release-workspace.sh')
+  assert.match(producer, /env -i PATH=/)
+  assert.match(producer, /tag_git="\$work\/tag-proof[.]git"/)
+  assert.match(
+    producer,
+    /fetch --quiet --no-tags --depth=1 https:\/\/gitlab[.]com\/adea-ai\/ade\/cortana[.]git "refs\/tags\/\$CIRCLE_TAG"/
+  )
+  assert.match(producer, /FETCH_HEAD\^\{commit\}.*CIRCLE_SHA1/)
+  assert.match(producer, /"\$\{clean\[@\]\}" CORTANA_MLX_PINNED_MACRO_APPROVAL=1/)
+  assert.doesNotMatch(
+    producer,
+    /skip.*validation|adea-desktop-release|aws s3|R2_ACCESS|export CORTANA_MLX_PINNED_MACRO_APPROVAL/i
+  )
+  const stage = read('apps/desktop-electrobun/scripts/stage.ts')
+  assert.ok(stage.indexOf('rmSync(sidecarDirectory') < stage.indexOf('  importMlxWorkspace({'))
+  assert.match(stage, /if \(importStagedMlx\) \{[\s\S]+?\} else \{[\s\S]+?stage-mlx-runtime[.]mjs/)
 })
 
 test('macOS builds on Apple silicon and linux-x64 natively, never emulated', () => {
@@ -104,7 +145,11 @@ test("releases run the framework's adea-desktop-release for the Electrobun app",
 
 test('the dailies get the key contexts, and stable waits for Linux without needing it', () => {
   for (const name of ['desktop-daily-macos', 'desktop-daily-linux']) {
-    assert.ok(commands(config.jobs[name]).includes('node_modules/.bin/adea-desktop-release daily'))
+    assert.ok(
+      commands(config.jobs[name]).some((command) =>
+        command.endsWith('node_modules/.bin/adea-desktop-release daily')
+      )
+    )
     assert.deepEqual(entry(name).context, [
       'release-feed',
       'cortana-desktop-release',
@@ -138,13 +183,26 @@ test('the release hooks parse and never trace the add-on key', () => {
 
 test('release runs on main only; acceptance workflows stay paused', () => {
   assert.deepEqual(Object.keys(config.workflows).toSorted(), [
+    'cortana-pacman-091-once',
     'desktop-release',
     'headless-release',
     'model-offline-acceptance',
     'release',
     'windows-acceptance',
   ])
-  assert.deepEqual(config.workflows.release.when, { equal: ['main', '<< pipeline.git.branch >>'] })
+  assert.deepEqual(config.workflows.release.when, {
+    and: [
+      { equal: ['main', '<< pipeline.git.branch >>'] },
+      {
+        not: {
+          equal: [
+            "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'",
+            '<< pipeline.git.commit.subject >>',
+          ],
+        },
+      },
+    ],
+  })
   for (const name of ['model-offline-acceptance', 'windows-acceptance'])
     assert.equal(config.workflows[name].when, false, name)
   const headless = config.workflows['headless-release']
