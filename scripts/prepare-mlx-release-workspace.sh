@@ -34,11 +34,11 @@ tag_env=(env -i PATH=/usr/bin:/bin HOME="$work/home" GIT_CONFIG_NOSYSTEM=1
   fetch --quiet --no-tags --depth=1 https://gitlab.com/adea-ai/ade/cortana.git "refs/tags/$CIRCLE_TAG"
 [[ "$("${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" rev-parse 'FETCH_HEAD^{commit}')" == "$CIRCLE_SHA1" ]]
 "${clean[@]}" /usr/bin/curl --disable --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
-  --retry 2 --max-time 240 --output "$work/node.tar.gz" https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-arm64.tar.gz
+  --retry 2 --max-time 240 --output "$work/node.tar.gz" https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz
 printf '%s  %s\n' ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd "$work/node.tar.gz" | /usr/bin/shasum -a 256 -c -
-/usr/bin/tar -xzf "$work/node.tar.gz" -C "$work" --strip-components=1 node-v24.22.3-darwin-arm64/bin/node
+/usr/bin/tar -xzf "$work/node.tar.gz" -C "$work" --strip-components=1 node-v26.13.1-darwin-arm64/bin/node
 node="$work/bin/node"
-"${clean[@]}" "$node" -e 'if (process.arch !== "arm64" || process.platform !== "darwin" || process.version !== "v24.22.3") process.exit(1)'
+"${clean[@]}" "$node" -e 'if (process.arch !== "arm64" || process.platform !== "darwin" || process.version !== "v26.13.1") process.exit(1)'
 "${clean[@]}" CORTANA_MLX_PINNED_MACRO_APPROVAL=1 "$node" scripts/stage-mlx-runtime.mjs build "$PWD" "$work/verified"
 exec="$work/verified/mlx/mlx-embeddings"
 metal="$work/verified/mlx/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"

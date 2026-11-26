@@ -189,9 +189,9 @@ try {
   }
 
   $versions = @(
-    @{ Command = 'node'; Expected = '^v24\.22\.2$' },
-    @{ Command = 'bun'; Expected = '^1\.4\.4$' },
-    @{ Command = 'rustc'; Expected = '^rustc 1\.99\.0(?:\s|$)' },
+    @{ Command = 'node'; Expected = '^v26\.13\.1$' },
+    @{ Command = 'bun'; Expected = '^1\.4\.5$' },
+    @{ Command = 'rustc'; Expected = '^rustc 1\.100\.0(?:\s|$)' },
     @{ Command = 'uv'; Expected = '^uv 0\.13\.7(?:\s|$)' }
   )
   foreach ($tool in $versions) {
@@ -210,7 +210,7 @@ try {
     $env:PATH = "$gitBashDirectory;$env:PATH"
   }
 
-  Write-Output "Windows CI tools ready (mise $miseVersion; Node 24.22.3; Bun 1.4.5; Rust 1.100.0; uv 0.13.7)."
+  Write-Output "Windows CI tools ready (mise $miseVersion; Node 26.13.1; Bun 1.4.5; Rust 1.100.0; uv 0.13.7)."
 } finally {
   Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
 }
