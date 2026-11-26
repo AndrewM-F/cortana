@@ -76,7 +76,7 @@
       "backend_abi": "cpu",
       "direct_dependencies": {
         "sentence-transformers": "6.1.0",
-        "transformers": "5.7.0",
+        "transformers": "5.10.1",
         "torch": "2.15.0"
       },
       "torch_index": "https://download.pytorch.org/whl/cpu",
@@ -94,7 +94,7 @@
       "backend_abi": "cuda-13.2",
       "direct_dependencies": {
         "sentence-transformers": "6.1.0",
-        "transformers": "5.7.0",
+        "transformers": "5.10.1",
         "torch": "2.15.0"
       },
       "torch_index": "https://download.pytorch.org/whl/cu132",
@@ -111,9 +111,9 @@
       "backend_abi": "rocm-7.2",
       "direct_dependencies": {
         "sentence-transformers": "6.1.0",
-        "transformers": "5.7.0",
-        "torch": "2.12.0",
-        "triton-rocm": "3.7.0"
+        "transformers": "5.10.1",
+        "torch": "2.14.1",
+        "triton-rocm": "3.8.0"
       },
       "torch_index": "https://download.pytorch.org/whl/rocm7.2",
       "runtime_qualification": "pending-native-rocm-host-and-model-probes"
