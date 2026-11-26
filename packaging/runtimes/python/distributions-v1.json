@@ -75,8 +75,8 @@
       },
       "backend_abi": "cpu",
       "direct_dependencies": {
-        "sentence-transformers": "6.1.0",
-        "transformers": "5.10.1",
+        "sentence-transformers": "6.3.0",
+        "transformers": "5.23.0",
         "torch": "2.15.0"
       },
       "torch_index": "https://download.pytorch.org/whl/cpu",
@@ -93,8 +93,8 @@
       },
       "backend_abi": "cuda-13.2",
       "direct_dependencies": {
-        "sentence-transformers": "6.1.0",
-        "transformers": "5.10.1",
+        "sentence-transformers": "6.3.0",
+        "transformers": "5.23.0",
         "torch": "2.15.0"
       },
       "torch_index": "https://download.pytorch.org/whl/cu132",
@@ -110,8 +110,8 @@
       },
       "backend_abi": "rocm-7.2",
       "direct_dependencies": {
-        "sentence-transformers": "6.1.0",
-        "transformers": "5.10.1",
+        "sentence-transformers": "6.3.0",
+        "transformers": "5.23.0",
         "torch": "2.14.1",
         "triton-rocm": "3.8.0"
       },

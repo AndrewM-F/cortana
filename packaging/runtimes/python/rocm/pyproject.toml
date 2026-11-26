@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "Pinned ROCm Sentence Transformers environment for Cortana model runtime"
 requires-python = ">=3.11,<3.12"
 dependencies = [
-  "sentence-transformers==6.1.0",
-  "transformers==5.10.1",
+  "sentence-transformers==6.3.0",
+  "transformers==5.23.0",
   "torch==2.14.1",
   "triton-rocm==3.8.0",
 ]

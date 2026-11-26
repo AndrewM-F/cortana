@@ -46,13 +46,13 @@
     "@testing-library/dom": "^10.4.2",
     "@types/bun": "^1.4.4",
     "code-foundry": "1.54.1",
-    "knip": "6.45.0",
-    "oxfmt": "^0.78.0",
+    "knip": "6.46.1",
+    "oxfmt": "^0.79.0",
     "oxlint": "^1.93.0",
     "playwright": "^1.65.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.7",
-    "vite-plus": "1.5.1"
+    "vite-plus": "1.7.0"
   },
   "overrides": {
     "happy-dom": "21.0.4",
@@ -62,7 +62,7 @@
   "engines": {
     "node": "24.22.3"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "packageExtensions": {
     "@lucide/solid@1.77.0": {
       "peerDependencies": {
