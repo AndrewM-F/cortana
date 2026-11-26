@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_MANIFEST = Path(".release-please-manifest.json")
+SHARED_NOTICE = {"@adea-ai/ui": "dist/NOTICE", "@adea-ai/themes": "NOTICE"}
 
 VERSIONED_PROJECT_MANIFESTS = (
     ("Rust core", Path("Cargo.toml"), "toml-package"),
@@ -37,7 +38,7 @@ PYTHON_VERSION_PATTERN = re.compile(
 )
 BUN_WORKSPACE_VERSION_PATTERN = (
     r"""(?ms)"{workspace}":\s*\{{\s*"name":\s*"{name}","""
-    r'''\s*"version":\s*"(?P<version>\d+\.\d+\.\d+)"'''
+    r"""\s*"version":\s*"(?P<version>\d+\.\d+\.\d+)",[ \t]*// x-release-please-version[ \t]*$"""
 )
 
 
@@ -103,10 +104,37 @@ def project_release_versions(root: Path = ROOT) -> dict[str, str]:
         match = pattern.search(bun_lock)
         value = match.group("version") if match else None
         if value is None:
-            raise AssertionError(f"{label} has no semantic release version")
+            raise AssertionError(
+                f"{label} has no release version with its exact release-updater marker"
+            )
+        marker = f'"version": "{value}", // x-release-please-version'
+        if bun_lock.count(marker) != 1:
+            raise AssertionError(
+                f"{label} release version must have exactly one release-updater marker"
+            )
         versions[label] = value
 
     return versions
+
+
+def verify_shared_notice_versions(root: Path = ROOT) -> None:
+    """Fail without a registry/install; the unit suite still verifies the real published bodies."""
+    notice = (root / "NOTICE").read_text(encoding="utf-8")
+    lock = (root / "bun.lock").read_text(encoding="utf-8")
+    declared = json.loads((root / "apps/web/package.json").read_text(encoding="utf-8"))[
+        "dependencies"
+    ]
+    for name, file in SHARED_NOTICE.items():
+        version = declared.get(name)
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise AssertionError(f"Web app must declare an exact {name} version")
+        escaped = re.escape(name)
+        direct = re.findall(rf'^\s*"{escaped}": \["{escaped}@([^"]+)"', lock, re.M)
+        if direct != [version]:
+            raise AssertionError(f"bun.lock must resolve the exact Web app pin {name}@{version}")
+        labels = re.findall(rf"^# {escaped} (\S+) published (.+)$", notice, re.M)
+        if labels != [(version, file)]:
+            raise AssertionError(f"NOTICE must name {name} {version} published {file}")
 
 
 def release_bound_fixture_versions(root: Path = ROOT) -> dict[str, str]:
@@ -154,6 +182,11 @@ def main() -> int:
             )
     except (AssertionError, OSError, json.JSONDecodeError) as exc:
         errors.append(f"release-bound evidence fixture check failed: {exc}")
+
+    try:
+        verify_shared_notice_versions()
+    except (AssertionError, OSError, KeyError, json.JSONDecodeError) as exc:
+        errors.append(f"shared NOTICE check failed: {exc}")
 
     if errors:
         print("Release consistency check failed:", file=sys.stderr)
