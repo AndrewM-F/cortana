@@ -1667,6 +1667,180 @@ mod wire_schema_snapshots {
         );
     }
 
+    /// The bytes the Control Plane Cortana adapter reads from the local lane
+    /// (`POST /v1/provider/local/context`), produced by the native projection
+    /// and failure paths. Control Plane keeps a byte copy of this file and
+    /// decodes it with its own adapter, so the consumer proof runs on what
+    /// Cortana actually serializes rather than on a second definition.
+    #[test]
+    fn local_lane_wire_examples_match_native_serialization() {
+        use super::local_lane_routes::outcome_status;
+        use cortana_core::addon::AddonAvailability;
+        use cortana_core::local_lane::{
+            LOCAL_BUNDLE_CONTRACT_VERSION, LOCAL_CONTEXT_PATH, LOCAL_LANE_CONTRACT_VERSION,
+            LaneScope, LocalContextBundle, LocalContextRequest, LocalLaneRegistry,
+            authorize_local_request, prefixed_sha256, project_bundle,
+        };
+        use cortana_core::memory::{MemoryRecord, MemorySearchResult};
+
+        let scope_digest = prefixed_sha256(b"synthetic consumer scope");
+        // Escapes, a non-BMP character and U+2028 exercise canonical JSON and
+        // content digests on both sides.
+        let evidence = [
+            Evidence {
+                chunk_id: "synthetic-chunk-1".into(),
+                source: "synthetic-source".into(),
+                source_id: "guide.md".into(),
+                title: "Synthetic guide".into(),
+                uri: Some("https://example.invalid/guide".into()),
+                content: "The synthetic handoff code is LANTERN-47.".into(),
+                score: 1.0,
+                semantic_rank: Some(1),
+                lexical_rank: Some(2),
+                updated_at: chrono::DateTime::UNIX_EPOCH,
+                metadata: json!({ "revision": "synthetic-revision" }),
+            },
+            Evidence {
+                chunk_id: "synthetic-chunk-2".into(),
+                source: "synthetic-source".into(),
+                source_id: "notes.md".into(),
+                title: "Synthetic notes".into(),
+                uri: None,
+                content: "Caf\u{e9} \u{1f600} tab\there \"quoted\" back\\slash line\u{2028}separator\nnext line".into(),
+                score: 0.5,
+                semantic_rank: None,
+                lexical_rank: Some(1),
+                updated_at: chrono::DateTime::UNIX_EPOCH,
+                metadata: serde_json::Value::Null,
+            },
+        ];
+        let memories = [MemorySearchResult {
+            memory: MemoryRecord {
+                id: "synthetic-memory-1".into(),
+                kind: "fact".into(),
+                content_type: "text/plain".into(),
+                retention_tier: "durable".into(),
+                scope: "project".into(),
+                project: "synthetic-project".into(),
+                title: "Synthetic preference".into(),
+                content: "The synthetic team prefers short handoffs.".into(),
+                source: "synthetic-agent".into(),
+                source_id: "synthetic-observation".into(),
+                dedupe_key: None,
+                confidence: 0.9,
+                importance: 0.5,
+                status: "active".into(),
+                acl: Vec::new(),
+                provenance: json!({ "kind": "synthetic" }),
+                observed_at: "1970-01-01T00:00:00Z".into(),
+                valid_from: "1970-01-01T00:00:00Z".into(),
+                valid_until: None,
+                supersedes_id: None,
+                created_at: "1970-01-01T00:00:00Z".into(),
+                updated_at: "1970-01-01T00:00:00Z".into(),
+            },
+            lexical_score: -1.0,
+            relevance_score: 0.9,
+        }];
+        let query = "What is the synthetic handoff code?";
+        let metadata = ContextMetadata {
+            token_budget: 2048,
+            corpus_revision: 42,
+            memory_revision: Some(3),
+            embedding_fingerprint: Some("synthetic-embedding-v1".into()),
+            ..ContextMetadata::default()
+        };
+        let both = context::build_with_retrieval_and_memory(
+            query, &evidence, &memories, 2048, "hybrid", None,
+        )
+        .with_metadata(metadata.clone());
+        let degraded = context::build_with_retrieval(
+            query,
+            &evidence,
+            2048,
+            "lexical-fallback",
+            Some("synthetic provider unavailable"),
+        )
+        .with_metadata(ContextMetadata {
+            memory_revision: None,
+            embedding_fingerprint: None,
+            degradation: Some(DegradationState {
+                code: "retrieval_degraded".into(),
+                detail: None,
+            }),
+            ..metadata
+        });
+        let scope = |include_memory: bool, maximum_tokens: usize| LaneScope {
+            project: "synthetic-project".into(),
+            acl: Vec::new(),
+            query: query.into(),
+            include_evidence: true,
+            include_memory,
+            maximum_tokens,
+            scope_digest: scope_digest.clone(),
+        };
+        let hybrid = project_bundle(&both, &scope(true, 2048));
+        let degraded = project_bundle(&degraded, &scope(false, 2048));
+        // A budget that fits only the first slice: the tail is omitted and counted.
+        let first_tokens = hybrid.memories[0].token_count;
+        let trimmed = project_bundle(&both, &scope(true, first_tokens));
+        assert_eq!(hybrid.memories.len(), 1);
+        assert_eq!(hybrid.evidence.len(), 2);
+        assert!(degraded.degraded && degraded.memories.is_empty());
+        assert!(trimmed.omitted_count >= 2 && trimmed.evidence.is_empty());
+
+        // Each failure comes from the real authorization path with an empty
+        // registry, before any lookup that depends on stored state.
+        let now = chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(1);
+        let request = |maximum_tokens: usize, deadline: &str| LocalContextRequest {
+            objective: query.into(),
+            operation_id: Some("operation-0000000001".into()),
+            transport: "http".into(),
+            mapped_project_ref: "synthetic-project".into(),
+            scope_digest: scope_digest.clone(),
+            principal_ref: "synthetic-agent".into(),
+            maximum_tokens,
+            deadline: deadline.into(),
+            include_evidence: true,
+            include_memory: true,
+        };
+        let later = "1970-01-02T00:00:30Z";
+        let registry = LocalLaneRegistry::default();
+        let failure = |request: LocalContextRequest, availability: AddonAvailability| {
+            let outcome = authorize_local_request(&request, &registry, availability, now)
+                .expect_err("synthetic request is refused");
+            json!({ "status": outcome_status(outcome.code).as_u16(), "body": *outcome })
+        };
+        let failures = json!({
+            "addon_inactive": failure(request(2048, later), AddonAvailability::Disabled),
+            "deadline_passed": failure(request(2048, "1970-01-01T00:00:00Z"), AddonAvailability::Active),
+            "over_budget": failure(request(1, later), AddonAvailability::Active),
+            "unauthorized": failure(request(2048, later), AddonAvailability::Active),
+        });
+
+        let examples = json!({
+            "path": LOCAL_CONTEXT_PATH,
+            "lane_contract_version": LOCAL_LANE_CONTRACT_VERSION,
+            "bundle_contract_version": LOCAL_BUNDLE_CONTRACT_VERSION,
+            "request": {
+                "scopeDigest": scope_digest,
+                "maximumTokens": 2048,
+                "trimmedMaximumTokens": first_tokens,
+            },
+            "valid": { "hybrid": hybrid, "degraded": degraded, "trimmed": trimmed },
+            "failures": failures,
+        });
+        // The examples are what the native type reads back, unchanged.
+        for name in ["hybrid", "degraded", "trimmed"] {
+            let value = &examples["valid"][name];
+            let decoded: LocalContextBundle =
+                serde_json::from_value(value.clone()).expect("native bundle decodes");
+            assert_eq!(&serde_json::to_value(&decoded).unwrap(), value);
+            assert_eq!(decoded.bundle_digest, decoded.compute_digest());
+        }
+        check_snapshot("local-lane-wire-examples.json", &examples);
+    }
+
     fn check_snapshot(name: &str, value: &impl serde::Serialize) {
         let serialized = serde_json::to_string_pretty(value).expect("wire snapshot serializes");
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

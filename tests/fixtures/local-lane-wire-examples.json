@@ -1,0 +1,154 @@
+{
+  "bundle_contract_version": "1.0.0",
+  "failures": {
+    "addon_inactive": {
+      "body": {
+        "code": "unavailable",
+        "contract_version": "cortana.provider.v1",
+        "message": "Cortana add-on is not active",
+        "retryable": true,
+        "transport": "direct_local",
+        "user_action_required": false
+      },
+      "status": 503
+    },
+    "deadline_passed": {
+      "body": {
+        "code": "timed_out",
+        "contract_version": "cortana.provider.v1",
+        "message": "deadline already passed",
+        "retryable": true,
+        "transport": "direct_local",
+        "user_action_required": false
+      },
+      "status": 504
+    },
+    "over_budget": {
+      "body": {
+        "code": "over_budget",
+        "contract_version": "cortana.provider.v1",
+        "message": "token budget is below the smallest bundle",
+        "retryable": false,
+        "transport": "direct_local",
+        "user_action_required": false
+      },
+      "status": 413
+    },
+    "unauthorized": {
+      "body": {
+        "code": "unauthorized",
+        "contract_version": "cortana.provider.v1",
+        "message": "principal is not approved for this workspace mapping",
+        "retryable": false,
+        "transport": "direct_local",
+        "user_action_required": true
+      },
+      "status": 403
+    }
+  },
+  "lane_contract_version": "cortana.local-lane.v1",
+  "path": "/v1/provider/local/context",
+  "request": {
+    "maximumTokens": 2048,
+    "scopeDigest": "sha256:e6d6f575f80698b2468764e89851d49698ecae8efca2a08037a43a6164fbf30d",
+    "trimmedMaximumTokens": 11
+  },
+  "valid": {
+    "degraded": {
+      "bundleDigest": "sha256:f277a914e6e775a597326fa9f61d10124eea8fbc74f6c8cf93d8e8dc67c41b52",
+      "bundleId": "ctx_af2e327e10ecaabfc67f26e721b98ac4a682646416592aac9ad71a98530ee775",
+      "contractVersion": "1.0.0",
+      "corpusRevision": "42",
+      "createdAt": "1970-01-01T00:00:00.000Z",
+      "degraded": true,
+      "evidence": [
+        {
+          "citation": "https://example.invalid/guide",
+          "content": "The synthetic handoff code is LANTERN-47.",
+          "contentDigest": "sha256:c41ea58e07ef956588003666013b4dacbce87ebd198017e85f125ff9fac35121",
+          "sliceId": "synthetic-chunk-1",
+          "sourceRef": "synthetic-source:guide.md",
+          "tokenCount": 11
+        },
+        {
+          "citation": "synthetic-source: Synthetic notes",
+          "content": "Café 😀 tab\there \"quoted\" back\\slash line separator\nnext line",
+          "contentDigest": "sha256:924df0ac6fbb8c57bd31faa23f8d4066b9495440139c4f980504d6dc731eeec8",
+          "sliceId": "synthetic-chunk-2",
+          "sourceRef": "synthetic-source:notes.md",
+          "tokenCount": 17
+        }
+      ],
+      "memories": [],
+      "omittedCount": 0,
+      "retrievalVersion": "cortana.retrieval.v2",
+      "scopeDigest": "sha256:e6d6f575f80698b2468764e89851d49698ecae8efca2a08037a43a6164fbf30d",
+      "tokenCount": 28
+    },
+    "hybrid": {
+      "bundleDigest": "sha256:8fd37ce302c6b1e1c9ef979c14104406cfc12715e19b66abfe11d0af72c6248c",
+      "bundleId": "ctx_7b52941f09b2c30c766536f2aeb115eae2e43afab7879b6f352069c29d1ea0d9",
+      "contractVersion": "1.0.0",
+      "corpusRevision": "42",
+      "createdAt": "1970-01-01T00:00:00.000Z",
+      "degraded": false,
+      "embeddingVersion": "synthetic-embedding-v1",
+      "evidence": [
+        {
+          "citation": "https://example.invalid/guide",
+          "content": "The synthetic handoff code is LANTERN-47.",
+          "contentDigest": "sha256:c41ea58e07ef956588003666013b4dacbce87ebd198017e85f125ff9fac35121",
+          "sliceId": "synthetic-chunk-1",
+          "sourceRef": "synthetic-source:guide.md",
+          "tokenCount": 11
+        },
+        {
+          "citation": "synthetic-source: Synthetic notes",
+          "content": "Café 😀 tab\there \"quoted\" back\\slash line separator\nnext line",
+          "contentDigest": "sha256:924df0ac6fbb8c57bd31faa23f8d4066b9495440139c4f980504d6dc731eeec8",
+          "sliceId": "synthetic-chunk-2",
+          "sourceRef": "synthetic-source:notes.md",
+          "tokenCount": 17
+        }
+      ],
+      "memories": [
+        {
+          "content": "The synthetic team prefers short handoffs.",
+          "contentDigest": "sha256:3bb2a43355f6404af8704312d6801c2173756a6f0f94333cc1cb8bc0dd0f075e",
+          "sliceId": "synthetic-memory-1",
+          "sourceRef": "memory:synthetic-memory-1",
+          "tokenCount": 11
+        }
+      ],
+      "memoryRevision": "3",
+      "omittedCount": 0,
+      "retrievalVersion": "cortana.retrieval.v2",
+      "scopeDigest": "sha256:e6d6f575f80698b2468764e89851d49698ecae8efca2a08037a43a6164fbf30d",
+      "tokenCount": 39
+    },
+    "trimmed": {
+      "bundleDigest": "sha256:446a84b3861d86a0611da60e79d719a630bb1d6351c2244e86a010e0d99ccdbd",
+      "bundleId": "ctx_7b52941f09b2c30c766536f2aeb115eae2e43afab7879b6f352069c29d1ea0d9",
+      "contractVersion": "1.0.0",
+      "corpusRevision": "42",
+      "createdAt": "1970-01-01T00:00:00.000Z",
+      "degraded": false,
+      "embeddingVersion": "synthetic-embedding-v1",
+      "evidence": [],
+      "memories": [
+        {
+          "content": "The synthetic team prefers short handoffs.",
+          "contentDigest": "sha256:3bb2a43355f6404af8704312d6801c2173756a6f0f94333cc1cb8bc0dd0f075e",
+          "sliceId": "synthetic-memory-1",
+          "sourceRef": "memory:synthetic-memory-1",
+          "tokenCount": 11
+        }
+      ],
+      "memoryRevision": "3",
+      "omittedCount": 2,
+      "retrievalVersion": "cortana.retrieval.v2",
+      "scopeDigest": "sha256:e6d6f575f80698b2468764e89851d49698ecae8efca2a08037a43a6164fbf30d",
+      "tokenCount": 11
+    }
+  }
+}

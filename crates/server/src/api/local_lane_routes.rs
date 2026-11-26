@@ -83,7 +83,7 @@ pub(super) fn routes() -> super::Routes {
         )
 }
 
-fn outcome_status(code: ProviderOutcomeCode) -> StatusCode {
+pub(super) fn outcome_status(code: ProviderOutcomeCode) -> StatusCode {
     match code {
         ProviderOutcomeCode::Ok | ProviderOutcomeCode::Degraded => StatusCode::OK,
         ProviderOutcomeCode::Unauthorized => StatusCode::FORBIDDEN,
