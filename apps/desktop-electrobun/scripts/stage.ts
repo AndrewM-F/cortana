@@ -40,10 +40,12 @@ import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
 import { recentChangelog } from '../src/bun/changelog'
 import { builtExecutable } from './cargo-executable'
 import { stageNativeRuntime } from './stage-native-runtime'
+import { importMlxWorkspace, shouldImportMlxRelease } from '../../../scripts/mlx-handoff.mjs'
 
 const extra = process.argv.slice(2).filter((argument) => argument !== '--release')
 if (extra.length) throw new Error(`Unknown arguments: ${extra.join(' ')}`)
 const release = process.argv.includes('--release')
+const importStagedMlx = shouldImportMlxRelease({ release })
 const packageRoot = resolve(import.meta.dir, '..')
 const repositoryRoot = resolve(packageRoot, '../..')
 const webDist = join(repositoryRoot, 'apps/web/dist')
@@ -136,16 +138,24 @@ for (const built of binaries) {
   copyFileSync(built, staged)
   chmodSync(staged, 0o755)
 }
-await run(
-  [
-    'node',
-    join(repositoryRoot, 'scripts/stage-mlx-runtime.mjs'),
-    'build',
-    repositoryRoot,
-    sidecarDirectory,
-  ],
-  'MLX runtime preparation failed'
-)
+if (importStagedMlx) {
+  importMlxWorkspace({
+    root: repositoryRoot,
+    workspace: process.env.CORTANA_MLX_STAGE_WORKSPACE!,
+    sidecars: sidecarDirectory,
+  })
+} else {
+  await run(
+    [
+      'node',
+      join(repositoryRoot, 'scripts/stage-mlx-runtime.mjs'),
+      'build',
+      repositoryRoot,
+      sidecarDirectory,
+    ],
+    'MLX runtime preparation failed'
+  )
+}
 const voiceHelpers = await stageVoice()
 console.log(
   `Voice helpers: ${voiceHelpers.status}${'reason' in voiceHelpers ? ` (${voiceHelpers.reason})` : ''}`

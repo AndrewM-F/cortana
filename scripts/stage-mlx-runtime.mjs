@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -15,9 +16,11 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  writeFileSync,
   writeSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REQUIRED_BUNDLES = [
@@ -28,44 +31,160 @@ const REQUIRED_BUNDLES = [
 const MAX_BYTES = 1024 * 1024 * 1024
 const MAX_ENTRIES = 4096
 
+// Review a replacement lock and macro source together. The digest binds the entire
+// resolved graph, including its swift-syntax compiler-plugin dependency.
+const REVIEWED_MACRO_LOCK_SHA256 =
+  'd9d6d784ae451cc1308707870cfb92cd7a7b59d92ad08c038b41da122e5a823c'
+const REVIEWED_MACRO = {
+  packageIdentity: 'mlx-swift-lm',
+  targetName: 'MLXHuggingFaceMacros',
+  fingerprint: '6352907543270ae9c61fcaf59cb3e07b0b989ea1',
+}
+
+function macroBuildEnvironment(lock, derivedData, env) {
+  if (env.CORTANA_MLX_PINNED_MACRO_APPROVAL === undefined) return undefined
+  if (
+    env.CORTANA_MLX_PINNED_MACRO_APPROVAL !== '1' ||
+    env.CIRCLECI !== 'true' ||
+    !/^[1-9][0-9]{0,19}$/.test(env.CIRCLE_BUILD_NUM ?? '')
+  )
+    throw new Error('Pinned MLX macro approval requires an opted-in disposable CircleCI build')
+  if (createHash('sha256').update(lock).digest('hex') !== REVIEWED_MACRO_LOCK_SHA256)
+    throw new Error('Pinned MLX macro approval requires the exact reviewed Swift lock')
+  const pin = JSON.parse(lock.toString('utf8')).pins.filter(
+    (item) => item.identity === REVIEWED_MACRO.packageIdentity
+  )
+  if (
+    pin.length !== 1 ||
+    pin[0].kind !== 'remoteSourceControl' ||
+    pin[0].location !== 'https://github.com/ml-explore/mlx-swift-lm' ||
+    pin[0].state.revision !== REVIEWED_MACRO.fingerprint
+  )
+    throw new Error('Reviewed MLX macro dependency identity does not match the Swift lock')
+
+  const home = join(derivedData, 'xcode-home')
+  const temporary = join(home, 'tmp')
+  const security = join(home, 'Library', 'org.swift.swiftpm', 'security')
+  mkdirSync(security, { recursive: true, mode: 0o700 })
+  mkdirSync(temporary, { mode: 0o700 })
+  // Same one-target record Xcode creates for Trust & Enable, but only visible to
+  // this build. Never edit the login account's trust or disable validation.
+  writeFileSync(join(security, 'macros.json'), JSON.stringify([REVIEWED_MACRO]) + '\n', {
+    flag: 'wx',
+    mode: 0o600,
+  })
+  const child = { HOME: home, CFFIXED_USER_HOME: home, TMPDIR: temporary }
+  for (const key of ['PATH', 'DEVELOPER_DIR', 'LANG', 'LC_ALL']) {
+    if (env[key]) child[key] = env[key]
+  }
+  return child
+}
+
+class MlxBundleSetMismatch extends Error {}
+
+const safeBundleName = (name) =>
+  /^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,89}[.]bundle$/.test(name) ? name : '<invalid name>'
+
 export function buildAndStageMlxRuntime({
   root,
   sidecarDirectory,
   platform = process.platform,
   architecture = process.arch,
-  execute = executeSwift,
+  execute = executeXcode,
+  swiftVersion = readSwiftVersion,
+  xcodeVersion = readXcodeVersion,
+  env = process.env,
 }) {
   if (platform !== 'darwin' || architecture !== 'arm64') return null
   const packageDirectory = join(root, 'packaging', 'runtimes', 'mlx-embeddings')
   const lockPath = join(packageDirectory, 'Package.resolved')
   const lock = readFileSync(lockPath)
-  const args = [
-    'build',
-    '--configuration',
-    'release',
-    '--disable-automatic-resolution',
-    '--jobs',
-    '2',
-  ]
-  execute(args, packageDirectory, false)
-  const binaryDirectory = execute([...args, '--show-bin-path'], packageDirectory, true).trim()
-  if (!readFileSync(lockPath).equals(lock)) throw new Error('MLX build changed its dependency lock')
-  if (!isAbsolute(binaryDirectory)) throw new Error('Swift returned an invalid MLX build directory')
-  return stageBuiltMlxRuntime({ binaryDirectory, sidecarDirectory })
+  const derivedData = mkdtempSync(join(tmpdir(), 'cortana-mlx-xcode-'))
+  try {
+    const childEnv = macroBuildEnvironment(lock, derivedData, env)
+    if (childEnv) {
+      const version = /^Xcode (26[.]6(?:[.]0)?)\r?\nBuild version [A-Za-z0-9]+\s*$/u.exec(
+        xcodeVersion()
+      )
+      if (!version) throw new Error('Pinned MLX macro approval requires reviewed Xcode 26.6')
+      console.log(`MLX Xcode version: ${version[1]}; lock: ${REVIEWED_MACRO_LOCK_SHA256}`)
+    }
+    // mlx-swift's Cmlx target obtains default.metallib from Xcode's Metal
+    // compiler. A successful plain "swift build" need not emit that bundle.
+    execute(
+      [
+        '-scheme',
+        'mlx-embeddings',
+        '-configuration',
+        'Release',
+        '-destination',
+        'platform=macOS,arch=arm64',
+        '-derivedDataPath',
+        derivedData,
+        '-disableAutomaticPackageResolution',
+        '-onlyUsePackageVersionsFromResolvedFile',
+        '-jobs',
+        '2',
+        'build',
+      ],
+      packageDirectory,
+      childEnv
+    )
+    if (!readFileSync(lockPath).equals(lock))
+      throw new Error('MLX build changed its dependency lock')
+    // Fresh DerivedData and an exact Release layout: never discover a previous
+    // executable by searching other build or checkout directories.
+    return stageBuiltMlxRuntime({
+      binaryDirectory: join(derivedData, 'Build', 'Products', 'Release'),
+      sidecarDirectory,
+    })
+  } catch (error) {
+    if (error instanceof MlxBundleSetMismatch) {
+      let version = 'unavailable'
+      try {
+        version =
+          /^Apple Swift version (\d+(?:[.]\d+){1,3})\b/m.exec(swiftVersion())?.[1] ?? version
+      } catch {
+        // Preserve the original exact-set failure if the diagnostic is unavailable.
+      }
+      throw new Error(`${error.message}; Apple Swift version: ${version}`, { cause: error })
+    }
+    throw error
+  } finally {
+    rmSync(derivedData, { recursive: true, force: true })
+  }
 }
 
-function executeSwift(args, cwd, capture) {
-  const result = spawnSync('swift', args, {
-    cwd,
+function executeXcode(args, cwd, env) {
+  const result = spawnSync('/usr/bin/xcodebuild', args, { cwd, env, stdio: 'inherit' })
+  if (result.error || result.status !== 0) throw new Error('MLX Xcode release build failed')
+}
+
+function readSwiftVersion() {
+  const result = spawnSync('xcrun', ['swift', '--version'], {
     encoding: 'utf8',
-    stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
-    maxBuffer: 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 4096,
+    timeout: 5000,
   })
-  if (result.error || result.status !== 0) throw new Error('Swift MLX release build failed')
-  return result.stdout ?? ''
+  return result.status === 0 ? result.stdout : ''
 }
 
-export function stageBuiltMlxRuntime({ binaryDirectory, sidecarDirectory }) {
+function readXcodeVersion() {
+  const result = spawnSync('/usr/bin/xcodebuild', ['-version'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 4096,
+    timeout: 5000,
+  })
+  return result.status === 0 ? result.stdout : ''
+}
+
+export function stageBuiltMlxRuntime({
+  binaryDirectory,
+  sidecarDirectory,
+  decodePrivacyInfo = decodeBundleInfo,
+}) {
   const files = []
   let totalBytes = 0
   let entries = 0
@@ -89,17 +208,39 @@ export function stageBuiltMlxRuntime({ binaryDirectory, sidecarDirectory }) {
   const executable = join(binaryDirectory, 'mlx-embeddings')
   if (!lstatSync(executable).isFile()) throw new Error('MLX executable must be a regular file')
   inspect(executable)
-  const resourceBundles = readdirSync(binaryDirectory).filter((name) => name.endsWith('.bundle'))
-  if (
-    resourceBundles.length !== REQUIRED_BUNDLES.length ||
-    REQUIRED_BUNDLES.some((name) => !resourceBundles.includes(name))
-  ) {
-    throw new Error('MLX runtime resource bundle set does not match the pinned package')
-  }
-  for (const bundle of REQUIRED_BUNDLES) {
+  const resourceBundles = readdirSync(binaryDirectory)
+    .filter((name) => name.endsWith('.bundle'))
+    .toSorted()
+  const missing = REQUIRED_BUNDLES.filter((name) => !resourceBundles.includes(name))
+  const unexpected = []
+  const privacy = []
+  for (const bundle of resourceBundles) {
     const path = join(binaryDirectory, bundle)
-    if (!lstatSync(path).isDirectory()) throw new Error('Invalid MLX runtime resource bundle')
-    inspect(path)
+    if (REQUIRED_BUNDLES.includes(bundle)) {
+      if (!lstatSync(path).isDirectory()) throw new Error('Invalid MLX runtime resource bundle')
+      inspect(path)
+    } else if (OPTIONAL_PRIVACY_BUNDLES.has(bundle)) {
+      try {
+        privacy.push(...inspectPrivacyBundle(path, decodePrivacyInfo))
+      } catch {
+        unexpected.push(bundle)
+      }
+    } else {
+      unexpected.push(bundle)
+    }
+  }
+  if (missing.length || unexpected.length) {
+    const detail = [
+      missing.length ? `missing ${missing.join(', ')}` : '',
+      unexpected.length
+        ? `unexpected ${unexpected.slice(0, 24).map(safeBundleName).join(', ')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('; ')
+    throw new MlxBundleSetMismatch(
+      `MLX runtime resource bundle set does not match the pinned package (${detail})`
+    )
   }
   const metalLibrary = join(
     binaryDirectory,
@@ -128,6 +269,12 @@ export function stageBuiltMlxRuntime({ binaryDirectory, sidecarDirectory }) {
       mkdirSync(dirname(target), { recursive: true })
       copyRegularFile(file, target)
     }
+    for (const file of privacy) {
+      const target = join(staging, relative(binaryDirectory, file.path))
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, file.data, { flag: 'wx', mode: 0o644 })
+      chmodSync(target, 0o644)
+    }
     normalizeDirectoryPermissions(staging)
     if (existsSync(destination)) {
       previous = `${staging}.previous`
@@ -143,12 +290,163 @@ export function stageBuiltMlxRuntime({ binaryDirectory, sidecarDirectory }) {
     }
     return {
       executable: join(destination, 'mlx-embeddings'),
-      resourceBundles: REQUIRED_BUNDLES.slice(),
+      resourceBundles,
     }
   } finally {
     if (staging) rmSync(staging, { recursive: true, force: true })
     if (previous) rmSync(previous, { recursive: true, force: true })
   }
+}
+
+// Swift Crypto 4.5.2, Package.resolved revision da9d28d69ebe3894b18376c8f2395c2f37b8448f.
+// The exact upstream files under Sources/<target>/PrivacyInfo.xcprivacy are identical.
+// These are optional outputs, not a claim any particular toolchain emits all three.
+const OPTIONAL_PRIVACY_BUNDLES = new Set([
+  'swift-crypto_CCryptoBoringSSL.bundle',
+  'swift-crypto_CCryptoBoringSSLShims.bundle',
+  'swift-crypto_CXKCPShims.bundle',
+])
+const PRIVACY_SIZE = 398
+const PRIVACY_SHA256 = '42fb8a30dd8d7ba0900e1bf17fe64ed8c12cfdb8a9c791ab6b4e1eceb0f299c0'
+const MANIFEST = 'PrivacyInfo.xcprivacy'
+const INFO_MAX = 16 * 1024
+
+function exactLayout(dir, required, optional = []) {
+  const st = lstatSync(dir)
+  if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('Invalid privacy bundle directory')
+  const names = readdirSync(dir)
+  if (
+    required.some((name) => !names.includes(name)) ||
+    names.some((name) => !required.includes(name) && !optional.includes(name))
+  )
+    throw new Error('Invalid privacy bundle layout')
+  return names
+}
+
+// Read once via descriptor and stage these exact inspected bytes, never a second file walk.
+function snapshotPrivacyFile(path, max) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.nlink !== 1 || st.mode & 0o111 || st.size < 1 || st.size > max)
+      throw new Error('Invalid privacy bundle file')
+    const data = Buffer.alloc(st.size)
+    let size = 0
+    while (size < data.length) {
+      const count = readSync(fd, data, size, data.length - size, null)
+      if (!count) throw new Error('Privacy file changed')
+      size += count
+    }
+    const after = fstatSync(fd)
+    if (after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs)
+      throw new Error('Privacy file changed')
+    return { path, data }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function inspectPrivacyBundle(path, decode) {
+  if (lstatSync(path).isSymbolicLink() || !lstatSync(path).isDirectory())
+    throw new Error('Invalid privacy bundle path')
+  const root = readdirSync(path)
+  let manifest
+  let info
+  if (root.includes('Contents')) {
+    exactLayout(path, ['Contents'])
+    const contents = join(path, 'Contents')
+    const children = exactLayout(contents, ['Resources'], ['Info.plist'])
+    const resources = join(contents, 'Resources')
+    exactLayout(resources, [MANIFEST])
+    manifest = snapshotPrivacyFile(join(resources, MANIFEST), PRIVACY_SIZE)
+    if (children.includes('Info.plist'))
+      info = snapshotPrivacyFile(join(contents, 'Info.plist'), INFO_MAX)
+  } else {
+    exactLayout(path, [MANIFEST], ['Info.plist'])
+    manifest = snapshotPrivacyFile(join(path, MANIFEST), PRIVACY_SIZE)
+    if (root.includes('Info.plist')) info = snapshotPrivacyFile(join(path, 'Info.plist'), INFO_MAX)
+  }
+  if (
+    manifest.data.length !== PRIVACY_SIZE ||
+    createHash('sha256').update(manifest.data).digest('hex') !== PRIVACY_SHA256
+  )
+    throw new Error('Swift Crypto privacy manifest differs from pinned source')
+  if (!info) return [manifest]
+  return [manifest, { path: info.path, data: canonicalBundleInfo(decode(info.data)) }]
+}
+
+const BUNDLE_INFO_STRINGS = new Set([
+  'BuildMachineOSBuild',
+  'CFBundleDevelopmentRegion',
+  'CFBundleIdentifier',
+  'CFBundleInfoDictionaryVersion',
+  'CFBundleName',
+  'CFBundleShortVersionString',
+  'CFBundleVersion',
+  'DTCompiler',
+  'DTPlatformBuild',
+  'DTPlatformName',
+  'DTPlatformVersion',
+  'DTSDKBuild',
+  'DTSDKName',
+  'DTXcode',
+  'DTXcodeBuild',
+  'LSMinimumSystemVersion',
+])
+function canonicalBundleInfo(info) {
+  if (
+    !info ||
+    typeof info !== 'object' ||
+    Array.isArray(info) ||
+    info.CFBundlePackageType !== 'BNDL' ||
+    typeof info.CFBundleIdentifier !== 'string'
+  )
+    throw new Error('Expected generated resource-only Info.plist')
+  for (const [key, value] of Object.entries(info)) {
+    if (key === 'CFBundlePackageType') continue
+    if (key === 'CFBundleSupportedPlatforms') {
+      if (!Array.isArray(value) || value.length !== 1 || value[0] !== 'MacOSX')
+        throw new Error('Unexpected resource bundle platforms')
+      continue
+    }
+    if (
+      !BUNDLE_INFO_STRINGS.has(key) ||
+      typeof value !== 'string' ||
+      !/^[A-Za-z0-9][-A-Za-z0-9._ +]{0,199}$/.test(value)
+    )
+      throw new Error('Unexpected generated resource bundle metadata')
+  }
+  // The reviewed keys and values contain no XML special characters. Never
+  // retain unchecked trailers, opaque objects, or executable plist metadata.
+  const fields = Object.entries(info)
+    .toSorted(([a], [b]) => a.localeCompare(b))
+    .map(
+      ([key, value]) =>
+        `  <key>${key}</key>\n  ${
+          Array.isArray(value)
+            ? '<array><string>MacOSX</string></array>'
+            : `<string>${value}</string>`
+        }`
+    )
+  return Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+      '<plist version="1.0">\n<dict>\n' +
+      fields.join('\n') +
+      '\n</dict>\n</plist>\n'
+  )
+}
+
+function decodeBundleInfo(data) {
+  const decoded = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
+    input: data,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'ignore'],
+    timeout: 5000,
+    maxBuffer: 32 * 1024,
+  })
+  if (decoded.error || decoded.status !== 0) throw new Error('Invalid generated Info.plist')
+  return JSON.parse(decoded.stdout)
 }
 
 function copyRegularFile(file, target) {
