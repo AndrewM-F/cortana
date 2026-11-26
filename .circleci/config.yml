@@ -135,7 +135,7 @@ jobs:
 
   release:
     docker:
-      - image: cimg/node:24.22.2
+      - image: cimg/node:24.22.3
     resource_class: small
     steps:
       - checkout
@@ -152,7 +152,7 @@ jobs:
 
   windows-source:
     docker:
-      - image: cimg/node:24.22.2
+      - image: cimg/node:24.22.3
     resource_class: small
     steps:
       - checkout:

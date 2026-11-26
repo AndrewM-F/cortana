@@ -61,7 +61,7 @@ primitives come from ui-sdk (`@ui-sdk/solid` over `@ui-sdk/core`).
 ## Tools and commands
 
 Use committed `bun.lock`, `uv.lock` and Cargo lockfiles. `package.json` pins
-Node 24.22.2 and Bun 1.4.4; `.mise.toml` selects the same Bun and Rust
+Node 24.22.3 and Bun 1.4.4; `.mise.toml` selects the same Bun and Rust
 1.99.0 with the same Node version. Report which pins you use when reproducing a
 check.
 
