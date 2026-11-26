@@ -127,7 +127,7 @@ variables:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 
-# Release branches retain their manifest consistency check on the train.
+# Every train checks the release marker and locked shared NOTICE labels without installing dependencies.
 release-consistency-guard:
   stage: static
   image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
@@ -137,7 +137,7 @@ release-consistency-guard:
   timeout: 5m
   rules:
     - !reference [.adea-rules, not-draft]
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release-please--/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
   script:
     # This job sets its own empty before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
