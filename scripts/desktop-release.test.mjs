@@ -26,16 +26,51 @@ test('Windows restores a verified local bundle instead of attempting private SSH
   const windows = config.jobs['windows-acceptance']
   assert.deepEqual(source.steps[0], { checkout: { method: 'full' } })
   assert.ok(!windows.steps.some((step) => step === 'checkout' || step.checkout))
-  assert.equal(windows.steps[0].attach_workspace.at, 'C:\\cortana-ci-source')
+  assert.deepEqual(
+    source.steps
+      .filter((step) => step.persist_to_workspace)
+      .map((step) => step.persist_to_workspace.paths),
+    [['source.bundle', 'restore.ps1', 'receipt.json']]
+  )
   assert.deepEqual(config.workflows['windows-acceptance'].jobs, [
     'windows-source',
     { 'windows-acceptance': { requires: ['windows-source'] } },
   ])
   assert.ok(!source.context && !windows.context)
-  const restore = commands(windows)[0]
-  assert.match(restore, /\$receipt\.contract -cne 'cortana\.ci-source\.v1'/)
-  assert.ok(restore.indexOf('Get-FileHash') < restore.indexOf('& $helper'))
-  assert.match(commands(windows)[1], /restore-windows-source\.test\.ps1/)
+
+  const attach = windows.steps.filter((step) => step.attach_workspace)
+  assert.equal(attach.length, 1)
+  const restore = windows.steps.findIndex(
+    (step) => step.run?.name === 'Restore the verified GitLab source bundle'
+  )
+  const validate = windows.steps.findIndex(
+    (step) => step.run?.name === 'Validate Windows runtime and stable desktop package'
+  )
+  assert.ok(windows.steps.indexOf(attach[0]) < restore && restore < validate)
+  const restoreCommand = windows.steps[restore].run.command
+  const attachedAt = attach[0].attach_workspace.at
+  const restoreSource = {
+    'C:\\cortana-ci-source': "$source = 'C:\\cortana-ci-source'",
+    'ci-source': "$source = Join-Path $PWD 'ci-source'",
+  }[attachedAt]
+  assert.ok(restoreSource, 'only the known job-local assembly paths are permitted')
+  assert.ok(restoreCommand.includes(restoreSource))
+  assert.match(
+    restoreCommand,
+    /\$receipt\.contract -cne 'cortana\.ci-source\.v1' -or \$receipt\.source_sha -cne \$env:CIRCLE_SHA1/
+  )
+  assert.match(
+    restoreCommand,
+    /\$receipt\.restore_sha256 -cnotmatch .*Get-FileHash -LiteralPath \$helper -Algorithm SHA256/
+  )
+  assert.match(
+    restoreCommand,
+    /& \$helper -SourceDirectory \$source -Destination .+ -ExpectedSha \$env:CIRCLE_SHA1/
+  )
+  assert.ok(restoreCommand.indexOf('Get-FileHash') < restoreCommand.indexOf('& $helper'))
+  const validateCommand = windows.steps[validate].run.command
+  assert.match(validateCommand, /restore-windows-source\.test\.ps1/)
+  assert.match(validateCommand, /node scripts\/windows-ci\.mjs/)
 })
 
 test('desktop release runs on release tags only, serialized', () => {
