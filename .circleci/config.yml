@@ -1,8 +1,9 @@
 # Build and release only. The release workflow runs release-please on main: the release merge
 # request stays a draft until test-suite's nightly fleet-release step merges it, and the release is
 # created only for a commit the nightly fleet run qualified (requireFleetQualification in
-# ci-templates' release script). A release tag runs desktop-release. Windows and offline-model
-# acceptance stay paused.
+# ci-templates' release script). A release tag runs desktop-release and, on the self-hosted
+# adea-ai/windows runner, windows-acceptance (also run on demand with windows_acceptance=true).
+# Offline-model acceptance stays paused.
 version: 2.1
 
 parameters:
@@ -10,6 +11,10 @@ parameters:
     type: string
     # ci-templates commit that last changed circleci/release-please-gitlab.mjs (there is no v1 branch).
     default: c21e44c843d49e635bfb2e813d7a51a1cb6ebf83
+  windows_acceptance:
+    type: boolean
+    default: false
+    description: Run windows-acceptance on adea-ai/windows for this branch (release tags always run it)
 
 commands:
   runner-setup:
@@ -619,12 +624,24 @@ workflows:
           requires: [cortana-pacman-091-prepare]
           serial-group: << pipeline.project.slug >>/desktop-release
 
+  # Native Windows x64 acceptance on the self-hosted adea-ai/windows runner: every release tag,
+  # or any branch on demand (trigger with windows_acceptance=true). Not on every main push: the
+  # runner is a single persistent host and the lane takes about an hour.
   windows-acceptance:
-    when: false
+    when:
+      or:
+        - << pipeline.parameters.windows_acceptance >>
+        - matches:
+            pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+            value: << pipeline.git.tag >>
     jobs:
-      - windows-source
+      - windows-source:
+          filters: &windows-tags
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
       - windows-acceptance:
           requires: [windows-source]
+          filters: *windows-tags
 
   release:
     when:
