@@ -33,6 +33,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "fetch_drive": (".google", "fetch_drive"),
     "fetch_gmail": (".google", "fetch_gmail"),
     "validate_token_path": (".google", "validate_token_path"),
+    "fetch_website": (".website", "fetch_website"),
 }
 # Kept in step with ``certification.BUILTIN_MANIFESTS`` by a test, so that
 # building the parser does not import the certification harness.
@@ -144,11 +145,34 @@ def parser() -> argparse.ArgumentParser:
     _google_arguments(drive)
     drive.add_argument("--query", default="trashed = false")
     drive.add_argument("--max-content-chars", type=int, default=50_000)
+    drive.add_argument(
+        "--permission-acl",
+        action="store_true",
+        help="set each document's ACL from the file's Drive sharing",
+    )
     # Keep the root-level option usable before the subcommand while also
     # accepting the conventional `google-drive --max-documents N` form.
     # Suppressing the subparser default prevents an omitted subcommand option
     # from overwriting the root value.
     drive.add_argument("--max-documents", type=int, default=argparse.SUPPRESS)
+
+    website = commands.add_parser("website")
+    website.add_argument(
+        "--url",
+        action="append",
+        required=True,
+        dest="urls",
+        help="a sitemap (.xml or .xml.gz) or page URL to crawl (repeat for several)",
+    )
+    website.add_argument(
+        "--allow-domain",
+        action="append",
+        dest="allowed_domains",
+        help="a host to crawl; .example.com also allows subdomains (default: the URL hosts)",
+    )
+    website.add_argument("--max-pages", type=int, default=500)
+    website.add_argument("--max-page-bytes", type=int, default=2 * 1024 * 1024)
+    website.add_argument("--max-total-bytes", type=int, default=64 * 1024 * 1024)
 
     gmail = commands.add_parser("gmail")
     _google_arguments(gmail)
@@ -231,6 +255,16 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             max_documents=arguments.max_documents,
             cache_dir=None if arguments.no_cache else arguments.cache_dir,
         )
+    if arguments.connector == "website":
+        return _fetcher("fetch_website")(
+            arguments.urls,
+            arguments.project,
+            arguments.allowed_domains,
+            max_pages=arguments.max_pages,
+            max_page_bytes=arguments.max_page_bytes,
+            max_total_bytes=arguments.max_total_bytes,
+            max_documents=arguments.max_documents,
+        )
     token_path = _token_path(arguments)
     if arguments.connector == "google-drive":
         return _fetcher("fetch_drive")(
@@ -240,6 +274,7 @@ def _documents(arguments: argparse.Namespace) -> Iterable[Document]:
             cache_dir=None if arguments.no_cache else arguments.cache_dir,
             max_content_chars=arguments.max_content_chars,
             max_documents=arguments.max_documents,
+            permission_acl=arguments.permission_acl,
         )
     if arguments.connector == "gmail":
         return _fetcher("fetch_gmail")(

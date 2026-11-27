@@ -788,6 +788,10 @@ pub(super) fn configured_connector_command(
     Ok(command)
 }
 
+/// The label a permission-mapped Drive file gets when its sharing could not
+/// be mapped. No principal holds it unless an administrator grants it.
+pub(super) const DRIVE_RESTRICTED_ACL: &str = "google-drive:restricted";
+
 pub(super) fn normalize_documents(documents: &mut [Document], source: &SourceConfig) {
     let canonical = canonical_source(source);
     for document in documents {
@@ -795,7 +799,13 @@ pub(super) fn normalize_documents(documents: &mut [Document], source: &SourceCon
         document.source.clone_from(&canonical);
         document.project.clone_from(&source.project);
         if document.acl.is_empty() {
-            document.acl = source.effective_acl();
+            // A Drive file mapped from its sharing always carries a label;
+            // an empty one means the mapping did not run, so it stays hidden.
+            document.acl = if source.permission_acl {
+                vec![DRIVE_RESTRICTED_ACL.into()]
+            } else {
+                source.effective_acl()
+            };
         }
         if !document.metadata.is_object() {
             document.metadata = serde_json::json!({});
@@ -873,6 +883,33 @@ fn connector_arguments(command: &mut Vec<String>, source: &SourceConfig) -> Resu
         );
         command.extend(["--max-content-chars".into(), max_content_chars.to_string()]);
     }
+    if source.kind == "website" {
+        for url in &source.urls {
+            command.extend(["--url".into(), url.clone()]);
+        }
+        for domain in &source.allowed_domains {
+            command.extend(["--allow-domain".into(), domain.clone()]);
+        }
+        // The page budget follows the source's document budget. Byte budgets
+        // stay the crawler's own: they count fetched HTML, which is larger
+        // than the indexed text the host's byte budget counts.
+        if let Some(max_documents) = source.max_documents {
+            command.extend(["--max-pages".into(), max_documents.to_string()]);
+        }
+    }
+    if source.permission_acl {
+        anyhow::ensure!(
+            source.kind == "google-drive",
+            "source {} only supports permission_acl for google-drive",
+            source.name
+        );
+        command.push("--permission-acl".into());
+    }
+    anyhow::ensure!(
+        source.kind != "website" || !source.urls.is_empty(),
+        "source {} requires at least one sitemap or page URL",
+        source.name
+    );
     anyhow::ensure!(
         !matches!(source.kind.as_str(), "slack" | "discord") || !source.channels.is_empty(),
         "source {} requires at least one channel",

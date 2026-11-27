@@ -33,6 +33,19 @@ DRIVE_FIELDS = (
     "trashed,shortcutDetails(targetId,targetMimeType))"
 )
 DRIVE_DEFAULT_QUERY = "trashed = false"
+# Sharing, as listed with each file when permission ACLs are on. Shared-drive
+# files omit ``permissions`` from listings; those are read per file.
+DRIVE_PERMISSION_FIELDS = "permissions(type,role,emailAddress,domain,deleted)"
+DRIVE_PERMISSIONS_PAGE_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,deleted)"
+DRIVE_ACL_PREFIX = "google-drive:"
+# Granted to nobody by default: a file whose sharing could not be read, or
+# that lists no reader Cortana can map, stays hidden from every principal
+# except the local owner instead of becoming public.
+DRIVE_RESTRICTED_ACL = "google-drive:restricted"
+DRIVE_MAX_PERMISSIONS = 1_000
+DRIVE_READ_ROLES = frozenset(
+    {"owner", "organizer", "fileOrganizer", "writer", "commenter", "reader"}
+)
 DRIVE_CHANGES_FIELDS = (
     "nextPageToken,newStartPageToken,"
     "changes(fileId,removed,file(id,name,mimeType,size,modifiedTime,webViewLink,"
@@ -602,7 +615,14 @@ def fetch_drive(
     cache_dir: Path | None = None,
     max_content_chars: int = DEFAULT_MAX_DRIVE_CONTENT_CHARS,
     max_documents: int | None = None,
+    permission_acl: bool = False,
 ) -> Iterable[Document]:
+    """Yield Drive files as documents.
+
+    With ``permission_acl`` each document's ACL is the file's Drive sharing,
+    mapped by :func:`drive_permission_acl`, so a shared store shows a file
+    only to principals granted one of its labels.
+    """
     if max_content_chars <= 0:
         raise ValueError("max_content_chars must be greater than zero")
     if max_documents is not None and max_documents <= 0:
@@ -625,7 +645,9 @@ def fetch_drive(
         with GoogleSession(token_path, client) as session:
             cached_page_token: str | None = None
             if cache is not None:
-                drive_scope = _drive_scope_fingerprint(session._credential_snapshot, project, query)
+                drive_scope = _drive_scope_fingerprint(
+                    session._credential_snapshot, project, query, permission_acl
+                )
                 binding = cache.execute("SELECT scope FROM sync_state LIMIT 1").fetchone()
                 if binding is None or str(binding[0]) != drive_scope:
                     preserve_previous_binding = (
@@ -650,6 +672,7 @@ def fetch_drive(
                             drive_scope,
                             cached_page_token,
                             max_content_chars,
+                            permission_acl,
                         )
                         return
                     except _DriveChangesExpired:
@@ -672,7 +695,7 @@ def fetch_drive(
                 params = {
                     "q": query,
                     "pageSize": min(1000, remaining) if remaining is not None else 1000,
-                    "fields": DRIVE_FIELDS,
+                    "fields": _drive_fields(DRIVE_FIELDS, "files", permission_acl),
                     "supportsAllDrives": "true",
                     "includeItemsFromAllDrives": "true",
                 }
@@ -700,6 +723,10 @@ def fetch_drive(
                     "Drive file",
                 )
                 listed_ids.update(str(item["id"]) for item in items)
+                if permission_acl:
+                    for item in items:
+                        if not _is_drive_container(item):
+                            _resolve_drive_permissions(session, item)
                 # Download and emit one bounded batch at a time. A Drive page can
                 # contain 1000 metadata records; retaining all response bodies
                 # until the page completes caused multi-gigabyte RSS spikes.
@@ -808,6 +835,7 @@ def fetch_drive(
                                 project,
                                 max_content_chars,
                                 content_stale=file_id in stale_ids,
+                                permission_acl=permission_acl,
                             )
                         except RuntimeError as error:
                             if strict:
@@ -1812,8 +1840,14 @@ def _drive_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     return connection
 
 
-def _drive_scope_fingerprint(token_bytes: bytes, project: str, query: str) -> str:
-    """Bind a Drive cursor to session credentials and the exact source query."""
+def _drive_scope_fingerprint(
+    token_bytes: bytes, project: str, query: str, permission_acl: bool = False
+) -> str:
+    """Bind a Drive cursor to session credentials and the exact source query.
+
+    Turning permission ACLs on rebinds the cache, so every file is listed
+    again with its sharing instead of keeping cached records without it.
+    """
 
     digest = hashlib.sha256()
     digest.update(_google_cache_identity(token_bytes))
@@ -1821,7 +1855,104 @@ def _drive_scope_fingerprint(token_bytes: bytes, project: str, query: str) -> st
     digest.update(project.encode())
     digest.update(b"\0")
     digest.update(query.encode())
+    if permission_acl:
+        digest.update(b"\0permission-acl")
     return digest.hexdigest()
+
+
+def _drive_fields(fields: str, collection: str, permission_acl: bool) -> str:
+    """``fields`` with the file permissions added to ``collection(...)``."""
+    if not permission_acl:
+        return fields
+    marker = f"{collection}("
+    head, separator, tail = fields.partition(marker)
+    assert separator, f"{collection} is not in the Drive fields"
+    return f"{head}{marker}{DRIVE_PERMISSION_FIELDS},{tail}"
+
+
+def _resolve_drive_permissions(session: GoogleSession, item: dict[str, Any]) -> None:
+    """Make ``item["permissions"]`` the file's complete sharing list.
+
+    A listing that already carried the list is kept. Otherwise the file's
+    permissions are read page by page; when they cannot be read the list is
+    left out, and the file maps to the restricted label.
+    """
+    if isinstance(item.get("permissions"), list):
+        return
+    file_id = str(item.get("id") or "").strip()
+    item.pop("permissions", None)
+    if not file_id:
+        return
+    permissions: list[Any] = []
+    page_token: str | None = None
+    seen_page_tokens: set[str] = set()
+    try:
+        while True:
+            params = {
+                "supportsAllDrives": "true",
+                "pageSize": "100",
+                "fields": DRIVE_PERMISSIONS_PAGE_FIELDS,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            response = session.request(
+                "GET",
+                f"https://www.googleapis.com/drive/v3/files/{quote(file_id, safe='')}/permissions",
+                params=params,
+            )
+            payload = json_payload(response)
+            if not isinstance(payload, dict) or not isinstance(payload.get("permissions"), list):
+                raise ValueError("permission listing is not a list")
+            permissions.extend(payload["permissions"])
+            if len(permissions) > DRIVE_MAX_PERMISSIONS:
+                raise ValueError("too many permissions")
+            raw_next = payload.get("nextPageToken")
+            if raw_next is None:
+                break
+            if not isinstance(raw_next, str) or not raw_next:
+                raise ValueError("invalid nextPageToken")
+            page_token = _fresh_page_token(raw_next, seen_page_tokens, "Drive permissions")
+    except (httpx.HTTPError, RuntimeError, ValueError) as error:
+        print(
+            f"drive file permissions unavailable: id={file_id} error={type(error).__name__}; "
+            "the file is restricted",
+            file=sys.stderr,
+        )
+        return
+    item["permissions"] = permissions
+
+
+def drive_permission_acl(item: dict[str, Any]) -> tuple[str, ...]:
+    """Map a Drive file's sharing to ACL labels, failing closed.
+
+    Each permission that can read the file becomes one label:
+    ``google-drive:user:<email>``, ``google-drive:group:<email>``,
+    ``google-drive:domain:<domain>`` or ``google-drive:anyone``. Emails and
+    domains are lower-cased. A principal sees the file when it holds one of
+    them. A file without a readable permission list, or whose list maps to no
+    label, gets ``google-drive:restricted`` instead of the empty (public) ACL.
+    """
+    permissions = item.get("permissions")
+    if not isinstance(permissions, list):
+        return (DRIVE_RESTRICTED_ACL,)
+    labels: set[str] = set()
+    for permission in permissions[:DRIVE_MAX_PERMISSIONS]:
+        if not isinstance(permission, dict) or permission.get("deleted") is True:
+            continue
+        if permission.get("role") not in DRIVE_READ_ROLES:
+            continue
+        kind = permission.get("type")
+        if kind in {"user", "group"}:
+            email = permission.get("emailAddress")
+            if isinstance(email, str) and "@" in email.strip():
+                labels.add(f"{DRIVE_ACL_PREFIX}{kind}:{email.strip().lower()}")
+        elif kind == "domain":
+            domain = permission.get("domain")
+            if isinstance(domain, str) and domain.strip():
+                labels.add(f"{DRIVE_ACL_PREFIX}domain:{domain.strip().lower()}")
+        elif kind == "anyone":
+            labels.add(f"{DRIVE_ACL_PREFIX}anyone")
+    return tuple(sorted(labels)) or (DRIVE_RESTRICTED_ACL,)
 
 
 def _drive_cached_page_token(cache: sqlite3.Connection, scope: str) -> str | None:
@@ -1903,6 +2034,7 @@ def _drive_document(
     max_content_chars: int,
     *,
     content_stale: bool = False,
+    permission_acl: bool = False,
 ) -> Document:
     file_id = str(item.get("id") or "").strip()
     if not file_id:
@@ -1922,6 +2054,7 @@ def _drive_document(
         uri=item.get("webViewLink"),
         updated_at=updated_at,
         project=project,
+        acl=drive_permission_acl(item) if permission_acl else (),
         metadata={
             "mime_type": item.get("mimeType"),
             "owners": _drive_owner_names(item),
@@ -1956,6 +2089,7 @@ def _iter_cached_drive_documents(
     cache: sqlite3.Connection,
     project: str,
     max_content_chars: int,
+    permission_acl: bool = False,
 ) -> Iterable[Document]:
     rows = cache.execute("SELECT id,body,original_chars,truncated,item FROM files ORDER BY id")
     for file_id, body, original_chars, truncated, item_body in rows:
@@ -1964,7 +2098,9 @@ def _iter_cached_drive_documents(
             if not isinstance(item, dict) or str(item.get("id") or "").strip() != str(file_id):
                 raise ValueError("cached id mismatch")
             content = _cached_drive_body(body, original_chars, truncated)
-            yield _drive_document(item, content, project, max_content_chars)
+            yield _drive_document(
+                item, content, project, max_content_chars, permission_acl=permission_acl
+            )
         except (AttributeError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
             raise RuntimeError(f"Drive cached file conversion failed: id={file_id}") from error
 
@@ -1976,6 +2112,7 @@ def _fetch_drive_changes_delta(
     scope: str,
     page_token: str,
     max_content_chars: int,
+    permission_acl: bool = False,
 ) -> Iterable[Document]:
     changed: dict[str, dict[str, Any]] = {}
     removed: set[str] = set()
@@ -1992,7 +2129,7 @@ def _fetch_drive_changes_delta(
                     "includeRemoved": "true",
                     "supportsAllDrives": "true",
                     "includeItemsFromAllDrives": "true",
-                    "fields": DRIVE_CHANGES_FIELDS,
+                    "fields": _drive_fields(DRIVE_CHANGES_FIELDS, "file", permission_acl),
                 },
             )
         except httpx.HTTPStatusError as error:
@@ -2061,6 +2198,11 @@ def _fetch_drive_changes_delta(
 
     updates: dict[str, tuple[dict[str, Any], str]] = {}
     content_deferred = False
+    if permission_acl:
+        # A sharing change arrives as a change to the file, so the new
+        # permissions apply within this sync.
+        for item in changed.values():
+            _resolve_drive_permissions(session, item)
     if changed:
         changed_ids = sorted(changed)
         changed_items = [changed[file_id] for file_id in changed_ids]
@@ -2117,7 +2259,7 @@ def _fetch_drive_changes_delta(
         # cache never becomes a second in-memory corpus. The new cursor
         # commits only after every record converted; a failed run's partial
         # stream is discarded by the host.
-        yield from _iter_cached_drive_documents(cache, project, max_content_chars)
+        yield from _iter_cached_drive_documents(cache, project, max_content_chars, permission_acl)
         cache.commit()
     except Exception:
         cache.rollback()
