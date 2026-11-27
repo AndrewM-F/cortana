@@ -1,0 +1,33 @@
+{
+  "schema": "framework/package-channels/v1",
+  "appId": "ai.cortana.desktop.electrobun",
+  "name": "Cortana",
+  "description": "Local-first knowledge stack with hybrid retrieval and an agent knowledge base",
+  "homepage": "https://adea.dev/",
+  "license": "Apache-2.0",
+  "releaseBase": "https://cortana-fixture.example.invalid/releases/",
+  "channels": {
+    "homebrew": {
+      "tap": "cortana-fixture/homebrew-tap",
+      "token": "cortana-fixture",
+      "bundle": "Cortana.app",
+      "artifact": "Cortana-{tag}-macos-arm64.dmg"
+    },
+    "winget": {
+      "identifier": "CortanaFixture.Cortana",
+      "publisher": "Cortana fixture",
+      "artifact": "Cortana-{tag}-windows-x64-Setup.zip",
+      "nestedInstaller": "Cortana-Fixture-Setup.exe",
+      "silent": "--silent",
+      "silentWithProgress": "--silent"
+    },
+    "apt": {
+      "packageName": "cortana-fixture",
+      "artifact": "Cortana-{tag}-linux-x64.deb",
+      "repository": "https://cortana-fixture.example.invalid/apt/",
+      "suite": "stable",
+      "component": "main",
+      "keyUrl": "https://cortana-fixture.example.invalid/apt/fixture.gpg"
+    }
+  }
+}
