@@ -70,8 +70,25 @@ commands:
                 curl -fsSL -o /tmp/AWSCLIV2.pkg https://awscli.amazonaws.com/AWSCLIV2.pkg
                 sudo installer -pkg /tmp/AWSCLIV2.pkg -target /
               else
-                curl -fsSL -o /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"
-                unzip -q /tmp/awscli.zip -d /tmp && sudo /tmp/aws/install
+                # No sudo on adea-ai/linux: the pinned v2 installer goes into a per-host cache. The
+                # SHA-256 is of the zip whose PGP signature verified against the AWS CLI Team key
+                # (FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672 475C).
+                aws_version=2.42.4
+                aws_sha256=8998885d7fc32370c50efc2e44746c34b222a03d70015113a5554f98be79165c
+                aws_dir="$HOME/.cache/adea-awscli/$aws_version"
+                if [ ! -x "$aws_dir/bin/aws" ]; then
+                  # The installer links bin/aws to an absolute path, so it installs in place.
+                  mkdir -p "$aws_dir"
+                  aws_tmp="$(mktemp -d "$HOME/.cache/adea-awscli-dl.XXXXXX")"
+                  curl -fsSL -o "$aws_tmp/awscli.zip" \
+                    "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-$aws_version.zip"
+                  echo "$aws_sha256  $aws_tmp/awscli.zip" | sha256sum -c -
+                  unzip -q "$aws_tmp/awscli.zip" -d "$aws_tmp"
+                  "$aws_tmp/aws/install" --update --install-dir "$aws_dir/dist" --bin-dir "$aws_dir/bin"
+                  rm -rf "$aws_tmp"
+                fi
+                echo "export PATH=\"$aws_dir/bin:\$PATH\"" >> "$BASH_ENV"
+                "$aws_dir/bin/aws" --version
               fi
             fi
       - save_cache:
@@ -254,6 +271,11 @@ commands:
       - run: bun install --frozen-lockfile
 
 jobs:
+  # The ubuntu-2404 machine jobs stay on cloud executors until the adea-ai/linux host changes.
+  # Probed 2026-11-27, it has no sudo, no C toolchain or pkg-config, and a docker socket the
+  # circleci user cannot open. The OCI image, offline acceptance and the pacman repository need
+  # docker. Both desktop-daily-linux and desktop-stable publish that repository on linux-x64 when
+  # ADEA_PACKAGING_GPG_KEY_B64 is set, and the daily also links Rust and Electrobun natively.
   cortana-pacman-091-prepare:
     machine:
       image: ubuntu-2404:current
