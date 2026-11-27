@@ -32,7 +32,7 @@
     "@adea-ai/app-framework": "0.55.4"
   },
   "devDependencies": {
-    "@adea-ai/app-framework-release-tools": "0.9.1",
+    "@adea-ai/app-framework-release-tools": "0.10.0",
     "electrobun": "2.0.6"
   }
 }
