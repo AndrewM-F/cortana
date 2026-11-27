@@ -6,6 +6,7 @@ import {
   Database,
   Folder,
   GitBranch,
+  Globe,
   Mail,
   MessageCircle,
   StickyNote,
@@ -63,6 +64,7 @@ export const sourceKindMetadata: Readonly<Record<SourceKind, SourceKindMetadata>
   github: { icon: GitBranch, brand: githubBrand, displayName: 'GitHub code' },
   slack: { icon: MessageCircle, brand: slackBrand, displayName: 'Slack' },
   discord: { icon: MessageCircle, brand: discordBrand, displayName: 'Discord' },
+  website: { icon: Globe, displayName: 'Website' },
   external: { icon: Database, displayName: 'External source' },
 }
 
