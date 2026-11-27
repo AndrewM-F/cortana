@@ -35,5 +35,5 @@
     "apps/web/src/types.ts": ["types"],
   },
   // External Python runner and macOS Swift compiler used by build scripts.
-  "ignoreBinaries": ["uv", "swift"],
+  "ignoreBinaries": ["uv"],
 }
