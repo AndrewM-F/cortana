@@ -12,6 +12,7 @@ import type {
   BrainDocumentPage,
   BrainDocumentSummary,
   BrainStatus,
+  DerivedMemoryResponse,
   DesktopInstallJob,
   DesktopVaultExport,
   AuditEvent,
@@ -22,7 +23,11 @@ import type {
   DesktopSourceJob,
   ReflectResponse,
 } from '../types'
-import { isContextBundleV1 } from './contracts'
+import {
+  DERIVED_MEMORY_CONTRACT_VERSION,
+  isContextBundleV1,
+  isNonnegativeSafeInteger,
+} from './contracts'
 import {
   assertArray,
   assertRecord,
@@ -126,6 +131,30 @@ export function parseContextBundle(value: unknown): ContextBundle {
   const metrics = assertRecord(record['metrics'], 'Context bundle metrics')
   requireNumber(metrics, 'included', 'Context bundle')
   return value as ContextBundle
+}
+
+/** Derived memory review body (`GET /v1/memory/derived`, Desktop `brain_memory_derived`). */
+export function parseDerivedMemoryResponse(value: unknown): DerivedMemoryResponse {
+  const record = assertRecord(value, 'Derived memory')
+  const version = requireString(record, 'contract_version', 'Derived memory')
+  if (version !== DERIVED_MEMORY_CONTRACT_VERSION) {
+    throw new ResponseShapeError('Derived memory', `unsupported contract version ${version}`)
+  }
+  requireNumber(record, 'memory_revision', 'Derived memory')
+  if (!isNonnegativeSafeInteger(record['memory_revision'])) {
+    throw new ResponseShapeError('Derived memory', 'memory_revision is not a safe integer')
+  }
+  const representations = assertArray(
+    record['representations'],
+    'Derived memory',
+    'representations'
+  )
+  for (const entry of representations) {
+    const representation = assertRecord(entry, 'Derived representation')
+    requireString(representation, 'id', 'Derived representation')
+    requireNumber(representation, 'confidence', 'Derived representation')
+  }
+  return value as DerivedMemoryResponse
 }
 
 export function parseReflectResponse(value: unknown): ReflectResponse {

@@ -1841,7 +1841,7 @@ mod wire_schema_snapshots {
         check_snapshot("local-lane-wire-examples.json", &examples);
     }
 
-    fn check_snapshot(name: &str, value: &impl serde::Serialize) {
+    pub(super) fn check_snapshot(name: &str, value: &impl serde::Serialize) {
         let serialized = serde_json::to_string_pretty(value).expect("wire snapshot serializes");
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")

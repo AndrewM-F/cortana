@@ -138,7 +138,7 @@ export const demoCanonicalMemories: AgentMemory[] = [
 ]
 
 export const demoDerivedMemories: DerivedMemoryResponse = {
-  contract_version: 'memory-derived.v1',
+  contract_version: 'cortana.memory-derived.v1',
   derivation_version: 'demo-v1',
   memory_revision: 1,
   canonical_memory_mutated: false,

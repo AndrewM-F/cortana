@@ -2,6 +2,7 @@
 //! so it loads with that view instead of the startup chunk.
 
 import { authorizedFetch, invokeDesktop, isDemoMode, isDesktopApp } from './api'
+import { parseDerivedMemoryResponse } from './responseParsers'
 import {
   assertArray,
   assertRecord,
@@ -311,23 +312,6 @@ function parseMemoryCandidateActionResult(value: unknown): MemoryCandidateAction
     requireString(decisionRecord, 'classification', 'Candidate action')
   }
   return value as MemoryCandidateActionResult
-}
-
-function parseDerivedMemoryResponse(value: unknown): DerivedMemoryResponse {
-  const record = assertRecord(value, 'Derived memory')
-  requireString(record, 'contract_version', 'Derived memory')
-  requireNumber(record, 'memory_revision', 'Derived memory')
-  const representations = assertArray(
-    record['representations'],
-    'Derived memory',
-    'representations'
-  )
-  for (const entry of representations) {
-    const representation = assertRecord(entry, 'Derived representation')
-    requireString(representation, 'id', 'Derived representation')
-    requireNumber(representation, 'confidence', 'Derived representation')
-  }
-  return value as DerivedMemoryResponse
 }
 
 function parseAgentMemories(value: unknown): AgentMemory[] {
