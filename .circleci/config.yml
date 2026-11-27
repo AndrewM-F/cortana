@@ -271,11 +271,10 @@ commands:
       - run: bun install --frozen-lockfile
 
 jobs:
-  # The ubuntu-2404 machine jobs stay on cloud executors until the adea-ai/linux host changes.
-  # Probed 2026-11-27, it has no sudo, no C toolchain or pkg-config, and a docker socket the
-  # circleci user cannot open. The OCI image, offline acceptance and the pacman repository need
-  # docker. Both desktop-daily-linux and desktop-stable publish that repository on linux-x64 when
-  # ADEA_PACKAGING_GPG_KEY_B64 is set, and the daily also links Rust and Electrobun natively.
+  # adea-ai/linux (ms-a2-lxc115, probed 2026-11-27 04:39Z) now has docker for the circleci user,
+  # the C toolchain, pkg-config and the GTK/WebKit dev libraries, but still no passwordless sudo.
+  # headless-image and desktop-daily-linux run there. desktop-stable and the one-shot pacman and
+  # offline-acceptance jobs stay on cloud executors for now.
   cortana-pacman-091-prepare:
     machine:
       image: ubuntu-2404:current
@@ -298,18 +297,21 @@ jobs:
           at: /tmp/pacman-first-activation
       - run: bash scripts/private-cortana-pacman-retry.sh activate
   headless-image:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: large
+    machine: true
+    resource_class: adea-ai/linux
     steps:
       - checkout
+      - runner-setup
       - run:
           name: Build the Linux x64 OCI image
           no_output_timeout: 20m
           command: |
             set -euo pipefail
-            mkdir -p artifacts/headless
-            docker buildx create --driver docker-container --use
+            # The host keeps the checkout and docker between jobs: start from an empty output
+            # directory and reuse one named builder instead of leaving a new one behind each tag.
+            rm -rf artifacts/headless && mkdir -p artifacts/headless
+            docker buildx use cortana-headless 2>/dev/null ||
+              docker buildx create --name cortana-headless --driver docker-container --use
             docker buildx build --platform linux/amd64 \
               --file packaging/team/Dockerfile \
               --tag "cortana:$CIRCLE_TAG" \
@@ -319,6 +321,10 @@ jobs:
       - store_artifacts:
           path: artifacts/headless
           destination: headless
+      - run:
+          name: Remove the OCI image from the persistent host
+          when: always
+          command: rm -rf artifacts/headless
 
   model-offline-acceptance:
     machine:
@@ -535,12 +541,12 @@ jobs:
 
   # Native x86-64: Electrobun's linux-x64 Hutch cannot run under Rosetta emulation.
   desktop-daily-linux:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: large
+    machine: true
+    resource_class: adea-ai/linux
     environment: *release-env
     steps:
       - checkout
+      - runner-setup
       - release-setup
       - run:
           name: Build and publish the linux-x64 daily
