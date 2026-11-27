@@ -6,7 +6,7 @@
       "name": "cortana-workspace",
       "devDependencies": {
         "@adea-ai/app-framework": "0.55.4",
-        "@adea-ai/ui": "0.162.10",
+        "@adea-ai/ui": "0.162.11",
         "@axe-core/playwright": "^4.14.0",
         "@babel/core": "^8.1.0",
         "@babel/parser": "^8.1.0",
@@ -43,8 +43,8 @@
       "version": "0.91.0", // x-release-please-version
       "dependencies": {
         "@adea-ai/app-framework": "0.55.4",
-        "@adea-ai/themes": "0.12.4",
-        "@adea-ai/ui": "0.162.10",
+        "@adea-ai/themes": "0.12.6",
+        "@adea-ai/ui": "0.162.11",
         "@lucide/solid": "1.77.0",
         "@solidjs/web": "2.0.3",
         "@ui-sdk/core": "0.1.0-beta.13",
@@ -73,9 +73,9 @@
 
     "@adea-ai/app-framework-release-tools": ["@adea-ai/app-framework-release-tools@0.9.1", "", { "dependencies": { "@aws-sdk/client-s3": "3.1176.0", "effect": "4.1.5", "tar": "^7.5.22" }, "bin": { "adea-release": "dist/cli.js" } }, "sha512-CZEWGFB6JIdofwd3EB4VQPZogV37s8Ootgyk5NaT+2ag9J6HbLSJQyvWmStWegRXZlpPANWElMRIwrEOCWJEWg=="],
 
-    "@adea-ai/themes": ["@adea-ai/themes@0.12.4", "", {}, "sha512-/wKDW9sEo9+F870xz34tr9y1TNd1ILHMl9tlU/LqLC0OFcgZIzRi8c09buhhLDT7MICXEviscvl8koTiPeJpLg=="],
+    "@adea-ai/themes": ["@adea-ai/themes@0.12.6", "", {}, "sha512-C2vyWLjEx5gTWbDBTa6giYJKKvS2wEankugZpB26dpQ9XTMtYSO4MpXMYOgbDXIxQ8yqMCploAFssaMT2rjoag=="],
 
-    "@adea-ai/ui": ["@adea-ai/ui@0.162.10", "", { "dependencies": { "@adea-ai/themes": ">=0.12.0 <0.13.0", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@lucide/solid": "1.77.0", "@ui-sdk/core": "0.1.0-beta.13", "@ui-sdk/solid": "0.1.0-beta.13", "class-variance-authority": "^0.7.1", "cn": "^0.5.2", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.1.2", "@babel/parser": "^8.1.2", "@babel/preset-typescript": "^8.0.7", "@solidjs/web": "^2.0.3", "chart.js": "^4.6.1", "embla-carousel": "^8.6.0", "solid-js": "^2.0.3", "vite": "^8.3.8" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "chart.js", "embla-carousel", "vite"] }, "sha512-hbIpO2HAL5qRLZ3binHDtXbxW9QMP9Pg/nVNqOJKiW3Z7tXAPxm4GnxpRe0gyU7cNqgIbduid1SGr061PLGSsg=="],
+    "@adea-ai/ui": ["@adea-ai/ui@0.162.11", "", { "dependencies": { "@adea-ai/themes": ">=0.12.0 <0.13.0", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@lucide/solid": "1.77.0", "@ui-sdk/core": "0.1.0-beta.13", "@ui-sdk/solid": "0.1.0-beta.13", "class-variance-authority": "^0.7.1", "cn": "^0.5.2", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.1.2", "@babel/parser": "^8.1.2", "@babel/preset-typescript": "^8.0.7", "@solidjs/web": "^2.0.3", "chart.js": "^4.6.1", "embla-carousel": "^8.6.0", "solid-js": "^2.0.3", "vite": "^8.3.8" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "chart.js", "embla-carousel", "vite"] }, "sha512-TtASyJMue0F2wMJEKOiGkBed1aE5wUw0oCyqnTEPC9QjMy14xFSbIiJUEmnbfyUJJGTtL67y6RoB49Ubu3RFqQ=="],
 
     "@adea-ai/voice": ["@adea-ai/voice@0.4.3", "", { "dependencies": { "phonon-tts": "0.7.1" }, "bin": { "adea-voice-helpers": "dist/cli/helpers-cli.js" } }, "sha512-iXng6XJXCrQGkdYEtNKu6Q0rfFD5kHIhTpUl84MyrNpRQTse4pM88B9f2XPwKh6G1SM45J5sNd487N+NR3liww=="],
 
