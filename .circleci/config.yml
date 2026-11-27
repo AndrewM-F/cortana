@@ -211,23 +211,57 @@ jobs:
           root: /tmp/windows-source
           paths: [source.bundle, restore.ps1, receipt.json]
 
+  # Self-hosted: adea-ai/windows is Andrew's Windows 11 x64 machine (instance windows11), a
+  # persistent host rather than a fresh VM. The job keeps everything it writes under the runner's
+  # per-task working directory (ci-source, src, tmp), installs nothing machine-wide (the pinned
+  # Node, Bun, Rust and uv come from setup-windows-ci.ps1's per-user mise cache under
+  # %LOCALAPPDATA%\Adea\Cortana\ci-toolcache) and removes its directories when it ends. Every step
+  # is Windows PowerShell; no step assumes bash. The host needs Git for Windows and the Visual
+  # Studio C++ build tools (MSVC x64 + Windows SDK) for the msvc Rust toolchain.
   windows-acceptance:
-    machine:
-      image: windows-server-2022-gui:2026.10.2
-      shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
-    resource_class: windows.medium
-    working_directory: 'C:\cortana'
+    machine: true
+    resource_class: adea-ai/windows
+    shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
     environment:
       ADEA_CI_CPUS: '4'
       CORTANA_TEST_MAX_PARALLEL: '2'
+      GIT_SSH_COMMAND: ssh -o BatchMode=yes
+      GIT_TERMINAL_PROMPT: '0'
     steps:
-      - attach_workspace:
-          at: 'C:\cortana-ci-source'
       - run:
-          name: Restore the verified GitLab source bundle
+          name: Check the runner host and pin gitlab.com's SSH host key
+          shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
           command: |
             $ErrorActionPreference = 'Stop'
-            $source = 'C:\cortana-ci-source'
+            if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw "adea-ai/windows must be x64, not $env:PROCESSOR_ARCHITECTURE." }
+            # A stale task directory means the runner's working_directory lacks a per-task %s.
+            foreach ($name in @('ci-source', 'src', 'tmp')) {
+              if (Test-Path -LiteralPath $name) { throw "Stale $name in $($PWD.Path); give the runner a per-task working_directory." }
+            }
+            $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+            if (-not $git) { throw 'Git for Windows (git.exe) must be on the runner service PATH.' }
+            & git.exe --version
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vc = if (Test-Path -LiteralPath $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
+            if (-not $vc) { throw 'The Visual Studio C++ x64 build tools are required for the msvc Rust toolchain.' }
+            Write-Output "Visual Studio C++ tools: $vc"
+            $ssh = Join-Path $env:USERPROFILE '.ssh'
+            New-Item -ItemType Directory -Path $ssh -Force | Out-Null
+            $knownHosts = Join-Path $ssh 'known_hosts'
+            $key = 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf'
+            $current = if (Test-Path -LiteralPath $knownHosts) { [IO.File]::ReadAllText($knownHosts) } else { '' }
+            if ($current -notmatch '(?m)^gitlab\.com ssh-ed25519 ') {
+              $prefix = if ($current.Length -gt 0 -and -not $current.EndsWith("`n")) { "`n" } else { '' }
+              [IO.File]::AppendAllText($knownHosts, "$prefix$key`n", [Text.Encoding]::ASCII)
+            }
+      - attach_workspace:
+          at: ci-source
+      - run:
+          name: Restore the verified GitLab source bundle
+          shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $source = Join-Path $PWD 'ci-source'
             $receiptPath = Join-Path $source 'receipt.json'
             $receiptFile = Get-Item -LiteralPath $receiptPath
             if ($receiptFile.PSIsContainer -or $receiptFile.Length -gt 4096 -or ($receiptFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid source receipt.' }
@@ -237,22 +271,45 @@ jobs:
             $helperFile = Get-Item -LiteralPath $helper
             if ($helperFile.PSIsContainer -or $helperFile.Length -gt 131072 -or ($helperFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid source restore helper.' }
             if ($receipt.restore_sha256 -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash.ToLowerInvariant() -cne $receipt.restore_sha256) { throw 'Source restore helper failed verification.' }
-            & $helper -SourceDirectory $source -Destination $env:CIRCLE_WORKING_DIRECTORY -ExpectedSha $env:CIRCLE_SHA1
+            & $helper -SourceDirectory $source -Destination (Join-Path $PWD 'src') -ExpectedSha $env:CIRCLE_SHA1
       - run:
           name: Validate Windows runtime and stable desktop package
+          shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
           no_output_timeout: 30m
           command: |
             $ErrorActionPreference = 'Stop'
+            # Per-job scratch: temp files stay in this task's directory and go with it.
+            $tmp = Join-Path $PWD 'tmp'
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+            $env:TEMP = $tmp; $env:TMP = $tmp
+            Set-Location -LiteralPath (Join-Path $PWD 'src')
             & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests\powershell\restore-windows-source.test.ps1
             if ($LASTEXITCODE -ne 0) { throw 'Windows source restore helper tests failed.' }
+            # Puts the .mise.toml pins (Node 26.13.1, Bun 1.4.5, Rust 1.100.0, uv 0.13.7) from the
+            # per-user cache on this process's PATH only.
             & .\scripts\setup-windows-ci.ps1
             & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests\powershell\setup-windows-ci.test.ps1
             if ($LASTEXITCODE -ne 0) { throw 'Windows bootstrap helper tests failed.' }
             & node scripts/windows-ci.mjs
             if ($LASTEXITCODE -ne 0) { throw 'Windows acceptance failed.' }
       - store_artifacts:
-          path: artifacts/windows-ci
+          path: src/artifacts/windows-ci
           destination: windows-ci
+      - run:
+          name: Remove this job's directories from the persistent host
+          when: always
+          shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+          command: |
+            $ErrorActionPreference = 'Continue'
+            foreach ($name in @('src', 'ci-source', 'tmp')) {
+              $path = Join-Path $PWD $name
+              if (-not (Test-Path -LiteralPath $path)) { continue }
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              # node_modules and cargo targets can pass MAX_PATH; rd takes the long-path form.
+              if (Test-Path -LiteralPath $path) { & cmd.exe /d /c rd /s /q "\\?\$path" }
+              if (Test-Path -LiteralPath $path) { Write-Warning "Could not fully remove $path" }
+            }
+            exit 0
 
   desktop-prepare-mlx-macos:
     macos:
