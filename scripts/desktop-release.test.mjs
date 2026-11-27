@@ -106,8 +106,9 @@ test('the tagged MLX producer gets no credentials and hands off only one closed 
 })
 
 test('macOS builds on Apple silicon and linux-x64 natively, never emulated', () => {
-  assert.ok(config.jobs['desktop-daily-macos'].macos)
-  assert.ok(config.jobs['desktop-daily-macos'].resource_class.startsWith('m4pro.'))
+  // The self-hosted Apple silicon runner, with the Xcode its host selected (no image pin).
+  assert.equal(config.jobs['desktop-daily-macos'].machine, true)
+  assert.equal(config.jobs['desktop-daily-macos'].resource_class, 'adea-ai/macos')
   const linux = config.jobs['desktop-daily-linux']
   assert.ok(linux.machine.image.startsWith('ubuntu-'))
   assert.ok(!linux.resource_class.includes('arm'))
