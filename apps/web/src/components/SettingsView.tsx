@@ -120,6 +120,11 @@ const AdvancedSettingsSection = lazy(() =>
     default: module.AdvancedSettingsSection,
   }))
 )
+const ConnectorsSection = lazy(() =>
+  import('./settings/ConnectorsSection').then((module) => ({
+    default: module.ConnectorsSection,
+  }))
+)
 const SourcesSection = lazy(() =>
   import('./settings/SourceSettingsWorkflow').then((module) => ({
     default: module.SourcesSection,
@@ -168,6 +173,7 @@ type Section =
   | 'audit'
   | 'workspaces'
   | 'sources'
+  | 'connectors'
   | 'embedding'
   | 'query'
   | 'memory'
@@ -766,6 +772,21 @@ function SettingsViewContent(incoming: {
             pollInstaller={props.installerJob === undefined}
           />
         </>
+      ),
+    },
+    {
+      id: 'connectors',
+      label: sectionLabel('connectors'),
+      group: 'Runtime',
+      render: () => (
+        <Loading fallback={<p role="status">Loading connectors…</p>}>
+          <ConnectorsSection
+            sources={settings()!.sources}
+            sourceSummaries={props.sourceSummaries}
+            sourceJobs={props.sourceJobs}
+            onOpenSources={() => setSection('sources')}
+          />
+        </Loading>
       ),
     },
     {
