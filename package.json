@@ -27,6 +27,7 @@
     "test:unit": "node scripts/run-unit-lanes.mjs",
     "test:eval": "cargo test --test evaluation -- --nocapture",
     "test:knowledge-accessibility": "node scripts/knowledge-accessibility-acceptance.mjs",
+    "perf:graph-map": "node scripts/graph-map-perf.mjs",
     "test:integration": "uv run pytest -m integration",
     "test:smoke": "uv run pytest -m smoke",
     "type-check": "uv run mypy src/cortana && bun run typecheck",

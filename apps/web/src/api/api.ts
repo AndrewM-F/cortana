@@ -42,6 +42,8 @@ import type {
 const demoMode = new URLSearchParams(window.location.search).get('demo')
 export const isDemoMode = demoMode !== null
 const isLargeDemoMode = demoMode === 'large'
+// A synthetic 10k-node paged graph for the map performance check.
+const isGraphScaleDemoMode = demoMode === 'graph-scale'
 /** The desktop shell hosting this renderer: Electrobun, or none (browser). */
 const desktopShell = detectDesktopShell()
 export const isDesktopApp = desktopShell !== null
@@ -404,6 +406,10 @@ export async function getGraph(
     minConfidence?: number
   } = {}
 ): Promise<BrainGraphPage> {
+  if (isGraphScaleDemoMode) {
+    const { graphScalePage } = await import('../demo/demoGraphScale')
+    return graphScalePage(cursor)
+  }
   if (isDemoMode) {
     // The demo graph builder stays out of the startup chunk with the rest of the demo data.
     const { demoGraphPage } = await import('../demo/demoGraph')
