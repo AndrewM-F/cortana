@@ -144,9 +144,14 @@ test('macOS builds on Apple silicon and linux-x64 natively, never emulated', () 
   // The self-hosted Apple silicon runner, with the Xcode its host selected (no image pin).
   assert.equal(config.jobs['desktop-daily-macos'].machine, true)
   assert.equal(config.jobs['desktop-daily-macos'].resource_class, 'adea-ai/macos')
-  const linux = config.jobs['desktop-daily-linux']
-  assert.ok(linux.machine.image.startsWith('ubuntu-'))
-  assert.ok(!linux.resource_class.includes('arm'))
+  // The self-hosted adea-ai/linux runner is a native amd64 host (ms-a2-lxc115).
+  for (const name of ['desktop-daily-linux', 'headless-image']) {
+    const job = config.jobs[name]
+    assert.equal(job.machine, true, name)
+    assert.equal(job.resource_class, 'adea-ai/linux', name)
+    const steps = job.steps.map((step) => (typeof step === 'string' ? step : Object.keys(step)[0]))
+    assert.equal(steps[steps.indexOf('checkout') + 1], 'runner-setup', name)
+  }
 })
 
 test("releases run the framework's adea-desktop-release for the Electrobun app", () => {
