@@ -8,7 +8,7 @@ use crate::config::Config;
 mod managed;
 mod runtime;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use managed::native::open as open_native_worker;
 pub(crate) use managed::{
     WorkerLease, binding_digest as managed_binding_digest, platform as current_model_platform,

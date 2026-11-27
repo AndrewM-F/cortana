@@ -520,6 +520,32 @@ mod tests {
     }
 
     #[test]
+    fn production_seed_offers_windows_x64_the_guided_cpu_pair() {
+        let mut report = cpu(16 * GIB, 8 * GIB);
+        report.os = "windows".into();
+        let result = recommend(&report, &catalog());
+        let stack = result
+            .cpu_fallback
+            .stack
+            .expect("Windows x64 gets the signed CPU pair");
+        assert_eq!(stack.embedding.model_id, "Qwen/Qwen3-Embedding-0.6B-GGUF");
+        assert_eq!(stack.embedding.quantization, "q8_0");
+        assert_eq!(stack.embedding.runtime, "llama-cpp");
+        assert_eq!(stack.embedding.backend, ModelBackend::Cpu);
+        assert_eq!(
+            stack.reranker.model_id,
+            "cross-encoder/ettin-reranker-32m-v1"
+        );
+        assert_eq!(stack.reranker.runtime, "sentence-transformers");
+        assert_eq!(stack.reranker.backend, ModelBackend::Cpu);
+
+        report.arch = "aarch64".into();
+        let arm = recommend(&report, &catalog());
+        assert!(arm.stacks.is_empty());
+        assert!(arm.cpu_fallback.stack.is_none());
+    }
+
+    #[test]
     fn unknown_capacity_is_not_an_actionable_cpu_recommendation() {
         let mut report = cpu(8 * GIB, 4 * GIB);
         report.memory.available_bytes = None;

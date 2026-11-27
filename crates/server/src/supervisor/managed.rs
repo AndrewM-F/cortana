@@ -38,7 +38,10 @@ pub(crate) enum WorkerLease {
     Python {
         _environment: VerifiedModelEnvironment,
     },
-    #[cfg(unix)]
+    // Unix children inherit this lock; Windows keeps it in the parent, whose
+    // kill-on-close Job Object ends the child before the lock can be released.
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(windows, allow(dead_code))]
     Native(cortana_core::runtime_install::RuntimeUseLease),
 }
 
