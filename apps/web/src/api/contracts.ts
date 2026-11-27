@@ -1,8 +1,10 @@
 export const CONTEXT_CONTRACT_VERSION = 'cortana.context.v1'
 export const RETRIEVAL_CONTRACT_VERSION = 'cortana.retrieval.v2'
 const LEGACY_RETRIEVAL_CONTRACT_VERSION = 'cortana.retrieval.v1'
+/** Mirrors `DERIVED_MEMORY_CONTRACT_VERSION` in `crates/core/src/derived.rs`. */
+export const DERIVED_MEMORY_CONTRACT_VERSION = 'cortana.memory-derived.v1'
 
-function isNonnegativeSafeInteger(value: unknown): value is number {
+export function isNonnegativeSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && value >= 0 && Number.isSafeInteger(value)
 }
 

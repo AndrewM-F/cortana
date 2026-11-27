@@ -4738,3 +4738,156 @@ async fn search_and_context_rerank_before_limiting_and_preserve_failure_order() 
         }
     }
 }
+
+/// Replace the values a live route legitimately varies between runs (random
+/// ids, wall-clock timestamps, hex identifiers derived from them and the
+/// process uptime) with stable placeholders. Structure, field presence, null
+/// versus absent, literal values and integer representation stay exactly what
+/// the native serializer wrote.
+fn stabilize_wire_example(value: &mut serde_json::Value, seen: &mut BTreeMap<String, String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                if key == "uptime_seconds" || key == "stats_age_seconds" {
+                    *entry = serde_json::json!(0);
+                } else {
+                    stabilize_wire_example(entry, seen);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                stabilize_wire_example(item, seen);
+            }
+        }
+        serde_json::Value::String(text) => {
+            if chrono::DateTime::parse_from_rfc3339(text).is_ok() {
+                *text = "1970-01-01T00:00:00Z".to_string();
+            } else {
+                *text = stabilize_identifiers(text, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replace each UUID or 64-digit hex run inside `text` (for example the
+/// digest in `derived:<sha256>`) with a placeholder numbered in first-seen
+/// order, so the same source value maps to the same placeholder everywhere.
+fn stabilize_identifiers(text: &str, seen: &mut BTreeMap<String, String>) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, output: &mut String, seen: &mut BTreeMap<String, String>| {
+        let is_uuid = run.len() == 36 && uuid::Uuid::parse_str(run).is_ok();
+        let is_digest = run.len() == 64 && run.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if is_uuid || is_digest {
+            let next = seen.len() + 1;
+            let placeholder = seen.entry(run.clone()).or_insert_with(|| {
+                if is_uuid {
+                    format!("00000000-0000-4000-8000-{next:012}")
+                } else {
+                    format!("{next:064x}")
+                }
+            });
+            output.push_str(placeholder);
+        } else {
+            output.push_str(run);
+        }
+        run.clear();
+    };
+    for character in text.chars() {
+        if character.is_ascii_hexdigit() || character == '-' {
+            run.push(character);
+        } else {
+            flush(&mut run, &mut output, seen);
+            output.push(character);
+        }
+    }
+    flush(&mut run, &mut output, seen);
+    output
+}
+
+/// The status and derived-memory bodies the web and Desktop clients decode
+/// (`parseBrainStatus`, `parseDerivedMemoryResponse`), produced by the real
+/// routes over a synthetic store. `scripts/wire-schema-contract.test.mjs`
+/// feeds the same file to the maintained TypeScript parsers.
+#[tokio::test]
+async fn status_and_memory_wire_examples_match_native_serialization() {
+    let (_directory, state) = test_state();
+    state
+        .store
+        .remember(&MemoryInput {
+            kind: "semantic".into(),
+            project: "work".into(),
+            title: "Synthetic release policy".into(),
+            content: "Synthetic release checks are required because quality matters".into(),
+            source: "agent".into(),
+            source_id: "synthetic-derived".into(),
+            dedupe_key: None,
+            confidence: 0.9,
+            importance: 0.8,
+            acl: vec!["work".into()],
+            provenance: serde_json::json!({ "synthetic": true }),
+            supersedes_id: None,
+            valid_until: None,
+        })
+        .expect("synthetic memory");
+    let app = router(state);
+
+    let mut bodies = Vec::new();
+    for uri in ["/v1/status", "/v1/memory/derived?project=work&limit=20"] {
+        let response = app
+            .clone()
+            .oneshot(
+                request_builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        bodies.push(value);
+    }
+    let derived_memory = bodies.pop().expect("derived memory body");
+    let status = bodies.pop().expect("status body");
+
+    // The derived body must still be the native type after the round trip.
+    let decoded: crate::derived::DerivedMemoryResponse =
+        serde_json::from_value(derived_memory.clone()).expect("native derived memory decodes");
+    assert_eq!(
+        decoded.contract_version,
+        crate::derived::DERIVED_MEMORY_CONTRACT_VERSION
+    );
+    assert!(
+        !decoded.representations.is_empty(),
+        "synthetic memory derives"
+    );
+
+    let mut examples = serde_json::json!({
+        "derived_memory_contract_version": crate::derived::DERIVED_MEMORY_CONTRACT_VERSION,
+        "valid": { "status": status, "derived_memory": derived_memory },
+        "invalid_overrides": {
+            "derived_memory": {
+                "unsupported_contract_version": { "contract_version": "cortana.memory-derived.v99" },
+                "missing_contract_version": { "contract_version": null },
+                "string_memory_revision": { "memory_revision": "1" },
+                "unsafe_web_integer": { "memory_revision": 9_007_199_254_740_992_u64 },
+                "null_representations": { "representations": null }
+            },
+            "status": {
+                "unknown_query_mode": { "query": { "mode": "oracle" } },
+                "null_memory": { "memory": null },
+                "string_memory_active": { "memory": { "active": "1" } },
+                "missing_sources": { "sources": null }
+            }
+        }
+    });
+    let mut seen = BTreeMap::new();
+    stabilize_wire_example(&mut examples, &mut seen);
+    super::wire_schema_snapshots::check_snapshot("status-memory-wire-examples.json", &examples);
+}

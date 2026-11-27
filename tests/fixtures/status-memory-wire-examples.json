@@ -1,0 +1,172 @@
+{
+  "derived_memory_contract_version": "cortana.memory-derived.v1",
+  "invalid_overrides": {
+    "derived_memory": {
+      "missing_contract_version": {
+        "contract_version": null
+      },
+      "null_representations": {
+        "representations": null
+      },
+      "string_memory_revision": {
+        "memory_revision": "1"
+      },
+      "unsafe_web_integer": {
+        "memory_revision": 9007199254740992
+      },
+      "unsupported_contract_version": {
+        "contract_version": "cortana.memory-derived.v99"
+      }
+    },
+    "status": {
+      "missing_sources": {
+        "sources": null
+      },
+      "null_memory": {
+        "memory": null
+      },
+      "string_memory_active": {
+        "memory": {
+          "active": "1"
+        }
+      },
+      "unknown_query_mode": {
+        "query": {
+          "mode": "oracle"
+        }
+      }
+    }
+  },
+  "valid": {
+    "derived_memory": {
+      "canonical_memory_mutated": false,
+      "contract_version": "cortana.memory-derived.v1",
+      "derivation_version": "native-derived-v1",
+      "inputs_considered": 1,
+      "memory_revision": 1,
+      "recomputed": true,
+      "relations": [
+        {
+          "acl": [
+            "work"
+          ],
+          "citation_authority": false,
+          "confidence": 0.9,
+          "contract_version": "cortana.memory-derived.v1",
+          "freshness": "fresh",
+          "id": "relation:0000000000000000000000000000000000000000000000000000000000000001",
+          "kind": "subject-predicate-object",
+          "memory_revision": 1,
+          "object": "checks are required because quality matters",
+          "predicate": "release",
+          "project": "work",
+          "provenance": {
+            "engine_version": "native-derived-v1",
+            "input_revision": 1,
+            "support_digest": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          "scope": "workspace",
+          "subject": "synthetic",
+          "supporting_memory_ids": [
+            "00000000-0000-4000-8000-000000000003"
+          ]
+        }
+      ],
+      "representations": [
+        {
+          "acl": [
+            "work"
+          ],
+          "citation_authority": false,
+          "confidence": 0.9,
+          "contract_version": "cortana.memory-derived.v1",
+          "contradicting_memory_ids": [],
+          "freshness": "fresh",
+          "id": "derived:0000000000000000000000000000000000000000000000000000000000000004",
+          "kind": "observation",
+          "memory_revision": 1,
+          "project": "work",
+          "provenance": {
+            "engine_version": "native-derived-v1",
+            "input_revision": 1,
+            "support_digest": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          "scope": "workspace",
+          "statement": "Observed semantic pattern across 1 canonical record(s)",
+          "supporting_memory_ids": [
+            "00000000-0000-4000-8000-000000000003"
+          ]
+        }
+      ]
+    },
+    "status": {
+      "answers_total": 0,
+      "chunks": 0,
+      "contexts_total": 0,
+      "documents": 0,
+      "embedding_cache_entries": 0,
+      "embedding_cache_hits": 0,
+      "embedding_fingerprint": "deterministic:16",
+      "errors_total": 0,
+      "index_generation": "0000000000000000000000000000000000000000000000000000000000000005",
+      "ingestion": {
+        "configured_sources": [],
+        "max_bytes_per_source": 134217728,
+        "max_documents_per_source": 2000,
+        "max_duration_seconds": 900,
+        "mode": "manual",
+        "request_concurrency": 1,
+        "scheduled": false,
+        "sync_freshness_hours": 48,
+        "validation_max_age_hours": 168,
+        "validation_state_error": null
+      },
+      "memory": {
+        "active": 1,
+        "expired": 0,
+        "retracted": 0,
+        "superseded": 0,
+        "total": 1
+      },
+      "query": {
+        "answer_timeout_seconds": 55,
+        "cache_ttl_seconds": 3600,
+        "max_planned_queries": 4,
+        "mode": "extractive",
+        "model": null,
+        "reranker_enabled": false,
+        "result_limit": 20,
+        "retrieval_limit": 10,
+        "retrieval_ranking_version": "cortana.retrieval.ranking.v2"
+      },
+      "query_cache_entries": 0,
+      "query_cache_hits": 0,
+      "retrieval_fallbacks_total": 0,
+      "searches_total": 0,
+      "sources": [],
+      "status": "ok",
+      "sync_runs": [],
+      "uptime_seconds": 0,
+      "workspaces": [
+        {
+          "account_label": null,
+          "color": null,
+          "id": "work",
+          "name": "Work"
+        },
+        {
+          "account_label": null,
+          "color": null,
+          "id": "personal",
+          "name": "Personal"
+        },
+        {
+          "account_label": null,
+          "color": null,
+          "id": "special",
+          "name": "Special"
+        }
+      ]
+    }
+  }
+}
