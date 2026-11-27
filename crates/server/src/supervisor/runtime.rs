@@ -22,6 +22,7 @@ const MAX_LOG_BYTES: usize = 8 * 1024;
 const MAX_STATUS_FILE_BYTES: u64 = 64 * 1024;
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const HEALTH_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+const LIVENESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 const STABLE_UPTIME: Duration = Duration::from_secs(5 * 60);
 const STATUS_STALE_AFTER_SECONDS: u64 = 30;
@@ -614,9 +615,18 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
             log.record("readiness probe passed");
             let mut interval = tokio::time::interval(HEALTH_SAMPLE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut liveness = tokio::time::interval(LIVENESS_SAMPLE_INTERVAL);
+            liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failed_probes = 0_u32;
             loop {
                 tokio::select! {
+                    _ = liveness.tick() => {
+                        match child_exit_observed(&mut child, &process_owner) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(error) => { tracing::warn!(child = spec.name, %error, "could not poll supervised child"); }
+                        }
+                    }
                     _ = shutdown.changed() => {
                         if *shutdown.borrow() {
                             let stopped = stop(&mut child, &mut process_owner).await;
