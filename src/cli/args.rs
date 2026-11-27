@@ -186,6 +186,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: TeamAction,
     },
+    /// Copy the store's chunk vectors to the configured `query.vector_backend`
+    /// (Cloudflare Vectorize or pgvector), uploading new or changed vectors
+    /// and deleting copies of removed chunks. Also migrates SQLite vectors to
+    /// a new backend.
+    PushVectors,
     /// Manage the schema migration ledger and maintenance gate.
     Migrations {
         #[command(subcommand)]

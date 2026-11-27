@@ -28,6 +28,8 @@ export const HOSTS = {
   'api.slack.com': 'Where to create a Slack app for the Slack connector (link).',
   'discord.com': 'The Discord connector you add.',
   'api.openai.com': 'An OpenAI embedding provider, only when you configure one.',
+  'api.cloudflare.com':
+    'A Cloudflare Vectorize vector backend, only when you configure one; it receives chunk vectors under opaque ids, never text or ACLs.',
   'pypi.org': 'Python runtime packages, when you install the runtime.',
   'astral.sh': 'The uv installer, when you install the runtime.',
   'www.apple.com': 'The Apple plist DTD in generated launch agents; never requested.',

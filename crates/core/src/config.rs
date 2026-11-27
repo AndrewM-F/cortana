@@ -271,6 +271,10 @@ pub struct QueryConfig {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_reranker: Option<LocalRerankerConfig>,
+    /// Keep a copy of the chunk vectors in a remote index and search it for
+    /// candidates; documents, ACLs and exact scoring stay in the local store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_backend: Option<VectorBackendConfig>,
     #[serde(default = "default_query_max_planned_queries")]
     pub max_planned_queries: usize,
     #[serde(default = "default_query_retrieval_limit")]
@@ -319,6 +323,11 @@ pub struct QueryConfig {
     /// Release the vector cache after this many seconds without a search.
     #[serde(default = "default_query_vector_cache_idle")]
     pub vector_cache_idle_seconds: u64,
+    /// With the vector cache on, partition caches of at least 50,000
+    /// vectors into an approximate nearest-neighbour index and score only
+    /// the partitions nearest each query before the exact rescoring.
+    #[serde(default)]
+    pub vector_ann: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -649,6 +658,121 @@ impl Default for IngestionConfig {
     }
 }
 
+/// A remote vector index. Secrets are read from the named environment
+/// variables, never from the configuration file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VectorBackendConfig {
+    /// A Cloudflare Vectorize index created with the embedding dimension and
+    /// the cosine metric. One namespace per project.
+    Vectorize {
+        account_id: String,
+        index: String,
+        #[serde(default = "default_vectorize_token_env")]
+        api_token_env: String,
+        /// The Cloudflare API base, for tests and private gateways.
+        #[serde(default = "default_vectorize_api_base")]
+        api_base: String,
+        #[serde(default = "default_vector_backend_timeout")]
+        timeout_seconds: u64,
+    },
+    /// A PostgreSQL table with the pgvector extension. Connections to hosts
+    /// other than this machine use TLS with certificate verification.
+    Pgvector {
+        #[serde(default = "default_pgvector_url_env")]
+        url_env: String,
+        #[serde(default = "default_pgvector_table")]
+        table: String,
+        #[serde(default = "default_vector_backend_timeout")]
+        timeout_seconds: u64,
+    },
+}
+
+fn default_vectorize_token_env() -> String {
+    "CLOUDFLARE_API_TOKEN".into()
+}
+
+fn default_vectorize_api_base() -> String {
+    "https://api.cloudflare.com/client/v4".into()
+}
+
+fn default_pgvector_url_env() -> String {
+    "CORTANA_PGVECTOR_URL".into()
+}
+
+fn default_pgvector_table() -> String {
+    "cortana_vectors".into()
+}
+
+const fn default_vector_backend_timeout() -> u64 {
+    10
+}
+
+impl VectorBackendConfig {
+    pub fn validate(&self) -> Result<()> {
+        let identifier = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 63
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        };
+        let env_name = |value: &str| {
+            !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        match self {
+            Self::Vectorize {
+                account_id,
+                index,
+                api_token_env,
+                api_base,
+                timeout_seconds,
+            } => {
+                anyhow::ensure!(
+                    identifier(account_id) && identifier(index),
+                    "vector_backend account_id and index must be short identifiers"
+                );
+                anyhow::ensure!(
+                    env_name(api_token_env),
+                    "vector_backend api_token_env must be an environment variable name"
+                );
+                let base = reqwest::Url::parse(api_base)
+                    .context("vector_backend api_base is not a URL")?;
+                let loopback = matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+                anyhow::ensure!(
+                    base.scheme() == "https" || (base.scheme() == "http" && loopback),
+                    "vector_backend api_base must use https"
+                );
+                anyhow::ensure!(
+                    (1..=120).contains(timeout_seconds),
+                    "vector_backend timeout_seconds must be between 1 and 120"
+                );
+            }
+            Self::Pgvector {
+                url_env,
+                table,
+                timeout_seconds,
+            } => {
+                anyhow::ensure!(
+                    env_name(url_env),
+                    "vector_backend url_env must be an environment variable name"
+                );
+                anyhow::ensure!(
+                    identifier(table)
+                        && !table.contains('-')
+                        && table.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'),
+                    "vector_backend table must be a plain SQL identifier"
+                );
+                anyhow::ensure!(
+                    (1..=120).contains(timeout_seconds),
+                    "vector_backend timeout_seconds must be between 1 and 120"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for QueryConfig {
     fn default() -> Self {
         Self {
@@ -657,6 +781,7 @@ impl Default for QueryConfig {
             model: default_query_model(),
             api_key_env: None,
             local_reranker: None,
+            vector_backend: None,
             max_planned_queries: default_query_max_planned_queries(),
             retrieval_limit: default_query_retrieval_limit(),
             result_limit: default_query_result_limit(),
@@ -676,6 +801,7 @@ impl Default for QueryConfig {
             cache_ttl_seconds: default_query_cache_ttl(),
             vector_cache: false,
             vector_cache_idle_seconds: default_query_vector_cache_idle(),
+            vector_ann: false,
         }
     }
 }
@@ -850,6 +976,9 @@ impl Config {
         }
         validate_source_definitions(&config)?;
         config.validate_gitlab_projects()?;
+        if let Some(backend) = &config.query.vector_backend {
+            backend.validate()?;
+        }
         Ok(config)
     }
 

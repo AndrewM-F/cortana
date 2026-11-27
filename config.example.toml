@@ -61,6 +61,9 @@ cache_ttl_seconds = 3600
 # chunk: 27 MB for 64k 384-dimension chunks); released after the idle period.
 vector_cache = false
 vector_cache_idle_seconds = 600
+# With the vector cache on, index caches of 50k or more chunks for approximate search: each
+# query scores the nearest partitions only, then rescores the best candidates exactly.
+vector_ann = false
 
 [memory]
 # Native agent memory is explicit-write only; source ingestion never copies documents here.

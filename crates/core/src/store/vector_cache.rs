@@ -15,10 +15,16 @@
 //! search reads the key in its read transaction; a different key drops the
 //! snapshot and reloads it in that same transaction. A snapshot nobody
 //! searched for the idle period is released by a background thread.
+//!
+//! With the approximate index on, a snapshot of at least the configured
+//! number of rows also builds an inverted-file index (see `ann`) on a
+//! background thread. Searches scan every row until it is ready, then only
+//! the partitions nearest the query. Exact rescoring is unchanged.
 
-use std::sync::{TryLockError, Weak};
+use std::sync::{OnceLock, TryLockError, Weak};
 use std::time::Instant;
 
+use super::ann::IvfIndex;
 use super::vector_index::{SnapshotKey, SqliteVectorIndex, VectorIndex};
 use super::*;
 
@@ -32,6 +38,11 @@ const UNKNOWN_DOCUMENT: u32 = u32::MAX - 1;
 
 pub(super) struct VectorCache {
     enabled: AtomicBool,
+    /// Rows at which a snapshot builds an approximate index; zero is off.
+    ann_min_rows: AtomicUsize,
+    /// Build the approximate index on the loading search's thread instead of
+    /// in the background (tests and benchmarks).
+    ann_synchronous: AtomicBool,
     state: Mutex<CacheState>,
     /// Held while one search loads a snapshot; concurrent searches scan
     /// SQLite meanwhile instead of waiting.
@@ -77,13 +88,22 @@ pub(super) struct VectorSnapshot {
     /// Rows without a vector of `dimension`: pending, unquantizable, or of
     /// another dimension (kept as stored).
     irregular: Vec<IrregularRow>,
+    /// Slots in `rows` without a document, which an unscoped search always
+    /// rescores; the approximate index may not probe them.
+    orphan_slots: Vec<u32>,
     resident_bytes: usize,
+    /// The approximate index over `quantized`, once built.
+    ann: OnceLock<IvfIndex>,
+    /// Set when the snapshot is replaced or released, to stop a build.
+    ann_cancelled: AtomicBool,
 }
 
 impl VectorCache {
     pub(super) fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            ann_min_rows: AtomicUsize::new(0),
+            ann_synchronous: AtomicBool::new(false),
             state: Mutex::new(CacheState {
                 snapshot: None,
                 idle: DEFAULT_VECTOR_CACHE_IDLE,
@@ -99,12 +119,23 @@ impl VectorCache {
         state.idle = idle;
         self.enabled.store(enabled, AtomicOrdering::Release);
         if !enabled {
-            state.snapshot = None;
+            release(&mut state.snapshot);
         }
     }
 
+    /// Build an approximate index for snapshots of at least `min_rows` rows;
+    /// zero turns it off. A loaded snapshot is released so the next search
+    /// loads one under the new setting.
+    pub(super) fn configure_ann(&self, min_rows: usize, synchronous: bool) {
+        let mut state = lock_recovering(&self.state, "vector cache");
+        self.ann_min_rows.store(min_rows, AtomicOrdering::Release);
+        self.ann_synchronous
+            .store(synchronous, AtomicOrdering::Release);
+        release(&mut state.snapshot);
+    }
+
     pub(super) fn invalidate(&self) {
-        lock_recovering(&self.state, "vector cache").snapshot = None;
+        release(&mut lock_recovering(&self.state, "vector cache").snapshot);
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -115,7 +146,9 @@ impl VectorCache {
         lock_recovering(&self.state, "vector cache")
             .snapshot
             .as_ref()
-            .map_or(0, |snapshot| snapshot.resident_bytes)
+            .map_or(0, |snapshot| {
+                snapshot.resident_bytes + snapshot.ann.get().map_or(0, IvfIndex::resident_bytes)
+            })
     }
 
     /// The snapshot matching `connection`'s read transaction, loading it
@@ -132,7 +165,7 @@ impl VectorCache {
             match &state.snapshot {
                 Some(snapshot) if snapshot.key == key => return Ok(Some(Arc::clone(snapshot))),
                 // Stale: release it before loading its replacement.
-                Some(_) => state.snapshot = None,
+                Some(_) => release(&mut state.snapshot),
                 None => {}
             }
         }
@@ -145,11 +178,21 @@ impl VectorCache {
         if !self.enabled() {
             return Ok(Some(snapshot));
         }
+        let min_rows = self.ann_min_rows.load(AtomicOrdering::Acquire);
+        let wants_ann = min_rows > 0 && snapshot.rows.len() >= min_rows;
+        if wants_ann && self.ann_synchronous.load(AtomicOrdering::Acquire) {
+            snapshot.build_ann();
+        }
         let mut state = lock_recovering(&self.state, "vector cache");
+        release(&mut state.snapshot);
         state.snapshot = Some(Arc::clone(&snapshot));
         state.last_used = Instant::now();
         if !state.reaper_running {
             state.reaper_running = self.spawn_reaper();
+        }
+        drop(state);
+        if wants_ann && snapshot.ann.get().is_none() {
+            spawn_ann_build(&snapshot);
         }
         Ok(Some(snapshot))
     }
@@ -165,6 +208,14 @@ impl VectorCache {
             tracing::warn!(%error, "could not start the vector cache idle timer");
         }
         spawned.is_ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ann_ready(&self) -> bool {
+        lock_recovering(&self.state, "vector cache")
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.ann.get().is_some())
     }
 
     #[cfg(test)]
@@ -185,13 +236,33 @@ fn reap_when_idle(cache: &Weak<VectorCache>) {
             let idle = state.idle;
             let elapsed = state.last_used.elapsed();
             if state.snapshot.is_none() || elapsed >= idle {
-                state.snapshot = None;
+                release(&mut state.snapshot);
                 state.reaper_running = false;
                 return;
             }
             idle - elapsed
         };
         std::thread::sleep(wait);
+    }
+}
+
+/// Drop the cache's reference to a snapshot and stop its index build.
+/// Searches still holding the snapshot keep using it.
+fn release(snapshot: &mut Option<Arc<VectorSnapshot>>) {
+    if let Some(snapshot) = snapshot.take() {
+        snapshot.ann_cancelled.store(true, AtomicOrdering::Release);
+    }
+}
+
+/// Build the snapshot's approximate index on a background thread. The
+/// thread holds the snapshot until it finishes or the build is cancelled.
+fn spawn_ann_build(snapshot: &Arc<VectorSnapshot>) {
+    let snapshot = Arc::clone(snapshot);
+    let spawned = std::thread::Builder::new()
+        .name("cortana-vector-ann".into())
+        .spawn(move || snapshot.build_ann());
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not start the approximate vector index build");
     }
 }
 
@@ -240,6 +311,7 @@ impl VectorSnapshot {
         let mut quantized = Vec::new();
         let mut norms = Vec::new();
         let mut irregular: Vec<IrregularRow> = Vec::new();
+        let mut orphan_slots = Vec::new();
         {
             let mut zeros = Vec::new();
             SqliteVectorIndex.scan_quantized(connection, None, None, &mut |row| {
@@ -257,6 +329,9 @@ impl VectorSnapshot {
                             zeros = vec![0.0_f32; dimension];
                         }
                         if blob.len() == dimension {
+                            if document == NO_DOCUMENT {
+                                orphan_slots.push(u32::try_from(rows.len()).unwrap_or(u32::MAX));
+                            }
                             rows.push((row.chunk_rowid, document));
                             quantized.extend(blob.iter().map(|value| *value as i8));
                             norms.push(quantized_norm(&zeros, blob));
@@ -280,6 +355,7 @@ impl VectorSnapshot {
             + rows.capacity() * 16
             + quantized.capacity()
             + norms.capacity() * 4
+            + orphan_slots.capacity() * 4
             + irregular
                 .iter()
                 .map(|(_, _, blob)| 32 + blob.as_ref().map_or(0, |blob| blob.len()))
@@ -298,8 +374,29 @@ impl VectorSnapshot {
             quantized,
             norms,
             irregular,
+            orphan_slots,
             resident_bytes,
+            ann: OnceLock::new(),
+            ann_cancelled: AtomicBool::new(false),
         })
+    }
+
+    /// Build and install the approximate index unless one exists or the
+    /// snapshot was released meanwhile.
+    fn build_ann(&self) {
+        if self.ann.get().is_some() || self.ann_cancelled.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        let started = Instant::now();
+        if let Some(index) = IvfIndex::build(&self.quantized, self.dimension, &self.ann_cancelled) {
+            tracing::debug!(
+                rows = self.rows.len(),
+                partitions = index.list_count(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "built the approximate vector index"
+            );
+            let _ = self.ann.set(index);
+        }
     }
 
     /// Whether each document (by dense index) is in scope and visible to
@@ -360,12 +457,19 @@ impl VectorSnapshot {
     /// query's dimension is `offer`ed its approximate score; the rest of the
     /// visible rows, and rows without a document in an unscoped search, are
     /// passed to `rescore`. The same decisions the SQLite scan makes.
+    ///
+    /// With an approximate index built, only the rows of the partitions
+    /// nearest the query are offered, until at least `candidates` visible
+    /// rows were; rows without a document and irregular rows are always
+    /// visited as before.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scan(
         &self,
         query: &[f32],
         query_norm: f32,
         scoped: bool,
         visible: &[bool],
+        candidates: usize,
         mut offer: impl FnMut(f32, i64),
         mut rescore: impl FnMut(i64),
     ) {
@@ -377,18 +481,45 @@ impl VectorSnapshot {
             }
         };
         let scored = self.dimension == query.len() && self.dimension > 0;
-        for (slot, (chunk_rowid, document)) in self.rows.iter().enumerate() {
-            match allowed(*document) {
-                Some(true) if scored => {
-                    let start = slot * self.dimension;
-                    let dot = quantized_dot(query, &self.quantized[start..start + self.dimension]);
-                    offer(
-                        cosine_from_parts(dot, query_norm, self.norms[slot]),
-                        *chunk_rowid,
-                    );
+        let index = self
+            .ann
+            .get()
+            .filter(|index| scored && index.dimension() == query.len());
+        if let Some(index) = index {
+            if !scoped {
+                for slot in &self.orphan_slots {
+                    rescore(self.rows[*slot as usize].0);
                 }
-                Some(_) => rescore(*chunk_rowid),
-                None => {}
+            }
+            index.probe(query, candidates, |slot| {
+                let slot = slot as usize;
+                let (chunk_rowid, document) = self.rows[slot];
+                if document == NO_DOCUMENT || allowed(document) != Some(true) {
+                    return false;
+                }
+                let start = slot * self.dimension;
+                let dot = quantized_dot(query, &self.quantized[start..start + self.dimension]);
+                offer(
+                    cosine_from_parts(dot, query_norm, self.norms[slot]),
+                    chunk_rowid,
+                );
+                true
+            });
+        } else {
+            for (slot, (chunk_rowid, document)) in self.rows.iter().enumerate() {
+                match allowed(*document) {
+                    Some(true) if scored => {
+                        let start = slot * self.dimension;
+                        let dot =
+                            quantized_dot(query, &self.quantized[start..start + self.dimension]);
+                        offer(
+                            cosine_from_parts(dot, query_norm, self.norms[slot]),
+                            *chunk_rowid,
+                        );
+                    }
+                    Some(_) => rescore(*chunk_rowid),
+                    None => {}
+                }
             }
         }
         for (chunk_rowid, document, blob) in &self.irregular {

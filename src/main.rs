@@ -590,6 +590,23 @@ async fn run(cli: Cli) -> Result<()> {
         config.query.vector_cache,
         std::time::Duration::from_secs(config.query.vector_cache_idle_seconds),
     )?;
+    store.configure_vector_ann(config.query.vector_ann);
+    if let Some(Command::PushVectors) = cli.command.as_ref() {
+        let backend = config
+            .query
+            .vector_backend
+            .as_ref()
+            .context("configure query.vector_backend before pushing vectors")?;
+        let backend =
+            cortana::vector_backends::connect(backend, config.embedding.dimension).await?;
+        let report = cortana::vector_backends::push_vectors(&store, backend.as_ref()).await?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    if let Some(backend) = &config.query.vector_backend {
+        cortana::vector_backends::configure_store(&store, backend, config.embedding.dimension)
+            .await?;
+    }
     if let Some(Command::Memory { action }) = cli.command.as_ref() {
         return manage_memory(&config, &store, action);
     }
@@ -729,6 +746,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Command::Team { .. }
             | Command::Source { .. }
             | Command::Migrations { .. }
+            | Command::PushVectors
             | Command::Relay { .. }
             | Command::ProviderModels { .. },
         ) => {
