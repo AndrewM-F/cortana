@@ -51,7 +51,7 @@ async fn inspect_with_probe(
                 return check("runtime_config_invalid", DoctorState::Failed);
             };
             let _worker = if managed.native.is_some() {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     match supervisor::open_native_worker(managed, &config.data_dir).await {
                         Ok(Some((lease, _))) => supervisor::WorkerLease::Native(lease),
@@ -69,7 +69,7 @@ async fn inspect_with_probe(
                         }
                     }
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 return check("runtime_engine_unavailable", DoctorState::NotChecked);
             } else {
                 if managed.selection.runtime != "sentence-transformers" {

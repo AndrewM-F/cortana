@@ -23,6 +23,10 @@
             {
               "os": "linux",
               "architecture": "x86_64"
+            },
+            {
+              "os": "windows",
+              "architecture": "x86_64"
             }
           ],
           "runtimes": ["llama-cpp"],
@@ -193,6 +197,10 @@
             {
               "os": "macos",
               "architecture": "aarch64"
+            },
+            {
+              "os": "windows",
+              "architecture": "x86_64"
             }
           ],
           "runtimes": ["sentence-transformers"],

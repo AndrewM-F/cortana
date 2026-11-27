@@ -43,7 +43,7 @@ pub(super) async fn prepare(
     ensure!(
         matches!(
             (std::env::consts::OS, std::env::consts::ARCH),
-            ("linux", "x86_64") | ("macos", "aarch64")
+            ("linux", "x86_64") | ("macos", "aarch64") | ("windows", "x86_64")
         ),
         "managed_native_runtime_platform_unavailable"
     );

@@ -645,6 +645,23 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         assert!(paths.contains("1_Pooling/config.json"));
         assert!(paths.contains("2_Dense/model.safetensors"));
+
+        let windows = super::ModelPlatform {
+            os: super::ModelOperatingSystem::Windows,
+            architecture: super::ModelArchitecture::X86_64,
+        };
+        for variant in [&qwen.quantizations[0], &ettin.quantizations[0]] {
+            assert_eq!(variant.backends, [super::ModelBackend::Cpu]);
+            assert!(
+                variant.platforms.contains(&windows),
+                "{} lacks the Windows x64 CPU platform",
+                variant.name
+            );
+        }
+        assert!(
+            !qwen.quantizations[1].platforms.contains(&windows),
+            "the Metal variant must stay macOS-only"
+        );
     }
 
     #[test]
