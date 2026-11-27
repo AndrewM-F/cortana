@@ -554,6 +554,30 @@ mod tests {
     }
 
     #[test]
+    fn long_slack_threads_split_at_message_boundaries() {
+        // The Slack connector puts a blank line between messages; a thread
+        // longer than one chunk must not be cut in the middle of a message.
+        let messages: Vec<String> = (0..24)
+            .map(|index| format!("U{index}: {}", "word ".repeat(40 + index % 7).trim_end()))
+            .collect();
+        let content = messages.join("\n\n");
+        let value = document("slack", &content, json!({"channel_id": "C1"}));
+        let chunks = chunk_document(&value);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert_eq!(chunk.strategy, ChunkStrategy::MessageThread);
+            assert!(chunk.content.len() <= DEFAULT_TARGET_BYTES);
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| chunk.content.ends_with(message.as_str())),
+                "chunk ends mid-message: {:?}",
+                &chunk.content[chunk.content.len().saturating_sub(40)..]
+            );
+        }
+    }
+
+    #[test]
     fn stats_expose_bounded_comparison_inputs() {
         let value = document("unknown", "one\n\ntwo", json!({}));
         let stats = stats(&value);
