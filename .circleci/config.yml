@@ -12,6 +12,41 @@ parameters:
     default: c21e44c843d49e635bfb2e813d7a51a1cb6ebf83
 
 commands:
+  runner-setup:
+    description: The self-hosted Linux runner's SSH trust and the Node version package.json pins
+    steps:
+      # The host keeps $HOME between jobs: pin gitlab.com's key once and never prompt for SSH.
+      - run:
+          name: Trust gitlab.com over SSH and keep git non-interactive
+          command: |
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            grep -q '^gitlab.com ssh-ed25519' ~/.ssh/known_hosts 2>/dev/null ||
+              echo 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' >> ~/.ssh/known_hosts
+            echo 'export GIT_SSH_COMMAND="ssh -o BatchMode=yes"' >> "$BASH_ENV"
+      # The host ships an older Node: install the engines pin into a per-host cache, verified
+      # against nodejs.org's SHASUMS256, and put it first on PATH.
+      - run:
+          name: Install the pinned Node into the host cache
+          command: |
+            set -euo pipefail
+            V="$(sed -n 's/^ *"node": *"\([0-9.]*\)".*/\1/p' package.json | head -n 1)"
+            test -n "$V"
+            D="$HOME/.cache/adea-node/$V"
+            mkdir -p "$HOME/.cache"
+            if [ ! -x "$D/bin/node" ]; then
+              T="$(mktemp -d "$HOME/.cache/adea-node-dl.XXXXXX")"
+              F="node-v$V-linux-x64.tar.xz"
+              curl -fsSL -o "$T/$F" "https://nodejs.org/dist/v$V/$F"
+              curl -fsSL "https://nodejs.org/dist/v$V/SHASUMS256.txt" | grep " $F\$" > "$T/SHASUMS256.txt"
+              (cd "$T" && sha256sum -c SHASUMS256.txt)
+              mkdir -p "$T/node" && tar -xJf "$T/$F" -C "$T/node" --strip-components=1
+              mkdir -p "$(dirname "$D")"
+              mv -T "$T/node" "$D" 2>/dev/null || test -x "$D/bin/node"
+              rm -rf "$T"
+            fi
+            echo "export PATH=\"$D/bin:\$PATH\"" >> "$BASH_ENV"
+            "$D/bin/node" --version
+
   release-setup:
     description: The toolchain .mise.toml pins, the aws CLI, the dependencies and the release inputs
     steps:
@@ -134,32 +169,42 @@ jobs:
           destination: offline-runtime.log
 
   release:
-    docker:
-      - image: cimg/node:26.13.1
-    resource_class: small
+    machine: true
+    resource_class: adea-ai/linux
     steps:
       - checkout
+      - runner-setup
+      # The host keeps $HOME between jobs, so the release tooling goes in a directory of its own.
       - run:
           name: Fetch tags and the shared release tooling
           command: |
+            RP="$HOME/.cache/cortana-release/$CIRCLE_WORKFLOW_JOB_ID"
+            rm -rf "$RP" && mkdir -p "$RP"
+            echo "export RP=\"$RP\"" >> "$BASH_ENV"
             git fetch -q --tags origin
-            npm install --silent --prefix "$HOME/rp" --no-audit --no-fund release-please@17.11.2
-            curl -fsS -H "PRIVATE-TOKEN: $GITLAB_RELEASE_TOKEN" -o "$HOME/release-please-gitlab.mjs" \
+            npm install --silent --prefix "$RP" --no-audit --no-fund release-please@17.11.2
+            curl -fsS -H "PRIVATE-TOKEN: $GITLAB_RELEASE_TOKEN" -o "$RP/release-please-gitlab.mjs" \
               "https://gitlab.com/api/v4/projects/adea-ai%2Fmisc%2Fci-templates/repository/files/circleci%2Frelease-please-gitlab.mjs/raw?ref=<< pipeline.parameters.release_tooling_ref >>"
       - run:
           name: release-please
-          command: NODE_PATH="$HOME/rp/node_modules" node "$HOME/release-please-gitlab.mjs"
+          command: NODE_PATH="$RP/node_modules" node "$RP/release-please-gitlab.mjs"
+      - run:
+          name: Remove the release tooling
+          when: always
+          command: rm -rf "$RP"
 
   windows-source:
-    docker:
-      - image: cimg/node:26.13.1
-    resource_class: small
+    machine: true
+    resource_class: adea-ai/linux
     steps:
       - checkout:
           method: full
+      - runner-setup
+      # The export refuses an existing output directory, and the host keeps /tmp between jobs.
       - run:
           name: Export credential-free source for Windows
           command: |
+            rm -rf /tmp/windows-source
             node scripts/export-windows-source.mjs --root "$PWD" \
               --output /tmp/windows-source --expected-sha "$CIRCLE_SHA1"
       - persist_to_workspace:
