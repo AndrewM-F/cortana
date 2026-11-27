@@ -1265,7 +1265,7 @@ pub(crate) enum RuntimeAction {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long, value_enum, default_value = "cpu")]
-        backend: NativeRuntimeBackend,
+        backend: NativeInstallBackend,
         #[arg(long, value_enum, default_value = "install")]
         operation: RuntimeOperation,
     },
@@ -1274,14 +1274,14 @@ pub(crate) enum RuntimeAction {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long, value_enum, default_value = "cpu")]
-        backend: NativeRuntimeBackend,
+        backend: NativeInstallBackend,
     },
     /// Install a pinned native runtime from the archives in an approved plan.
     NativeInstall {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long, value_enum, default_value = "cpu")]
-        backend: NativeRuntimeBackend,
+        backend: NativeInstallBackend,
         #[arg(long, required = true)]
         archive: Vec<PathBuf>,
         #[arg(long)]
@@ -1294,7 +1294,7 @@ pub(crate) enum RuntimeAction {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long, value_enum, default_value = "cpu")]
-        backend: NativeRuntimeBackend,
+        backend: NativeInstallBackend,
         #[arg(long)]
         accept_plan: String,
     },
@@ -1395,6 +1395,26 @@ pub(crate) enum RuntimeOperation {
 pub(crate) enum NativeRuntimeBackend {
     Cpu,
     Metal,
+}
+
+/// Backends with a pinned native bundle that `runtime native-*` can plan.
+/// Accelerated bundles resolve only when the hardware probe verifies them.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum NativeInstallBackend {
+    Cpu,
+    Metal,
+    Vulkan,
+    Rocm,
+    Openvino,
+}
+
+impl From<NativeRuntimeBackend> for NativeInstallBackend {
+    fn from(backend: NativeRuntimeBackend) -> Self {
+        match backend {
+            NativeRuntimeBackend::Cpu => Self::Cpu,
+            NativeRuntimeBackend::Metal => Self::Metal,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, serde::Serialize)]

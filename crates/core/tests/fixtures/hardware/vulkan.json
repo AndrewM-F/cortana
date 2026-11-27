@@ -1,0 +1,19 @@
+{
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu_model": "Synthetic fixture CPU",
+  "logical_cores": 8,
+  "total_memory_bytes": 34359738368,
+  "available_memory_bytes": 17179869184,
+  "disk_available_bytes": 107374182400,
+  "amd_gpus": [
+    {
+      "vendor": "amd",
+      "model": "AMD Radeon RX 6600",
+      "total_memory_bytes": 8589934592,
+      "available_memory_bytes": 8589934592,
+      "unified_memory": false
+    }
+  ],
+  "vulkan_summary": "Devices:\n========\nGPU0:\n\tapiVersion         = 1.4.309\n\tdriverVersion      = 25.0.2\n\tvendorID           = 0x1002\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName         = AMD Radeon RX 6600 (RADV NAVI23)\n"
+}

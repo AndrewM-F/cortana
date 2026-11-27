@@ -1,7 +1,10 @@
-use super::{NativeRuntimeBackend, RuntimeAction, RuntimeOperation, connector_supervisor};
+use super::{
+    NativeInstallBackend, NativeRuntimeBackend, RuntimeAction, RuntimeOperation,
+    connector_supervisor,
+};
 use anyhow::{Context, Result, ensure};
 use cortana_core::{
-    hardware::{self, Availability},
+    hardware,
     runtime_install::{
         RuntimeArchitecture, RuntimeBackend, RuntimeHostProfile, RuntimeInspectionPlan,
         RuntimeInstallPlan, RuntimeOperatingSystem, RuntimeRegistry, RuntimeUseLease,
@@ -119,7 +122,7 @@ pub(super) async fn installed_package(
     data_dir: &Path,
     backend: NativeRuntimeBackend,
 ) -> Result<(RuntimeInstallPlan, RuntimeUseLease)> {
-    let (plan, _) = installation_plan(data_dir, backend).await?;
+    let (plan, _) = installation_plan(data_dir, backend.into()).await?;
     let lease =
         RuntimeUseLease::open(&plan, data_dir)?.context("managed_native_installation_missing")?;
     Ok((plan, lease))
@@ -127,21 +130,23 @@ pub(super) async fn installed_package(
 
 async fn installation_plan(
     data_dir: &Path,
-    backend: NativeRuntimeBackend,
+    backend: NativeInstallBackend,
 ) -> Result<(RuntimeInstallPlan, Value)> {
     let (mut host, backend) = destination_host(data_dir, backend)?;
     let registry = RuntimeRegistry::bundled()?;
     let inspection = registry.inspection_plan(host.os, host.architecture, backend)?;
     let installed = inspection.inspect(data_dir)?;
-    if backend == RuntimeBackend::Metal {
+    if backend != RuntimeBackend::Cpu {
         let report = hardware::probe(data_dir).await;
+        let verified = registry.verified_host(&report, backend)?;
         ensure!(
-            report.backends.iter().any(|entry| {
-                entry.name == "metal" && matches!(entry.availability, Availability::Available)
-            }) && matches!(report.gpus.as_slice(), [gpu] if gpu.vendor == "apple" && gpu.unified_memory),
-            "native_runtime_metal_unverified"
+            verified.os == host.os
+                && verified.architecture == host.architecture
+                && verified.verified_backend_abi.is_some(),
+            "{}",
+            unverified_code(backend)
         );
-        host.verified_backend_abi = Some("metal".into());
+        host = verified;
     }
     let plan = registry.resolve(&host, backend)?;
     let archives = plan.archives().map(|pin| json!({
@@ -167,9 +172,19 @@ async fn installation_plan(
     Ok((plan, report))
 }
 
+fn unverified_code(backend: RuntimeBackend) -> &'static str {
+    match backend {
+        RuntimeBackend::Metal => "native_runtime_metal_unverified",
+        RuntimeBackend::Vulkan => "native_runtime_vulkan_unverified",
+        RuntimeBackend::Rocm => "native_runtime_rocm_unverified",
+        RuntimeBackend::Openvino => "native_runtime_openvino_unverified",
+        RuntimeBackend::Cpu | RuntimeBackend::Cuda => "native_runtime_backend_unverified",
+    }
+}
+
 fn inspection_plan(
     data_dir: &Path,
-    backend: NativeRuntimeBackend,
+    backend: NativeInstallBackend,
 ) -> Result<RuntimeInspectionPlan> {
     let (host, backend) = destination_host(data_dir, backend)?;
     RuntimeRegistry::bundled()?.inspection_plan(host.os, host.architecture, backend)
@@ -196,7 +211,7 @@ fn inspection_report(data_dir: &Path, plan: &RuntimeInspectionPlan, kind: &str) 
 
 fn destination_host(
     data_dir: &Path,
-    backend: NativeRuntimeBackend,
+    backend: NativeInstallBackend,
 ) -> Result<(RuntimeHostProfile, RuntimeBackend)> {
     ensure!(
         data_dir.is_absolute()
@@ -213,8 +228,11 @@ fn destination_host(
         _ => anyhow::bail!("native_runtime_platform_unsupported"),
     };
     let backend = match backend {
-        NativeRuntimeBackend::Cpu => RuntimeBackend::Cpu,
-        NativeRuntimeBackend::Metal => RuntimeBackend::Metal,
+        NativeInstallBackend::Cpu => RuntimeBackend::Cpu,
+        NativeInstallBackend::Metal => RuntimeBackend::Metal,
+        NativeInstallBackend::Vulkan => RuntimeBackend::Vulkan,
+        NativeInstallBackend::Rocm => RuntimeBackend::Rocm,
+        NativeInstallBackend::Openvino => RuntimeBackend::Openvino,
     };
     Ok((
         RuntimeHostProfile {
@@ -243,6 +261,25 @@ fn approve(report: &Value, accepted: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_accelerated_backend_reports_its_own_unverified_code() {
+        let codes = [
+            RuntimeBackend::Metal,
+            RuntimeBackend::Vulkan,
+            RuntimeBackend::Rocm,
+            RuntimeBackend::Openvino,
+        ]
+        .map(unverified_code);
+        assert_eq!(codes[0], "native_runtime_metal_unverified");
+        assert_eq!(
+            codes
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            codes.len()
+        );
+    }
 
     #[test]
     fn approval_binds_the_destination_operation_and_receipt() {
