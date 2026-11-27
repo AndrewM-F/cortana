@@ -166,7 +166,7 @@ def test_chat_connectors_reassemble_slack_and_normalize_discord(
     monkeypatch.setenv("SLACK_TEST_TOKEN", "secret")
     monkeypatch.setattr(chat.httpx, "Client", FakeSlackClient)
     slack_documents = list(chat.fetch_slack(["C1"], "work", "SLACK_TEST_TOKEN", max_documents=1))
-    assert slack_documents[0].content == "U1: Launch?\nU2: Yes"
+    assert slack_documents[0].content == "U1: Launch?\n\nU2: Yes"
     assert slack_documents[0].metadata["participants"] == ["U1", "U2"]
 
     token = tmp_path / "discord-rpc-token.json"
@@ -177,6 +177,22 @@ def test_chat_connectors_reassemble_slack_and_normalize_discord(
     discord_documents = list(chat.fetch_discord(["D1"], "work", token, client, max_documents=1))
     assert "https://files.test/report.pdf" in discord_documents[0].content
     assert discord_documents[0].metadata["author_id"] == "u1"
+
+
+def test_slack_thread_messages_are_separated_by_blank_lines() -> None:
+    parent = {"ts": "1.0", "user": "U1", "text": "Plan:\nship it"}
+    thread = [
+        parent,
+        {"ts": "1.1", "user": "U2", "text": "Agreed"},
+        {"ts": "1.2", "text": "No author"},
+        {"ts": "1.3", "user": "U3", "text": ""},
+    ]
+    document = chat._slack_document_from_thread("C1", "work", parent, thread)
+    assert document is not None
+    # The indexer splits long threads at blank lines, so each message must
+    # end at one; a message's own line breaks stay as they are.
+    assert document.content == "U1: Plan:\nship it\n\nU2: Agreed\n\nunknown: No author"
+    assert document.metadata["message_count"] == 4
 
 
 def test_discord_connector_honors_document_cap(

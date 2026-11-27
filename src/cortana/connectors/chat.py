@@ -218,7 +218,10 @@ def _slack_document_from_thread(
     parent_timestamp = _slack_timestamp(parent.get("ts"))
     if parent_timestamp is None:
         return None
-    text = "\n".join(
+    # A blank line between messages lets the indexer's bounded splitter cut a
+    # long thread at a message boundary (it prefers "\n\n") instead of at a
+    # fixed byte offset in the middle of someone's message.
+    text = "\n\n".join(
         f"{message.get('user', 'unknown')}: {message.get('text', '')}"
         for message in thread
         if message.get("text")
