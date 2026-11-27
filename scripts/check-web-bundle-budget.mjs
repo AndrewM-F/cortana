@@ -91,7 +91,9 @@ export function verifyWebBundleBudget() {
     // 1,145,885 → 1,228,992 (2026-11-20, app-framework 0.48.0).
     // The Connectors settings section (shared CatalogBrowser), a lazy chunk of its
     // own: 1,242,506 → 1,261,975 (2026-11-27).
-    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_264_000],
+    // The paged graph explorer's map view (canvas map, force layout and its layout
+    // worker), all in the lazy graph chunks: 1,261,975 → 1,273,181 (2026-11-27).
+    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_276_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme
     // CSS plus the deleted local theme blocks measured 207,033 (2026-09-28).

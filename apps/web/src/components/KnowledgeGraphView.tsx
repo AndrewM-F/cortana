@@ -1,5 +1,5 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from '@adea-ai/ui/components/ui/tooltip'
-import { Database, FileText, FolderTree, Search } from '@lucide/solid'
+import { Database, FileText, FolderTree, Network, Orbit, Search } from '@lucide/solid'
 import { createMemo, createProjection, createSignal, For, Match, Show, Switch } from 'solid-js'
 
 import {
@@ -21,6 +21,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/compon
 import { NativeSelect } from '@adea-ai/ui/components/ui/native-select'
 import { ToggleGroup, ToggleGroupItem } from '@adea-ai/ui/components/ui/toggle-group'
 import { graphEdgeKindOptions } from '../graphEdgeKinds'
+import GraphMap from './GraphMap'
 import type { BrainGraphNode, BrainGraphPage, Evidence } from '../types'
 
 type GraphNodeLike =
@@ -68,6 +69,9 @@ export default function KnowledgeGraphView(props: {
   const edgeKindOptions = () => graphEdgeKindOptions(props.graph?.derivation?.enabled_edge_kinds)
   const [filter, setFilter] = createSignal('')
   const [kindFilter, setKindFilter] = createSignal<BrainGraphNode['kind'] | 'all'>('all')
+  // Orbit shows a bounded window of node buttons; map draws every loaded page.
+  const [layoutMode, setLayoutMode] = createSignal<'orbit' | 'map'>('orbit')
+  const showMap = () => layoutMode() === 'map' && !compactGraph() && !usingEvidenceFallback()
   const usingEvidenceFallback = () => props.graph === null
   // A plain accessor, not an inline ternary: the compiler wraps a conditional
   // prop in a memo, and NativeSelect reads its value inside onSettled, where
@@ -165,6 +169,20 @@ export default function KnowledgeGraphView(props: {
       : []
   })
 
+  const activateNode = (node: GraphNodeLike) => {
+    setSelectedNodeId(node.id)
+    if (node.document_id) return
+    if (node.kind === 'workspace' || node.kind === 'source') {
+      props.onFocusGraphNode?.(node as BrainGraphNode)
+      return
+    }
+    // The API-backed graph uses workspace/source nodes for navigation,
+    // while the offline evidence fallback uses chunk IDs. Preserve the
+    // fallback's evidence selection without passing synthetic graph IDs
+    // into the workspace/source focus handler.
+    props.onSelect?.(node.id)
+  }
+
   return (
     <>
       <h1 class="sr-only">Graph</h1>
@@ -205,8 +223,19 @@ export default function KnowledgeGraphView(props: {
             class="graph-view"
             data-compact={compactGraph() ? 'true' : undefined}
             data-selected={activeGraphNode() ? 'true' : undefined}
+            data-layout={showMap() ? 'map' : 'orbit'}
           >
-            <Show when={!compactGraph() && visibleEdges().length > 0}>
+            <Show when={showMap() && props.graph}>
+              {(graph) => (
+                <GraphMap
+                  nodes={filteredNodes()}
+                  edges={graph().edges}
+                  selectedId={selectedNodeId()}
+                  onSelect={activateNode}
+                />
+              )}
+            </Show>
+            <Show when={!showMap() && !compactGraph() && visibleEdges().length > 0}>
               <svg class="graph-links" viewBox="0 0 100 100" aria-hidden="true">
                 <For each={nodes()}>
                   {(node, index) => (
@@ -227,7 +256,7 @@ export default function KnowledgeGraphView(props: {
                 </For>
               </svg>
             </Show>
-            <Show when={!compactGraph() && !nothingToShow()}>
+            <Show when={!showMap() && !compactGraph() && !nothingToShow()}>
               <div class="graph-center">
                 <img src="/app-icon.svg" alt="" width="24" height="24" aria-hidden="true" />
               </div>
@@ -353,15 +382,51 @@ export default function KnowledgeGraphView(props: {
                   </For>
                 </ToggleGroup>
               </Show>
+              <Show when={props.graph && !usingEvidenceFallback() && !compactGraph()}>
+                <ToggleGroup
+                  aria-label="Graph layout"
+                  value={layoutMode()}
+                  onChange={(value: string | null) =>
+                    value && setLayoutMode(value as 'orbit' | 'map')
+                  }
+                >
+                  <Tooltip>
+                    <TooltipTrigger
+                      as={ToggleGroupItem}
+                      value="orbit"
+                      size="xs"
+                      variant="outline"
+                      aria-label="Orbit layout"
+                    >
+                      <Orbit aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>Orbit layout</TooltipContent>
+                  </Tooltip>
+                  <Tooltip>
+                    <TooltipTrigger
+                      as={ToggleGroupItem}
+                      value="map"
+                      size="xs"
+                      variant="outline"
+                      aria-label="Map layout"
+                    >
+                      <Network aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>Map of every loaded node</TooltipContent>
+                  </Tooltip>
+                </ToggleGroup>
+              </Show>
               <div class="graph-summary" role="status">
                 <span>
-                  {props.graph && !usingEvidenceFallback()
-                    ? graphNodes().every((node) => node.kind === 'document')
-                      ? `Showing ${nodes().length} of ${filteredNodes().length}${normalizedFilter() ? ` matching ${graphNodes().length}` : ''} document${filteredNodes().length === 1 ? '' : 's'} · ${visibleEdges().length} link${visibleEdges().length === 1 ? '' : 's'}`
-                      : `Showing ${nodes().length} of ${filteredNodes().length}${normalizedFilter() ? ` matching ${graphNodes().length}` : ''} node${filteredNodes().length === 1 ? '' : 's'} · ${visibleEdges().length} link${visibleEdges().length === 1 ? '' : 's'}`
-                    : props.graphLoading
-                      ? 'Loading indexed graph…'
-                      : 'Retrieved evidence'}
+                  {showMap()
+                    ? `${filteredNodes().length} node${filteredNodes().length === 1 ? '' : 's'} · ${props.graph?.edges.length ?? 0} link${props.graph?.edges.length === 1 ? '' : 's'}`
+                    : props.graph && !usingEvidenceFallback()
+                      ? graphNodes().every((node) => node.kind === 'document')
+                        ? `Showing ${nodes().length} of ${filteredNodes().length}${normalizedFilter() ? ` matching ${graphNodes().length}` : ''} document${filteredNodes().length === 1 ? '' : 's'} · ${visibleEdges().length} link${visibleEdges().length === 1 ? '' : 's'}`
+                        : `Showing ${nodes().length} of ${filteredNodes().length}${normalizedFilter() ? ` matching ${graphNodes().length}` : ''} node${filteredNodes().length === 1 ? '' : 's'} · ${visibleEdges().length} link${visibleEdges().length === 1 ? '' : 's'}`
+                      : props.graphLoading
+                        ? 'Loading indexed graph…'
+                        : 'Retrieved evidence'}
                   {props.graphError ? ` · ${props.graphError}` : ''}
                 </span>
               </div>
@@ -452,7 +517,11 @@ export default function KnowledgeGraphView(props: {
                 </CardContent>
               </Card>
             </Show>
-            <Show when={!props.graph?.next_cursor && filteredNodes().length > visibleCount()}>
+            <Show
+              when={
+                !showMap() && !props.graph?.next_cursor && filteredNodes().length > visibleCount()
+              }
+            >
               <Card size="sm" class="graph-pagination">
                 <CardContent>
                   <div class="flex flex-wrap items-center gap-2">
@@ -480,7 +549,8 @@ export default function KnowledgeGraphView(props: {
                   : 'absolute inset-0 pointer-events-none'
               }
             >
-              <For each={nodes()}>
+              {/* Map draws every node itself; the orbit buttons stay out of it. */}
+              <For each={showMap() ? [] : nodes()}>
                 {(node, index) => (
                   <OrbitItem
                     index={index()}
@@ -504,19 +574,7 @@ export default function KnowledgeGraphView(props: {
                               : 'Open retrieved evidence'
                       }
                       class="w-full"
-                      onClick={() => {
-                        setSelectedNodeId(node.id)
-                        if (node.document_id) return
-                        if (node.kind === 'workspace' || node.kind === 'source') {
-                          props.onFocusGraphNode?.(node as BrainGraphNode)
-                          return
-                        }
-                        // The API-backed graph uses workspace/source nodes for navigation,
-                        // while the offline evidence fallback uses chunk IDs. Preserve the
-                        // fallback's evidence selection without passing synthetic graph IDs
-                        // into the workspace/source focus handler.
-                        props.onSelect?.(node.id)
-                      }}
+                      onClick={() => activateNode(node)}
                     >
                       {node.kind === 'workspace' ? (
                         <FolderTree size={17} aria-hidden="true" />
