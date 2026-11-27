@@ -64,7 +64,10 @@ struct ProbeEvidence {
     nvidia_status: Option<String>,
     amd_gpus: Vec<GpuInfo>,
     rocm_info: Option<String>,
+    rocm_version: Option<String>,
     vulkan_summary: Option<String>,
+    #[serde(default)]
+    intel_compute_runtime: bool,
 }
 
 pub async fn probe(data_directory: &std::path::Path) -> HardwareReport {
@@ -123,8 +126,18 @@ pub async fn probe(data_directory: &std::path::Path) -> HardwareReport {
         evidence.total_memory_bytes = memory.total_bytes;
         evidence.available_memory_bytes = memory.available_bytes;
         evidence.amd_gpus = linux_gpus().await;
+        evidence.rocm_version = read_small("/opt/rocm/.info/version")
+            .map(|version| bounded_label(&version))
+            .filter(|version| is_version_label(version));
+        evidence.intel_compute_runtime = linux_intel_compute_runtime();
     } else if evidence.os == "windows" {
         collect_windows(&mut evidence).await;
+        evidence.intel_compute_runtime = std::env::var_os("SYSTEMROOT").is_some_and(|root| {
+            std::path::Path::new(&root)
+                .join("System32")
+                .join("ze_loader.dll")
+                .is_file()
+        });
     }
     if matches!(evidence.os.as_str(), "linux" | "windows") {
         let (nvidia, status, rocm, vulkan) = tokio::join!(
@@ -185,6 +198,27 @@ fn read_small(path: impl AsRef<std::path::Path>) -> Option<String> {
         .read_to_string(&mut output)
         .ok()?;
     Some(output)
+}
+
+/// An installed Intel OpenCL ICD is the compute runtime OpenVINO's GPU plugin
+/// loads; the pinned OpenVINO bundle ships the runtime but not this driver.
+fn linux_intel_compute_runtime() -> bool {
+    let Ok(entries) = std::fs::read_dir("/etc/OpenCL/vendors") else {
+        return false;
+    };
+    entries.flatten().take(64).any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.contains("intel") && name.ends_with(".icd")
+    })
+}
+
+fn is_version_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        && value.as_bytes()[0].is_ascii_digit()
 }
 
 fn linux_memory_field(raw: &str, field: &str) -> Option<u64> {
@@ -456,17 +490,19 @@ fn from_evidence(evidence: ProbeEvidence) -> HardwareReport {
             .rocm_info
             .as_deref()
             .is_some_and(|s| s.contains("gfx"));
+    let rocm_version = evidence.rocm_version.filter(|_| rocm);
     let vulkan = evidence
         .vulkan_summary
         .as_deref()
         .is_some_and(|s| s.contains("deviceName") && s.contains("apiVersion"));
+    let openvino = evidence.intel_compute_runtime && gpus.iter().any(|g| g.vendor == "intel");
     let backends = [
         ("cpu", true, None),
         ("metal", metal, None),
         ("cuda", cuda, cuda_version),
-        ("rocm", rocm, None),
+        ("rocm", rocm, rocm_version),
         ("vulkan", vulkan, None),
-        ("openvino", false, None),
+        ("openvino", openvino, None),
         ("mlx", metal && evidence.arch == "aarch64", None),
     ]
     .into_iter()
@@ -615,6 +651,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn backend<'a>(report: &'a HardwareReport, name: &str) -> &'a BackendInfo {
+        report.backends.iter().find(|b| b.name == name).unwrap()
+    }
+
+    #[test]
+    fn accelerator_fixtures_prove_only_their_own_backend() {
+        let fixture = |raw: &str| from_evidence(serde_json::from_str(raw).unwrap());
+        let apple = fixture(include_str!("../tests/fixtures/hardware/apple.json"));
+        assert_eq!(backend(&apple, "mlx").availability, Availability::Available);
+        let mut intel_mac: ProbeEvidence =
+            serde_json::from_str(include_str!("../tests/fixtures/hardware/apple.json")).unwrap();
+        intel_mac.arch = "x86_64".into();
+        assert_eq!(
+            backend(&from_evidence(intel_mac), "mlx").availability,
+            Availability::Unknown
+        );
+
+        let amd = fixture(include_str!("../tests/fixtures/hardware/amd.json"));
+        assert_eq!(backend(&amd, "rocm").version.as_deref(), Some("10.0.1-70"));
+        assert_eq!(backend(&amd, "vulkan").availability, Availability::Unknown);
+
+        let vulkan = fixture(include_str!("../tests/fixtures/hardware/vulkan.json"));
+        assert_eq!(
+            backend(&vulkan, "vulkan").availability,
+            Availability::Available
+        );
+        assert_eq!(backend(&vulkan, "rocm").availability, Availability::Unknown);
+        assert_eq!(backend(&vulkan, "rocm").version, None);
+
+        let intel = fixture(include_str!("../tests/fixtures/hardware/intel.json"));
+        assert_eq!(
+            backend(&intel, "openvino").availability,
+            Availability::Available
+        );
+        assert_eq!(intel.gpus[0].vendor, "intel");
+        for name in ["cuda", "rocm", "vulkan", "metal", "mlx"] {
+            assert_eq!(backend(&intel, name).availability, Availability::Unknown);
+        }
+
+        let mut no_driver: ProbeEvidence =
+            serde_json::from_str(include_str!("../tests/fixtures/hardware/intel.json")).unwrap();
+        no_driver.intel_compute_runtime = false;
+        assert_eq!(
+            backend(&from_evidence(no_driver), "openvino").availability,
+            Availability::Unknown,
+            "an Intel GPU without its compute runtime cannot run the OpenVINO GPU plugin"
+        );
+        let mut runtime_without_gpu: ProbeEvidence =
+            serde_json::from_str(include_str!("../tests/fixtures/hardware/cpu.json")).unwrap();
+        runtime_without_gpu.intel_compute_runtime = true;
+        assert_eq!(
+            backend(&from_evidence(runtime_without_gpu), "openvino").availability,
+            Availability::Unknown
+        );
+    }
+
+    #[test]
+    fn rocm_versions_must_be_plain_release_labels() {
+        assert!(is_version_label("10.0.1-70"));
+        assert!(is_version_label("6.4.1"));
+        assert!(!is_version_label(""));
+        assert!(!is_version_label("rocm 10.0"));
+        assert!(!is_version_label("v10.0"));
+        assert!(!is_version_label(&"1".repeat(33)));
     }
 
     #[test]

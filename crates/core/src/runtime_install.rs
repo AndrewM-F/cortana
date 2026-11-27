@@ -530,6 +530,60 @@ impl RuntimeRegistry {
         Ok(plan)
     }
 
+    /// Build the host profile for `backend` from probe evidence alone.
+    ///
+    /// The accelerator ABI is attached only when the probe positively shows
+    /// what the pinned bundle needs: one Apple unified GPU for Metal, a Vulkan
+    /// device for Vulkan, an AMD agent on the bundle's ROCm release line for
+    /// ROCm, and an Intel GPU with its compute runtime for the bundled
+    /// OpenVINO. Anything else leaves the ABI unset, so `resolve` refuses.
+    /// CUDA also needs a driver branch and is not derived here.
+    pub fn verified_host(
+        &self,
+        report: &crate::hardware::HardwareReport,
+        backend: RuntimeBackend,
+    ) -> Result<RuntimeHostProfile> {
+        use crate::hardware::Availability;
+        let (os, architecture) = match (report.os.as_str(), report.arch.as_str()) {
+            ("linux", "x86_64") => (RuntimeOperatingSystem::Linux, RuntimeArchitecture::X86_64),
+            ("linux", "aarch64") => (RuntimeOperatingSystem::Linux, RuntimeArchitecture::Aarch64),
+            ("macos", "x86_64") => (RuntimeOperatingSystem::Macos, RuntimeArchitecture::X86_64),
+            ("macos", "aarch64") => (RuntimeOperatingSystem::Macos, RuntimeArchitecture::Aarch64),
+            ("windows", "x86_64") => (RuntimeOperatingSystem::Windows, RuntimeArchitecture::X86_64),
+            _ => bail!("no pinned runtime is published for this host"),
+        };
+        let probed = |name: &str| {
+            report
+                .backends
+                .iter()
+                .find(|entry| entry.name == name && entry.availability == Availability::Available)
+        };
+        let abi = self.lookup(os, architecture, backend)?.package.backend_abi;
+        let verified = match backend {
+            RuntimeBackend::Cpu | RuntimeBackend::Cuda => false,
+            RuntimeBackend::Metal => {
+                probed("metal").is_some()
+                    && matches!(report.gpus.as_slice(), [gpu] if gpu.vendor == "apple" && gpu.unified_memory)
+            }
+            RuntimeBackend::Vulkan => probed("vulkan").is_some(),
+            RuntimeBackend::Rocm => abi.strip_prefix("rocm-").is_some_and(|line| {
+                probed("rocm")
+                    .and_then(|entry| entry.version.as_deref())
+                    .and_then(|version| version.strip_prefix(line))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
+            }),
+            RuntimeBackend::Openvino => {
+                probed("openvino").is_some() && report.gpus.iter().any(|gpu| gpu.vendor == "intel")
+            }
+        };
+        Ok(RuntimeHostProfile {
+            os,
+            architecture,
+            verified_backend_abi: verified.then_some(abi),
+            driver_major: None,
+        })
+    }
+
     /// Identify the owned package without claiming that the backend can run.
     pub fn inspection_plan(
         &self,
@@ -2475,6 +2529,220 @@ mod tests {
                 .expect_err("Windows ROCm is explicitly unsupported")
                 .to_string()
                 .contains("official ROCm support matrix")
+        );
+    }
+
+    fn probed(
+        raw: &str,
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> crate::hardware::HardwareReport {
+        let mut evidence: serde_json::Value = serde_json::from_str(raw).unwrap();
+        change(&mut evidence);
+        let backends = |names: &[(&str, Option<&str>)]| {
+            names
+                .iter()
+                .map(|(name, version)| {
+                    serde_json::json!({"name": name, "availability": "available", "version": version})
+                })
+                .collect::<Vec<_>>()
+        };
+        let os = evidence["os"].as_str().unwrap().to_owned();
+        let available: Vec<(&str, Option<&str>)> = match evidence["backend"].as_str().unwrap() {
+            "metal" => vec![("cpu", None), ("metal", None), ("mlx", None)],
+            "vulkan" => vec![("cpu", None), ("vulkan", None)],
+            "rocm" => vec![("cpu", None), ("rocm", evidence["rocm_version"].as_str())],
+            "openvino" => vec![("cpu", None), ("openvino", None)],
+            _ => vec![("cpu", None)],
+        };
+        serde_json::from_value(serde_json::json!({
+            "contract_version": crate::hardware::HARDWARE_CONTRACT_VERSION,
+            "os": os,
+            "arch": evidence["arch"],
+            "cpu": {"model": null, "logical_cores": 8},
+            "memory": {"total_bytes": null, "available_bytes": null},
+            "disk_available_bytes": null,
+            "gpus": if evidence["gpus"].is_null() { serde_json::json!([]) } else { evidence["gpus"].clone() },
+            "backends": backends(&available),
+            "warnings": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn each_accelerator_backend_has_a_probe_verified_install_plan() {
+        let registry = RuntimeRegistry::bundled().unwrap();
+        let gpu = |vendor: &str, unified: bool| {
+            serde_json::json!([{"vendor": vendor, "model": "Synthetic GPU",
+                "total_memory_bytes": null, "available_memory_bytes": null,
+                "unified_memory": unified}])
+        };
+        let cases = [
+            (
+                "linux",
+                RuntimeBackend::Vulkan,
+                "vulkan",
+                gpu("amd", false),
+                None,
+                "llama.cpp-linux-x86_64-vulkan",
+                "llama-b12374-bin-ubuntu-vulkan-x64.tar.gz",
+            ),
+            (
+                "windows",
+                RuntimeBackend::Vulkan,
+                "vulkan",
+                gpu("nvidia", false),
+                None,
+                "llama.cpp-windows-x86_64-vulkan",
+                "llama-b12374-bin-win-vulkan-x64.zip",
+            ),
+            (
+                "linux",
+                RuntimeBackend::Rocm,
+                "rocm",
+                gpu("amd", false),
+                Some("10.0.1-70"),
+                "llama.cpp-linux-x86_64-rocm",
+                "llama-b12374-bin-ubuntu-rocm-10.0-x64.tar.gz",
+            ),
+            (
+                "linux",
+                RuntimeBackend::Openvino,
+                "openvino",
+                gpu("intel", false),
+                None,
+                "llama.cpp-linux-x86_64-openvino",
+                "llama-b12374-bin-ubuntu-openvino-2026.4.1-x64.tar.gz",
+            ),
+            (
+                "windows",
+                RuntimeBackend::Openvino,
+                "openvino",
+                gpu("intel", false),
+                None,
+                "llama.cpp-windows-x86_64-openvino",
+                "llama-b12374-bin-win-openvino-2026.4.1-x64.zip",
+            ),
+        ];
+        for (os, backend, probe, gpus, rocm_version, id, archive) in cases {
+            let report = probed(r#"{"arch": "x86_64"}"#, |value| {
+                value["os"] = os.into();
+                value["backend"] = probe.into();
+                value["gpus"] = gpus.clone();
+                value["rocm_version"] = rocm_version.into();
+            });
+            let host = registry.verified_host(&report, backend).unwrap();
+            let plan = registry
+                .resolve(&host, backend)
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert_eq!(plan.id(), id);
+            let pins: Vec<_> = plan.archives().collect();
+            assert_eq!(pins.len(), 1, "{id}");
+            assert_eq!(pins[0].name, archive);
+            assert!(is_sha256(&pins[0].sha256));
+            let executable = plan
+                .required_executable()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(executable.ends_with(if os == "windows" {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            }));
+
+            let cpu_only = probed(r#"{"arch": "x86_64"}"#, |value| {
+                value["os"] = os.into();
+                value["backend"] = "cpu".into();
+                value["gpus"] = gpus.clone();
+            });
+            let unverified = registry.verified_host(&cpu_only, backend).unwrap();
+            assert_eq!(unverified.verified_backend_abi, None, "{id}");
+            assert!(
+                registry.resolve(&unverified, backend).is_err(),
+                "{id} without probe evidence"
+            );
+        }
+
+        let mac = probed(
+            r#"{"os": "macos", "arch": "aarch64", "backend": "metal"}"#,
+            |value| {
+                value["gpus"] = gpu("apple", true);
+            },
+        );
+        let metal = registry.verified_host(&mac, RuntimeBackend::Metal).unwrap();
+        assert_eq!(
+            registry
+                .resolve(&metal, RuntimeBackend::Metal)
+                .unwrap()
+                .id(),
+            "llama.cpp-macos-aarch64-metal"
+        );
+        let external = probed(
+            r#"{"os": "macos", "arch": "aarch64", "backend": "metal"}"#,
+            |value| {
+                value["gpus"] = gpu("amd", false);
+            },
+        );
+        assert_eq!(
+            registry
+                .verified_host(&external, RuntimeBackend::Metal)
+                .unwrap()
+                .verified_backend_abi,
+            None
+        );
+    }
+
+    #[test]
+    fn rocm_plans_require_the_bundle_release_line_and_a_supported_os() {
+        let registry = RuntimeRegistry::bundled().unwrap();
+        let amd = serde_json::json!([{"vendor": "amd", "model": "Synthetic GPU",
+            "total_memory_bytes": null, "available_memory_bytes": null, "unified_memory": false}]);
+        for (version, accepted) in [
+            (Some("10.0"), true),
+            (Some("10.0.1-70"), true),
+            (Some("10.01"), false),
+            (Some("6.4.1"), false),
+            (Some("10.1.0"), false),
+            (None, false),
+        ] {
+            let report = probed(
+                r#"{"os": "linux", "arch": "x86_64", "backend": "rocm"}"#,
+                |value| {
+                    value["gpus"] = amd.clone();
+                    value["rocm_version"] = version.into();
+                },
+            );
+            let host = registry
+                .verified_host(&report, RuntimeBackend::Rocm)
+                .unwrap();
+            assert_eq!(
+                registry.resolve(&host, RuntimeBackend::Rocm).is_ok(),
+                accepted,
+                "{version:?}"
+            );
+        }
+        let windows = probed(
+            r#"{"os": "windows", "arch": "x86_64", "backend": "rocm"}"#,
+            |value| {
+                value["gpus"] = amd.clone();
+                value["rocm_version"] = "10.0.1".into();
+            },
+        );
+        assert!(
+            registry
+                .verified_host(&windows, RuntimeBackend::Rocm)
+                .expect_err("Windows ROCm stays unpublished")
+                .to_string()
+                .contains("official ROCm support matrix")
+        );
+        let unknown = probed(
+            r#"{"os": "freebsd", "arch": "x86_64", "backend": "cpu"}"#,
+            |_| {},
+        );
+        assert!(
+            registry
+                .verified_host(&unknown, RuntimeBackend::Cpu)
+                .is_err()
         );
     }
 

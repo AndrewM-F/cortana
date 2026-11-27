@@ -1,0 +1,19 @@
+{
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu_model": "Synthetic fixture CPU",
+  "logical_cores": 8,
+  "total_memory_bytes": 34359738368,
+  "available_memory_bytes": 17179869184,
+  "disk_available_bytes": 107374182400,
+  "amd_gpus": [
+    {
+      "vendor": "intel",
+      "model": "Intel Arc A770",
+      "total_memory_bytes": null,
+      "available_memory_bytes": null,
+      "unified_memory": false
+    }
+  ],
+  "intel_compute_runtime": true
+}

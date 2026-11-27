@@ -15,5 +15,6 @@
       "unified_memory": false
     }
   ],
-  "rocm_info": "Name: gfx1100\n"
+  "rocm_info": "Name: gfx1100\n",
+  "rocm_version": "10.0.1-70"
 }
