@@ -499,12 +499,12 @@ jobs:
             }
             exit 0
 
-  # Stays on CircleCI's macOS image: stage-mlx-runtime.mjs approves the pinned MLX macros only on
-  # the reviewed Xcode 26.6, and the self-hosted Mac has Xcode 27.2.
+  # The pinned MLX macros are reviewed on Xcode 27.2 as well as 26.6 (stage-mlx-runtime.mjs), so the
+  # job runs on the self-hosted Apple silicon Mac, which has 27.2 selected. The workspace it exports
+  # is removed again afterwards: the shared Mac must not keep it.
   desktop-prepare-mlx-macos:
-    macos:
-      xcode: 26.6.0
-    resource_class: m4pro.medium
+    machine: true
+    resource_class: adea-ai/macos
     steps:
       - checkout:
           method: full
@@ -515,6 +515,8 @@ jobs:
       - persist_to_workspace:
           root: /tmp/cortana-mlx-export
           paths: [cortana-mlx]
+      - macos-runner-cleanup:
+          paths: /tmp/cortana-mlx-export
 
   # The self-hosted Apple silicon Mac (see macos-runner-setup); it builds with the sealed MLX
   # workspace the producer above handed off, so it needs no particular Xcode.

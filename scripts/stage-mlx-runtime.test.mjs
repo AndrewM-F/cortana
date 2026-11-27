@@ -458,6 +458,21 @@ test('macro approval fails closed for an unreviewed lock or unverified job conte
   )
 })
 
+test('macro approval accepts the self-hosted Mac Xcode 27.2', (t) => {
+  const { options } = macroFixture(t)
+  assert.throws(
+    () =>
+      buildAndStageMlxRuntime({
+        ...options,
+        xcodeVersion: () => 'Xcode 27.2\nBuild version 27B52\n',
+        execute: () => {
+          throw new Error('simulated build error')
+        },
+      }),
+    /simulated build error/
+  )
+})
+
 test('macro approval refuses an unreviewed Xcode toolchain before compile', (t) => {
   const { options } = macroFixture(t)
   assert.throws(
@@ -467,6 +482,6 @@ test('macro approval refuses an unreviewed Xcode toolchain before compile', (t) 
         xcodeVersion: () => 'Xcode 27.0\nBuild version 18A100\n',
         execute: () => assert.fail('unreviewed toolchain must not build'),
       }),
-    /requires reviewed Xcode 26[.]6/
+    /requires reviewed Xcode 26[.]6 or 27[.]2/
   )
 })
