@@ -116,6 +116,8 @@ describe("Cortana's own client graph", () => {
       'src/components/composites/about-dialog/about-dialog.tsx',
       'src/components/composites/update-dialog/update-dialog.tsx',
       'src/components/composites/help-center/help-center.tsx',
+      // Settings lazy-loads ConnectorsSection, which renders CatalogBrowser.
+      'src/components/composites/catalog-browser/catalog-browser.tsx',
       // Overlays the shell and Settings open and close.
       'src/components/ui/dialog/dialog.tsx',
       'src/components/ui/tooltip/tooltip.tsx',
@@ -136,7 +138,6 @@ describe("Cortana's own client graph", () => {
       'src/components/ui/combobox/value-combobox.tsx',
       'src/components/ui/calendar/calendar.tsx',
       'src/components/ui/annotation-surface/annotation-surface.tsx',
-      'src/components/composites/catalog-browser/catalog-browser.tsx',
       'src/components/conversation/index.ts',
     ])
       expect(files).not.toContain(unreached)
