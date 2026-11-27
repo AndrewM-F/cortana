@@ -14,8 +14,9 @@ use super::{
     command_requires_sync_lock, configured_connector_command, context_bundle,
     ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings,
     ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory,
-    require_sync_validation, sync_source_documents, validate_configured_source,
-    validate_connector_spool, validation_overrides, write_bounded_candidate_json,
+    normalize_documents, require_sync_validation, sync_source_documents,
+    validate_configured_source, validate_connector_spool, validation_overrides,
+    write_bounded_candidate_json,
 };
 #[cfg(unix)]
 use super::{private_file, run_connector_to_spool};
@@ -208,6 +209,9 @@ async fn connector_spool_validation_rejects_snapshots_over_the_document_budget()
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -266,6 +270,9 @@ fn bounded_validation_caps_builtin_drive_without_mutating_cache() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -297,6 +304,97 @@ fn bounded_validation_caps_builtin_drive_without_mutating_cache() {
 }
 
 #[test]
+fn website_sources_pass_urls_allowlist_and_page_budget() {
+    let config = Config::default();
+    let mut source = filesystem_source("docs-site");
+    source.kind = "website".into();
+    source.root = None;
+    source.max_documents = Some(40);
+    source.urls = vec!["https://docs.example.test/sitemap.xml".into()];
+    source.allowed_domains = vec![".example.test".into()];
+    let command = configured_connector_command(&config, &source, None, false)
+        .expect("website connector command");
+    let subcommand = command
+        .iter()
+        .position(|argument| argument == "website")
+        .expect("website subcommand");
+    assert_eq!(
+        command[subcommand + 1..].to_vec(),
+        [
+            "--url",
+            "https://docs.example.test/sitemap.xml",
+            "--allow-domain",
+            ".example.test",
+            "--max-pages",
+            "40"
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+    source.urls.clear();
+    assert!(configured_connector_command(&config, &source, None, false).is_err());
+}
+
+#[test]
+fn drive_permission_acl_reaches_the_connector_and_fails_closed() {
+    let config = Config::default();
+    let mut source = filesystem_source("work-drive");
+    source.kind = "google-drive".into();
+    source.root = None;
+    source.token = Some("/tmp/google-token.json".into());
+    source.permission_acl = true;
+    let command = configured_connector_command(&config, &source, None, false)
+        .expect("Drive connector command");
+    let subcommand = command
+        .iter()
+        .position(|argument| argument == "google-drive")
+        .expect("Drive connector subcommand");
+    assert!(command[subcommand + 1..].contains(&"--permission-acl".to_string()));
+
+    let mut mapped = Document {
+        source: "google-drive".into(),
+        source_id: "shared".into(),
+        title: "Shared".into(),
+        content: "body".into(),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: vec!["google-drive:user:alice@example.test".into()],
+        metadata: serde_json::json!({}),
+    };
+    let mut unmapped = mapped.clone();
+    unmapped.source_id = "unmapped".into();
+    unmapped.acl = Vec::new();
+    let mut documents = [mapped.clone(), unmapped];
+    normalize_documents(&mut documents, &source);
+    assert_eq!(documents[0].acl, mapped.acl);
+    assert_eq!(
+        documents[1].acl,
+        vec!["google-drive:restricted".to_string()]
+    );
+    // Only the restricted file is hidden from Alice; Bob sees neither.
+    let alice = ["google-drive:user:alice@example.test".to_string()];
+    let bob = ["google-drive:user:bob@example.test".to_string()];
+    assert!(cortana::auth::acl_allows(&documents[0].acl, &alice));
+    assert!(!cortana::auth::acl_allows(&documents[1].acl, &alice));
+    assert!(!cortana::auth::acl_allows(&documents[0].acl, &bob));
+
+    mapped.acl.clear();
+    source.permission_acl = false;
+    let mut documents = [mapped];
+    normalize_documents(&mut documents, &source);
+    assert_eq!(
+        documents[0].acl,
+        vec!["work".to_string()],
+        "off keeps the source ACL"
+    );
+
+    source.kind = "gmail".into();
+    source.permission_acl = true;
+    assert!(configured_connector_command(&config, &source, None, false).is_err());
+}
+
+#[test]
 fn bounded_sync_caps_builtin_drive_without_no_cache() {
     let config = Config::default();
     let source = SourceConfig {
@@ -321,6 +419,9 @@ fn bounded_sync_caps_builtin_drive_without_no_cache() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -383,6 +484,9 @@ fn github_connector_commands_include_only_explicit_repositories() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -437,6 +541,9 @@ fn external_connector_commands_never_receive_budget_flags() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -488,6 +595,9 @@ fn recurring_sync_requires_current_validation_for_each_enabled_source() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -562,6 +672,9 @@ fn recurring_sync_requires_a_fresh_validation_not_just_a_successful_one() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -629,6 +742,9 @@ fn filesystem_source(name: &str) -> SourceConfig {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: Some(25),
         max_bytes: Some(1024),
         max_duration_seconds: Some(60),
@@ -923,6 +1039,9 @@ async fn filesystem_validation_records_a_partial_scope_only_when_sampled() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: None,
         max_bytes: None,
         max_duration_seconds: None,
@@ -1243,6 +1362,9 @@ async fn validate_source_cancellation_terminates_connector() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: Some(1),
         max_bytes: Some(1024),
         max_duration_seconds: Some(30),
@@ -1730,6 +1852,9 @@ async fn connector_polling_does_not_block_other_async_tasks() {
         query: None,
         labels: Vec::new(),
         max_content_chars: None,
+        permission_acl: false,
+        urls: Vec::new(),
+        allowed_domains: Vec::new(),
         max_documents: Some(1),
         max_bytes: Some(1024),
         max_duration_seconds: Some(2),

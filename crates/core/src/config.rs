@@ -32,6 +32,7 @@ const SUPPORTED_SOURCE_KINDS: &[&str] = &[
     "gitlab-activity",
     "slack",
     "discord",
+    "website",
     "external",
 ];
 
@@ -567,6 +568,20 @@ pub struct SourceConfig {
     pub labels: Vec<String>,
     #[serde(default)]
     pub max_content_chars: Option<usize>,
+    /// Google Drive only: each document's ACL is the file's Drive sharing
+    /// (`google-drive:user:<email>`, `google-drive:group:<email>`,
+    /// `google-drive:domain:<domain>`, `google-drive:anyone`), and a file
+    /// whose sharing cannot be read is `google-drive:restricted`, so a shared
+    /// store shows each file only to principals granted one of its labels.
+    #[serde(default)]
+    pub permission_acl: bool,
+    /// Website only: sitemap (`.xml`, `.xml.gz`) or page URLs to crawl.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Website only: hosts the crawl may fetch; `.example.com` also allows
+    /// subdomains. Defaults to the hosts of `urls`.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
     #[serde(default)]
     pub max_documents: Option<usize>,
     #[serde(default)]
@@ -1275,6 +1290,48 @@ fn validate_source_definitions(config: &Config) -> Result<()> {
             "source `{}` requires a non-empty project",
             source.name
         );
+        if source.kind == "website" {
+            anyhow::ensure!(
+                !source.enabled || !source.urls.is_empty(),
+                "source `{}` requires at least one sitemap or page URL",
+                source.name
+            );
+            anyhow::ensure!(
+                source.urls.len() <= 64 && source.allowed_domains.len() <= 64,
+                "source `{}` configures too many URLs or allowed domains",
+                source.name
+            );
+            for url in &source.urls {
+                anyhow::ensure!(
+                    reqwest::Url::parse(url).is_ok_and(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.host_str().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    }),
+                    "source `{}` has an invalid website URL `{url}`; use an absolute http(s) URL",
+                    source.name
+                );
+            }
+            for domain in &source.allowed_domains {
+                let host = domain.strip_prefix('.').unwrap_or(domain);
+                anyhow::ensure!(
+                    !host.is_empty()
+                        && host.len() <= 253
+                        && host
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')),
+                    "source `{}` has an invalid allowed domain `{domain}`",
+                    source.name
+                );
+            }
+        } else {
+            anyhow::ensure!(
+                source.urls.is_empty() && source.allowed_domains.is_empty(),
+                "source `{}` may configure urls and allowed_domains only for website sources",
+                source.name
+            );
+        }
         if source.kind == "github" {
             if source.enabled {
                 anyhow::ensure!(
@@ -1798,6 +1855,30 @@ mod tests {
     }
 
     #[test]
+    fn website_sources_validate_urls_and_allowlist() {
+        let parse = |source: &str| -> Result<()> {
+            let config: Config = toml::from_str(&format!("[[sources]]\n{source}"))?;
+            validate_source_definitions(&config)
+        };
+        parse(
+            "name = \"docs\"\nkind = \"website\"\nurls = [\"https://docs.example.test/sitemap.xml\"]\nallowed_domains = [\".example.test\"]",
+        )
+        .expect("valid website source");
+        let invalid = [
+            "name = \"docs\"\nkind = \"website\"",
+            "name = \"docs\"\nkind = \"website\"\nurls = [\"file:///etc/hosts\"]",
+            "name = \"docs\"\nkind = \"website\"\nurls = [\"https://user:secret@docs.example.test/\"]",
+            "name = \"docs\"\nkind = \"website\"\nurls = [\"https://docs.example.test/\"]\nallowed_domains = [\"bad domain\"]",
+            "name = \"notes\"\nkind = \"filesystem\"\nroot = \"/tmp\"\nurls = [\"https://docs.example.test/\"]",
+        ];
+        for source in invalid {
+            assert!(parse(source).is_err(), "{source}");
+        }
+        // Disabled sources may be saved before they are configured.
+        parse("name = \"docs\"\nkind = \"website\"\nenabled = false").expect("disabled draft");
+    }
+
+    #[test]
     fn managed_worker_uses_exactly_one_runtime_descriptor() {
         let mut config = serde_json::json!({
             "selection": {
@@ -2054,6 +2135,9 @@ mod tests {
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
@@ -2106,6 +2190,9 @@ mod tests {
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
@@ -2356,6 +2443,9 @@ mod tests {
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
@@ -2425,6 +2515,9 @@ mod tests {
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
@@ -2465,6 +2558,9 @@ mod tests {
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
