@@ -9,3 +9,4 @@ pub mod memory_evaluation;
 pub mod reflection;
 pub mod rerank;
 pub mod retrieval;
+pub mod vector_backends;

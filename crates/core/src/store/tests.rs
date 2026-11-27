@@ -9349,6 +9349,108 @@ fn vector_cache_returns_the_uncached_ranking() {
     );
 }
 
+/// Vectors clustered around `topics` centres, as a real corpus's are.
+fn clustered_vectors(seed: u64, count: usize, dimension: usize, topics: usize) -> Vec<Vec<f32>> {
+    let centres = test_vectors(seed, topics, dimension);
+    let noise = test_vectors(seed ^ 0xa5a5, count, dimension);
+    noise
+        .into_iter()
+        .enumerate()
+        .map(|(index, noise)| {
+            centres[(index * 7919) % topics]
+                .iter()
+                .zip(noise)
+                .map(|(centre, noise)| centre + 0.5 * noise)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn approximate_vector_index_keeps_recall_and_acl_scope() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let vectors = clustered_vectors(0xa11, 3_000, 32, 40);
+    for (index, chunk_vectors) in vectors.chunks(3).enumerate() {
+        let mut document = document(&format!("doc-{index:04}"), "text");
+        document.project = ["alpha", "beta"][index % 2].into();
+        document.acl = match index % 3 {
+            0 => Vec::new(),
+            1 => vec!["team-a".into()],
+            _ => vec!["team-b".into()],
+        };
+        let chunks = chunk_vectors
+            .iter()
+            .enumerate()
+            .map(|(ordinal, vector)| (format!("chunk {index} {ordinal}"), vector.clone()))
+            .collect::<Vec<_>>();
+        store.upsert(&document, &chunks).expect("upsert");
+    }
+    store
+        .configure_vector_cache(true, std::time::Duration::from_secs(600))
+        .expect("enable cache");
+    store.configure_vector_ann_synchronous(1_000);
+    let queries = clustered_vectors(0xa11, 30, 32, 40)
+        .into_iter()
+        .map(|vector| vector.iter().map(|value| value * 1.01).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let principals: [&[String]; 2] = [&["*".into()], &["team-a".into()]];
+    let mut found = 0_usize;
+    let mut wanted = 0_usize;
+    for query in &queries {
+        for principal in principals {
+            for project in [None, Some("beta")] {
+                let approximate = store
+                    .semantic_ids_scoped(query, project, None, 10, principal)
+                    .expect("approximate");
+                assert!(store.vector_cache.ann_ready(), "the index was built");
+                let exact = store
+                    .semantic_ids_exact_scoped(query, project, None, 10, principal)
+                    .expect("exact");
+                let in_scope = store
+                    .semantic_ids_exact_scoped(query, project, None, 10_000, principal)
+                    .expect("everything in scope")
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<HashSet<_>>();
+                assert!(
+                    approximate.iter().all(|(id, _)| in_scope.contains(id)),
+                    "the index never widens the scope"
+                );
+                let approximate = approximate
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<HashSet<_>>();
+                wanted += exact.len();
+                found += exact
+                    .iter()
+                    .filter(|(id, _)| approximate.contains(id))
+                    .count();
+                // A limit past the corpus probes every partition: exact.
+                assert_eq!(
+                    store
+                        .semantic_ids_scoped(query, project, None, 2_000, principal)
+                        .expect("approximate, every candidate"),
+                    store
+                        .semantic_ids_exact_scoped(query, project, None, 2_000, principal)
+                        .expect("exact, every candidate"),
+                );
+            }
+        }
+    }
+    let recall = found as f64 / wanted as f64;
+    assert!(recall >= 0.99, "recall@10 {recall:.4} is below 0.99");
+
+    store.configure_vector_ann_synchronous(0);
+    store
+        .semantic_ids_scoped(&queries[0], None, None, 10, &["*".into()])
+        .expect("search");
+    assert!(
+        !store.vector_cache.ann_ready(),
+        "turning it off drops the index"
+    );
+}
+
 #[test]
 fn vector_cache_follows_writes_from_any_writer() {
     let directory = tempdir().expect("temporary directory");

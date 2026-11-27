@@ -31,6 +31,7 @@ use crate::memory::{self, MemoryInput, MemoryRecord, MemorySearchResult, MemoryS
 use crate::model::{Document, StoredChunk};
 use crate::observation::{self, ObservationCandidate, ObservationCandidateInput};
 
+mod ann;
 mod audit;
 mod backup;
 mod cache_hits;
@@ -43,6 +44,7 @@ mod locking;
 mod memories;
 mod memory_candidates;
 mod migrations;
+mod remote_vectors;
 mod search;
 mod stats;
 mod sync_state;
@@ -57,6 +59,9 @@ pub use self::doctor::{
     probe_database, probe_database_integrity, probe_database_integrity_with_generation,
 };
 pub use self::locking::{RecoverAfterPanic, lock_recovering};
+pub use self::remote_vectors::{
+    RemoteVectorPlan, RemoteVectorRecord, RemoteVectorSearch, remote_id, remote_namespace,
+};
 pub use self::vector_cache::DEFAULT_VECTOR_CACHE_IDLE;
 
 use self::audit::record_audit_in_transaction;
@@ -203,6 +208,9 @@ pub struct Store {
     /// Opt-in in-memory vector scan inputs; see `vector_cache`.
     vector_cache: Arc<vector_cache::VectorCache>,
     vector_index: Arc<dyn VectorIndex>,
+    /// A remote index semantic search asks for candidates; see
+    /// `remote_vectors`. `None` searches locally.
+    remote_vectors: Arc<std::sync::RwLock<Option<Arc<dyn RemoteVectorSearch>>>>,
     code_branch: Option<CodeBranch>,
 }
 
@@ -1087,6 +1095,7 @@ impl Store {
             memory_max_active: Arc::new(AtomicUsize::new(memory::DEFAULT_MEMORY_MAX_ACTIVE)),
             vector_cache: Arc::new(vector_cache::VectorCache::new()),
             vector_index: Arc::new(SqliteVectorIndex),
+            remote_vectors: Arc::default(),
             code_branch: None,
         })
     }
@@ -1152,6 +1161,30 @@ impl Store {
         );
         self.vector_cache.configure(enabled, idle);
         Ok(())
+    }
+
+    /// Partition cached snapshots of at least 50,000 vectors into an
+    /// approximate nearest-neighbour index, built in the background after
+    /// the cache loads. Searches then score only the partitions nearest the
+    /// query before the exact rescoring. Needs the vector cache; off by
+    /// default.
+    pub fn configure_vector_ann(&self, enabled: bool) {
+        self.vector_cache.configure_ann(
+            if enabled {
+                ann::DEFAULT_ANN_MIN_ROWS
+            } else {
+                0
+            },
+            false,
+        );
+    }
+
+    /// [`Store::configure_vector_ann`] with an explicit row threshold (zero
+    /// is off), building the index on the loading search's thread. For tests
+    /// and benchmarks.
+    #[doc(hidden)]
+    pub fn configure_vector_ann_synchronous(&self, min_rows: usize) {
+        self.vector_cache.configure_ann(min_rows, true);
     }
 
     /// Bytes the loaded vector cache holds; zero when off or released.

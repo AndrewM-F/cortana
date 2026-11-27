@@ -49,6 +49,19 @@ impl Store {
                 principal_acl,
             );
         }
+        if let Some(remote) = self.remote_vector_search() {
+            // Candidates from the remote index, scope, ACL and exact scores
+            // from here. Its errors fail the search; retrieval then ranks
+            // lexically and reports itself degraded.
+            return self.remote_semantic_ids_scoped(
+                remote.as_ref(),
+                query_embedding,
+                project,
+                source,
+                limit,
+                principal_acl,
+            );
+        }
         let reader = self.reader();
         // The ACL preload, the scan and the rescoring read one snapshot.
         let connection = reader.unchecked_transaction()?;
@@ -80,6 +93,7 @@ impl Store {
                 query_norm,
                 project.is_some() || source.is_some(),
                 &visible,
+                keep,
                 |score, chunk_rowid| prefilter.offer(score, chunk_rowid),
                 |chunk_rowid| rescore_always.push(chunk_rowid),
             );
@@ -642,7 +656,7 @@ pub(super) fn register_lexical_scope_function(connection: &Connection) -> Result
 
 /// Keep `(id, score)` if it belongs in the best `limit` seen so far. The
 /// id is allocated only when the row is kept.
-fn offer_semantic_candidate(
+pub(super) fn offer_semantic_candidate(
     best: &mut BinaryHeap<Reverse<SemanticCandidate>>,
     limit: usize,
     id: &str,
@@ -670,7 +684,9 @@ fn offer_semantic_candidate(
 }
 
 /// Best first; equal scores by id.
-fn ranked_semantic_candidates(best: BinaryHeap<Reverse<SemanticCandidate>>) -> Vec<(String, f32)> {
+pub(super) fn ranked_semantic_candidates(
+    best: BinaryHeap<Reverse<SemanticCandidate>>,
+) -> Vec<(String, f32)> {
     let mut ranked = best
         .into_iter()
         .map(|Reverse(candidate)| (candidate.id, candidate.score))
@@ -796,7 +812,7 @@ impl Visibility {
     }
 }
 
-struct SemanticCandidate {
+pub(super) struct SemanticCandidate {
     id: String,
     score: f32,
 }
