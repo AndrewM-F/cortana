@@ -21,8 +21,8 @@ use crate::auth::acl_allows;
 use crate::chunking::{CHUNKING_CONTRACT_VERSION, ChunkSpec};
 use crate::classification::{self, CandidateClassification};
 use crate::code_intelligence::{
-    CodeRelation, CodeSymbolFilters, ParseLimits, ParseOutput, RelationKind, RelationOrigin,
-    RelationPage, RelationQuery, SymbolSearchHit, parse_document, parser_cache_key,
+    CodeParser, CodeRelation, CodeSymbolFilters, ParseLimits, ParseOutput, RelationKind,
+    RelationOrigin, RelationPage, RelationQuery, SymbolSearchHit, TreeSitterParser,
 };
 use crate::consolidation::{
     self, ConsolidationDecision, ConsolidationOutcome, ConsolidationPolicy, PolicyContext,
