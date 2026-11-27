@@ -33,6 +33,8 @@ const MAX_ENTRIES = 4096
 
 // Review a replacement lock and macro source together. The digest binds the entire
 // resolved graph, including its swift-syntax compiler-plugin dependency.
+// Reviewed toolchains: 26.6 (CircleCI's hosted macOS image) and 27.2 (the self-hosted
+// Apple silicon Mac). Adding a version here is the review decision, not a convenience.
 const REVIEWED_MACRO_LOCK_SHA256 =
   'd9d6d784ae451cc1308707870cfb92cd7a7b59d92ad08c038b41da122e5a823c'
 const REVIEWED_MACRO = {
@@ -103,10 +105,11 @@ export function buildAndStageMlxRuntime({
   try {
     const childEnv = macroBuildEnvironment(lock, derivedData, env)
     if (childEnv) {
-      const version = /^Xcode (26[.]6(?:[.]0)?)\r?\nBuild version [A-Za-z0-9]+\s*$/u.exec(
+      const version = /^Xcode (26[.]6|27[.]2)(?:[.]0)?\r?\nBuild version [A-Za-z0-9]+\s*$/u.exec(
         xcodeVersion()
       )
-      if (!version) throw new Error('Pinned MLX macro approval requires reviewed Xcode 26.6')
+      if (!version)
+        throw new Error('Pinned MLX macro approval requires reviewed Xcode 26.6 or 27.2')
       console.log(`MLX Xcode version: ${version[1]}; lock: ${REVIEWED_MACRO_LOCK_SHA256}`)
     }
     // mlx-swift's Cmlx target obtains default.metallib from Xcode's Metal
