@@ -43,6 +43,7 @@ const SOURCE_KINDS: &[&str] = &[
     "github",
     "slack",
     "discord",
+    "website",
     "external",
 ];
 
@@ -176,6 +177,17 @@ pub struct SourceSettings {
     pub query: Option<String>,
     pub labels: Vec<String>,
     pub max_content_chars: Option<usize>,
+    /// Google Drive only: each document's ACL is the file's Drive sharing, and
+    /// a file whose sharing cannot be read is `google-drive:restricted`.
+    #[serde(default)]
+    pub permission_acl: bool,
+    /// Website only: sitemap (`.xml`, `.xml.gz`) or page URLs to crawl.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Website only: hosts the crawl may fetch; `.example.com` also allows
+    /// subdomains. Empty means the hosts of `urls`.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
     pub max_documents: Option<usize>,
     pub max_bytes: Option<u64>,
     pub max_duration_seconds: Option<u64>,
@@ -1543,6 +1555,12 @@ fn configured_sources(root: &Table) -> Vec<SourceSettings> {
                         query: table_optional_string(item, "query"),
                         labels: table_string_array(item, "labels"),
                         max_content_chars: table_optional_usize(item, "max_content_chars"),
+                        permission_acl: item
+                            .get("permission_acl")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        urls: table_string_array(item, "urls"),
+                        allowed_domains: table_string_array(item, "allowed_domains"),
                         max_documents: table_optional_usize(item, "max_documents"),
                         max_bytes: table_optional_u64(item, "max_bytes"),
                         max_duration_seconds: table_optional_u64(item, "max_duration_seconds"),
@@ -2237,6 +2255,13 @@ fn apply_sources(root: &mut Table, sources: &[SourceSettings]) {
                     "max_content_chars",
                     source.max_content_chars.map(|value| value as i64),
                 );
+                if source.permission_acl {
+                    table.insert("permission_acl".into(), Value::Boolean(true));
+                } else {
+                    table.remove("permission_acl");
+                }
+                set_table_string_array(&mut table, "urls", &source.urls);
+                set_table_string_array(&mut table, "allowed_domains", &source.allowed_domains);
                 set_table_optional_integer(
                     &mut table,
                     "max_documents",
@@ -2864,6 +2889,7 @@ fn validate_sources(
                 source.name
             ));
         }
+        validate_website_fields(source)?;
         if source.kind == "github" {
             for repository in &source.repositories {
                 if !valid_github_repository(repository) {
@@ -2948,6 +2974,62 @@ fn validate_sources(
                     source.name
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The same rules the Cortana config applies to `urls` and `allowed_domains`,
+/// so a source the desktop saves always loads.
+fn validate_website_fields(source: &mut SourceSettings) -> Result<(), String> {
+    normalize_string_list("website URL", &mut source.urls, 64, 2048)?;
+    normalize_string_list(
+        "website allowed domain",
+        &mut source.allowed_domains,
+        64,
+        254,
+    )?;
+    if source.kind != "website" {
+        if !source.urls.is_empty() || !source.allowed_domains.is_empty() {
+            return Err(format!(
+                "source `{}` may configure urls and allowed_domains only for website sources",
+                source.name
+            ));
+        }
+        return Ok(());
+    }
+    if source.enabled && source.urls.is_empty() {
+        return Err(format!(
+            "source `{}` requires at least one sitemap or page URL",
+            source.name
+        ));
+    }
+    for value in &source.urls {
+        let valid = url::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+        if !valid {
+            return Err(format!(
+                "source `{}` has an invalid website URL `{value}`; use an absolute http(s) URL",
+                source.name
+            ));
+        }
+    }
+    for domain in &source.allowed_domains {
+        let host = domain.strip_prefix('.').unwrap_or(domain);
+        if host.is_empty()
+            || host.len() > 253
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        {
+            return Err(format!(
+                "source `{}` has an invalid allowed domain `{domain}`",
+                source.name
+            ));
         }
     }
     Ok(())
@@ -3925,6 +4007,9 @@ mod tests {
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
@@ -4802,6 +4887,9 @@ api_key_env = "CORTANA_SHARED_RERANKER_TOKEN"
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,
@@ -4811,6 +4899,183 @@ api_key_env = "CORTANA_SHARED_RERANKER_TOKEN"
         });
         let error = validate_update(&mut update).expect_err("enabled Slack needs credentials");
         assert!(error.contains("token environment"));
+    }
+
+    #[test]
+    fn website_and_drive_permission_fields_round_trip_through_the_config() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let store = SettingsStore {
+            config_path: temp.path().join("config/config.toml"),
+        };
+        fs::create_dir_all(store.config_path.parent().expect("config parent"))
+            .expect("config directory");
+        fs::write(
+            &store.config_path,
+            "[[sources]]\nname = \"docs\"\nkind = \"website\"\nenabled = true\nproject = \"work\"\nurls = [\"https://docs.example.test/sitemap.xml\", \"https://docs.example.test/start/\"]\nallowed_domains = [\".example.test\"]\n\n[[sources]]\nname = \"drive\"\nkind = \"google-drive\"\nenabled = true\nproject = \"work\"\ntoken_env = \"GOOGLE_DRIVE_TOKEN\"\npermission_acl = true\n",
+        )
+        .expect("sources");
+        let loaded = store.load().expect("load sources").sources;
+        let website = loaded
+            .iter()
+            .find(|source| source.name == "docs")
+            .expect("website");
+        assert_eq!(
+            website.urls,
+            [
+                "https://docs.example.test/sitemap.xml",
+                "https://docs.example.test/start/"
+            ]
+        );
+        assert_eq!(website.allowed_domains, [".example.test"]);
+        assert!(!website.permission_acl);
+        let drive = loaded
+            .iter()
+            .find(|source| source.name == "drive")
+            .expect("drive");
+        assert!(drive.permission_acl);
+        assert!(drive.urls.is_empty());
+
+        // Saving what the desktop loaded keeps every field in config.toml.
+        let mut update = valid_update(temp.path());
+        update.sources = loaded.clone();
+        store.save(update).expect("save sources");
+        let rendered: Table = fs::read_to_string(&store.config_path)
+            .expect("saved config")
+            .parse()
+            .expect("saved TOML");
+        let saved = rendered["sources"].as_array().expect("sources array");
+        let saved_website = saved
+            .iter()
+            .find(|source| source["name"].as_str() == Some("docs"))
+            .expect("saved website");
+        assert_eq!(
+            saved_website["urls"].as_array().map(Vec::len),
+            Some(2),
+            "urls survive a save"
+        );
+        assert_eq!(
+            saved_website["allowed_domains"][0].as_str(),
+            Some(".example.test")
+        );
+        assert!(saved_website.get("permission_acl").is_none());
+        let saved_drive = saved
+            .iter()
+            .find(|source| source["name"].as_str() == Some("drive"))
+            .expect("saved drive");
+        assert_eq!(saved_drive["permission_acl"].as_bool(), Some(true));
+        assert!(saved_drive.get("urls").is_none());
+        let reloaded = store.load().expect("reload").sources;
+        for (before, after) in loaded.iter().zip(&reloaded) {
+            assert_eq!(before.urls, after.urls);
+            assert_eq!(before.allowed_domains, after.allowed_domains);
+            assert_eq!(before.permission_acl, after.permission_acl);
+        }
+
+        // Edits from the settings UI are written back, and clearing them
+        // removes the keys.
+        let mut edited = reloaded;
+        for source in &mut edited {
+            if source.name == "docs" {
+                source.urls = vec!["https://docs.example.test/sitemap.xml.gz".into()];
+                source.allowed_domains = Vec::new();
+            } else {
+                source.permission_acl = false;
+            }
+        }
+        let mut update = valid_update(temp.path());
+        update.sources = edited;
+        store.save(update).expect("save edits");
+        let rendered = fs::read_to_string(&store.config_path).expect("edited config");
+        assert!(rendered.contains("sitemap.xml.gz"));
+        assert!(!rendered.contains("allowed_domains"));
+        assert!(!rendered.contains("permission_acl"));
+    }
+
+    #[test]
+    fn website_fields_follow_the_cortana_config_rules() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let check = |source: SourceSettings| {
+            let mut update = valid_update(temp.path());
+            update.sources.push(source);
+            validate_update(&mut update)
+        };
+        let mut website = source_settings("docs", "website");
+        website.enabled = true;
+        website.urls = vec![" https://docs.example.test/sitemap.xml ".into()];
+        website.allowed_domains = vec![".example.test".into()];
+        let mut update = valid_update(temp.path());
+        update.sources.push(website.clone());
+        validate_update(&mut update).expect("valid website source");
+        assert_eq!(
+            update.sources[0].urls,
+            ["https://docs.example.test/sitemap.xml"],
+            "values are trimmed"
+        );
+
+        // A disabled draft may have no URLs yet; an enabled one may not.
+        let mut draft = website.clone();
+        draft.urls = Vec::new();
+        draft.enabled = false;
+        check(draft.clone()).expect("disabled draft");
+        draft.enabled = true;
+        assert!(
+            check(draft)
+                .expect_err("enabled website needs URLs")
+                .contains("requires at least one sitemap or page URL")
+        );
+
+        for url in [
+            "file:///etc/hosts",
+            "https://user:secret@docs.example.test/",
+            "docs.example.test/sitemap.xml",
+        ] {
+            let mut source = website.clone();
+            source.urls = vec![url.into()];
+            assert!(
+                check(source)
+                    .expect_err("invalid URL")
+                    .contains("invalid website URL"),
+                "{url}"
+            );
+        }
+        for domain in ["bad domain", ".", "exa_mple.test"] {
+            let mut source = website.clone();
+            source.allowed_domains = vec![domain.into()];
+            assert!(
+                check(source)
+                    .expect_err("invalid domain")
+                    .contains("invalid allowed domain"),
+                "{domain}"
+            );
+        }
+        let mut duplicated = website.clone();
+        duplicated.urls = vec![
+            "https://docs.example.test/".into(),
+            "https://docs.example.test/".into(),
+        ];
+        assert!(
+            check(duplicated)
+                .expect_err("duplicate URLs")
+                .contains("duplicate values")
+        );
+        let mut crowded = website.clone();
+        crowded.urls = (0..65)
+            .map(|index| format!("https://docs.example.test/{index}"))
+            .collect();
+        assert!(
+            check(crowded)
+                .expect_err("too many URLs")
+                .contains("too many values")
+        );
+
+        // The crawl fields belong to website sources only.
+        let mut filesystem = source_settings("notes", "filesystem");
+        filesystem.urls = vec!["https://docs.example.test/".into()];
+        assert!(
+            check(filesystem)
+                .expect_err("urls on another kind")
+                .contains("only for website sources")
+        );
     }
 
     #[test]
@@ -4841,6 +5106,9 @@ api_key_env = "CORTANA_SHARED_RERANKER_TOKEN"
             query: None,
             labels: Vec::new(),
             max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
             max_documents: None,
             max_bytes: None,
             max_duration_seconds: None,

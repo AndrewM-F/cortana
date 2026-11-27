@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { fireEvent, render, screen, waitFor, within } from './test/render'
 import { demoStatus } from './demo/demo'
 import { desktopSettings } from './test/fixtures'
+import type { SourceSettings } from './types'
 import { activeView } from './test/activeView'
 import {
   App,
@@ -929,6 +930,51 @@ test('source tree toggle waits for the shared dialog and cancelling saves nothin
     await waitFor(() => expect(state.saveSettingsCalls).toBe(1))
     expect(state.lastSettingsUpdate?.sources).toEqual([
       expect.objectContaining({ name: 'work-code', enabled: true }),
+    ])
+  } finally {
+    state.settings = originalSettings
+    state.applySettingsUpdate = false
+    state.lastSettingsUpdate = null
+  }
+})
+test('source saves keep website crawl and Drive permission fields the editor does not show', async () => {
+  const originalSettings = state.settings
+  state.applySettingsUpdate = true
+  state.saveSettingsCalls = 0
+  const website: SourceSettings = {
+    ...workSource,
+    name: 'docs',
+    kind: 'website',
+    root: null,
+    enabled: false,
+    urls: ['https://docs.example.test/sitemap.xml'],
+    allowed_domains: ['.example.test'],
+  }
+  const drive: SourceSettings = { ...googleSource, project: 'work', permission_acl: true }
+  state.settings = {
+    ...desktopSettings,
+    sources: [{ ...workSource, enabled: false }, website, drive],
+  }
+  try {
+    render(() => <App />)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
+    )
+    // Saving any source sends every source back, so the fields the editor
+    // does not render must ride along unchanged.
+    fireEvent.click(await screen.findByRole('switch', { name: 'Enable work-code' }))
+    const confirmation = await screen.findByRole('alertdialog')
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(state.saveSettingsCalls).toBe(1))
+    expect(state.lastSettingsUpdate?.sources).toEqual([
+      expect.objectContaining({ name: 'work-code', enabled: true }),
+      expect.objectContaining({
+        name: 'docs',
+        enabled: false,
+        urls: ['https://docs.example.test/sitemap.xml'],
+        allowed_domains: ['.example.test'],
+      }),
+      expect.objectContaining({ name: 'personal-drive', permission_acl: true }),
     ])
   } finally {
     state.settings = originalSettings

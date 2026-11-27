@@ -64,7 +64,7 @@ const rowNames = () =>
 
 test('shows every built-in connector with its status', async () => {
   renderCatalog()
-  expect(screen.getByText('1 installed · 1 failing · 9 available')).toBeTruthy()
+  expect(screen.getByText('1 installed · 1 failing · 10 available')).toBeTruthy()
   await waitFor(() => expect(rowNames().length).toBeGreaterThan(0))
   // Groups preview a few rows; open each group so every connector is listed.
   for (const more of screen.queryAllByRole('button', { name: /more$/ })) fireEvent.click(more)

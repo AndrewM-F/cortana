@@ -326,6 +326,7 @@ export type SourceKind =
   | 'github'
   | 'slack'
   | 'discord'
+  | 'website'
   | 'external'
 
 export type SourceSettings = {
@@ -357,6 +358,12 @@ export type SourceSettings = {
   query: string | null
   labels: string[]
   max_content_chars: number | null
+  /** Google Drive only: each document's ACL is the file's Drive sharing. */
+  permission_acl?: boolean
+  /** Website only: sitemap (`.xml`, `.xml.gz`) or page URLs to crawl. */
+  urls?: string[]
+  /** Website only: hosts the crawl may fetch; `.example.com` also allows subdomains. */
+  allowed_domains?: string[]
   max_documents: number | null
   max_bytes: number | null
   max_duration_seconds: number | null

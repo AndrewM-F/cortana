@@ -352,6 +352,7 @@ test('source metadata covers every configured kind and keeps legacy fallbacks', 
     'github',
     'slack',
     'discord',
+    'website',
     'external',
   ] satisfies SourceKind[]
 

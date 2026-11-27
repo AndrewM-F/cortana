@@ -28,6 +28,7 @@ export const BUILTIN_CONNECTORS = [
   { kind: 'slack', name: 'Slack', category: 'Chat', detail: 'Channels' },
   { kind: 'discord', name: 'Discord', category: 'Chat', detail: 'Servers and channels' },
   { kind: 'buzz', name: 'Buzz', category: 'Chat', detail: 'Communities' },
+  { kind: 'website', name: 'Website', category: 'Web', detail: 'Sitemaps and pages' },
 ] as const
 
 type ConnectorManifest = (typeof BUILTIN_CONNECTORS)[number]
