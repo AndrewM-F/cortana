@@ -21,8 +21,13 @@ use sha2::{Digest, Sha256};
 
 use crate::model::Document;
 
+mod syntax;
+
 pub const CODE_INDEX_CONTRACT_VERSION: &str = "cortana.code-index.v1";
 pub const BOUNDED_PARSER_VERSION: &str = "cortana.bounded-parser.v2";
+/// Symbols from tree-sitter syntax trees for Rust, Python, TypeScript, JavaScript and Go, with
+/// the bounded line rules for other languages and for files no tree fits the budgets of.
+pub const TREE_SITTER_PARSER_VERSION: &str = "cortana.tree-sitter-parser.v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct RepositoryIdentity {
@@ -638,6 +643,17 @@ pub trait CodeParser: Send + Sync {
         limits: &ParseLimits,
         cancelled: &AtomicBool,
     ) -> ParseOutput;
+
+    /// Cache key of this parser's output for `document`; a stored projection with another key
+    /// is stale.
+    fn cache_key(&self, document: &Document, limits: &ParseLimits) -> String {
+        cache_key_for_hash(
+            &stable_hash(&document.content),
+            self.version(),
+            document,
+            limits,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -658,18 +674,46 @@ impl CodeParser for BoundedSyntaxParser {
     }
 }
 
+/// Tree-sitter declarations with the bounded line rules for imports and relations. Parsing is
+/// bounded by the same limits: the progress callback stops tree-sitter at the time budget or on
+/// cancellation, and a tree whose estimated size exceeds the memory budget is dropped in favour
+/// of the line rules.
+#[derive(Default)]
+pub struct TreeSitterParser;
+
+impl CodeParser for TreeSitterParser {
+    fn version(&self) -> &'static str {
+        TREE_SITTER_PARSER_VERSION
+    }
+
+    fn parse(
+        &self,
+        document: &Document,
+        limits: &ParseLimits,
+        cancelled: &AtomicBool,
+    ) -> ParseOutput {
+        parse_with(document, limits, cancelled, true)
+    }
+}
+
+/// Cache key of the bounded line parser ([`parse_document`]).
 pub fn parser_cache_key(document: &Document, limits: &ParseLimits) -> String {
-    cache_key_for_hash(&stable_hash(&document.content), document, limits)
+    BoundedSyntaxParser.cache_key(document, limits)
 }
 
 /// Cache key from an already computed content hash, so parsing hashes the
 /// (up to 2 MB) content once instead of twice.
-fn cache_key_for_hash(hash: &str, document: &Document, limits: &ParseLimits) -> String {
+fn cache_key_for_hash(
+    hash: &str,
+    parser_version: &str,
+    document: &Document,
+    limits: &ParseLimits,
+) -> String {
     let language = detect_language(&document.source_id);
     let repo = code_value(document, "repository_id");
     let revision = code_value(document, "revision");
     stable_hash(&format!(
-        "{hash}:{}:{BOUNDED_PARSER_VERSION}:{}:{}:{}:{}:{}:{}:{}",
+        "{hash}:{}:{parser_version}:{}:{}:{}:{}:{}:{}:{}",
         language.as_str(),
         limits.max_bytes,
         limits.max_memory_bytes,
@@ -681,19 +725,35 @@ fn cache_key_for_hash(hash: &str, document: &Document, limits: &ParseLimits) -> 
     ))
 }
 
+/// Bounded line parser. Chunking uses it, so chunk boundaries and embeddings do not move when
+/// the code index parser changes.
 pub fn parse_document(
     document: &Document,
     limits: &ParseLimits,
     cancelled: &AtomicBool,
 ) -> ParseOutput {
+    parse_with(document, limits, cancelled, false)
+}
+
+fn parse_with(
+    document: &Document,
+    limits: &ParseLimits,
+    cancelled: &AtomicBool,
+    use_syntax_tree: bool,
+) -> ParseOutput {
+    let parser_version = if use_syntax_tree {
+        TREE_SITTER_PARSER_VERSION
+    } else {
+        BOUNDED_PARSER_VERSION
+    };
     let language = detect_language(&document.source_id);
     let hash = stable_hash(&document.content);
     let repo = code_value(document, "repository_id");
     let revision = code_value(document, "revision");
-    let cache_key = cache_key_for_hash(&hash, document, limits);
+    let cache_key = cache_key_for_hash(&hash, parser_version, document, limits);
     let mut output = ParseOutput {
         contract_version: CODE_INDEX_CONTRACT_VERSION.into(),
-        parser_version: BOUNDED_PARSER_VERSION.into(),
+        parser_version: parser_version.into(),
         language,
         status: ParseStatus::Complete,
         content_hash: hash,
@@ -737,6 +797,51 @@ pub fn parse_document(
             .push("source contains unbalanced delimiters".into());
     }
     let started = Instant::now();
+    let tree_symbols = if use_syntax_tree && syntax::supported(language) {
+        match syntax::symbols(
+            &document.content,
+            &document.source_id,
+            language,
+            limits,
+            available_memory,
+            max_symbols.saturating_sub(1),
+            cancelled,
+            started,
+        ) {
+            Ok(tree) => {
+                if tree.has_error {
+                    output.status = ParseStatus::Partial;
+                    output
+                        .diagnostics
+                        .push("syntax tree contains errors".into());
+                }
+                if tree.truncated {
+                    output.status = ParseStatus::Partial;
+                    output.diagnostics.push("symbol budget exhausted".into());
+                }
+                Some(tree.symbols)
+            }
+            Err(syntax::SyntaxFailure::Cancelled) => {
+                output.status = ParseStatus::Cancelled;
+                return output;
+            }
+            Err(syntax::SyntaxFailure::TimedOut) => {
+                output.status = ParseStatus::TimedOut;
+                output
+                    .diagnostics
+                    .push("parser time budget exceeded".into());
+                return output;
+            }
+            Err(syntax::SyntaxFailure::Unavailable(reason)) => {
+                output
+                    .diagnostics
+                    .push(format!("{reason}; declarations come from line rules"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let generated = document
         .metadata
         .get("code")
@@ -840,7 +945,12 @@ pub fn parse_document(
         {
             overrides.push((name, span.clone()));
         }
-        if let Some((name, kind, signature, visibility)) = declaration(trimmed, language) {
+        let line_declaration = if tree_symbols.is_none() {
+            declaration(trimmed, language)
+        } else {
+            None
+        };
+        if let Some((name, kind, signature, visibility)) = line_declaration {
             if output.symbols.len() >= max_symbols {
                 output.status = ParseStatus::Partial;
                 output.diagnostics.push("symbol budget exhausted".into());
@@ -937,6 +1047,54 @@ pub fn parse_document(
             pending_docs.clear();
         }
         offset += line.len();
+    }
+    if let Some(tree_symbols) = tree_symbols {
+        for symbol in tree_symbols {
+            if output.symbols.len() >= max_symbols {
+                if output.status != ParseStatus::Partial {
+                    output.status = ParseStatus::Partial;
+                    output.diagnostics.push("symbol budget exhausted".into());
+                }
+                break;
+            }
+            let id = symbol_id(
+                repo.as_deref(),
+                revision.as_deref(),
+                &document.source_id,
+                &symbol.qualified_name,
+                &symbol.kind,
+                &symbol.span,
+            );
+            declarations
+                .entry(symbol.name.clone())
+                .or_default()
+                .push(id.clone());
+            output.symbols.push(CodeSymbol {
+                id,
+                role: if matches!(symbol.kind, SymbolKind::Interface | SymbolKind::Trait) {
+                    SymbolRole::Declaration
+                } else {
+                    SymbolRole::Definition
+                },
+                name: symbol.name,
+                qualified_name: symbol.qualified_name,
+                kind: symbol.kind,
+                language,
+                repository_id: repo.clone(),
+                revision: revision.clone(),
+                file: document.source_id.clone(),
+                span: symbol.span,
+                signature: symbol.signature,
+                visibility: symbol.visibility,
+                container: symbol.container,
+                documentation: symbol.documentation,
+                aliases: Vec::new(),
+                generated,
+            });
+        }
+        // Aliases came from the line pass; keep source order for the owner search below.
+        // The stable sort keeps the module symbol first.
+        output.symbols.sort_by_key(|symbol| symbol.span.start_byte);
     }
     // First symbol per qualified name, matching the previous linear `find`,
     // built once instead of scanning every symbol for every symbol.
@@ -1173,6 +1331,11 @@ pub fn parse_document(
             ));
         }
         line_offset += line.len();
+    }
+    if use_syntax_tree {
+        for relation in &mut output.relations {
+            relation.parser_version = parser_version.into();
+        }
     }
     output
 }

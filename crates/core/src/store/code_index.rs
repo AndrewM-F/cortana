@@ -367,7 +367,7 @@ pub(super) fn replace_code_index(
     if document.metadata.get("code").is_none() {
         return Ok(());
     }
-    let output = parse_document(document, &ParseLimits::default(), &AtomicBool::new(false));
+    let output = TreeSitterParser.parse(document, &ParseLimits::default(), &AtomicBool::new(false));
     let repository_id = document
         .metadata
         .get("code")
@@ -408,9 +408,13 @@ pub(super) fn code_index_current(document: &Document, stored: Option<&StoredCode
     }
     stored.is_some_and(|stored| {
         stored.readable
-            && stored.parser_version == crate::code_intelligence::BOUNDED_PARSER_VERSION
+            && stored.parser_version == TreeSitterParser.version()
             && stored.cache_key.as_deref()
-                == Some(parser_cache_key(document, &ParseLimits::default()).as_str())
+                == Some(
+                    TreeSitterParser
+                        .cache_key(document, &ParseLimits::default())
+                        .as_str(),
+                )
     })
 }
 
