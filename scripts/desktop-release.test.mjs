@@ -32,10 +32,14 @@ test('Windows restores a verified local bundle instead of attempting private SSH
       .map((step) => step.persist_to_workspace.paths),
     [['source.bundle', 'restore.ps1', 'receipt.json']]
   )
+  const tags = { tags: { only: '/^v[0-9]+\\.[0-9]+\\.[0-9]+$/' } }
   assert.deepEqual(config.workflows['windows-acceptance'].jobs, [
-    'windows-source',
-    { 'windows-acceptance': { requires: ['windows-source'] } },
+    { 'windows-source': { filters: tags } },
+    { 'windows-acceptance': { requires: ['windows-source'], filters: tags } },
   ])
+  // Self-hosted: the persistent Windows 11 x64 host, never a cloud Windows image.
+  assert.equal(windows.machine, true)
+  assert.equal(windows.resource_class, 'adea-ai/windows')
   assert.ok(!source.context && !windows.context)
 
   const attach = windows.steps.filter((step) => step.attach_workspace)
@@ -240,7 +244,7 @@ test('the release hooks parse and never trace the add-on key', () => {
   for (const line of uses) assert.match(line, /^\s*[A-Z_]+="\$\(b64d "\$[A-Z_]+_KEY_B64"\)" /)
 })
 
-test('release runs on main only; acceptance workflows stay paused', () => {
+test('release runs on main only; Windows acceptance runs on release tags or on demand', () => {
   assert.deepEqual(Object.keys(config.workflows).toSorted(), [
     'cortana-pacman-091-once',
     'desktop-release',
@@ -262,8 +266,11 @@ test('release runs on main only; acceptance workflows stay paused', () => {
       },
     ],
   })
-  for (const name of ['model-offline-acceptance', 'windows-acceptance'])
-    assert.equal(config.workflows[name].when, false, name)
+  assert.equal(config.workflows['model-offline-acceptance'].when, false)
+  assert.deepEqual(config.parameters.windows_acceptance.default, false)
+  assert.deepEqual(config.workflows['windows-acceptance'].when, {
+    or: ['<< pipeline.parameters.windows_acceptance >>', workflow.when],
+  })
   const headless = config.workflows['headless-release']
   assert.deepEqual(headless.when, workflow.when)
   assert.deepEqual(headless.jobs, [
