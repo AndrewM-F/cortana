@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
@@ -9,6 +9,7 @@ import { lazyPlugins } from 'vite-plus'
 import solid from '@solidjs/vite-plugin'
 import tailwindcss from '@tailwindcss/vite'
 import { tailwindSources } from '@adea-ai/ui/vite'
+import { THEME_INDEX } from '@adea-ai/ui/lib/theme-defaults'
 import {
   CLIENT_ASSET_ASSET_PATTERN,
   CLIENT_ASSET_CHUNK_PATTERN,
@@ -117,8 +118,11 @@ function frameworkClientAssets() {
       if (config.publicDir && existsSync(join(config.publicDir, CLIENT_ASSET_MANIFEST_FILE)))
         throw new Error('The client asset manifest path is reserved for generated build output')
     },
-    buildStart() {
-      namingEvidence.clear()
+    buildStart: {
+      order: 'pre',
+      handler() {
+        namingEvidence.clear()
+      },
     },
     generateBundle(_output, bundle) {
       if (Object.values(bundle).some((item) => item.fileName === CLIENT_ASSET_MANIFEST_FILE))
@@ -166,17 +170,61 @@ export interface CortanaViteConfigOptions {
   tailwindSourcesRepositoryRoot?: string
 }
 
+function readThemeStylesheet(id: string): string {
+  const source = readFileSync(
+    fileURLToPath(import.meta.resolve(`@adea-ai/ui/themes/${id}.css`)),
+    'utf8'
+  )
+  // Boot executes before Vite’s shared stylesheet link. Pin its one palette
+  // rule to the root so later base dark rules cannot take first-paint priority.
+  const selector = `\n[data-theme='${id}'] {`
+  if (source.split(selector).length !== 2) throw new Error(`Unexpected palette rule for ${id}`)
+  return source.replace(selector, `\n:root[data-theme='${id}'] {`)
+}
+
 function themeBoot(): Plugin {
+  const devPrefix = '/__cortana-themes'
+  const darkThemes = THEME_INDEX.filter(([, appearance]) => appearance === 'dark').map(([id]) => id)
+  const references = new Map<string, string>()
+  let building = false
   return {
     name: 'cortana-theme-boot',
+    configResolved(config) {
+      building = config.command === 'build'
+    },
     configureServer(server) {
+      const devSheetPaths = Object.fromEntries(
+        darkThemes.map((id) => [id, `${devPrefix}/${id}.css`])
+      )
+      server.middlewares.use(devPrefix, (request, response, next) => {
+        const id = /^\/([a-z0-9-]+)\.css$/.exec(request.url ?? '')?.[1]
+        if (request.method !== 'GET' || !id || !Object.hasOwn(devSheetPaths, id)) return next()
+        response.setHeader('Content-Type', 'text/css; charset=utf-8')
+        response.end(readThemeStylesheet(id))
+      })
       server.middlewares.use(`/${THEME_BOOT_FILE}`, (_request, response) => {
         response.setHeader('Content-Type', 'text/javascript')
-        response.end(themeBootSource())
+        response.end(themeBootSource(devSheetPaths))
       })
     },
+    buildStart() {
+      if (!building) return
+      references.clear()
+      for (const id of darkThemes)
+        references.set(
+          id,
+          this.emitFile({
+            type: 'asset',
+            name: `theme-${id}.css`,
+            source: readThemeStylesheet(id),
+          })
+        )
+    },
     generateBundle() {
-      this.emitFile({ type: 'asset', fileName: THEME_BOOT_FILE, source: themeBootSource() })
+      const sheets = Object.fromEntries(
+        [...references].map(([id, ref]) => [id, `/${this.getFileName(ref)}`])
+      )
+      this.emitFile({ type: 'asset', fileName: THEME_BOOT_FILE, source: themeBootSource(sheets) })
     },
     transformIndexHtml: () => [
       { tag: 'script', attrs: { src: `/${THEME_BOOT_FILE}` }, injectTo: 'head-prepend' },

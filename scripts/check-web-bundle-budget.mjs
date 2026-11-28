@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import { readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { THEME_INDEX } from '@adea-ai/ui/lib/theme-defaults'
 import { resolve } from 'node:path'
 
 const root = resolve(import.meta.dir, '..')
@@ -36,6 +38,28 @@ export function staticImportKeys(manifest, roots) {
     pending.push(...(manifest[key].imports ?? []))
   }
   return visited
+}
+
+function largestBootThemeStylesheet() {
+  const manifest = JSON.parse(readFileSync(resolve(dist, 'client-assets-manifest.json'), 'utf8'))
+  const boot = readFileSync(resolve(dist, 'theme-boot.js'), 'utf8')
+  const ids = THEME_INDEX.filter(([, appearance]) => appearance === 'dark').map(([id]) => id)
+  return Math.max(
+    ...ids.map((id) => {
+      const prefix = `/assets/theme-${id}-`
+      const matches = manifest.assets.filter(
+        (asset) =>
+          asset.path.startsWith(prefix) &&
+          /^[a-zA-Z0-9_-]{8}\.css$/.test(asset.path.slice(prefix.length))
+      )
+      if (matches.length !== 1 || !boot.includes(JSON.stringify(matches[0].path)))
+        throw new Error(`Expected one retained boot stylesheet for ${id}`)
+      const bytes = readFileSync(resolve(dist, matches[0].path.slice(1)))
+      if (createHash('sha256').update(bytes).digest('hex') !== matches[0].sha256)
+        throw new Error(`Boot stylesheet digest changed for ${id}`)
+      return bytes.length
+    })
+  )
 }
 
 export function verifyWebBundleBudget() {
@@ -102,7 +126,13 @@ export function verifyWebBundleBudget() {
     // frame without the catalogue's JavaScript: 143,171 → 274,212 (2026-10-13).
     // Generating Tailwind sources from the runtime import graph instead of
     // scanning every shared component measured 274,212 → 246,160 (2026-10-14).
-    ['application CSS graph', uniqueCssBytes(manifest, productionKeys), 285_000],
+    // A stored theme now requests just its own hashed sheet. Count the largest
+    // possible selected file as well as the normal CSS graph.
+    [
+      'application CSS graph plus selected theme',
+      uniqueCssBytes(manifest, productionKeys) + largestBootThemeStylesheet(),
+      285_000,
+    ],
   ]
 
   for (const [label, bytes, budget] of measurements) {
