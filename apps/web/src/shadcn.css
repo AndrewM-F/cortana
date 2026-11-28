@@ -2,9 +2,6 @@
 @import '@adea-ai/ui/fonts.css';
 /* Shared tokens, fonts, focus treatment, and component states own the visual system. */
 @import '@adea-ai/ui/theme.css';
-/* The 34-theme catalogue as CSS keyed by data-theme, so a workspace theme paints from
-   the stylesheet and the provider loads the catalogue only for what CSS cannot say. */
-@import '@adea-ai/ui/theme-variants.css';
 @import '@adea-ai/ui/base.css';
 /* Tailwind ignores node_modules. The Vite build generates one @source per shared
    UI module Cortana's runtime imports reach (components, composites, the helpers

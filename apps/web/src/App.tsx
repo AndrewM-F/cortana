@@ -350,11 +350,9 @@ export function App() {
       // face — while the workspace theme stays per-workspace in
       // cortana.workspace-themes.v1 (synced by WorkspaceThemeSync below).
       storageKey={APPEARANCE_STORAGE_KEY}
-      // The catalogue palette is theme-variants.css (shadcn.css), so the provider
-      // writes only the tokens the stylesheet cannot and the 34-theme catalogue
-      // loads, in a chunk of its own, the first time a workspace theme needs it.
-      // The theme-boot.js the build writes (vite.config.ts) sets data-theme before paint.
-      palette="stylesheet"
+      // The boot script loads only the stored theme sheet before first paint.
+      // After mount the provider owns the palette, including workspace switches.
+      palette="inline"
       initial={{ appearance: 'dark', accent: 'theme', font: 'geist' }}
     >
       <AppErrorBoundary>
