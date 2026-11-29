@@ -665,6 +665,38 @@ jobs:
       - store_artifacts:
           path: /tmp/cortana-linux-arm64-candidate
           destination: linux-arm64-candidate
+      - persist_to_workspace:
+          root: /tmp/cortana-linux-arm64-candidate
+          paths: ['*']
+
+  desktop-linux-arm64-install-smoke:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: arm.medium
+    steps:
+      - checkout-release-main
+      - attach_workspace:
+          at: /tmp/cortana-linux-arm64-candidate
+      - run:
+          name: Install the pinned Bun and Node smoke toolchain
+          command: |
+            set -euo pipefail
+            test "$(uname -m)" = aarch64
+            export MISE_DISABLE_TOOLS=rust,uv
+            export MISE_INSTALL_PATH="$HOME/.local/bin/mise"
+            curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 sh
+            "$MISE_INSTALL_PATH" trust --yes "$PWD/.mise.toml"
+            "$MISE_INSTALL_PATH" install --yes node bun
+            tools="$("$MISE_INSTALL_PATH" bin-paths | paste -sd: -)"
+            test -n "$tools"
+            printf 'export PATH=%q:$PATH\n' "$tools" >> "$BASH_ENV"
+      - run:
+          name: Fresh install the native Debian package and launch both formats
+          no_output_timeout: 8m
+          command: bash scripts/desktop-linux-arm64-install-smoke.sh
+      - store_artifacts:
+          path: /tmp/cortana-linux-arm64-smoke
+          destination: linux-arm64-install-smoke
 
   desktop-stable:
     machine:
@@ -720,14 +752,20 @@ workflows:
         - << pipeline.git.branch.is_default >>
         - or:
             - << pipeline.parameters.linux_arm64_candidate >>
-            # The GitLab integration cannot trigger this via API. Qualify the exact ordinary
-            # protected merge that introduces the lane once; other main pushes do not build it.
+            # CircleCI cannot dispatch from GitLab via API. Verify the protected merges
+            # introducing the producer and its independent native consumer; no per-push rebuilds.
             - &first-arm64-candidate
-              equal:
-                - "Merge branch 'ci/stage-cortana-linux-arm64-packages' into 'main'"
-                - << pipeline.git.commit.subject >>
+              or:
+                - equal:
+                    - "Merge branch 'ci/stage-cortana-linux-arm64-packages' into 'main'"
+                    - << pipeline.git.commit.subject >>
+                - equal:
+                    - "Merge branch 'test/smoke-cortana-linux-arm64-formats' into 'main'"
+                    - << pipeline.git.commit.subject >>
     jobs:
       - desktop-linux-arm64-candidate
+      - desktop-linux-arm64-install-smoke:
+          requires: [desktop-linux-arm64-candidate]
 
   cortana-pacman-091-once:
     when:

@@ -189,3 +189,33 @@ test('candidate packaging uses Cortana’s version, launcher and separate native
   assert.notEqual(policies[0].appimagetoolSha256, policies[1].appimagetoolSha256)
   assert.notEqual(policies[0].runtimeSha256, policies[1].runtimeSha256)
 })
+
+test('the fresh ARM64 install smoke requires the same-workflow pair and does not authorize release', () => {
+  const circle = read('.circleci/config.yml')
+  const workflowStart = circle.indexOf('\nworkflows:\n')
+  const lane = job(circle.slice(workflowStart), 'linux-arm64-candidate')
+  assert.match(
+    lane,
+    /- desktop-linux-arm64-install-smoke:\s+requires: \[desktop-linux-arm64-candidate\]/
+  )
+  assert.doesNotMatch(lane, /context:/)
+  const installer = job(circle.slice(0, workflowStart), 'desktop-linux-arm64-install-smoke')
+  assert.match(installer, /resource_class: arm\.medium/)
+  assert.match(installer, /- checkout-release-main/)
+  assert.match(installer, /- attach_workspace:\s+at: \/tmp\/cortana-linux-arm64-candidate/)
+  assert.doesNotMatch(installer, /release-feed|release-setup|install.*build-essential/)
+  const action = read('scripts/desktop-linux-arm64-install-smoke.sh')
+  assert.match(action, /releaseAuthorized == false/)
+  assert.match(action, /\.sourceSha == \$source/)
+  assert.match(action, /sha256sum "\$f"/)
+  assert.match(action, /sudo apt-get install -y --no-install-recommends "\$deb"/)
+  assert.match(action, /apt-get purge -y cortana-desktop/)
+  assert.match(action, /APPIMAGE_EXTRACT_AND_RUN=1/)
+  assert.match(action, /\.desktop_version == \$version/)
+  assert.match(action, /releaseAuthorized:false/)
+  assert.match(action, /extract-and-run-after-debian-runtime-prerequisites/)
+  assert.match(action, /appImageInheritedPackageVersions/)
+  assert.match(action, /appImageFreshBaselineVerified:false/)
+  assert.match(action, /appImageFuseVerified:false/)
+  assert.match(action, /upgradeVerified:false/)
+})
