@@ -569,12 +569,20 @@ jobs:
 
   # Native x86-64: Electrobun's linux-x64 Hutch cannot run under Rosetta emulation.
   desktop-daily-linux:
-    machine: true
-    resource_class: adea-ai/linux
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
     environment: *release-env
     steps:
-      - checkout
-      - runner-setup
+      - checkout-release-tag
+      - run:
+          name: Install native Linux desktop prerequisites
+          command: |
+            set -euo pipefail
+            [ "$(uname -m)" = x86_64 ]
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y -qq --no-install-recommends \
+              build-essential pkg-config unzip zstd libwebkit2gtk-4.1-0 libayatana-appindicator3-1
       - release-setup
       - run:
           name: Build and publish the linux-x64 daily
