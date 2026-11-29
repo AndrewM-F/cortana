@@ -27,7 +27,7 @@ specific language governing permissions and limitations under the License.
 # Palette provenance
 
 Six themes are Adea-authored: the composed Adea Light and Dark defaults, and the Slate
-and High Contrast light/dark variants. The other twenty-five themes reproduce
+and High Contrast light/dark variants. The other forty themes reproduce
 third-party palettes. This section records the sources, terms, and where those values
 came from. The per-theme machine-readable form is on each catalogue entry's
 `provenance` field, and `tests/provenance.test.ts` asserts the published source values.
@@ -44,6 +44,15 @@ one pinned revision of:
   This is the bootstrap dataset. Its Base24 schemes are, in turn, derived from the
   terminal ports published in:
 - **iTerm2-Color-Schemes**: https://github.com/mbadolato/iTerm2-Color-Schemes, MIT.
+
+Omarchy's built-in themes do not come through that chain. They are reproduced from
+one pinned revision of Omarchy itself, reading each theme's `themes/<name>/colors.toml`
+and mapping its keys to Base24 slots (the map is in `scripts/vendor-palettes.ts`):
+
+- **Omarchy**: https://github.com/omacom/omarchy (also served as
+  https://github.com/basecamp/omarchy), revision
+  `cafb6981b6ebfbac8fc7164b32f94f20397f731c`, MIT, Copyright (c) David Heinemeier
+  Hansson.
 
 `oklch-terminal-themes` is a build-time input only. It is not a dependency of this
 package, in either `dependencies` or `devDependencies`, and nothing here reads it at
@@ -77,6 +86,12 @@ palette.
 | Kanagawa | https://github.com/rebelot/kanagawa.nvim | MIT | via the chain above |
 | Vesper | https://github.com/raunofreiberg/vesper | MIT | via the chain above |
 | Monokai | https://monokai.pro (design origin) | MIT | via the chain above |
+| Omarchy | https://github.com/omacom/omarchy | MIT | Omarchy's own `colors.toml` |
+| Flexoki | https://github.com/kepano/flexoki | MIT | via Omarchy |
+| Last Horizon | https://github.com/HANCORE-linux/omarchy-lasthorizon-theme | MIT | via Omarchy |
+| Starship To Orbit | https://github.com/erikrjohansson/omarchy-starship-to-orbit-theme | MIT | via Omarchy |
+| Matte Black | https://github.com/tahayvr/matte-black-theme (design origin) | MIT | via Omarchy |
+| Miasma | https://github.com/xero/miasma.nvim (design origin, CC0-1.0) | MIT | via Omarchy |
 
 ### First-party Adea palettes
 
@@ -140,6 +155,61 @@ the design's origin without a licence claim being made on its behalf. If Monokai
 terms are ever clarified, this entry should be revisited, and if they turn out to
 be incompatible, `monokai` should be removed from `VENDORED_SOURCES` and the
 catalogue regenerated, which is a one-line change plus a rebuild.
+
+### Omarchy's built-in themes
+
+The Omarchy family (Anduril BlueChip, Ethereal, Hackerman, Jade Horse, Lumon, Lupine
+and Retro 82) was authored in Omarchy, by its maintainers or contributed there
+directly, so Omarchy is both the design's origin and the artefact the MIT licence
+attaches to. The origins of the others were read from Omarchy's history for each theme
+folder and from the origin projects' own repositories:
+
+- **Flexoki** is Steph Ango's palette, MIT. Omarchy's Flexoki Light uses its paper and
+  ink values unchanged.
+- **Last Horizon** is HANCORE's theme, MIT in its own repository, added to Omarchy
+  with credit to its author.
+- **Starship** is adapted from Erik Johansson's Starship To Orbit, MIT in its own
+  repository; Omarchy's commit records the adaptation and the copyright. Its SpaceX
+  photographs are not part of this package.
+- **Matte Black** was written for Omarchy by Taha Nejad (tahayvr). His own theme
+  repository carries no licence, so, as with Monokai, the values are used under the MIT
+  grant of the artefact they are taken from, Omarchy, and the author is credited as the
+  design's origin.
+- **Miasma** ports xero's miasma.nvim, whose files are dedicated to the public domain
+  under CC0-1.0. CC0 is not on this catalogue's licence list, so the licence recorded is
+  the MIT grant of the Omarchy artefact the values are read from, and miasma.nvim is
+  credited as the origin. Omarchy's values match miasma.nvim's own exactly.
+
+Four of Omarchy's built-in themes are not included. **Ristretto** is the Ristretto
+filter of Monokai Pro, a commercial palette, and Omarchy's MIT grant cannot extend to
+it. **Solitude** (HANCORE, MIT), **Vantablack** and **White** are deliberately
+monochrome: every accent candidate is a grey, so they cannot meet the accent floor, and
+the catalogue fails them rather than inventing a colour. Osaka Jade is no longer a
+built-in at the pinned revision; it moved to its own repository and Jade Horse replaced
+it.
+
+### Omarchy MIT permission notice
+
+Copyright (c) David Heinemeier Hansson
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### One deliberate deviation from the vendored values
 
