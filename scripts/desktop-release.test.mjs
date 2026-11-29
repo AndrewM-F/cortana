@@ -283,7 +283,17 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
       },
     },
   ])
+  const release = config.jobs.release
+  assert.deepEqual(release.machine, { image: 'ubuntu-2404:current' })
+  assert.equal(release.resource_class, 'medium')
+  assert.deepEqual(release.steps.slice(0, 2), ['checkout-release-main', 'hosted-release-node'])
+  assert.deepEqual(config.workflows.release.jobs, [{ release: { context: 'release-please' } }])
   const image = config.jobs['headless-image']
+  assert.deepEqual(image.machine, { image: 'ubuntu-2404:current' })
+  assert.equal(image.resource_class, 'large')
+  assert.equal(image.steps[0], 'checkout-release-tag')
+  assert.ok(!image.steps.includes('runner-setup'))
+  assert.match(commands(image).join('\n'), /test "\$\(uname -m\)" = x86_64/)
   assert.match(
     commands(image).join('\n'),
     /--output type=oci,dest=artifacts\/headless\/cortana-linux-amd64\.oci\.tar/
