@@ -93,9 +93,9 @@ test('the app and release tools resolve to the verified published pins', () => {
         'sha512-33FdFJf98uJzD0Aajs1uIs3hQTVJobNzo0GJ80VE4OdTINctV6YXGyqlpyT1ihNwz525dqSGwlbFLoD9cH27kA==',
     },
     '@adea-ai/app-framework-release-tools': {
-      version: '0.11.4',
+      version: '0.12.0',
       integrity:
-        'sha512-MYriOQQ4Xqn+HIKNOt8xm0/eWFcXptr35/Toc8EkavkdDTZPHNVLDCXfzZOw2/faMWuCNJPdrNVkPN/1ubN9iA==',
+        'sha512-GpXkhjoeO2h6mZEn6lNB7JOCKZym0xs5S5h2YDkO+UQJeln8toSmpsRhpchG/ej0sUjbbZBv/X7JtvfUScFNlg==',
     },
   }
   const manifests = [
@@ -138,4 +138,54 @@ test('version guard cancels a superseded pull-request head but never a dispatch'
   assert.match(concurrency, /group: release-version-guard-\$\{\{ github\.event_name \}\}-/)
   assert.match(concurrency, /github\.event\.pull_request\.number \|\| github\.ref/)
   assert.match(concurrency, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/)
+})
+
+test('Cortana ARM64 installer candidates have no publishing context and use protected native source', () => {
+  const circle = read('.circleci/config.yml')
+  const workflows = circle.slice(circle.indexOf('\nworkflows:\n'))
+  const candidate = job(workflows, 'linux-arm64-candidate')
+  assert.match(candidate, /equal: \[main, << pipeline\.git\.branch >>\]/)
+  assert.match(candidate, /equal: \['', << pipeline\.git\.tag >>\]/)
+  assert.match(candidate, /pipeline\.git\.branch\.is_default/)
+  assert.match(candidate, /Merge branch 'ci\/stage-cortana-linux-arm64-packages' into 'main'/)
+  assert.match(candidate, /- desktop-linux-arm64-candidate/)
+  assert.doesNotMatch(candidate, /context:/)
+  for (const live of ['release', 'desktop-release', 'headless-release', 'cortana-pacman-091-once'])
+    assert.match(job(workflows, live), /not: << pipeline\.parameters\.linux_arm64_candidate >>/)
+  assert.match(job(workflows, 'release'), /not: \*first-arm64-candidate/)
+  const builder = job(
+    circle.slice(0, circle.indexOf('\nworkflows:\n')),
+    'desktop-linux-arm64-candidate'
+  )
+  assert.match(builder, /resource_class: arm\.large/)
+  assert.match(builder, /- checkout-release-main/)
+  assert.match(builder, /- store_artifacts:/)
+  assert.doesNotMatch(builder, /context:|adea-desktop-release|release-feed|release-setup/)
+  const script = read('scripts/desktop-linux-arm64-candidate.sh')
+  assert.match(script, /Linux\/aarch64/)
+  assert.match(script, /refs\/remotes\/origin\/main/)
+  assert.match(script, /--frozen-lockfile/)
+  assert.match(script, /stable-linux-arm64-Cortana\.tar\.zst/)
+  assert.match(script, /dist\/private-linux-format-producer\.js/)
+})
+
+test('candidate packaging uses Cortana’s version, launcher and separate native input digests', () => {
+  const manifest = JSON.parse(read('linux-format-build.json'))
+  assert.equal(manifest.releaseConfig, 'apps/desktop-electrobun/release-config.json')
+  assert.equal(releaseConfig.versionSource.path, 'apps/web/package.json')
+  const policies = Object.values(manifest.policies).map((path) => JSON.parse(read(path)))
+  assert.equal(policies.length, 2)
+  for (const input of policies) {
+    assert.equal(input.renderer, 'native')
+    assert.equal(input.policy.bundleRoot, releaseConfig.appName)
+    assert.equal(input.policy.desktopId, releaseConfig.appId)
+    assert.equal(input.policy.launcher, 'bin/launcher')
+    assert.equal(input.policy.icon, releaseConfig.archPackage.icon)
+    assert.ok(input.policy.dependencies.includes('libwebkit2gtk-4.1-0'))
+    assert.deepEqual(input.policy.debSetuid, [])
+    assert.match(input.appimagetoolSha256, /^[0-9a-f]{64}$/)
+    assert.match(input.runtimeSha256, /^[0-9a-f]{64}$/)
+  }
+  assert.notEqual(policies[0].appimagetoolSha256, policies[1].appimagetoolSha256)
+  assert.notEqual(policies[0].runtimeSha256, policies[1].runtimeSha256)
 })

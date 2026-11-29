@@ -16,6 +16,11 @@ parameters:
     default: false
     description: Run windows-acceptance on adea-ai/windows for this branch (release tags always run it)
 
+  linux_arm64_candidate:
+    type: boolean
+    default: false
+    description: Build non-publishing ARM64 installer candidates on protected main
+
 commands:
   checkout-release-tag:
     description: Fetch the exact public Cortana tag over HTTPS without runner SSH credentials
@@ -626,6 +631,41 @@ jobs:
 
   # Promotes the newest qualified daily (not only this tag's) once its 96 h soak has passed;
   # otherwise it promotes nothing and succeeds. STABLE_PROMOTION_HELD=true in release-feed holds it.
+  desktop-linux-arm64-candidate:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: arm.large
+    steps:
+      - checkout-release-main
+      - run:
+          name: Install native build and packaging dependencies
+          command: |
+            set -euo pipefail
+            test "$(uname -m)" = aarch64
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake \
+              ninja-build zstd libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+              librsvg2-dev libssl-dev squashfs-tools desktop-file-utils
+      - run:
+          name: Install Cortana's pinned Node, Bun, and Rust toolchain
+          command: |
+            set -euo pipefail
+            export MISE_DISABLE_TOOLS=uv
+            export MISE_INSTALL_PATH="$HOME/.local/bin/mise"
+            curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 sh
+            "$MISE_INSTALL_PATH" trust --yes "$PWD/.mise.toml"
+            "$MISE_INSTALL_PATH" install --yes node bun rust
+            tools="$("$MISE_INSTALL_PATH" bin-paths | paste -sd: -)"
+            test -n "$tools"
+            printf 'export PATH=%q:$PATH\n' "$tools" >> "$BASH_ENV"
+      - run:
+          name: Build and inspect native Cortana ARM64 Debian and AppImage candidates
+          no_output_timeout: 60m
+          command: bash scripts/desktop-linux-arm64-candidate.sh
+      - store_artifacts:
+          path: /tmp/cortana-linux-arm64-candidate
+          destination: linux-arm64-candidate
+
   desktop-stable:
     machine:
       image: ubuntu-2404:current
@@ -672,12 +712,30 @@ job-groups:
           filters: *release-tags
 
 workflows:
+  linux-arm64-candidate:
+    when:
+      and:
+        - equal: [main, << pipeline.git.branch >>]
+        - equal: ['', << pipeline.git.tag >>]
+        - << pipeline.git.branch.is_default >>
+        - or:
+            - << pipeline.parameters.linux_arm64_candidate >>
+            # The GitLab integration cannot trigger this via API. Qualify the exact ordinary
+            # protected merge that introduces the lane once; other main pushes do not build it.
+            - &first-arm64-candidate
+              equal:
+                - "Merge branch 'ci/stage-cortana-linux-arm64-packages' into 'main'"
+                - << pipeline.git.commit.subject >>
+    jobs:
+      - desktop-linux-arm64-candidate
+
   cortana-pacman-091-once:
     when:
       and:
         - equal: [main, << pipeline.git.branch >>]
         - equal: ['', << pipeline.git.tag >>]
         - << pipeline.git.branch.is_default >>
+        - not: << pipeline.parameters.linux_arm64_candidate >>
         - equal:
             - "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'"
             - << pipeline.git.commit.subject >>
@@ -693,11 +751,14 @@ workflows:
   # runner is a single persistent host and the lane takes about an hour.
   windows-acceptance:
     when:
-      or:
-        - << pipeline.parameters.windows_acceptance >>
-        - matches:
-            pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
-            value: << pipeline.git.tag >>
+      and:
+        - not: << pipeline.parameters.linux_arm64_candidate >>
+        - not: *first-arm64-candidate
+        - or:
+            - << pipeline.parameters.windows_acceptance >>
+            - matches:
+                pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+                value: << pipeline.git.tag >>
     jobs:
       - windows-source:
           filters: &windows-tags
@@ -711,6 +772,8 @@ workflows:
     when:
       and:
         - equal: [main, << pipeline.git.branch >>]
+        - not: << pipeline.parameters.linux_arm64_candidate >>
+        - not: *first-arm64-candidate
         - not:
             equal:
               - "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'"
@@ -721,9 +784,11 @@ workflows:
 
   desktop-release:
     when:
-      matches:
-        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
-        value: << pipeline.git.tag >>
+      and:
+        - not: << pipeline.parameters.linux_arm64_candidate >>
+        - matches:
+            pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+            value: << pipeline.git.tag >>
     jobs:
       - desktop-release-lane:
           serial-group: << pipeline.project.slug >>/desktop-release
@@ -733,9 +798,11 @@ workflows:
 
   headless-release:
     when:
-      matches:
-        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
-        value: << pipeline.git.tag >>
+      and:
+        - not: << pipeline.parameters.linux_arm64_candidate >>
+        - matches:
+            pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
+            value: << pipeline.git.tag >>
     jobs:
       - headless-image:
           filters:

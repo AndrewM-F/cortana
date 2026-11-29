@@ -1,0 +1,8 @@
+{
+  "schema": "linux-format-build-manifest/v2",
+  "releaseConfig": "apps/desktop-electrobun/release-config.json",
+  "policies": {
+    "x64": "packaging/linux-candidate/x64.json",
+    "arm64": "packaging/linux-candidate/arm64.json"
+  }
+}
