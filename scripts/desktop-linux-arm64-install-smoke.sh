@@ -54,7 +54,7 @@ fi
 mkdir -- "$report"
 sudo apt-get update
 # Runtime library dependencies must be resolved by the .deb, not a preinstalled build toolchain.
-sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11 gnome-keyring
+sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11 gnome-keyring libsecret-tools
 package_inventory() {
   dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\t${Version}\n' |
     awk -F '\t' '$1 ~ /^ii/ {print $2 "\t" $3}' | LC_ALL=C sort
@@ -64,7 +64,7 @@ sudo apt-get install -y --no-install-recommends "$deb"
 [ "$(dpkg-query -W -f='${Status} ${Version}' cortana-desktop)" = "install ok installed $version" ]
 run() {
   local launcher="$1" name="$2" log="$report/$2.log"
-  APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a dbus-run-session -- bun -e '
+  APPIMAGE_EXTRACT_AND_RUN=1 bash scripts/run-linux-desktop-smoke-session.sh bun -e '
     import { runSmoke } from "./apps/desktop-electrobun/scripts/smoke.ts";
     await runSmoke(process.argv[1], 180_000, false);
   ' "$launcher" 2>&1 | tee "$log"

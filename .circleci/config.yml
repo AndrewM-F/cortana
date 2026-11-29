@@ -760,7 +760,7 @@ workflows:
                     - "Merge branch 'ci/stage-cortana-linux-arm64-packages' into 'main'"
                     - << pipeline.git.commit.subject >>
                 - equal:
-                    - "Merge branch 'test/smoke-cortana-linux-arm64-formats' into 'main'"
+                    - "Merge branch 'test/initialize-cortana-linux-smoke-keyring' into 'main'"
                     - << pipeline.git.commit.subject >>
     jobs:
       - desktop-linux-arm64-candidate
