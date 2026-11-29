@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.92.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.92.0...v0.92.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* nightly repair of unit ([2fc09f7](https://gitlab.com/adea-ai/ade/cortana/commit/2fc09f78709e9895db748b4b14db50426d510f6a))
+* **release:** check out Cortana’s release tag on hosted macOS ([505d6c8](https://gitlab.com/adea-ai/ade/cortana/commit/505d6c8e008e79c00158aad49e03098b22d5e539))
+* **release:** pin the verified desktop release tools ([0948fc8](https://gitlab.com/adea-ai/ade/cortana/commit/0948fc8872f56add708a5ccd8e7386afcf7ec933))
+
 ## [0.92.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.91.0...v0.92.0) (2026-11-29)
 
 
