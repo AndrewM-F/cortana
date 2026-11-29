@@ -103,33 +103,33 @@ test('desktop release runs on release tags only, serialized', () => {
 
 test('the tagged MLX producer gets no credentials and hands off only one closed workspace', () => {
   const prep = config.jobs['desktop-prepare-mlx-macos']
-  const hosted = prep.machine === undefined
-  if (hosted) {
-    assert.deepEqual(prep.macos, { xcode: '26.6.0' })
-    assert.match(prep.resource_class, /^m4pro[.]/)
-  } else {
-    assert.equal(prep.machine, true)
-    assert.equal(prep.macos, undefined)
-    assert.equal(prep.resource_class, 'adea-ai/macos')
-  }
+  assert.deepEqual(prep.macos, { xcode: '27.2' })
+  assert.equal(prep.resource_class, 'm4pro.medium')
+  assert.equal(prep.machine, undefined)
   assert.equal(prep.context, undefined)
   assert.equal(entry('desktop-prepare-mlx-macos').context, undefined)
   assert.deepEqual(commands(prep), ['bash scripts/prepare-mlx-release-workspace.sh'])
-  const producerSteps = prep.steps.map((step) => Object.keys(step))
-  assert.deepEqual(producerSteps, [
-    ['checkout'],
-    ['run'],
-    ['persist_to_workspace'],
-    ...(hosted ? [] : [['macos-runner-cleanup']]),
+  assert.deepEqual(prep.steps, [
+    'checkout-release-tag',
+    {
+      run: {
+        name: 'Build and verify the locked MLX sidecar without release credentials',
+        no_output_timeout: '20m',
+        command: 'bash scripts/prepare-mlx-release-workspace.sh',
+      },
+    },
+    {
+      persist_to_workspace: {
+        root: '/tmp/cortana-mlx-export',
+        paths: ['cortana-mlx'],
+      },
+    },
   ])
-  assert.deepEqual(prep.steps[2].persist_to_workspace, {
-    root: '/tmp/cortana-mlx-export',
-    paths: ['cortana-mlx'],
-  })
-  if (!hosted) {
-    assert.deepEqual(prep.steps[3]['macos-runner-cleanup'], { paths: '/tmp/cortana-mlx-export' })
-  }
-  assert.ok(!prep.steps.some((step) => 'store_artifacts' in step || 'add_ssh_keys' in step))
+  assert.ok(
+    !prep.steps.some(
+      (step) => typeof step !== 'string' && ('store_artifacts' in step || 'add_ssh_keys' in step)
+    )
+  )
   assert.deepEqual(entry('desktop-daily-macos').requires, ['desktop-prepare-mlx-macos'])
   assert.deepEqual(config.jobs['desktop-daily-macos'].steps[1], {
     attach_workspace: { at: '/tmp/cortana-mlx-input' },
@@ -163,9 +163,12 @@ test('the tagged MLX producer gets no credentials and hands off only one closed 
 })
 
 test('macOS builds on Apple silicon and linux-x64 natively, never emulated', () => {
-  // The self-hosted Apple silicon runner, with the Xcode its host selected (no image pin).
-  assert.equal(config.jobs['desktop-daily-macos'].machine, true)
-  assert.equal(config.jobs['desktop-daily-macos'].resource_class, 'adea-ai/macos')
+  const mac = config.jobs['desktop-daily-macos']
+  assert.deepEqual(mac.macos, { xcode: '27.2' })
+  assert.equal(mac.resource_class, 'm4pro.medium')
+  assert.equal(mac.machine, undefined)
+  assert.equal(mac.steps[0], 'checkout-release-tag')
+  assert.equal(mac.steps[2], 'release-setup')
   // The self-hosted adea-ai/linux runner is a native amd64 host (ms-a2-lxc115).
   for (const name of ['desktop-daily-linux', 'headless-image']) {
     const job = config.jobs[name]
