@@ -748,6 +748,12 @@ def _read_exact(connection: socket.socket, length: int) -> bytearray:
     return body
 
 
+# A native Discord install creates ``discord-ipc-N`` directly in the runtime or temporary
+# directory. The Flatpak and Snap packages are sandboxed and create it in their own directory
+# under ``XDG_RUNTIME_DIR`` instead. Same list as ``crates/core/src/discord_rpc.rs``.
+_DISCORD_SANDBOXED_SOCKET_DIRS = ("app/com.discordapp.Discord", "snap.discord")
+
+
 def _discord_socket_paths() -> list[str]:
     roots: list[str] = []
     for variable in ("XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"):
@@ -756,6 +762,10 @@ def _discord_socket_paths() -> list[str]:
             roots.append(value)
     if "/tmp" not in roots:
         roots.append("/tmp")
+    # Native sockets first, then the sandboxed packages' directories.
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime:
+        roots.extend(os.path.join(runtime, sub) for sub in _DISCORD_SANDBOXED_SOCKET_DIRS)
     return [os.path.join(root, f"discord-ipc-{index}") for root in roots for index in range(10)]
 
 

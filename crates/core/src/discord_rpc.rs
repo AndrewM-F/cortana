@@ -642,11 +642,23 @@ impl RpcClient {
     }
 }
 
+/// A native Discord install creates `discord-ipc-N` directly in the runtime
+/// or temporary directory. The Flatpak and Snap packages are sandboxed and
+/// create it in their own directory under `XDG_RUNTIME_DIR` instead, so those
+/// installs were unreachable before these were probed.
+#[cfg(unix)]
+const SANDBOXED_SOCKET_DIRS: [&str; 2] = ["app/com.discordapp.Discord", "snap.discord"];
+
 #[cfg(unix)]
 fn socket_paths() -> Vec<PathBuf> {
+    socket_paths_from(|name| std::env::var_os(name))
+}
+
+#[cfg(unix)]
+fn socket_paths_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for name in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
-        if let Some(value) = std::env::var_os(name)
+        if let Some(value) = var(name)
             && !value.is_empty()
         {
             roots.push(PathBuf::from(value));
@@ -654,6 +666,11 @@ fn socket_paths() -> Vec<PathBuf> {
     }
     roots.push(PathBuf::from("/tmp"));
     roots.dedup();
+    // Native sockets first, then the sandboxed packages' directories.
+    if let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        let runtime = PathBuf::from(runtime);
+        roots.extend(SANDBOXED_SOCKET_DIRS.iter().map(|dir| runtime.join(dir)));
+    }
     roots
         .into_iter()
         .flat_map(|root| (0..10).map(move |index| root.join(format!("discord-ipc-{index}"))))
@@ -737,6 +754,42 @@ mod tests {
             .await
             .expect_err("silent Discord RPC must time out");
         assert!(error.to_string().contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_paths_reach_flatpak_and_snap_discord_after_native_sockets() {
+        let paths = super::socket_paths_from(|name| match name {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+            "TMPDIR" => Some("".into()),
+            _ => None,
+        });
+        let position = |path: &str| {
+            paths
+                .iter()
+                .position(|candidate| candidate == std::path::Path::new(path))
+                .unwrap_or_else(|| panic!("{path} is not probed"))
+        };
+        let native = position("/run/user/1000/discord-ipc-0");
+        let tmp = position("/tmp/discord-ipc-9");
+        let flatpak = position("/run/user/1000/app/com.discordapp.Discord/discord-ipc-0");
+        let snap = position("/run/user/1000/snap.discord/discord-ipc-9");
+        assert!(native < flatpak && tmp < flatpak && flatpak < snap);
+        assert_eq!(paths.len(), 40);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_paths_skip_sandboxed_dirs_without_a_runtime_dir() {
+        let paths = super::socket_paths_from(|name| match name {
+            "TMPDIR" => Some("/var/folders/x/T".into()),
+            _ => None,
+        });
+        assert_eq!(paths.len(), 20);
+        assert!(paths.iter().all(|path| {
+            let text = path.to_string_lossy();
+            !text.contains("com.discordapp.Discord") && !text.contains("snap.discord")
+        }));
     }
 
     #[cfg(unix)]
