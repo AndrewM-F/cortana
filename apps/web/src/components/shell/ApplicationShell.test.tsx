@@ -57,9 +57,12 @@ function renderShell(systemActions: () => JSX.Element = () => <span>System</span
  * (`scripts/capture-m7-visuals.mjs`) proves the two orders agree on a wrapped
  * bar; this test keeps the structure that makes them agree.
  */
-test('the header keeps its controls in the order the bar draws them', () => {
+test('the header keeps its controls in the order the bar draws them', async () => {
   renderShell()
 
+  // The framework loads the toggle's ActionButton on demand, so wait for it to
+  // replace the sizing placeholder before reading the bar's controls.
+  await screen.findByRole('button', { name: 'Collapse sidebar' })
   const bar = document.querySelector('[data-slot="shell-top-bar"]')
   expect(bar).not.toBeNull()
   const labels = [...(bar as HTMLElement).querySelectorAll('button')].map((button) =>
