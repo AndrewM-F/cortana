@@ -214,7 +214,7 @@ function macDefaultKeychain(env: NodeJS.ProcessEnv): 'available' | 'unavailable'
   return result.status === 0 ? 'available' : 'unavailable'
 }
 
-async function runSmoke(launcher: string, timeoutMs: number, reportToFile: boolean) {
+export async function runSmoke(launcher: string, timeoutMs: number, reportToFile: boolean) {
   const mac = process.platform === 'darwin'
   const home = mkdtempSync(
     join(mac ? realpathSync(tmpdir()) : tmpdir(), 'cortana-electrobun-smoke-')
