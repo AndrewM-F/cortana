@@ -35,7 +35,7 @@ tag_env=(env -i PATH=/usr/bin:/bin HOME="$work/home" GIT_CONFIG_NOSYSTEM=1
 [[ "$("${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" rev-parse 'FETCH_HEAD^{commit}')" == "$CIRCLE_SHA1" ]]
 "${clean[@]}" /usr/bin/curl --disable --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
   --retry 2 --max-time 240 --output "$work/node.tar.gz" https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz
-printf '%s  %s\n' ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd "$work/node.tar.gz" | /usr/bin/shasum -a 256 -c -
+printf '%s  %s\n' aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735 "$work/node.tar.gz" | /usr/bin/shasum -a 256 -c -
 /usr/bin/tar -xzf "$work/node.tar.gz" -C "$work" --strip-components=1 node-v26.13.1-darwin-arm64/bin/node
 node="$work/bin/node"
 "${clean[@]}" "$node" -e 'if (process.arch !== "arm64" || process.platform !== "darwin" || process.version !== "v26.13.1") process.exit(1)'
