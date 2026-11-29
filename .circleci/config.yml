@@ -16,6 +16,10 @@ parameters:
     default: false
     description: Run windows-acceptance on adea-ai/windows for this branch (release tags always run it)
 
+  windows_exe_candidate:
+    type: boolean
+    default: false
+    description: Stage an unsigned Windows EXE on the hosted release VM without publishing
   linux_arm64_candidate:
     type: boolean
     default: false
@@ -519,7 +523,7 @@ jobs:
             }
       - attach_workspace:
           at: ci-source
-      - run:
+      - run: &restore-windows-source
           name: Restore the verified GitLab source bundle
           shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
           command: |
@@ -589,6 +593,45 @@ jobs:
       - persist_to_workspace:
           root: /tmp/cortana-mlx-export
           paths: [cortana-mlx]
+
+  windows-candidate-source:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    steps:
+      - checkout-release-main
+      - hosted-release-node
+      - run:
+          name: Export the exact protected source without credentials
+          command: |
+            node scripts/export-windows-source.mjs --root "$PWD" \
+              --output /tmp/cortana-windows-candidate-source --expected-sha "$CIRCLE_SHA1"
+      - persist_to_workspace:
+          root: /tmp/cortana-windows-candidate-source
+          paths: [source.bundle, restore.ps1, receipt.json]
+
+  windows-candidate-exe:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    environment:
+      ADEA_CI_RESOURCE_CLASS: windows.medium
+    steps:
+      - attach_workspace:
+          at: ci-source
+      - run: *restore-windows-source
+      - run:
+          name: Build and inspect the unsigned native Windows x64 standalone EXE
+          no_output_timeout: 60m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $candidate = Join-Path $PWD 'windows-exe-candidate'
+            Set-Location -LiteralPath (Join-Path $PWD 'src')
+            & .\scripts\stage-windows-exe-candidate.ps1 -OutputDirectory $candidate
+      - store_artifacts:
+          path: windows-exe-candidate
+          destination: windows-exe-candidate
 
   desktop-daily-macos:
     macos:
@@ -744,6 +787,23 @@ job-groups:
           filters: *release-tags
 
 workflows:
+  windows-exe-candidate:
+    when:
+      and:
+        - equal: [main, << pipeline.git.branch >>]
+        - equal: ['', << pipeline.git.tag >>]
+        - << pipeline.git.branch.is_default >>
+        - or:
+            - << pipeline.parameters.windows_exe_candidate >>
+            - &first-windows-exe-candidate
+              equal:
+                - "Merge branch 'ci/stage-cortana-windows-exe' into 'main'"
+                - << pipeline.git.commit.subject >>
+    jobs:
+      - windows-candidate-source
+      - windows-candidate-exe:
+          requires: [windows-candidate-source]
+
   linux-arm64-candidate:
     when:
       and:
@@ -770,6 +830,7 @@ workflows:
   cortana-pacman-091-once:
     when:
       and:
+        - not: << pipeline.parameters.windows_exe_candidate >>
         - equal: [main, << pipeline.git.branch >>]
         - equal: ['', << pipeline.git.tag >>]
         - << pipeline.git.branch.is_default >>
@@ -790,6 +851,8 @@ workflows:
   windows-acceptance:
     when:
       and:
+        - not: << pipeline.parameters.windows_exe_candidate >>
+        - not: *first-windows-exe-candidate
         - not: << pipeline.parameters.linux_arm64_candidate >>
         - not: *first-arm64-candidate
         - or:
@@ -809,6 +872,8 @@ workflows:
   release:
     when:
       and:
+        - not: << pipeline.parameters.windows_exe_candidate >>
+        - not: *first-windows-exe-candidate
         - equal: [main, << pipeline.git.branch >>]
         - not: << pipeline.parameters.linux_arm64_candidate >>
         - not: *first-arm64-candidate
@@ -823,6 +888,7 @@ workflows:
   desktop-release:
     when:
       and:
+        - not: << pipeline.parameters.windows_exe_candidate >>
         - not: << pipeline.parameters.linux_arm64_candidate >>
         - matches:
             pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
@@ -837,6 +903,7 @@ workflows:
   headless-release:
     when:
       and:
+        - not: << pipeline.parameters.windows_exe_candidate >>
         - not: << pipeline.parameters.linux_arm64_candidate >>
         - matches:
             pattern: ^v[0-9]+\.[0-9]+\.[0-9]+$
