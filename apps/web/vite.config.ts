@@ -38,23 +38,47 @@ const fontPackagePaths = [
 // published ESM build is the same components already compiled for the DOM (@solidjs/web).
 const lucideSolidModule = fileURLToPath(import.meta.resolve('@lucide/solid'))
 
+const LUCIDE_ICON_RENDERER = 'virtual:cortana-lucide-renderer'
 const LUCIDE_ICON_MODULE = /[\\/]@lucide[\\/]solid[\\/]dist[\\/]esm[\\/]icons[\\/][^\\/]+\.mjs$/
 
 /**
  * Each @lucide/solid icon module ships React-style `key` props (Solid renders them as stray `key`
  * attributes) and the default `size: 24`, which the icon builder already falls back to. Dropping
- * them trims every icon without changing what renders.
+ * them trims every icon without changing what renders. The pinned ESM renderer is also
+ * identical across the icons, so share its factory instead of repeating it per glyph.
  */
 function lucideIconData(): Plugin {
   return {
     name: 'cortana-lucide-icon-data',
     apply: 'build',
     enforce: 'pre',
+    resolveId(id) {
+      if (id === LUCIDE_ICON_RENDERER) return '\0' + id
+    },
+    load(id) {
+      if (id !== '\0' + LUCIDE_ICON_RENDERER) return
+      const icon = JSON.stringify(join(dirname(lucideSolidModule), 'Icon.mjs'))
+      return `
+        import { createComponent, mergeProps } from '@solidjs/web';
+        import Icon from ${icon};
+        export const createIcon = (data) => (props) => createComponent(Icon, mergeProps(props, { icon: data }));
+      `
+    },
     transform: {
       filter: { id: LUCIDE_ICON_MODULE },
       handler(code) {
+        const optimised = code.replace(/,\s*key: '[^']*'/g, '').replace(/^\s*size: 24,\n/m, '')
+        const imports =
+          "import { createComponent, mergeProps } from '@solidjs/web';\nimport Icon from '../Icon.mjs';"
+        const render =
+          /props => createComponent\(Icon, mergeProps\(props, \{\s*icon: iconData\s*\}\)\)/
         return {
-          code: code.replace(/,\s*key: '[^']*'/g, '').replace(/^\s*size: 24,\n/m, ''),
+          code:
+            optimised.includes(imports) && render.test(optimised)
+              ? optimised
+                  .replace(imports, `import { createIcon } from '${LUCIDE_ICON_RENDERER}';`)
+                  .replace(render, 'createIcon(iconData)')
+              : optimised,
           map: null,
         }
       },
@@ -298,7 +322,8 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
     },
     build: {
       outDir: 'dist',
-      sourcemap: true,
+      // Retain symbolication files without repeating their URL at the end of every JS chunk.
+      sourcemap: 'hidden',
       manifest: true,
       rollupOptions: { output: hashedOutput },
     },

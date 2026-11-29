@@ -64,14 +64,14 @@ test('the generic release updater can advance both Bun workspace versions', () =
 test('the app and release tools resolve to the verified published pins', () => {
   const pins = {
     '@adea-ai/app-framework': {
-      version: '0.55.4',
+      version: '0.65.4',
       integrity:
-        'sha512-Z066wZOSore6gsw0LtTW29ZlrJDsHezJxzL4gBEHdAROrsmncSuqNiBELJwHlghu0M4Lk1Tf2deNO7SSeuwwCg==',
+        'sha512-yLZ9vXIOQvH/4PW2XGK7/gsgSvlKVLQAQKkGkVbP1/f2HWZDc75omU+n1fN8fMuBwzmoIscuErLLzmctK7vqUw==',
     },
     '@adea-ai/app-framework-release-tools': {
-      version: '0.11.3',
+      version: '0.11.4',
       integrity:
-        'sha512-SihFot9QVjnPIUvav3/w8TwhJzVm6ope1SUMhY1rLdHere7xo9U4gP5FHR/NWdS4x5zgGRb71wOzpIgz/IXV9w==',
+        'sha512-MYriOQQ4Xqn+HIKNOt8xm0/eWFcXptr35/Toc8EkavkdDTZPHNVLDCXfzZOw2/faMWuCNJPdrNVkPN/1ubN9iA==',
     },
   }
   const manifests = [
