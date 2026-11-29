@@ -169,14 +169,14 @@ test('macOS builds on Apple silicon and linux-x64 natively, never emulated', () 
   assert.equal(mac.machine, undefined)
   assert.equal(mac.steps[0], 'checkout-release-tag')
   assert.equal(mac.steps[2], 'release-setup')
-  // The self-hosted adea-ai/linux runner is a native amd64 host (ms-a2-lxc115).
-  for (const name of ['desktop-daily-linux', 'headless-image']) {
-    const job = config.jobs[name]
-    assert.equal(job.machine, true, name)
-    assert.equal(job.resource_class, 'adea-ai/linux', name)
-    const steps = job.steps.map((step) => (typeof step === 'string' ? step : Object.keys(step)[0]))
-    assert.equal(steps[steps.indexOf('checkout') + 1], 'runner-setup', name)
-  }
+  const linux = config.jobs['desktop-daily-linux']
+  assert.deepEqual(linux.machine, { image: 'ubuntu-2404:current' })
+  assert.equal(linux.resource_class, 'large')
+  assert.equal(linux.steps[0], 'checkout-release-tag')
+  assert.ok(!linux.steps.includes('runner-setup'))
+  assert.match(commands(linux)[0], /apt-get install/)
+  assert.match(commands(linux)[0], /libwebkit2gtk-4[.]1-0/)
+  assert.match(commands(linux)[0], /libayatana-appindicator3-1/)
 })
 
 test("releases run the framework's adea-desktop-release for the Electrobun app", () => {
