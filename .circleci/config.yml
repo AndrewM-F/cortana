@@ -47,6 +47,54 @@ commands:
             public_git checkout --quiet --detach "$commit"
             [[ -z "$(public_git status --porcelain --untracked-files=all)" ]]
 
+  checkout-release-main:
+    description: Check out the workflow's exact protected main commit and its public tags
+    steps:
+      - run:
+          name: Fetch the protected GitLab branch and tags without a checkout key
+          command: |
+            set -euo pipefail
+            set +x
+            [[ ${CIRCLECI:-} == true ]]
+            [[ ${CIRCLE_PROJECT_ID:-} == 4f849386-d530-4570-8f19-a7514df64210 ]]
+            test "${CIRCLE_BRANCH:-}" = main
+            test -z "${CIRCLE_TAG:-}"
+            [[ "${CIRCLE_SHA1:-}" =~ ^[0-9a-f]{40}$ ]]
+            test -z "$(ls -A)"
+            source_git() {
+              env -i "PATH=$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+                git --no-replace-objects -c credential.helper= -c http.followRedirects=false \
+                -c core.hooksPath=/dev/null "$@"
+            }
+            source_git init -q --template=
+            source_git remote add origin https://gitlab.com/adea-ai/ade/cortana.git
+            source_git fetch -q --tags --recurse-submodules=no origin \
+              refs/heads/main:refs/remotes/origin/main
+            source_git merge-base --is-ancestor "$CIRCLE_SHA1" refs/remotes/origin/main
+            source_git checkout -q --detach "$CIRCLE_SHA1"
+            test "$(source_git rev-parse HEAD)" = "$CIRCLE_SHA1"
+  hosted-release-node:
+    description: Install the pinned Node release toolchain in a fresh hosted VM
+    steps:
+      - run:
+          name: Install the exact Node toolchain and create release scratch space
+          command: |
+            set -euo pipefail
+            test "$(uname -m)" = x86_64
+            job_tmp="$(mktemp -d)"
+            export MISE_DISABLE_TOOLS=bun,rust,uv
+            export MISE_INSTALL_PATH="$HOME/.local/bin/mise"
+            curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 sh
+            "$MISE_INSTALL_PATH" trust --yes "$PWD/.mise.toml"
+            "$MISE_INSTALL_PATH" install --yes node
+            tools="$("$MISE_INSTALL_PATH" bin-paths | paste -sd: -)"
+            test -n "$tools"
+            export PATH="$tools:$PATH"
+            expected="$(node -p 'require("./package.json").engines.node')"
+            test "$(node --version)" = "v$expected"
+            printf 'export ADEA_JOB_TMP=%q\n' "$job_tmp" >> "$BASH_ENV"
+            printf 'export PATH=%q:$PATH\n' "$tools" >> "$BASH_ENV"
+
   runner-setup:
     description: The self-hosted Linux runner's SSH trust and the Node version package.json pins
     steps:
@@ -306,10 +354,8 @@ commands:
       - run: bun install --frozen-lockfile
 
 jobs:
-  # adea-ai/linux (ms-a2-lxc115, probed 2026-11-27 04:39Z) now has docker for the circleci user,
-  # the C toolchain, pkg-config and the GTK/WebKit dev libraries, but still no passwordless sudo.
-  # headless-image and desktop-daily-linux run there. desktop-stable and the one-shot pacman and
-  # offline-acceptance jobs stay on cloud executors for now.
+  # Release metadata and all desktop/OCI builds run on disposable hosted VMs. Only the
+  # existing Windows acceptance workflow uses the persistent test machine and its source lane.
   cortana-pacman-091-prepare:
     machine:
       image: ubuntu-2404:current
@@ -332,21 +378,19 @@ jobs:
           at: /tmp/pacman-first-activation
       - run: bash scripts/private-cortana-pacman-retry.sh activate
   headless-image:
-    machine: true
-    resource_class: adea-ai/linux
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
     steps:
-      - checkout
-      - runner-setup
+      - checkout-release-tag
       - run:
           name: Build the Linux x64 OCI image
           no_output_timeout: 20m
           command: |
             set -euo pipefail
-            # The host keeps the checkout and docker between jobs: start from an empty output
-            # directory and reuse one named builder instead of leaving a new one behind each tag.
-            rm -rf artifacts/headless && mkdir -p artifacts/headless
-            docker buildx use cortana-headless 2>/dev/null ||
-              docker buildx create --name cortana-headless --driver docker-container --use
+            test "$(uname -m)" = x86_64
+            mkdir -p artifacts/headless
+            docker buildx create --name cortana-headless --driver docker-container --use
             docker buildx build --platform linux/amd64 \
               --file packaging/team/Dockerfile \
               --tag "cortana:$CIRCLE_TAG" \
@@ -356,10 +400,6 @@ jobs:
       - store_artifacts:
           path: artifacts/headless
           destination: headless
-      - run:
-          name: Remove the OCI image from the persistent host
-          when: always
-          command: rm -rf artifacts/headless
 
   model-offline-acceptance:
     machine:
@@ -392,29 +432,24 @@ jobs:
           destination: offline-runtime.log
 
   release:
-    machine: true
-    resource_class: adea-ai/linux
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
     steps:
-      - checkout
-      - runner-setup
-      # The host keeps $HOME between jobs, so the release tooling goes in a directory of its own.
+      - checkout-release-main
+      - hosted-release-node
       - run:
-          name: Fetch tags and the shared release tooling
+          name: Fetch the pinned shared release tooling
           command: |
-            RP="$HOME/.cache/cortana-release/$CIRCLE_WORKFLOW_JOB_ID"
-            rm -rf "$RP" && mkdir -p "$RP"
-            echo "export RP=\"$RP\"" >> "$BASH_ENV"
-            git fetch -q --tags origin
+            RP="$ADEA_JOB_TMP/release-please"
+            mkdir -p "$RP"
+            printf 'export RP=%q\n' "$RP" >> "$BASH_ENV"
             npm install --silent --prefix "$RP" --no-audit --no-fund release-please@17.11.2
             curl -fsS -H "PRIVATE-TOKEN: $GITLAB_RELEASE_TOKEN" -o "$RP/release-please-gitlab.mjs" \
               "https://gitlab.com/api/v4/projects/adea-ai%2Fmisc%2Fci-templates/repository/files/circleci%2Frelease-please-gitlab.mjs/raw?ref=<< pipeline.parameters.release_tooling_ref >>"
       - run:
           name: release-please
           command: NODE_PATH="$RP/node_modules" node "$RP/release-please-gitlab.mjs"
-      - run:
-          name: Remove the release tooling
-          when: always
-          command: rm -rf "$RP"
 
   windows-source:
     machine: true
