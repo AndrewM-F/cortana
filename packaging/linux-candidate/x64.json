@@ -1,0 +1,29 @@
+{
+  "schema": "linux-format-build-policy/v1",
+  "renderer": "native",
+  "appimagetoolSha256": "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
+  "runtimeSha256": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46",
+  "policy": {
+    "bundleRoot": "Cortana",
+    "artifactStem": "Cortana",
+    "packageName": "cortana-desktop",
+    "desktopId": "ai.cortana.desktop.electrobun",
+    "name": "Cortana",
+    "description": "Cortana desktop application",
+    "homepage": "https://adea.dev",
+    "maintainer": "Adea",
+    "launcher": "bin/launcher",
+    "icon": "Resources/app/client/app-icon.svg",
+    "dependencies": [
+      "libgtk-3-0t64 | libgtk-3-0",
+      "libwebkit2gtk-4.1-0",
+      "libayatana-appindicator3-1",
+      "libc6 (>= 2.38)",
+      "libstdc++6 (>= 13.2.0)"
+    ],
+    "categories": ["Utility"],
+    "mimeTypes": [],
+    "formatEnvironment": "CORTANA_LINUX_PACKAGE_FORMAT",
+    "debSetuid": []
+  }
+}
