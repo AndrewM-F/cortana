@@ -39,6 +39,30 @@ test('release-config names no GitHub release workflows; CircleCI runs the local 
   assert.match(read('.circleci/config.yml'), /adea-desktop-release daily/)
 })
 
+test('the packaged release driver guards Cortana’s full download cohort before going live', () => {
+  assert.deepEqual(releaseConfig.dailyRequiredDownloadAssets, [
+    'Cortana-{tag}-macos-arm64.dmg',
+    'Cortana-{tag}-macos-x64.dmg',
+    'Cortana-{tag}-windows-x64-Setup.exe',
+    'Cortana-{tag}-linux-x64.AppImage',
+    'Cortana-{tag}-linux-x64.deb',
+    'Cortana-{tag}-linux-arm64.AppImage',
+    'Cortana-{tag}-linux-arm64.deb',
+  ])
+  const driver = read('node_modules/@adea-ai/app-framework/ci/desktop-release.sh')
+  const gate = 'feed_daily_downloads_ready release-config.json "$repo" "$tag"'
+  const stableStart = driver.indexOf('if [ "$channel" = stable ]; then')
+  const dailyStart = driver.indexOf('a daily publishes only from a release tag pipeline')
+  assert.ok(stableStart >= 0 && dailyStart > stableStart)
+  const stable = driver.slice(stableStart, dailyStart)
+  const daily = driver.slice(dailyStart)
+  for (const path of [stable, daily]) {
+    assert.ok(path.indexOf(gate) >= 0)
+    assert.ok(path.indexOf(gate) < path.indexOf('upload live'))
+    assert.ok(path.indexOf('upload live') < path.indexOf('publish_pacman_repo "$tag"'))
+  }
+})
+
 test('the generic release updater can advance both Bun workspace versions', () => {
   const config = JSON.parse(
     readFileSync(new URL('../release-please-config.json', import.meta.url), 'utf8')
@@ -64,9 +88,9 @@ test('the generic release updater can advance both Bun workspace versions', () =
 test('the app and release tools resolve to the verified published pins', () => {
   const pins = {
     '@adea-ai/app-framework': {
-      version: '0.65.4',
+      version: '0.65.6',
       integrity:
-        'sha512-yLZ9vXIOQvH/4PW2XGK7/gsgSvlKVLQAQKkGkVbP1/f2HWZDc75omU+n1fN8fMuBwzmoIscuErLLzmctK7vqUw==',
+        'sha512-33FdFJf98uJzD0Aajs1uIs3hQTVJobNzo0GJ80VE4OdTINctV6YXGyqlpyT1ihNwz525dqSGwlbFLoD9cH27kA==',
     },
     '@adea-ai/app-framework-release-tools': {
       version: '0.11.4',
