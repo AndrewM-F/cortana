@@ -138,6 +138,37 @@ def test_discord_rpc_reports_unavailable_when_no_socket_paths_exist(
         chat._DiscordRpc.connect("fixture-client", "fixture-token")
 
 
+def test_discord_socket_paths_reach_flatpak_and_snap_after_native_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    for variable in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.delenv(variable, raising=False)
+
+    paths = chat._discord_socket_paths()
+
+    native = paths.index("/run/user/1000/discord-ipc-0")
+    tmp = paths.index("/tmp/discord-ipc-9")
+    flatpak = paths.index("/run/user/1000/app/com.discordapp.Discord/discord-ipc-0")
+    snap = paths.index("/run/user/1000/snap.discord/discord-ipc-9")
+    assert native < flatpak and tmp < flatpak < snap
+    assert len(paths) == 40
+
+
+def test_discord_socket_paths_skip_sandboxed_dirs_without_a_runtime_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", "/var/folders/x/T")
+    for variable in ("TMP", "TEMP"):
+        monkeypatch.delenv(variable, raising=False)
+
+    paths = chat._discord_socket_paths()
+
+    assert len(paths) == 20
+    assert not any("com.discordapp.Discord" in path or "snap.discord" in path for path in paths)
+
+
 def test_discord_rpc_reports_unavailable_without_unix_socket_support(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
