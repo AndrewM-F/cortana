@@ -17,6 +17,36 @@ parameters:
     description: Run windows-acceptance on adea-ai/windows for this branch (release tags always run it)
 
 commands:
+  checkout-release-tag:
+    description: Fetch the exact public Cortana tag over HTTPS without runner SSH credentials
+    steps:
+      - run:
+          name: Check out the protected release revision
+          command: |
+            set -euo pipefail
+            set +x
+            [[ ${CIRCLECI:-} == true ]]
+            [[ ${CIRCLE_PROJECT_ID:-} == 4f849386-d530-4570-8f19-a7514df64210 ]]
+            [[ ${CIRCLE_TAG:-} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ ${CIRCLE_SHA1:-} =~ ^[a-f0-9]{40}$ ]]
+            [[ -z "$(ls -A)" ]] || { echo "Expected a fresh release checkout directory"; exit 1; }
+            clean_home=$(mktemp -d)
+            trap 'rmdir "$clean_home"' EXIT
+            public_git() {
+              env -i PATH=/usr/bin:/bin HOME="$clean_home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+                GIT_TERMINAL_PROMPT=0 /usr/bin/git -c protocol.allow=never -c protocol.https.allow=always \
+                -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 "$@"
+            }
+            public_git init --quiet
+            public_git remote add origin https://gitlab.com/adea-ai/ade/cortana.git
+            public_git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main \
+              "refs/tags/$CIRCLE_TAG:refs/tags/$CIRCLE_TAG"
+            commit=$(public_git rev-parse "refs/tags/$CIRCLE_TAG^{commit}")
+            [[ "$commit" == "$CIRCLE_SHA1" ]]
+            public_git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+            public_git checkout --quiet --detach "$commit"
+            [[ -z "$(public_git status --porcelain --untracked-files=all)" ]]
+
   runner-setup:
     description: The self-hosted Linux runner's SSH trust and the Node version package.json pins
     steps:
@@ -504,15 +534,14 @@ jobs:
             }
             exit 0
 
-  # The pinned MLX macros are reviewed on Xcode 27.2 as well as 26.6 (stage-mlx-runtime.mjs), so the
-  # job runs on the self-hosted Apple silicon Mac, which has 27.2 selected. The workspace it exports
-  # is removed again afterwards: the shared Mac must not keep it.
+  # The pinned MLX macros are reviewed on Xcode 27.2. Build in a disposable Apple silicon VM
+  # without release contexts; export only the sealed sidecar consumed by the publish job.
   desktop-prepare-mlx-macos:
-    machine: true
-    resource_class: adea-ai/macos
+    macos:
+      xcode: '27.2'
+    resource_class: m4pro.medium
     steps:
-      - checkout:
-          method: full
+      - checkout-release-tag
       - run:
           name: Build and verify the locked MLX sidecar without release credentials
           no_output_timeout: 20m
@@ -520,31 +549,23 @@ jobs:
       - persist_to_workspace:
           root: /tmp/cortana-mlx-export
           paths: [cortana-mlx]
-      - macos-runner-cleanup:
-          paths: /tmp/cortana-mlx-export
 
-  # The self-hosted Apple silicon Mac (see macos-runner-setup); it builds with the sealed MLX
-  # workspace the producer above handed off, so it needs no particular Xcode.
   desktop-daily-macos:
-    machine: true
-    resource_class: adea-ai/macos
+    macos:
+      xcode: '27.2'
+    resource_class: m4pro.medium
     environment: &release-env
       DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
       ADEA_APP_RENDERER: native
     steps:
-      - checkout
+      - checkout-release-tag
       - attach_workspace:
           at: /tmp/cortana-mlx-input
-      - macos-runner-setup:
-          cap_minutes: 30
-      - macos-release-setup
+      - release-setup
       - run:
           name: Build and publish the macOS arm64 daily
           no_output_timeout: 60m
           command: CORTANA_MLX_STAGE_WORKSPACE=/tmp/cortana-mlx-input/cortana-mlx node_modules/.bin/adea-desktop-release daily
-      # The MLX hand-off sits at a fixed path on the shared Mac: it does not outlive the job.
-      - macos-runner-cleanup:
-          paths: /tmp/cortana-mlx-input
 
   # Native x86-64: Electrobun's linux-x64 Hutch cannot run under Rosetta emulation.
   desktop-daily-linux:
