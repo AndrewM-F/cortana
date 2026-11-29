@@ -69,9 +69,9 @@ test('the app and release tools resolve to the verified published pins', () => {
         'sha512-Z066wZOSore6gsw0LtTW29ZlrJDsHezJxzL4gBEHdAROrsmncSuqNiBELJwHlghu0M4Lk1Tf2deNO7SSeuwwCg==',
     },
     '@adea-ai/app-framework-release-tools': {
-      version: '0.11.2',
+      version: '0.11.3',
       integrity:
-        'sha512-OL1Gn+/9KOT7ORScWMuAwAKM0StukTP6zLcoq0RrHCdgzCjSXVyyxoA7Dl+b5zd7A2kWIZaWOscGeE3gykqjUw==',
+        'sha512-SihFot9QVjnPIUvav3/w8TwhJzVm6ope1SUMhY1rLdHere7xo9U4gP5FHR/NWdS4x5zgGRb71wOzpIgz/IXV9w==',
     },
   }
   const manifests = [
