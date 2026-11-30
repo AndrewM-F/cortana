@@ -349,11 +349,19 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
   assert.deepEqual(release.steps.slice(0, 2), ['checkout-release-main', 'hosted-release-node'])
   assert.deepEqual(config.workflows.release.jobs, [{ release: { context: 'release-please' } }])
   const image = config.jobs['headless-image']
-  assert.deepEqual(image.machine, { image: 'ubuntu-2404:current' })
-  assert.equal(image.resource_class, 'large')
+  assert.equal(image.machine, true)
+  assert.equal(image.resource_class, 'adea-ai/linux')
   assert.equal(image.steps[0], 'checkout-release-tag')
   assert.ok(!image.steps.includes('runner-setup'))
-  assert.match(commands(image).join('\n'), /test "\$\(uname -m\)" = x86_64/)
+  const ociBuild = commands(image).join('\n')
+  assert.match(ociBuild, /test "\$\(uname -sm\)" = 'Linux x86_64'/)
+  assert.match(ociBuild, /docker info --format .*linux\/x86_64/)
+  assert.match(ociBuild, /builder="cortana-headless-\$CIRCLE_BUILD_NUM"/)
+  assert.match(ociBuild, /BUILDX_CONFIG="\$scratch"/)
+  assert.match(ociBuild, /docker buildx rm --force "\$builder"/)
+  assert.match(ociBuild, /trap cleanup EXIT/)
+  assert.match(ociBuild, /docker buildx build --builder "\$builder" --platform linux\/amd64/)
+  assert.doesNotMatch(ociBuild, /--use|--push|docker system prune/)
   assert.match(
     commands(image).join('\n'),
     /--output type=oci,dest=artifacts\/headless\/cortana-linux-amd64\.oci\.tar/
