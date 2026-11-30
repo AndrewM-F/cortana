@@ -414,9 +414,8 @@ jobs:
           at: /tmp/pacman-first-activation
       - run: bash scripts/private-cortana-pacman-retry.sh activate
   headless-image:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: large
+    machine: true
+    resource_class: adea-ai/linux
     steps:
       - checkout-release-tag
       - run:
@@ -424,10 +423,30 @@ jobs:
           no_output_timeout: 20m
           command: |
             set -euo pipefail
-            test "$(uname -m)" = x86_64
+            test "$(uname -sm)" = 'Linux x86_64'
+            test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = linux/x86_64
+            [[ "${CIRCLE_BUILD_NUM:-}" =~ ^[1-9][0-9]*$ ]]
+            # A dedicated builder and scratch config keep the selected builder and
+            # cached build state of every other job out of this artifact-only run.
+            builder="cortana-headless-$CIRCLE_BUILD_NUM"
+            scratch="$(mktemp -d "${TMPDIR:-/tmp}/cortana-oci.XXXXXXXX")"
+            export BUILDX_CONFIG="$scratch"
+            created=false
+            cleanup() {
+              local rc=$?
+              if [ "$created" = true ] && ! docker buildx rm --force "$builder"; then
+                echo "Could not clean up the build's dedicated BuildKit state" >&2
+                rc=1
+              fi
+              rm -rf -- "$scratch" || rc=1
+              trap - EXIT
+              exit "$rc"
+            }
+            trap cleanup EXIT
             mkdir -p artifacts/headless
-            docker buildx create --name cortana-headless --driver docker-container --use
-            docker buildx build --platform linux/amd64 \
+            docker buildx create --name "$builder" --driver docker-container
+            created=true
+            docker buildx build --builder "$builder" --platform linux/amd64 \
               --file packaging/team/Dockerfile \
               --tag "cortana:$CIRCLE_TAG" \
               --output type=oci,dest=artifacts/headless/cortana-linux-amd64.oci.tar .
