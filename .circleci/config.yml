@@ -390,29 +390,8 @@ commands:
       - run: bun install --frozen-lockfile
 
 jobs:
-  # Release metadata and all desktop/OCI builds run on disposable hosted VMs. Only the
-  # existing Windows acceptance workflow uses the persistent test machine and its source lane.
-  cortana-pacman-091-prepare:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: large
-    steps:
-      - checkout:
-          method: full
-      - run: bash scripts/private-cortana-pacman-retry.sh prepare
-      - persist_to_workspace:
-          root: /tmp/pacman-first-activation
-          paths: [staged]
-  cortana-pacman-091-activate:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: medium
-    steps:
-      - checkout:
-          method: full
-      - attach_workspace:
-          at: /tmp/pacman-first-activation
-      - run: bash scripts/private-cortana-pacman-retry.sh activate
+  # The v0.91.0 one-time Pacman activation is consumed. Keep the reviewed historical
+  # permit and evidence, but never dispatch its prepare or signing jobs again.
   headless-image:
     machine: true
     resource_class: adea-ai/linux
@@ -903,24 +882,6 @@ workflows:
       - desktop-linux-arm64-candidate
       - desktop-linux-arm64-install-smoke:
           requires: [desktop-linux-arm64-candidate]
-
-  cortana-pacman-091-once:
-    when:
-      and:
-        - not: << pipeline.parameters.windows_exe_candidate >>
-        - equal: [main, << pipeline.git.branch >>]
-        - equal: ['', << pipeline.git.tag >>]
-        - << pipeline.git.branch.is_default >>
-        - not: << pipeline.parameters.linux_arm64_candidate >>
-        - equal:
-            - "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'"
-            - << pipeline.git.commit.subject >>
-    jobs:
-      - cortana-pacman-091-prepare
-      - cortana-pacman-091-activate:
-          context: [release-feed]
-          requires: [cortana-pacman-091-prepare]
-          serial-group: << pipeline.project.slug >>/desktop-release
 
   # Native Windows x64 acceptance on the self-hosted adea-ai/windows runner: every release tag,
   # or any branch on demand (trigger with windows_acceptance=true). Not on every main push: the
