@@ -83,14 +83,15 @@ commands:
             source_git checkout -q --detach "$CIRCLE_SHA1"
             test "$(source_git rev-parse HEAD)" = "$CIRCLE_SHA1"
   hosted-release-node:
-    description: Install the pinned Node release toolchain in a fresh hosted VM
+    description: Install the pinned Node release toolchain and allocate per-job scratch
     steps:
       - run:
           name: Install the exact Node toolchain and create release scratch space
           command: |
             set -euo pipefail
             test "$(uname -m)" = x86_64
-            job_tmp="$(mktemp -d)"
+            job_tmp="$(mktemp -d "${TMPDIR:-/tmp}/adea-release-node.XXXXXXXX")"
+            printf 'export ADEA_JOB_TMP=%q\n' "$job_tmp" >> "$BASH_ENV"
             export MISE_DISABLE_TOOLS=bun,rust,uv
             export MISE_INSTALL_PATH="$HOME/.local/bin/mise"
             curl -fsSL https://mise.run | MISE_VERSION=v2026.11.5 sh
@@ -101,8 +102,18 @@ commands:
             export PATH="$tools:$PATH"
             expected="$(node -p 'require("./package.json").engines.node')"
             test "$(node --version)" = "v$expected"
-            printf 'export ADEA_JOB_TMP=%q\n' "$job_tmp" >> "$BASH_ENV"
             printf 'export PATH=%q:$PATH\n' "$tools" >> "$BASH_ENV"
+
+  release-node-cleanup:
+    description: Remove only this release job's local tool and metadata scratch
+    steps:
+      - run:
+          name: Remove this release job's scratch
+          when: always
+          command: |
+            case "${ADEA_JOB_TMP:-}" in
+              "${TMPDIR:-/tmp}"/adea-release-node.????????) rm -rf -- "$ADEA_JOB_TMP" ;;
+            esac
 
   runner-setup:
     description: The self-hosted Linux runner's SSH trust and the Node version package.json pins
@@ -441,9 +452,8 @@ jobs:
           destination: offline-runtime.log
 
   release:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: medium
+    machine: true
+    resource_class: adea-ai/linux
     steps:
       - checkout-release-main
       - hosted-release-node
@@ -459,6 +469,7 @@ jobs:
       - run:
           name: release-please
           command: NODE_PATH="$RP/node_modules" node "$RP/release-please-gitlab.mjs"
+      - release-node-cleanup
 
   windows-source:
     machine: true
