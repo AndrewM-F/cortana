@@ -606,20 +606,37 @@ jobs:
           paths: [cortana-mlx]
 
   windows-candidate-source:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: medium
+    machine: true
+    resource_class: adea-ai/linux
+    environment:
+      CORTANA_SOURCE_PIPELINE_ID: << pipeline.id >>
     steps:
       - checkout-release-main
       - hosted-release-node
       - run:
           name: Export the exact protected source without credentials
           command: |
+            set -euo pipefail
+            umask 077
+            base=/tmp/cortana-windows-candidate-source
+            mkdir -p -- "$base"
+            [[ -d "$base" && ! -L "$base" && -O "$base" && "$(stat -c %a "$base")" == 700 ]]
+            [[ "$CORTANA_SOURCE_PIPELINE_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
             node scripts/export-windows-source.mjs --root "$PWD" \
-              --output /tmp/cortana-windows-candidate-source --expected-sha "$CIRCLE_SHA1"
+              --output "$base/$CORTANA_SOURCE_PIPELINE_ID" --expected-sha "$CIRCLE_SHA1"
       - persist_to_workspace:
-          root: /tmp/cortana-windows-candidate-source
+          root: /tmp/cortana-windows-candidate-source/<< pipeline.id >>
           paths: [source.bundle, restore.ps1, receipt.json]
+      - run:
+          name: Remove only this pipeline's exported bundle
+          when: always
+          command: |
+            set -euo pipefail
+            base=/tmp/cortana-windows-candidate-source
+            [[ -d "$base" && ! -L "$base" && -O "$base" && "$(stat -c %a "$base")" == 700 ]] || exit 0
+            [[ "$CORTANA_SOURCE_PIPELINE_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+            rm -rf -- "$base/$CORTANA_SOURCE_PIPELINE_ID"
+      - release-node-cleanup
 
   windows-candidate-exe:
     machine:

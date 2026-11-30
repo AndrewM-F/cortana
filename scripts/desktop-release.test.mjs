@@ -8,6 +8,26 @@ const path = (file) => fileURLToPath(new URL(`../${file}`, import.meta.url))
 const read = (file) => readFileSync(path(file), 'utf8')
 const config = Bun.YAML.parse(read('.circleci/config.yml'))
 const workflow = config.workflows['desktop-release']
+const windowsCandidate = '<< pipeline.parameters.windows_exe_candidate >>'
+const armCandidate = '<< pipeline.parameters.linux_arm64_candidate >>'
+const commitSubject = '<< pipeline.git.commit.subject >>'
+const firstWindowsCandidate = {
+  equal: ["Merge branch 'fix/cortana-windows-gui-linker' into 'main'", commitSubject],
+}
+const firstArmCandidate = {
+  or: [
+    { equal: ["Merge branch 'ci/stage-cortana-linux-arm64-packages' into 'main'", commitSubject] },
+    {
+      equal: [
+        "Merge branch 'test/initialize-cortana-linux-smoke-keyring' into 'main'",
+        commitSubject,
+      ],
+    },
+  ],
+}
+const releaseTag = {
+  matches: { pattern: '^v[0-9]+\\.[0-9]+\\.[0-9]+$', value: '<< pipeline.git.tag >>' },
+}
 const lane = config['job-groups']['desktop-release-lane']
 const entry = (name) => lane.jobs.find((job) => name in job)[name]
 const commands = (job) =>
@@ -79,7 +99,7 @@ test('Windows restores a verified local bundle instead of attempting private SSH
 
 test('desktop release runs on release tags only, serialized', () => {
   assert.deepEqual(workflow.when, {
-    matches: { pattern: '^v[0-9]+\\.[0-9]+\\.[0-9]+$', value: '<< pipeline.git.tag >>' },
+    and: [{ not: windowsCandidate }, { not: armCandidate }, releaseTag],
   })
   // CircleCI takes serial-group only on workflow invocations, and one key at most once per
   // workflow, so the whole lane is a job group serialized as a unit.
@@ -170,11 +190,13 @@ test('macOS builds on Apple silicon and linux-x64 natively, never emulated', () 
   assert.equal(mac.steps[0], 'checkout-release-tag')
   assert.equal(mac.steps[2], 'release-setup')
   const linux = config.jobs['desktop-daily-linux']
-  assert.deepEqual(linux.machine, { image: 'ubuntu-2404:current' })
-  assert.equal(linux.resource_class, 'large')
+  assert.equal(linux.machine, true)
+  assert.equal(linux.resource_class, 'adea-ai/linux')
   assert.equal(linux.steps[0], 'checkout-release-tag')
   assert.ok(!linux.steps.includes('runner-setup'))
-  assert.match(commands(linux)[0], /apt-get install/)
+  assert.match(commands(linux)[0], /Linux x86_64/)
+  assert.match(commands(linux)[0], /dpkg-query -s/)
+  assert.doesNotMatch(commands(linux)[0], /apt-get|sudo/)
   assert.match(commands(linux)[0], /libwebkit2gtk-4[.]1-0/)
   assert.match(commands(linux)[0], /libayatana-appindicator3-1/)
 })
@@ -252,18 +274,24 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
     'cortana-pacman-091-once',
     'desktop-release',
     'headless-release',
+    'linux-arm64-candidate',
     'model-offline-acceptance',
     'release',
     'windows-acceptance',
+    'windows-exe-candidate',
   ])
   assert.deepEqual(config.workflows.release.when, {
     and: [
+      { not: windowsCandidate },
+      { not: firstWindowsCandidate },
       { equal: ['main', '<< pipeline.git.branch >>'] },
+      { not: armCandidate },
+      { not: firstArmCandidate },
       {
         not: {
           equal: [
             "Merge branch 'ci/cortana-pacman-091-gateless-permit' into 'main'",
-            '<< pipeline.git.commit.subject >>',
+            commitSubject,
           ],
         },
       },
@@ -272,7 +300,13 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
   assert.equal(config.workflows['model-offline-acceptance'].when, false)
   assert.deepEqual(config.parameters.windows_acceptance.default, false)
   assert.deepEqual(config.workflows['windows-acceptance'].when, {
-    or: ['<< pipeline.parameters.windows_acceptance >>', workflow.when],
+    and: [
+      { not: windowsCandidate },
+      { not: firstWindowsCandidate },
+      { not: armCandidate },
+      { not: firstArmCandidate },
+      { or: ['<< pipeline.parameters.windows_acceptance >>', releaseTag] },
+    ],
   })
   const headless = config.workflows['headless-release']
   assert.deepEqual(headless.when, workflow.when)
@@ -284,8 +318,8 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
     },
   ])
   const release = config.jobs.release
-  assert.deepEqual(release.machine, { image: 'ubuntu-2404:current' })
-  assert.equal(release.resource_class, 'medium')
+  assert.equal(release.machine, true)
+  assert.equal(release.resource_class, 'adea-ai/linux')
   assert.deepEqual(release.steps.slice(0, 2), ['checkout-release-main', 'hosted-release-node'])
   assert.deepEqual(config.workflows.release.jobs, [{ release: { context: 'release-please' } }])
   const image = config.jobs['headless-image']
