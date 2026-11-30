@@ -234,7 +234,7 @@ test('the standalone Windows EXE candidate is hosted, source-bound and does not 
   const candidate = job(workflows, 'windows-exe-candidate')
   assert.match(candidate, /equal: \[main, << pipeline\.git\.branch >>\]/)
   assert.match(candidate, /equal: \['', << pipeline\.git\.tag >>\]/)
-  assert.match(candidate, /Merge branch 'fix\/cortana-windows-framework-0664' into 'main'/)
+  assert.match(candidate, /Merge branch 'fix\/cortana-windows-hutch-zip-layout' into 'main'/)
   assert.match(candidate, /windows-candidate-exe:\s+requires: \[windows-candidate-source\]/)
   assert.doesNotMatch(candidate, /context:/)
   for (const live of ['release', 'desktop-release', 'headless-release', 'cortana-pacman-091-once'])
