@@ -300,7 +300,6 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
     'desktop-release',
     'headless-release',
     'linux-arm64-candidate',
-    'model-offline-acceptance',
     'release',
     'windows-acceptance',
     'windows-exe-candidate',
@@ -322,7 +321,6 @@ test('release runs on main only; Windows acceptance runs on release tags or on d
       },
     ],
   })
-  assert.equal(config.workflows['model-offline-acceptance'].when, false)
   assert.deepEqual(config.parameters.windows_acceptance.default, false)
   assert.deepEqual(config.workflows['windows-acceptance'].when, {
     and: [
