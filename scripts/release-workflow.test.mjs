@@ -88,9 +88,9 @@ test('the generic release updater can advance both Bun workspace versions', () =
 test('the app and release tools resolve to the verified published pins', () => {
   const pins = {
     '@adea-ai/app-framework': {
-      version: '0.65.6',
+      version: '0.66.1',
       integrity:
-        'sha512-33FdFJf98uJzD0Aajs1uIs3hQTVJobNzo0GJ80VE4OdTINctV6YXGyqlpyT1ihNwz525dqSGwlbFLoD9cH27kA==',
+        'sha512-zvNwxbl3h2eWltQr8j6X+TqKDrHnCSzmpesSygE49FCqiC+BXDPuxUCQKJDmk4XLNAd1y5qO+KqM/4vDgpiULQ==',
     },
     '@adea-ai/app-framework-release-tools': {
       version: '0.12.0',
@@ -234,7 +234,7 @@ test('the standalone Windows EXE candidate is hosted, source-bound and does not 
   const candidate = job(workflows, 'windows-exe-candidate')
   assert.match(candidate, /equal: \[main, << pipeline\.git\.branch >>\]/)
   assert.match(candidate, /equal: \['', << pipeline\.git\.tag >>\]/)
-  assert.match(candidate, /Merge branch 'ci\/stage-cortana-windows-exe' into 'main'/)
+  assert.match(candidate, /Merge branch 'fix\/cortana-windows-framework-0661' into 'main'/)
   assert.match(candidate, /windows-candidate-exe:\s+requires: \[windows-candidate-source\]/)
   assert.doesNotMatch(candidate, /context:/)
   for (const live of ['release', 'desktop-release', 'headless-release', 'cortana-pacman-091-once'])
