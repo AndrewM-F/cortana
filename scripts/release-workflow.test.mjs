@@ -93,9 +93,9 @@ test('the app and release tools resolve to the verified published pins', () => {
         'sha512-HT7P8STdHlzE/8J/1rSZqzdcdNMhPcl5ZrHF05F75J6cQVj4LzRrx2GWFWJqjxvyWIDLZp+EiZhk2RpIEhDETw==',
     },
     '@adea-ai/app-framework-release-tools': {
-      version: '0.12.0',
+      version: '0.12.1',
       integrity:
-        'sha512-GpXkhjoeO2h6mZEn6lNB7JOCKZym0xs5S5h2YDkO+UQJeln8toSmpsRhpchG/ej0sUjbbZBv/X7JtvfUScFNlg==',
+        'sha512-GPdAgFyGVeVK5YKSyexynEfeye1YlxpB9xKMIUUoJVfdKcZgMYkytrM2mdx2g3hW+hNABVmhahn9ZbHqLgCDkg==',
     },
   }
   const manifests = [
@@ -234,7 +234,7 @@ test('the standalone Windows EXE candidate is hosted, source-bound and does not 
   const candidate = job(workflows, 'windows-exe-candidate')
   assert.match(candidate, /equal: \[main, << pipeline\.git\.branch >>\]/)
   assert.match(candidate, /equal: \['', << pipeline\.git\.tag >>\]/)
-  assert.match(candidate, /Merge branch 'fix\/cortana-windows-hutch-zip-layout' into 'main'/)
+  assert.match(candidate, /Merge branch 'fix\/cortana-windows-gui-linker' into 'main'/)
   assert.match(candidate, /windows-candidate-exe:\s+requires: \[windows-candidate-source\]/)
   assert.doesNotMatch(candidate, /context:/)
   for (const live of ['release', 'desktop-release', 'headless-release', 'cortana-pacman-091-once'])
