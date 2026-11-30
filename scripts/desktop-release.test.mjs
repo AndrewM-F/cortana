@@ -210,7 +210,16 @@ test("releases run the framework's adea-desktop-release for the Electrobun app",
   const steps = config.commands['release-setup'].steps
   const setup = steps.flatMap((step) => (step.run ? [step.run.command ?? step.run] : []))
   // mise and bun's download cache are reused per architecture while what pins them is unchanged.
-  const cacheKeys = steps.flatMap((step) => (step.save_cache ? [step.save_cache.key] : []))
+  assert.deepEqual(config.commands['release-setup'].parameters['cloud-cache'], {
+    type: 'boolean',
+    default: true,
+  })
+  const cacheSteps = steps.flatMap((step) =>
+    step.when?.condition === '<< parameters.cloud-cache >>' ? step.when.steps : []
+  )
+  const cacheKeys = cacheSteps.flatMap((step) => (step.save_cache ? [step.save_cache.key] : []))
+  assert.equal(cacheSteps.filter((step) => step.restore_cache).length, 2)
+  assert.ok(!steps.some((step) => step.save_cache || step.restore_cache))
   assert.deepEqual(cacheKeys, [
     'release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}',
     'release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}',
@@ -231,6 +240,23 @@ test("releases run the framework's adea-desktop-release for the Electrobun app",
   )
 })
 
+test('stable promotion uses the registered Linux runner and the exact release tag', () => {
+  const stable = config.jobs['desktop-stable']
+  assert.equal(stable.machine, true)
+  assert.equal(stable.resource_class, 'adea-ai/linux')
+  assert.match(stable.steps[0].run.command, /STABLE_PROMOTION_HELD.*step halt/)
+  assert.equal(stable.steps[1], 'checkout-release-tag')
+  assert.match(stable.steps[2].run.command, /Linux x86_64/)
+  assert.deepEqual(stable.steps[3], { 'release-setup': { 'cloud-cache': false } })
+  assert.match(stable.steps[4].run.command, /mktemp -d/)
+  assert.match(stable.steps[4].run.command, /trap .*rm -rf.* EXIT/)
+  assert.match(
+    stable.steps[4].run.command,
+    /TMPDIR="\$scratch" node_modules\/.bin\/adea-desktop-release stable/
+  )
+  assert.ok(!stable.steps.includes('checkout'))
+})
+
 test('the dailies get the key contexts, and stable waits for Linux without needing it', () => {
   for (const name of ['desktop-daily-macos', 'desktop-daily-linux']) {
     assert.ok(
@@ -245,8 +271,8 @@ test('the dailies get the key contexts, and stable waits for Linux without needi
     ])
   }
   assert.ok(
-    commands(config.jobs['desktop-stable']).includes(
-      'node_modules/.bin/adea-desktop-release stable'
+    commands(config.jobs['desktop-stable']).some((command) =>
+      command.trimEnd().endsWith('node_modules/.bin/adea-desktop-release stable')
     )
   )
   // release-please carries GITLAB_RELEASE_TOKEN, which links the published files on the release.

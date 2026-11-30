@@ -152,11 +152,18 @@ commands:
 
   release-setup:
     description: The toolchain .mise.toml pins, the aws CLI, the dependencies and the release inputs
+    parameters:
+      cloud-cache:
+        type: boolean
+        default: true
     steps:
       # mise and the tools it installs are cached per architecture until .mise.toml changes.
-      - restore_cache:
-          keys:
-            - release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}
+      - when:
+          condition: << parameters.cloud-cache >>
+          steps:
+            - restore_cache:
+                keys:
+                  - release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}
       - run:
           name: Install mise, the pinned tools and the aws CLI
           command: |
@@ -194,9 +201,12 @@ commands:
                 "$aws_dir/bin/aws" --version
               fi
             fi
-      - save_cache:
-          key: release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}
-          paths: [~/.local/bin/mise, ~/.local/share/mise]
+      - when:
+          condition: << parameters.cloud-cache >>
+          steps:
+            - save_cache:
+                key: release-mise-v1-{{ arch }}-v2026.11.5-{{ checksum ".mise.toml" }}
+                paths: [~/.local/bin/mise, ~/.local/share/mise]
       # The framework's release script reads GitLab's CI variable names. The run id signs into the
       # descriptors and must be a positive integer: the build number, not the workflow id (a UUID).
       - run:
@@ -204,14 +214,20 @@ commands:
           command: |
             echo "export CI_COMMIT_TAG=\"$CIRCLE_TAG\" CI_COMMIT_SHA=\"$CIRCLE_SHA1\" CI_PIPELINE_ID=\"$CIRCLE_BUILD_NUM\"" >> "$BASH_ENV"
       # bun's download cache, reused while bun.lock is unchanged (and as a base when it changes).
-      - restore_cache:
-          keys:
-            - release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}
-            - release-bun-v1-{{ arch }}-
+      - when:
+          condition: << parameters.cloud-cache >>
+          steps:
+            - restore_cache:
+                keys:
+                  - release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}
+                  - release-bun-v1-{{ arch }}-
       - run: bun install --frozen-lockfile
-      - save_cache:
-          key: release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}
-          paths: [~/.bun/install/cache]
+      - when:
+          condition: << parameters.cloud-cache >>
+          steps:
+            - save_cache:
+                key: release-bun-v1-{{ arch }}-{{ checksum "bun.lock" }}
+                paths: [~/.bun/install/cache]
 
   # The self-hosted Apple silicon runner (adea-ai/macos) is a persistent, shared developer Mac, not
   # a disposable VM. Jobs there install nothing globally (no sudo, no Homebrew, no xcode-select),
@@ -774,20 +790,30 @@ jobs:
           destination: linux-arm64-install-smoke
 
   desktop-stable:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: medium
+    machine: true
+    resource_class: adea-ai/linux
     environment: *release-env
     steps:
       - run:
           name: Stop when promotion is held
           command: |
             if [ "${STABLE_PROMOTION_HELD:-}" = true ]; then echo "stable promotion is held"; circleci-agent step halt; fi
-      - checkout
-      - release-setup
+      - checkout-release-tag
+      - run:
+          name: Verify the native Linux promotion runner
+          command: |
+            set -euo pipefail
+            test "$(uname -sm)" = 'Linux x86_64'
+            for tool in curl unzip sha256sum docker; do command -v "$tool" >/dev/null; done
+      - release-setup:
+          cloud-cache: false
       - run:
           name: Promote to stable
-          command: node_modules/.bin/adea-desktop-release stable
+          command: |
+            set -euo pipefail
+            scratch="$(mktemp -d "${TMPDIR:-/tmp}/cortana-stable.XXXXXXXX")"
+            trap 'rm -rf -- "$scratch"' EXIT
+            TMPDIR="$scratch" node_modules/.bin/adea-desktop-release stable
 
 # The release lane, serialized as one unit by the serial-group on its workflow invocation: one
 # tag's jobs finish before the next tag's start, and inside a tag the jobs that write the feed's
