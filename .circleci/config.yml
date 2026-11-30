@@ -797,7 +797,7 @@ workflows:
             - << pipeline.parameters.windows_exe_candidate >>
             - &first-windows-exe-candidate
               equal:
-                - "Merge branch 'fix/cortana-windows-hutch-zip-layout' into 'main'"
+                - "Merge branch 'fix/cortana-windows-gui-linker' into 'main'"
                 - << pipeline.git.commit.subject >>
     jobs:
       - windows-candidate-source
