@@ -227,7 +227,7 @@ test('the fresh ARM64 install smoke requires the same-workflow pair and does not
   assert.match(action, /upgradeVerified:false/)
 })
 
-test('the standalone Windows EXE candidate is hosted, source-bound and does not publish', () => {
+test('the Windows candidate exports on owned Linux and its isolated builder does not publish', () => {
   const circle = read('.circleci/config.yml')
   const point = circle.indexOf('\nworkflows:\n')
   const workflows = circle.slice(point)
@@ -241,8 +241,14 @@ test('the standalone Windows EXE candidate is hosted, source-bound and does not 
     assert.match(job(workflows, live), /not: << pipeline\.parameters\.windows_exe_candidate >>/)
   assert.match(job(workflows, 'release'), /not: \*first-windows-exe-candidate/)
   const jobs = circle.slice(0, point)
-  assert.match(job(jobs, 'windows-candidate-source'), /- checkout-release-main/)
-  assert.match(job(jobs, 'windows-candidate-source'), /--expected-sha "\$CIRCLE_SHA1"/)
+  const source = job(jobs, 'windows-candidate-source')
+  assert.match(source, /machine: true\s+resource_class: adea-ai\/linux/)
+  assert.match(source, /- checkout-release-main/)
+  assert.match(source, /--expected-sha "\$CIRCLE_SHA1"/)
+  assert.match(source, /root: \/tmp\/cortana-windows-candidate-source\/<< pipeline\.id >>/)
+  assert.match(source, /paths: \[source\.bundle, restore\.ps1, receipt\.json\]/)
+  assert.match(source, /when: always[\s\S]*- release-node-cleanup/)
+  assert.doesNotMatch(source, /image:|context:|release-setup|release-feed/)
   const builder = job(jobs, 'windows-candidate-exe')
   assert.match(builder, /image: windows-server-2022-gui:current/)
   assert.match(builder, /resource_class: windows\.medium/)
