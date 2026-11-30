@@ -150,7 +150,7 @@ test('Cortana ARM64 installer candidates have no publishing context and use prot
   assert.match(candidate, /Merge branch 'ci\/stage-cortana-linux-arm64-packages' into 'main'/)
   assert.match(candidate, /- desktop-linux-arm64-candidate/)
   assert.doesNotMatch(candidate, /context:/)
-  for (const live of ['release', 'desktop-release', 'headless-release', 'cortana-pacman-091-once'])
+  for (const live of ['release', 'desktop-release', 'headless-release'])
     assert.match(job(workflows, live), /not: << pipeline\.parameters\.linux_arm64_candidate >>/)
   assert.match(job(workflows, 'release'), /not: \*first-arm64-candidate/)
   const builder = job(
@@ -227,6 +227,13 @@ test('the fresh ARM64 install smoke requires the same-workflow pair and does not
   assert.match(action, /upgradeVerified:false/)
 })
 
+test('the consumed Pacman activation cannot dispatch again', () => {
+  const config = Bun.YAML.parse(read('.circleci/config.yml'))
+  assert.equal(config.workflows['cortana-pacman-091-once'], undefined)
+  assert.equal(config.jobs['cortana-pacman-091-prepare'], undefined)
+  assert.equal(config.jobs['cortana-pacman-091-activate'], undefined)
+})
+
 test('the Windows candidate exports on owned Linux and its isolated builder does not publish', () => {
   const circle = read('.circleci/config.yml')
   const point = circle.indexOf('\nworkflows:\n')
@@ -237,7 +244,7 @@ test('the Windows candidate exports on owned Linux and its isolated builder does
   assert.match(candidate, /Merge branch 'fix\/cortana-windows-gui-linker' into 'main'/)
   assert.match(candidate, /windows-candidate-exe:\s+requires: \[windows-candidate-source\]/)
   assert.doesNotMatch(candidate, /context:/)
-  for (const live of ['release', 'desktop-release', 'headless-release', 'cortana-pacman-091-once'])
+  for (const live of ['release', 'desktop-release', 'headless-release'])
     assert.match(job(workflows, live), /not: << pipeline\.parameters\.windows_exe_candidate >>/)
   assert.match(job(workflows, 'release'), /not: \*first-windows-exe-candidate/)
   const jobs = circle.slice(0, point)

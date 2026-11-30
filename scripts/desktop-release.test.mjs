@@ -297,7 +297,6 @@ test('the release hooks parse and never trace the add-on key', () => {
 
 test('release runs on main only; Windows acceptance runs on release tags or on demand', () => {
   assert.deepEqual(Object.keys(config.workflows).toSorted(), [
-    'cortana-pacman-091-once',
     'desktop-release',
     'headless-release',
     'linux-arm64-candidate',
