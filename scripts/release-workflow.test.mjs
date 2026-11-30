@@ -93,9 +93,9 @@ test('the app and release tools resolve to the verified published pins', () => {
         'sha512-HT7P8STdHlzE/8J/1rSZqzdcdNMhPcl5ZrHF05F75J6cQVj4LzRrx2GWFWJqjxvyWIDLZp+EiZhk2RpIEhDETw==',
     },
     '@adea-ai/app-framework-release-tools': {
-      version: '0.12.1',
+      version: '0.13.0',
       integrity:
-        'sha512-GPdAgFyGVeVK5YKSyexynEfeye1YlxpB9xKMIUUoJVfdKcZgMYkytrM2mdx2g3hW+hNABVmhahn9ZbHqLgCDkg==',
+        'sha512-Np+1Ck/W/QfzW6YdJkl3FidjDESKbnoJzlXM6zcN3NQONatSnP7cy7nUhnhnpgTV8azMmplIHTEokSwtN4HiuQ==',
     },
   }
   const manifests = [
@@ -256,9 +256,10 @@ test('the standalone Windows EXE candidate is hosted, source-bound and does not 
   assert.match(script, /bun install --frozen-lockfile/)
   assert.match(script, /--cwd apps\/desktop-electrobun build:release/)
   assert.match(script, /build-windows-standalone \$profilePath \$tag \$members \$archivePath/)
-  assert.match(script, /Get-Sha256 \$zigZip/)
-  assert.match(script, /Get-Sha256 \$zig\)/)
-  assert.match(script, /\$entries\.Count -ne 1/)
+  assert.match(script, /windows-candidate-inputs\.ps1/)
+  assert.match(script, /Expand-ReleaseHutchSetup \$builtZip \$config\.appName \$members/)
+  assert.match(script, /Get-ReleaseWindowsZig \$work/)
+  assert.doesNotMatch(script, /zipfile|ziglang\.org/i)
   assert.match(script, /releaseAuthorized = \$false/)
   assert.match(script, /signed = \$false/)
   assert.match(script, /nativeClientInstallVerified = \$false/)
