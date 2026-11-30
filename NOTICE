@@ -272,7 +272,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.162.23 published dist/NOTICE
+# @adea-ai/ui 0.162.25 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -882,7 +882,6 @@ from React to Solid onto this library's InputGroup, Button and ActionButton.
 `apps/web/src/components/chat/ComposerControl.tsx` and `ComposerSurface.tsx`
 from t3code at revision `ff7aa5ace3`, under the MIT License, Copyright (c)
 2026 T3 Tools Inc., reproduced in the floating preview section above.
-
 
 # @adea-ai/app-framework 0.66.1 published NOTICE
 
