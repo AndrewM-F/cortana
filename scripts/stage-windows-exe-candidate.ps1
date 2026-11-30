@@ -89,12 +89,15 @@ try {
   $zip = [IO.Compression.ZipFile]::OpenRead($builtZip)
   try {
     if ($zip.Entries.Count -gt 4) { throw 'Unexpected Hutch ZIP members.' }
+    # Windows PowerShell 5.1 Compress-Archive writes backslashes; other ZIP writers
+    # use forward slashes. Normalize only the separator, never the file name or case.
     foreach ($entry in $zip.Entries) {
-      if ($entry.FullName -ceq '.installer/' -and $entry.Length -eq 0) { continue }
-      if ($expected.Keys -cnotcontains $entry.FullName) { throw 'Unexpected Hutch ZIP path.' }
+      $memberName = $entry.FullName.Replace('\', '/')
+      if ($memberName -ceq '.installer/' -and $entry.Length -eq 0) { continue }
+      if ($expected.Keys -cnotcontains $memberName) { throw 'Unexpected Hutch ZIP path.' }
     }
     foreach ($name in $expected.Keys) {
-      $entries = @($zip.Entries | Where-Object { $_.FullName -ceq $name })
+      $entries = @($zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq $name })
       if ($entries.Count -ne 1 -or $entries[0].Length -lt 1 -or $entries[0].Length -gt $expected[$name]) { throw 'Missing or invalid Hutch ZIP member.' }
       $destination = Join-Path $members $name
       [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $destination, $false)
