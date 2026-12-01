@@ -9,8 +9,8 @@
 //    marker, and the marked version is the one apps/web/package.json declares.
 // 2. NOTICE: every `# <package> <version> published <file>` section is regenerated from that file
 //    inside the package's published npm archive, at the version the manifests declare.
-// 3. scripts/release-workflow.test.mjs: the verified App Framework and Release Tools pins (version
-//    and sha512) are rewritten for the declared versions.
+// 3. scripts/release-package-pins.json: independently verified App Framework and Release Tools
+//    versions and sha512 receipts are regenerated from published archives.
 //
 // Nothing is copied from bun.lock. Each archive is downloaded from its canonical registry.npmjs.org
 // URL, its bytes must hash to the registry's published sha512, and the package.json inside it must
@@ -37,7 +37,7 @@ const MAX_TARBALL_BYTES = 64 * 1024 * 1024
 const MARKER = '// x-release-please-version'
 const WEB_WORKSPACE = { path: 'apps/web', name: '@cortana/web' }
 const NOTICE_HEADER = /^# (@adea-ai\/[a-z0-9-]+) (\S+) published (\S+)$/gm
-const PINNED_TEST = 'scripts/release-workflow.test.mjs'
+const RECEIPT = 'scripts/release-package-pins.json'
 const PINNED_PACKAGES = ['@adea-ai/app-framework', '@adea-ai/app-framework-release-tools']
 
 /** The single exact version the workspace manifests declare for a package. */
@@ -163,20 +163,15 @@ export async function regenerateNotice(notice, manifests, archive) {
   return out
 }
 
-/** The release workflow test with its verified pins rewritten. */
-export async function rewritePins(source, manifests, archive) {
-  let out = source
+/** Independent receipts for the declared releases, derived only from verified archives. */
+export async function verifiedPins(manifests, archive) {
+  const pins = {}
   for (const name of PINNED_PACKAGES) {
     const version = declaredVersion(name, manifests)
     const { integrity } = await archive(name, version)
-    const escaped = name.replace(/[/.-]/g, '\\$&')
-    const pin = new RegExp(
-      `('${escaped}': \\{\\n\\s*version: ')[^']+(',\\n\\s*integrity:\\n\\s*')[^']+(')`
-    )
-    if (!pin.test(out)) throw new Error(`${PINNED_TEST} has no verified pin for ${name}`)
-    out = out.replace(pin, `$1${version}$2${integrity}$3`)
+    pins[name] = { version, integrity }
   }
-  return out
+  return `${JSON.stringify(pins, null, 2)}\n`
 }
 
 /** Every file this script owns, as it should read for the declared versions. */
@@ -191,7 +186,7 @@ export async function syncEvidence(read, fetchImpl) {
   return {
     'bun.lock': restoreReleaseMarker(read('bun.lock'), manifests['apps/web/package.json'].version),
     NOTICE: await regenerateNotice(read('NOTICE'), manifests, archive),
-    [PINNED_TEST]: await rewritePins(read(PINNED_TEST), manifests, archive),
+    [RECEIPT]: await verifiedPins(manifests, archive),
   }
 }
 
