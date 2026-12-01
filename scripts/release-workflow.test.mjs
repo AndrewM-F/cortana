@@ -86,17 +86,14 @@ test('the generic release updater can advance both Bun workspace versions', () =
 })
 
 test('the app and release tools resolve to the verified published pins', () => {
-  const pins = {
-    '@adea-ai/app-framework': {
-      version: '0.66.4',
-      integrity:
-        'sha512-HT7P8STdHlzE/8J/1rSZqzdcdNMhPcl5ZrHF05F75J6cQVj4LzRrx2GWFWJqjxvyWIDLZp+EiZhk2RpIEhDETw==',
-    },
-    '@adea-ai/app-framework-release-tools': {
-      version: '0.13.0',
-      integrity:
-        'sha512-Np+1Ck/W/QfzW6YdJkl3FidjDESKbnoJzlXM6zcN3NQONatSnP7cy7nUhnhnpgTV8azMmplIHTEokSwtN4HiuQ==',
-    },
+  const pins = JSON.parse(read('scripts/release-package-pins.json'))
+  assert.deepEqual(Object.keys(pins).toSorted(), [
+    '@adea-ai/app-framework',
+    '@adea-ai/app-framework-release-tools',
+  ])
+  for (const pin of Object.values(pins)) {
+    assert.match(pin.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+    assert.match(pin.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/)
   }
   const manifests = [
     'package.json',

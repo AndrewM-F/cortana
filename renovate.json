@@ -2,6 +2,11 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["local>adea-ai/misc/renovate-config"],
   "minimumReleaseAge": "7 days",
+  "postUpgradeTasks": {
+    "commands": ["node scripts/sync-dependency-evidence.mjs"],
+    "fileFilters": ["bun.lock", "NOTICE", "scripts/release-package-pins.json"],
+    "executionMode": "branch"
+  },
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 10am on monday"]

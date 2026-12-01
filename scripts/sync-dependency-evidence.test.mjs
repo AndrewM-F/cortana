@@ -79,23 +79,6 @@ const LOCK = (marker) =>
     '',
   ].join('\n')
 
-const TEST_SOURCE = (toolsVersion, toolsIntegrity, frameworkIntegrity) =>
-  [
-    'const pins = {',
-    `  '${FRAMEWORK}': {`,
-    "    version: '0.55.4',",
-    '    integrity:',
-    `      '${frameworkIntegrity}',`,
-    '  },',
-    `  '${TOOLS}': {`,
-    `    version: '${toolsVersion}',`,
-    '    integrity:',
-    `      '${toolsIntegrity}',`,
-    '  },',
-    '}',
-    '',
-  ].join('\n')
-
 function fixture() {
   const ui = publish(UI, '0.162.23', { 'package/dist/NOTICE': 'UI notice v23\n\nline two\n' })
   const framework = publish(FRAMEWORK, '0.55.4', { 'package/NOTICE': 'Framework notice\n' })
@@ -123,11 +106,7 @@ function fixture() {
       'Framework notice',
       '',
     ].join('\n'),
-    'scripts/release-workflow.test.mjs': TEST_SOURCE(
-      '0.11.3',
-      `sha512-${'A'.repeat(86)}==`,
-      `sha512-${'B'.repeat(86)}==`
-    ),
+    'scripts/release-package-pins.json': '{}\n',
   }
   return { files, ui, framework, tools }
 }
@@ -153,9 +132,10 @@ test('restores the marker, the NOTICE and the verified pins from published bytes
       '',
     ].join('\n')
   )
-  expect(next['scripts/release-workflow.test.mjs']).toBe(
-    TEST_SOURCE('0.11.4', sri(tools.bytes), sri(framework.bytes))
-  )
+  expect(JSON.parse(next['scripts/release-package-pins.json'])).toEqual({
+    [FRAMEWORK]: { version: '0.55.4', integrity: sri(framework.bytes) },
+    [TOOLS]: { version: '0.11.4', integrity: sri(tools.bytes) },
+  })
 })
 
 test('is idempotent on its own output', async () => {
