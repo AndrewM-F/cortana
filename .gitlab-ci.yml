@@ -1,13 +1,14 @@
 include:
   - project: adea-ai/misc/ci-templates
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
-    ref: 420eeb574839f27c35ff320e0478a89708b4b411
+    ref: 830490f9a5ca1d41f555828d9737548f8e2288eb
     file:
       - templates/base.yml
       - templates/security.yml
       - templates/bun.yml
       - templates/rust.yml
       - templates/python.yml
+      - templates/release.yml
 
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
 # The shared ready queue creates admission; verification stays on the merge train.
@@ -327,5 +328,15 @@ backend-check:
 
 # Test-suite owns these tests and runs them outside product CI.
 shared-scripts-tests:
+  rules:
+    - when: never
+
+# Cortana is test-suite gated and has no npm package. Use release-please only;
+# the shared npm pack/publish jobs stay disabled.
+pack:
+  rules:
+    - when: never
+
+publish:
   rules:
     - when: never
