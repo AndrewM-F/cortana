@@ -47,10 +47,11 @@ function macroBuildEnvironment(lock, derivedData, env) {
   if (env.CORTANA_MLX_PINNED_MACRO_APPROVAL === undefined) return undefined
   if (
     env.CORTANA_MLX_PINNED_MACRO_APPROVAL !== '1' ||
-    env.CIRCLECI !== 'true' ||
-    !/^[1-9][0-9]{0,19}$/.test(env.CIRCLE_BUILD_NUM ?? '')
+    env.GITLAB_CI !== 'true' ||
+    !/^[1-9][0-9]{0,19}$/.test(env.CI_PIPELINE_ID ?? '') ||
+    !/^[1-9][0-9]{0,19}$/.test(env.CI_JOB_ID ?? '')
   )
-    throw new Error('Pinned MLX macro approval requires an opted-in disposable CircleCI build')
+    throw new Error('Pinned MLX macro approval requires an opted-in CI build')
   if (createHash('sha256').update(lock).digest('hex') !== REVIEWED_MACRO_LOCK_SHA256)
     throw new Error('Pinned MLX macro approval requires the exact reviewed Swift lock')
   const pin = JSON.parse(lock.toString('utf8')).pins.filter(

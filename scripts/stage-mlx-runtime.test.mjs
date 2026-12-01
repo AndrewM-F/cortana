@@ -389,7 +389,12 @@ function macroFixture(t) {
       platform: 'darwin',
       architecture: 'arm64',
       xcodeVersion: () => 'Xcode 26.6\nBuild version 17F100\n',
-      env: { CORTANA_MLX_PINNED_MACRO_APPROVAL: '1', CIRCLECI: 'true', CIRCLE_BUILD_NUM: '123' },
+      env: {
+        CORTANA_MLX_PINNED_MACRO_APPROVAL: '1',
+        GITLAB_CI: 'true',
+        CI_PIPELINE_ID: '3139139525',
+        CI_JOB_ID: '18539153590',
+      },
     },
   }
 }
@@ -442,10 +447,10 @@ test('macro approval fails closed for an unreviewed lock or unverified job conte
     () =>
       buildAndStageMlxRuntime({
         ...options,
-        env: { ...options.env, CIRCLE_BUILD_NUM: 'invalid' },
+        env: { ...options.env, CI_JOB_ID: 'invalid' },
         execute: refuseXcode,
       }),
-    /requires an opted-in disposable CircleCI build/
+    /requires an opted-in CI build/
   )
   const changed = readFileSync(lockPath, 'utf8').replace(
     '79e4b74a295b6eb74a8b585e3a39d29e70c1dbd1',
