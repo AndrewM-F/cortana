@@ -25,7 +25,8 @@ update-from-main:
 # Merge request pipelines, and fleet qualification runs. test-suite triggers a qualification run on
 # protected main (source `pipeline`) and names the commit it reviewed in SHADOW_EXPECTED_SHA; a
 # proof of such a run is started through the API with the same variable. Nothing else creates a
-# pipeline: no branch push, schedule or web run, and no API run without that variable.
+# Merge request and main pipelines are allowed. Main runs only the release job;
+# template jobs skip main through .adea-rules.skip-main-push.
 workflow:
   rules:
     # A qualification run for a commit that is no longer the one named creates no pipeline at all.
@@ -37,6 +38,13 @@ workflow:
       auto_cancel:
         on_new_commit: none
         on_job_failure: none
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      auto_cancel:
+        on_new_commit: none
+        on_job_failure: none
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - when: never
 
@@ -45,6 +53,7 @@ static:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"
       when: never
     - !reference [.adea-rules, not-draft]
+    - !reference [.adea-rules, skip-main-push]
     - exists: [package.json]
 
 build:
