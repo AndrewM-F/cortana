@@ -18,12 +18,15 @@ import { importMlxWorkspace, sealMlxWorkspace, shouldImportMlxRelease } from './
 
 const host = { platform: 'darwin', arch: 'arm64' }
 const env = {
-  CIRCLECI: 'true',
-  CIRCLE_PROJECT_ID: '4f849386-d530-4570-8f19-a7514df64210',
-  CIRCLE_PIPELINE_ID: '11111111-1111-1111-1111-111111111111',
-  CIRCLE_WORKFLOW_ID: '22222222-2222-2222-2222-222222222222',
-  CIRCLE_TAG: 'v1.2.3',
-  CIRCLE_SHA1: 'a'.repeat(40),
+  GITLAB_CI: 'true',
+  CI_SERVER_URL: 'https://gitlab.com',
+  CI_PROJECT_PATH: 'adea-ai/ade/cortana',
+  CI_COMMIT_REF_PROTECTED: 'true',
+  CI_PIPELINE_ID: '3139139525',
+  CI_PIPELINE_IID: '1234',
+  CI_JOB_ID: '18539153590',
+  CI_COMMIT_TAG: 'v1.2.3',
+  CI_COMMIT_SHA: 'a'.repeat(40),
 }
 const workspaceEnv = { ...env, CORTANA_MLX_STAGE_WORKSPACE: '/tmp/cortana-mlx-input/cortana-mlx' }
 
@@ -102,17 +105,20 @@ test('imports exact workspace after normal sidecar cleanup without copying recei
 test('rejects wrong source, tag, pipeline, workflow, target, or pin', (t) => {
   const f = fixture(t)
   for (const [name, value] of [
-    ['CIRCLE_SHA1', 'b'.repeat(40)],
-    ['CIRCLE_TAG', 'v1.2.4'],
-    ['CIRCLE_PIPELINE_ID', '33333333-3333-3333-3333-333333333333'],
-    ['CIRCLE_WORKFLOW_ID', '44444444-4444-4444-4444-444444444444'],
-    ['CIRCLE_PROJECT_ID', '55555555-5555-5555-5555-555555555555'],
+    ['CI_COMMIT_SHA', 'b'.repeat(40)],
+    ['CI_COMMIT_TAG', 'v1.2.4'],
+    ['CI_PIPELINE_ID', '3139139999'],
+    ['CI_PIPELINE_IID', '9999'],
+    ['CI_JOB_ID', '18539999999'],
+    ['CI_PROJECT_PATH', 'adea-ai/ade/adea'],
+    ['CI_SERVER_URL', 'https://gitlab.example.com'],
+    ['CI_COMMIT_REF_PROTECTED', 'false'],
   ])
     assert.throws(
       () => importMlxWorkspace({ ...f, env: { ...env, [name]: value } }),
       /handoff|mismatch/
     )
-  assert.throws(() => importMlxWorkspace({ ...f, host: { ...host, arch: 'x64' } }), /native/)
+  assert.throws(() => importMlxWorkspace({ ...f, host: { ...host, arch: 'x64' } }), /Apple silicon/)
   writeFileSync(join(f.root, 'packaging/runtimes/mlx-embeddings/Package.resolved'), '{}')
   assert.throws(() => importMlxWorkspace(f), /exact reviewed Swift lock/)
   assert.equal(existsSync(join(f.sidecars, 'mlx')), false)

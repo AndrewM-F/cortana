@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# Compile and seal only MLX on a disposable, no-context, trusted tag runner.
+# Compile and seal only MLX on a trusted, protected-tag job on native Apple silicon.
+#
+# The identity is GitLab's: this project, gitlab.com, a protected tag, and the pipeline, iid and job
+# ids the sealed receipt binds the runtime to. The daily job that consumes the workspace runs in the
+# same pipeline, so the ids match by construction; a workspace from any other pipeline is refused by
+# scripts/mlx-handoff.mjs.
+#
+# Writes the sealed tree to $CORTANA_MLX_EXPORT (default /tmp/cortana-mlx-export), which the job
+# turns into its artifact.
 set -euo pipefail
 set +x
 umask 077
-[[ ${CIRCLECI:-} == true ]]
-[[ ${CIRCLE_PROJECT_ID:-} == 4f849386-d530-4570-8f19-a7514df64210 ]]
-[[ ${CIRCLE_TAG:-} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-[[ ${CIRCLE_SHA1:-} =~ ^[a-f0-9]{40}$ ]]
-[[ "$(git rev-parse HEAD)" == "$CIRCLE_SHA1" ]]
+[[ ${GITLAB_CI:-} == true ]]
+[[ ${CI_SERVER_URL:-} == https://gitlab.com ]]
+[[ ${CI_PROJECT_PATH:-} == adea-ai/ade/cortana ]]
+[[ ${CI_COMMIT_REF_PROTECTED:-} == true ]]
+[[ ${CI_PIPELINE_ID:-} =~ ^[1-9][0-9]*$ ]]
+[[ ${CI_PIPELINE_IID:-} =~ ^[1-9][0-9]*$ ]]
+[[ ${CI_JOB_ID:-} =~ ^[1-9][0-9]*$ ]]
+[[ ${CI_COMMIT_TAG:-} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+[[ ${CI_COMMIT_SHA:-} =~ ^[a-f0-9]{40}$ ]]
+[[ "$(git rev-parse HEAD)" == "$CI_COMMIT_SHA" ]]
 [[ -z "$(git status --porcelain --untracked-files=all)" ]]
 [[ "$(/usr/bin/uname -s)/$(/usr/bin/uname -m)" == Darwin/arm64 ]]
 [[ "$(/usr/sbin/sysctl -in hw.optional.arm64)" == 1 ]]
@@ -19,9 +32,10 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/home" "$work/tmp" "$work/bin"
 clean=(env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin HOME="$work/home" TMPDIR="$work/tmp"
-  CFFIXED_USER_HOME="$work/home" CI=true CIRCLECI=true "CIRCLE_PROJECT_ID=$CIRCLE_PROJECT_ID"
-  "CIRCLE_PIPELINE_ID=${CIRCLE_PIPELINE_ID:?}" "CIRCLE_WORKFLOW_ID=${CIRCLE_WORKFLOW_ID:?}"
-  "CIRCLE_SHA1=$CIRCLE_SHA1" "CIRCLE_TAG=$CIRCLE_TAG" "CIRCLE_BUILD_NUM=${CIRCLE_BUILD_NUM:?}")
+  CFFIXED_USER_HOME="$work/home" CI=true GITLAB_CI=true "CI_SERVER_URL=$CI_SERVER_URL"
+  "CI_PROJECT_PATH=$CI_PROJECT_PATH" "CI_COMMIT_REF_PROTECTED=$CI_COMMIT_REF_PROTECTED"
+  "CI_PIPELINE_ID=$CI_PIPELINE_ID" "CI_PIPELINE_IID=$CI_PIPELINE_IID" "CI_JOB_ID=$CI_JOB_ID"
+  "CI_COMMIT_SHA=$CI_COMMIT_SHA" "CI_COMMIT_TAG=$CI_COMMIT_TAG")
 # Full checkout does not promise a local tag ref. Independently peel only
 # the exact tag from canonical public GitLab in a disposable bare repository.
 # Never alter any refs or FETCH_HEAD in the checked-out app repository.
@@ -31,8 +45,8 @@ tag_env=(env -i PATH=/usr/bin:/bin HOME="$work/home" GIT_CONFIG_NOSYSTEM=1
 "${tag_env[@]}" /usr/bin/git init --quiet --bare "$tag_git"
 "${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" -c protocol.allow=never -c protocol.https.allow=always \
   -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 \
-  fetch --quiet --no-tags --depth=1 https://gitlab.com/adea-ai/ade/cortana.git "refs/tags/$CIRCLE_TAG"
-[[ "$("${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" rev-parse 'FETCH_HEAD^{commit}')" == "$CIRCLE_SHA1" ]]
+  fetch --quiet --no-tags --depth=1 "https://gitlab.com/$CI_PROJECT_PATH.git" "refs/tags/$CI_COMMIT_TAG"
+[[ "$("${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" rev-parse 'FETCH_HEAD^{commit}')" == "$CI_COMMIT_SHA" ]]
 "${clean[@]}" /usr/bin/curl --disable --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
   --retry 2 --max-time 240 --output "$work/node.tar.gz" https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz
 printf '%s  %s\n' aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735 "$work/node.tar.gz" | /usr/bin/shasum -a 256 -c -
@@ -55,6 +69,8 @@ if (p.error || p.signal || p.status !== 2 || p.stdout !== '' ||
   throw Error('Native MLX argument handshake did not reach the staged executable')
 JS
 "${clean[@]}" "$node" scripts/mlx-handoff.mjs seal "$PWD" "$work/verified"
-[[ ! -e /tmp/cortana-mlx-export && ! -L /tmp/cortana-mlx-export ]]
-mkdir -m 700 /tmp/cortana-mlx-export
-mv "$work/verified" /tmp/cortana-mlx-export/cortana-mlx
+export_root=${CORTANA_MLX_EXPORT:-/tmp/cortana-mlx-export}
+[[ ! -e "$export_root" && ! -L "$export_root" ]]
+mkdir -m 700 "$export_root"
+mv "$work/verified" "$export_root/cortana-mlx"
+printf 'sealed MLX for %s (%s) in %s\n' "$CI_COMMIT_TAG" "$CI_COMMIT_SHA" "$export_root"

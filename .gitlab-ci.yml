@@ -358,15 +358,12 @@ publish:
 # --- Desktop release lane (tag-triggered) ----------------------------------------------------------
 #
 # A release tag (v<version>, created by the release job above) runs this lane. Both jobs are thin
-# wrappers around the app-framework's `adea-desktop-release`, the same command CircleCI ran, and
+# wrappers around the app-framework's `adea-desktop-release`, and
 # they publish into the tag's release on https://adea.dev/releases/.
 #
-# Linux x64 only, for now, and on the native Docker runner: Electrobun's linux-x64 Hutch cannot run
-# under emulation. The macOS arm64 daily still runs on CircleCI, because two of its steps are
-# CircleCI-shaped: scripts/prepare-mlx-release-workspace.sh asserts CIRCLECI and CIRCLE_PROJECT_ID
-# and writes to a fixed /tmp path, and scripts/mlx-handoff.mjs requires CIRCLE_TAG and that same
-# path. Rewriting those guards for GitLab is its own change; until then a tag publishes this lane
-# and the macOS half from CircleCI.
+# Linux x64 runs in a container on the Docker runner (Electrobun's linux-x64 Hutch cannot run under
+# emulation); the macOS half runs on the shared Mac runner, with MLX compiled and sealed in its own
+# credential-free job and carried into the daily as an artifact.
 #
 # Variables: the tag is the switch. STABLE_PROMOTION_HELD=true holds promotion.
 
@@ -428,12 +425,57 @@ desktop-daily-linux:
     pre_get_sources_script:
       - mkdir -p "$CI_BUILDS_DIR/.tmp" && chmod 1777 "$CI_BUILDS_DIR/.tmp"
       - mkdir -p /mise/cache /mise/data && chmod 0777 /mise /mise/cache /mise/data
+  # After the macOS half whatever its outcome: both publish into the tag's release.
+  needs:
+    - job: desktop-daily:macos-arm64
+      artifacts: false
+      optional: true
   script:
     - !reference [.adea-qualification-guard, script]
     - !reference [.cortana-release-linux-prepare, script]
     - |
       set -euo pipefail
       test "$(uname -sm)" = 'Linux x86_64'
+      bun install --frozen-lockfile
+      node_modules/.bin/adea-desktop-release daily
+
+# The MLX sidecar, compiled and sealed on the Mac runner before the daily. It is a separate job on
+# purpose: the compile gets no release credentials, no context and its own isolated homes
+# (scripts/prepare-mlx-release-workspace.sh), and it hands on one closed, sealed workspace. The daily
+# imports it and never rebuilds it.
+desktop-prepare-mlx:macos:
+  extends: [.adea-macos, .desktop-release-lane]
+  timeout: 60m
+  variables:
+    # The script defaults to /tmp/cortana-mlx-export; the artifact has to live in the checkout.
+    CORTANA_MLX_EXPORT: $CI_PROJECT_DIR/cortana-mlx-export
+  script:
+    - !reference [.adea-qualification-guard, script]
+    - bash scripts/prepare-mlx-release-workspace.sh
+  artifacts:
+    paths: [cortana-mlx-export/]
+    expire_in: 1 day
+
+# The macOS arm64 daily. The MLX workspace is carried in from the job above at the fixed path
+# scripts/mlx-handoff.mjs requires, so the daily imports the sealed runtime instead of rebuilding it.
+desktop-daily:macos-arm64:
+  extends: [.adea-macos, .desktop-release-lane]
+  timeout: 180m
+  variables:
+    DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
+    ADEA_APP_RENDERER: native
+    CORTANA_MLX_STAGE_WORKSPACE: /tmp/cortana-mlx-input/cortana-mlx
+  needs:
+    - job: desktop-prepare-mlx:macos
+      artifacts: true
+  script:
+    - !reference [.adea-qualification-guard, script]
+    - |
+      set -euo pipefail
+      test "$(uname -sm)" = 'Darwin arm64'
+      rm -rf /tmp/cortana-mlx-input
+      mkdir -p /tmp/cortana-mlx-input
+      cp -R "$CI_PROJECT_DIR/cortana-mlx-export/cortana-mlx" /tmp/cortana-mlx-input/cortana-mlx
       bun install --frozen-lockfile
       node_modules/.bin/adea-desktop-release daily
 

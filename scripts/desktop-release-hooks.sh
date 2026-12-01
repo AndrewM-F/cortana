@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cortana's hooks for the framework's adea-desktop-release (.circleci/config.yml). The
+# Cortana's hooks for the framework's adea-desktop-release (.gitlab-ci.yml). The
 # framework runs them from apps/desktop-electrobun as package scripts:
 #
 #   release:preflight <tag> <platform>                            before the build

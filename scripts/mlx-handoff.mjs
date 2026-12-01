@@ -19,35 +19,48 @@ import { fileURLToPath } from 'node:url'
 import { stageBuiltMlxRuntime } from './stage-mlx-runtime.mjs'
 
 const receiptName = 'mlx-stage-receipt.json'
-const schema = 'cortana.circleci-mlx-workspace.v1'
-const project = '4f849386-d530-4570-8f19-a7514df64210'
+const schema = 'cortana.mlx-workspace.v2'
+const project = 'adea-ai/ade/cortana'
+const server = 'https://gitlab.com'
 const lock = 'd9d6d784ae451cc1308707870cfb92cd7a7b59d92ad08c038b41da122e5a823c'
 const lockPath = 'packaging/runtimes/mlx-embeddings/Package.resolved'
-const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+// GitLab has no workflow UUID: the pipeline id and iid are the binders, and the job id names the
+// runner that compiled the runtime. All three are numeric and scoped to this project.
+const positive = /^[1-9]\d{0,19}$/
 const maxBytes = 1024 * 1024 * 1024
 const maxManifest = 2 * 1024 * 1024
 const maxEntries = 4100
 const safeFilename = /^[a-zA-Z0-9][a-zA-Z0-9+ ._-]{0,180}$/
 
-// IDs are binders in the same workflow, not credentials or portable attestations.
+// The identity a sealed runtime is bound to. It is a binder between the job that compiled the MLX
+// runtime and the job that assembles the release, in one pipeline: not a credential, and not a
+// portable attestation.
+//
+// GitLab: a protected tag pipeline of this project on gitlab.com, on native Apple silicon. The
+// prepare job and the daily that consumes it run in the same pipeline, so the ids match by
+// construction; a workspace carried from any other pipeline is refused.
 function identity(env, host) {
   if (
     host.platform !== 'darwin' ||
     host.arch !== 'arm64' ||
-    env.CIRCLECI !== 'true' ||
-    env.CIRCLE_PROJECT_ID !== project ||
-    !uuid.test(env.CIRCLE_PIPELINE_ID ?? '') ||
-    !uuid.test(env.CIRCLE_WORKFLOW_ID ?? '') ||
-    !/^[a-f0-9]{40}$/.test(env.CIRCLE_SHA1 ?? '') ||
-    !/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(env.CIRCLE_TAG ?? '')
+    env.GITLAB_CI !== 'true' ||
+    env.CI_SERVER_URL !== server ||
+    env.CI_PROJECT_PATH !== project ||
+    env.CI_COMMIT_REF_PROTECTED !== 'true' ||
+    !positive.test(env.CI_PIPELINE_ID ?? '') ||
+    !positive.test(env.CI_PIPELINE_IID ?? '') ||
+    !positive.test(env.CI_JOB_ID ?? '') ||
+    !/^[a-f0-9]{40}$/.test(env.CI_COMMIT_SHA ?? '') ||
+    !/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(env.CI_COMMIT_TAG ?? '')
   )
-    throw Error('MLX handoff requires the tagged native Cortana CircleCI workflow')
+    throw Error('MLX handoff requires a protected tag pipeline of this project on Apple silicon')
   return {
     project,
-    pipeline: env.CIRCLE_PIPELINE_ID,
-    workflow: env.CIRCLE_WORKFLOW_ID,
-    sha: env.CIRCLE_SHA1,
-    tag: env.CIRCLE_TAG,
+    pipeline: env.CI_PIPELINE_ID,
+    pipelineIid: env.CI_PIPELINE_IID,
+    job: env.CI_JOB_ID,
+    sha: env.CI_COMMIT_SHA,
+    tag: env.CI_COMMIT_TAG,
     target: 'macos-arm64',
     xcode: '26.6',
     lock,
@@ -152,15 +165,15 @@ function validateTopLevel(root) {
 export function shouldImportMlxRelease({ release, env = process.env, host = process }) {
   const taggedArmMac =
     release &&
-    env.CIRCLECI === 'true' &&
-    typeof env.CIRCLE_TAG === 'string' &&
-    env.CIRCLE_TAG.length > 0 &&
+    env.GITLAB_CI === 'true' &&
+    typeof env.CI_COMMIT_TAG === 'string' &&
+    env.CI_COMMIT_TAG.length > 0 &&
     host.platform === 'darwin' &&
     host.arch === 'arm64'
   if (env.CORTANA_MLX_STAGE_WORKSPACE !== undefined && !taggedArmMac)
-    throw Error('MLX handoff workspace is supported only in the tagged hosted Apple Silicon build')
+    throw Error('MLX handoff workspace is supported only in the tagged Apple Silicon build')
   if (taggedArmMac && env.CORTANA_MLX_STAGE_WORKSPACE !== '/tmp/cortana-mlx-input/cortana-mlx')
-    throw Error('Hosted Apple Silicon release requires the verified MLX workspace; no rebuild')
+    throw Error('Apple Silicon release requires the verified MLX workspace; no rebuild')
   return taggedArmMac
 }
 
