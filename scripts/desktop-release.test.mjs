@@ -37,8 +37,41 @@ const commands = (job) =>
       : Object.values(step).flatMap((v) => (v?.command ? [v.command] : []))
   )
 
-test('GitLab no longer runs desktop release jobs', () => {
-  assert.ok(!read('.gitlab-ci.yml').includes('desktop-release'))
+// GitLab resolves `extends` before it reads a job; the lint API checks the merged result, so these
+// assertions read the same merged shape instead of keys a job only inherits.
+const mergedJob = (ci, name, seen = []) => {
+  const job = ci[name]
+  if (!job && name.startsWith('.')) return {}
+  assert.ok(job, `no job ${name}`)
+  assert.ok(!seen.includes(name), `extends cycle: ${[...seen, name].join(' -> ')}`)
+  const parents = job.extends === undefined ? [] : [job.extends].flat()
+  const inherited = Object.assign(
+    {},
+    ...parents.map((parent) => mergedJob(ci, parent, [...seen, name]))
+  )
+  return { ...inherited, ...job }
+}
+
+test('GitLab runs the Linux desktop release lane from a release tag', () => {
+  const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
+  // Linux x64 only: the macOS half still runs on CircleCI because its MLX prepare asserts
+  // CIRCLECI and writes to a fixed path (scripts/prepare-mlx-release-workspace.sh, mlx-handoff.mjs).
+  for (const name of ['desktop-daily-linux', 'desktop-stable']) {
+    const job = mergedJob(ci, name)
+    assert.equal(job.resource_group, 'cortana-desktop-release', name)
+    assert.equal(job.tags[0], 'linux-x64', name)
+    assert.ok(
+      job.rules.some((rule) => rule.if === '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/'),
+      name
+    )
+  }
+  // The stable promotion waits for the daily but runs whatever it did, so a broken build never
+  // holds back a promotion that is already qualified.
+  const stable = mergedJob(ci, 'desktop-stable')
+  assert.deepEqual(stable.needs, [{ job: 'desktop-daily-linux', artifacts: false, optional: true }])
+  assert.equal(stable.rules[0].when, 'always')
+  assert.match(ci['desktop-daily-linux'].script.join('\n'), /adea-desktop-release daily/)
+  assert.match(stable.script.join('\n'), /adea-desktop-release stable/)
 })
 
 test('Windows restores a verified local bundle instead of attempting private SSH checkout', () => {
@@ -393,6 +426,15 @@ test('verification runs on the merge train and pre-train admission performs no c
     { if: '$SHADOW_EXPECTED_SHA && $CI_COMMIT_SHA != $SHADOW_EXPECTED_SHA', when: 'never' },
     {
       if: '$SHADOW_EXPECTED_SHA && ($CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "api")',
+      auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },
+    },
+    { if: '$CI_PIPELINE_SOURCE == "schedule"' },
+    { if: '$CI_PIPELINE_SOURCE == "web"' },
+    { if: '$CI_PIPELINE_SOURCE == "api"' },
+    // A release tag runs the desktop release lane and no template job.
+    { if: '$CI_COMMIT_TAG', auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' } },
+    {
+      if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH',
       auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },
     },
     { if: '$CI_PIPELINE_SOURCE == "merge_request_event"' },

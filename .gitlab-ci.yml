@@ -41,6 +41,11 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "api"
+    # A release tag runs only the repo's own desktop release lane; no template job runs on a tag.
+    - if: $CI_COMMIT_TAG
+      auto_cancel:
+        on_new_commit: none
+        on_job_failure: none
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       auto_cancel:
         on_new_commit: none
@@ -349,3 +354,117 @@ pack:
 publish:
   rules:
     - when: never
+
+# --- Desktop release lane (tag-triggered) ----------------------------------------------------------
+#
+# A release tag (v<version>, created by the release job above) runs this lane. Both jobs are thin
+# wrappers around the app-framework's `adea-desktop-release`, the same command CircleCI ran, and
+# they publish into the tag's release on https://adea.dev/releases/.
+#
+# Linux x64 only, for now, and on the native Docker runner: Electrobun's linux-x64 Hutch cannot run
+# under emulation. The macOS arm64 daily still runs on CircleCI, because two of its steps are
+# CircleCI-shaped: scripts/prepare-mlx-release-workspace.sh asserts CIRCLECI and CIRCLE_PROJECT_ID
+# and writes to a fixed /tmp path, and scripts/mlx-handoff.mjs requires CIRCLE_TAG and that same
+# path. Rewriting those guards for GitLab is its own change; until then a tag publishes this lane
+# and the macOS half from CircleCI.
+#
+# Variables: the tag is the switch. STABLE_PROMOTION_HELD=true holds promotion.
+
+.desktop-release-lane:
+  stage: static
+  interruptible: false
+  needs: []
+  resource_group: cortana-desktop-release
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
+      when: on_success
+    - when: never
+
+# The Linux half of the setup: the libraries the packaged Electrobun app links and launches
+# against, a build toolchain, and the aws CLI for the feed's R2 uploads. The container runs as an
+# unprivileged user, so packages are unpacked into ~/.cache rather than installed system-wide.
+.cortana-release-linux-prepare:
+  script:
+    - export BASH_ENV="$TMPDIR/bash_env"
+    - ': > "$BASH_ENV"'
+    - |
+      set -euo pipefail
+      pkgs="build-essential pkg-config unzip zstd libwebkit2gtk-4.1-0 libayatana-appindicator3-1"
+      missing=$(for p in $pkgs; do dpkg -s "$p" >/dev/null 2>&1 || printf ' %s' "$p"; done)
+      if [ -n "$missing" ]; then
+        echo "installing user packages:$missing"
+        bash scripts/linux-user-packages.sh $missing
+        . "$BASH_ENV"
+      fi
+      if ! command -v aws >/dev/null; then
+        aws_version=2.42.4
+        aws_sha256=8998885d7fc32370c50efc2e44746c34b222a03d70015113a5554f98be79165c
+        aws_dir="$HOME/.cache/adea-awscli/$aws_version"
+        if [ ! -x "$aws_dir/bin/aws" ]; then
+          mkdir -p "$aws_dir"
+          aws_tmp="$(mktemp -d "$HOME/.cache/adea-awscli-dl.XXXXXX")"
+          curl -fsSL -o "$aws_tmp/awscli.zip" "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-$aws_version.zip"
+          echo "$aws_sha256  $aws_tmp/awscli.zip" | sha256sum -c -
+          unzip -q "$aws_tmp/awscli.zip" -d "$aws_tmp"
+          "$aws_tmp/aws/install" --update --install-dir "$aws_dir/dist" --bin-dir "$aws_dir/bin"
+          rm -rf "$aws_tmp"
+        fi
+        export PATH="$aws_dir/bin:$PATH"
+        aws --version
+      fi
+
+# The Linux x64 daily: the app, built and published from the tag's commit.
+desktop-daily-linux:
+  extends: [.adea-linux, .desktop-release-lane]
+  stage: static
+  tags: [linux-x64, size-medium-plus]
+  timeout: 120m
+  variables:
+    ADEA_RUNNER_SIZE: size-medium-plus
+    MISE_DISABLE_TOOLS: java
+    DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
+    ADEA_APP_RENDERER: native
+  hooks:
+    pre_get_sources_script:
+      - mkdir -p "$CI_BUILDS_DIR/.tmp" && chmod 1777 "$CI_BUILDS_DIR/.tmp"
+      - mkdir -p /mise/cache /mise/data && chmod 0777 /mise /mise/cache /mise/data
+  script:
+    - !reference [.adea-qualification-guard, script]
+    - !reference [.cortana-release-linux-prepare, script]
+    - |
+      set -euo pipefail
+      test "$(uname -sm)" = 'Linux x86_64'
+      bun install --frozen-lockfile
+      node_modules/.bin/adea-desktop-release daily
+
+# Promotes the newest qualified daily (not only this tag's) once its 96 h soak has passed; otherwise
+# it promotes nothing and succeeds. STABLE_PROMOTION_HELD=true holds it.
+desktop-stable:
+  extends: [.adea-linux, .desktop-release-lane]
+  stage: static
+  tags: [linux-x64, size-medium-plus]
+  timeout: 30m
+  variables:
+    ADEA_RUNNER_SIZE: size-medium-plus
+    MISE_DISABLE_TOOLS: java
+    DESKTOP_RELEASE_APP_DIR: apps/desktop-electrobun
+    ADEA_APP_RENDERER: native
+  needs:
+    - job: desktop-daily-linux
+      artifacts: false
+      optional: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
+      when: always
+    - when: never
+  script:
+    - !reference [.adea-qualification-guard, script]
+    - !reference [.cortana-release-linux-prepare, script]
+    - |
+      set -euo pipefail
+      if [ "${STABLE_PROMOTION_HELD:-}" = true ]; then echo "stable promotion is held"; exit 0; fi
+      test "$(uname -sm)" = 'Linux x86_64'
+      bun install --frozen-lockfile
+      scratch="$(mktemp -d "${TMPDIR:-/tmp}/cortana-stable.XXXXXXXX")"
+      trap 'rm -rf -- "$scratch"' EXIT
+      TMPDIR="$scratch" node_modules/.bin/adea-desktop-release stable
