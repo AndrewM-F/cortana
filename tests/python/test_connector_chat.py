@@ -228,6 +228,24 @@ def test_discord_connector_honors_document_cap(
     assert not (cache / "discord.sqlite3").exists()
 
 
+def test_discord_bounded_validation_distinguishes_missing_and_empty_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "discord-rpc-token.json"
+    client = tmp_path / "discord-rpc-client.json"
+    write_token(token, '{"access_token":"fake-token","expiry":"2099-01-01T00:00:00Z"}')
+    write_token(client, '{"client_id":"client"}')
+    channel: dict[str, Any] = {"id": "D1"}
+    monkeypatch.setattr(FakeDiscordRpc, "get_channel", lambda *_: channel)
+    monkeypatch.setattr(chat, "_DiscordRpc", FakeDiscordRpc)
+
+    with pytest.raises(RuntimeError, match="Discord message page must be a list"):
+        list(chat.fetch_discord(["D1"], "work", token, client, max_documents=1))
+
+    channel["messages"] = []
+    assert list(chat.fetch_discord(["D1"], "work", token, client, max_documents=1)) == []
+
+
 def test_discord_connector_refreshes_expired_desktop_rpc_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

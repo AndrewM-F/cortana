@@ -562,7 +562,7 @@ def fetch_discord(
             return
         emitted = 0
         for channel_id in channel_ids:
-            messages = _discord_page(rpc.get_channel(channel_id).get("messages", []))
+            messages = _discord_page(rpc.get_channel(channel_id).get("messages"))
             for message in messages:
                 document = _discord_document(message, channel_id, project)
                 if document is not None:
