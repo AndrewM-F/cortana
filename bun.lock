@@ -40,7 +40,7 @@
     },
     "apps/web": {
       "name": "@cortana/web",
-      "version": "0.92.1", // x-release-please-version
+      "version": "0.92.2", // x-release-please-version
       "dependencies": {
         "@adea-ai/app-framework": "0.67.11",
         "@adea-ai/themes": "0.13.7",
