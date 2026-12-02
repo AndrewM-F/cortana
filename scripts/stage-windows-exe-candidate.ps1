@@ -2,18 +2,23 @@
 param([Parameter(Mandatory = $true)][string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-foreach ($name in @('CLOUDFLARE_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'DESKTOP_UPDATE_SIGNING_KEY_B64', 'GITLAB_RELEASE_TOKEN', 'GITLAB_EVIDENCE_TOKEN', 'NPM_ID_TOKEN', 'NPM_TOKEN')) {
-  Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+if ($env:CI -cne 'true' -or $env:GITLAB_CI -cne 'true' -or $env:CI_SERVER_URL -cne 'https://gitlab.com' -or
+    $env:CI_PROJECT_ID -cne '88668306' -or $env:CI_COMMIT_REF_PROTECTED -cne 'true' -or
+    $env:CI_COMMIT_BRANCH -cne 'main' -or $env:CI_COMMIT_TAG -or $env:SHADOW_EXPECTED_SHA -or
+    $env:CI_COMMIT_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:CI_JOB_ID -cnotmatch '^[1-9][0-9]{0,19}$' -or
+    $env:CI_RUNNER_EXECUTABLE_ARCH -cne 'windows/amd64' -or
+    [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $env:PROCESSOR_ARCHITECTURE -cne 'AMD64') {
+  throw 'The unsigned Cortana Windows candidate requires a GitLab Windows x64 job on protected main.'
 }
-if ($env:CI -cne 'true' -or $env:CIRCLECI -cne 'true' -or $env:CIRCLE_PROJECT_ID -cne '4f849386-d530-4570-8f19-a7514df64210' -or
-    $env:CIRCLE_BRANCH -cne 'main' -or $env:CIRCLE_TAG -or $env:CIRCLE_SHA1 -cnotmatch '^[0-9a-f]{40}$' -or
-    $env:PROCESSOR_ARCHITECTURE -cne 'AMD64' -or $env:ADEA_CI_RESOURCE_CLASS -cne 'windows.medium') {
-  throw 'The unsigned Windows candidate must run on hosted Windows x64 for protected main.'
+foreach ($name in @('CLOUDFLARE_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'DESKTOP_UPDATE_SIGNING_KEY_B64', 'GITLAB_RELEASE_TOKEN', 'GITLAB_EVIDENCE_TOKEN', 'NPM_ID_TOKEN', 'NPM_TOKEN')) {
+  if ($null -ne [Environment]::GetEnvironmentVariable($name, [EnvironmentVariableTarget]::Process)) {
+    throw 'The unsigned Cortana Windows candidate job must run without release credentials.'
+  }
 }
 
 $repo = (Get-Location).Path
-$head = & git.exe rev-parse HEAD
-if ($LASTEXITCODE -ne 0 -or $head -cne $env:CIRCLE_SHA1) { throw 'Source bundle checkout mismatch.' }
+$head = & git.exe --no-replace-objects rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $head -cne $env:CI_COMMIT_SHA) { throw 'Source bundle checkout mismatch.' }
 $dirty = & git.exe status --porcelain --untracked-files=all
 if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean verified source bundle is required.' }
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'Windows artifact output already exists.' }
@@ -86,7 +91,7 @@ try {
     nativeClientInstallVerified = $false
     platform = 'windows-x64'
     tag = $tag
-    sourceSha = $env:CIRCLE_SHA1
+    sourceSha = $head
     artifacts = @(
       @{ name = $exeName; size = $exeFile.Length; sha256 = (Get-ReleaseWindowsSha256 $exe) }
       @{ name = $archiveName; size = $archiveFile.Length; sha256 = (Get-ReleaseWindowsSha256 $archivePath) }
