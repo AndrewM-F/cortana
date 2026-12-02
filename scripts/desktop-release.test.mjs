@@ -115,7 +115,7 @@ test('verification runs on the merge train and pre-train admission performs no c
   // Ordinary non-draft merge requests keep their required static checks; every other
   // non-train pipeline skips them.
   const skipOutsideOrdinaryMergeRequest =
-    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train" && ($CI_MERGE_REQUEST_EVENT_TYPE != "detached" || $CI_MERGE_REQUEST_SOURCE_PROJECT_ID != $CI_PROJECT_ID || $CI_MERGE_REQUEST_TARGET_PROJECT_ID != $CI_PROJECT_ID || $CI_MERGE_REQUEST_TARGET_BRANCH_NAME != $CI_DEFAULT_BRANCH || $CI_MERGE_REQUEST_DRAFT == "true")'
+    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train" && ($CI_MERGE_REQUEST_EVENT_TYPE != "detached" || $CI_MERGE_REQUEST_SOURCE_PROJECT_ID != $CI_PROJECT_ID || $CI_MERGE_REQUEST_PROJECT_ID != $CI_PROJECT_ID || $CI_MERGE_REQUEST_TARGET_BRANCH_NAME != $CI_DEFAULT_BRANCH || $CI_MERGE_REQUEST_DRAFT == "true")'
   for (const name of [
     'static',
     'build',
@@ -139,7 +139,7 @@ test('verification runs on the merge train and pre-train admission performs no c
   ])
     assert.deepEqual(ci[name].rules[1], ['.adea-rules', 'not-draft'], name)
   const verificationRule =
-    '$CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" || ($CI_MERGE_REQUEST_EVENT_TYPE == "detached" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_TARGET_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH && $CI_MERGE_REQUEST_DRAFT != "true"))'
+    '$CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" || ($CI_MERGE_REQUEST_EVENT_TYPE == "detached" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH && $CI_MERGE_REQUEST_DRAFT != "true"))'
   for (const name of ['secret-scan', 'semgrep', 'dependency-audit', 'commit-identity'])
     assert.ok(
       ci[name].rules.some((rule) => rule.if === verificationRule),
@@ -147,7 +147,13 @@ test('verification runs on the merge train and pre-train admission performs no c
     )
   for (const name of ['secret-scan', 'semgrep', 'dependency-audit', 'commit-identity'])
     assert.deepEqual(ci[name].rules[0], ['.adea-rules', 'not-draft'], name)
-  assert.deepEqual(ci['release-mr'].rules, [{ when: 'never' }])
+  assert.equal(ci['release-mr'].allow_failure, false)
+  assert.deepEqual(ci['release-mr'].rules, [
+    ['.adea-rules', 'not-draft'],
+    {
+      if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "detached" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH && $CI_MERGE_REQUEST_DRAFT != "true" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release-please--/',
+    },
+  ])
   assert.match(ci['release-consistency-guard'].rules.at(-1).if, /merge_train/)
   const admission = ci['mr-admission']
   assert.equal(admission.variables.GIT_STRATEGY, 'none')
