@@ -112,8 +112,10 @@ test('verification runs on the merge train and pre-train admission performs no c
     assert.deepEqual(ci[name].script[0], guard, name)
   for (const name of ['desktop-core-static', 'desktop-core-test', 'hardware-linux-x64'])
     assert.deepEqual(ci[name].before_script[0], guard, name)
-  const onlyTrain =
-    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"'
+  // Ordinary non-draft merge requests keep their required static checks; every other
+  // non-train pipeline skips them.
+  const skipOutsideOrdinaryMergeRequest =
+    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train" && ($CI_MERGE_REQUEST_EVENT_TYPE != "detached" || $CI_MERGE_REQUEST_SOURCE_PROJECT_ID != $CI_PROJECT_ID || $CI_MERGE_REQUEST_TARGET_PROJECT_ID != $CI_PROJECT_ID || $CI_MERGE_REQUEST_TARGET_BRANCH_NAME != $CI_DEFAULT_BRANCH || $CI_MERGE_REQUEST_DRAFT == "true")'
   for (const name of [
     'static',
     'build',
@@ -122,7 +124,11 @@ test('verification runs on the merge train and pre-train admission performs no c
     'python-lint',
     'desktop-core-static',
   ])
-    assert.deepEqual(ci[name].rules[0], { if: onlyTrain, when: 'never' }, name)
+    assert.deepEqual(
+      ci[name].rules[0],
+      { if: skipOutsideOrdinaryMergeRequest, when: 'never' },
+      name
+    )
   for (const name of [
     'static',
     'build',
@@ -132,11 +138,11 @@ test('verification runs on the merge train and pre-train admission performs no c
     'desktop-core-static',
   ])
     assert.deepEqual(ci[name].rules[1], ['.adea-rules', 'not-draft'], name)
-  const train =
-    '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
+  const verificationRule =
+    '$CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" || ($CI_MERGE_REQUEST_EVENT_TYPE == "detached" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_TARGET_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH && $CI_MERGE_REQUEST_DRAFT != "true"))'
   for (const name of ['secret-scan', 'semgrep', 'dependency-audit', 'commit-identity'])
     assert.ok(
-      ci[name].rules.some((rule) => rule.if === train),
+      ci[name].rules.some((rule) => rule.if === verificationRule),
       name
     )
   for (const name of ['secret-scan', 'semgrep', 'dependency-audit', 'commit-identity'])
