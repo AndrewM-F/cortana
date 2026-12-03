@@ -11,20 +11,23 @@
 set -euo pipefail
 set +x
 umask 077
-[[ ${GITLAB_CI:-} == true ]]
-[[ ${CI_SERVER_URL:-} == https://gitlab.com ]]
-[[ ${CI_PROJECT_PATH:-} == adea-ai/ade/cortana ]]
-[[ ${CI_COMMIT_REF_PROTECTED:-} == true ]]
-[[ ${CI_PIPELINE_ID:-} =~ ^[1-9][0-9]*$ ]]
-[[ ${CI_PIPELINE_IID:-} =~ ^[1-9][0-9]*$ ]]
-[[ ${CI_JOB_ID:-} =~ ^[1-9][0-9]*$ ]]
-[[ ${CI_COMMIT_TAG:-} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-[[ ${CI_COMMIT_SHA:-} =~ ^[a-f0-9]{40}$ ]]
-[[ "$(git rev-parse HEAD)" == "$CI_COMMIT_SHA" ]]
-[[ -z "$(git status --porcelain --untracked-files=all)" ]]
-[[ "$(/usr/bin/uname -s)/$(/usr/bin/uname -m)" == Darwin/arm64 ]]
-[[ "$(/usr/sbin/sysctl -in hw.optional.arm64)" == 1 ]]
-[[ "$(/usr/sbin/sysctl -in sysctl.proc_translated || true)" != 1 ]]
+# macOS /bin/bash 3.2 does not apply `set -e` to a failing bare `[[ ]]`, so every guard exits
+# explicitly.
+refuse() { printf 'refusing: %s\n' "$1" >&2; exit 1; }
+[[ ${GITLAB_CI:-} == true ]] || refuse 'not a GitLab CI job'
+[[ ${CI_SERVER_URL:-} == https://gitlab.com ]] || refuse 'CI server is not gitlab.com'
+[[ ${CI_PROJECT_PATH:-} == adea-ai/ade/cortana ]] || refuse 'wrong project'
+[[ ${CI_COMMIT_REF_PROTECTED:-} == true ]] || refuse 'ref is not protected'
+[[ ${CI_PIPELINE_ID:-} =~ ^[1-9][0-9]*$ ]] || refuse 'no pipeline id'
+[[ ${CI_PIPELINE_IID:-} =~ ^[1-9][0-9]*$ ]] || refuse 'no pipeline iid'
+[[ ${CI_JOB_ID:-} =~ ^[1-9][0-9]*$ ]] || refuse 'no job id'
+[[ ${CI_COMMIT_TAG:-} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || refuse 'not a release tag'
+[[ ${CI_COMMIT_SHA:-} =~ ^[a-f0-9]{40}$ ]] || refuse 'no commit sha'
+[[ "$(git rev-parse HEAD)" == "$CI_COMMIT_SHA" ]] || refuse 'HEAD is not the pipeline commit'
+[[ -z "$(git status --porcelain --untracked-files=all)" ]] || refuse 'checkout is not clean'
+[[ "$(/usr/bin/uname -s)/$(/usr/bin/uname -m)" == Darwin/arm64 ]] || refuse 'not Darwin/arm64'
+[[ "$(/usr/sbin/sysctl -in hw.optional.arm64)" == 1 ]] || refuse 'not Apple silicon'
+[[ "$(/usr/sbin/sysctl -in sysctl.proc_translated || true)" != 1 ]] || refuse 'running under Rosetta'
 # No-context alone is not enough if project-level secrets exist. Compiler and
 # dependency-graph subprocesses receive only the literal variables below and
 # isolated homes; never use the real runner home or log raw environment values.
@@ -46,7 +49,7 @@ tag_env=(env -i PATH=/usr/bin:/bin HOME="$work/home" GIT_CONFIG_NOSYSTEM=1
 "${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" -c protocol.allow=never -c protocol.https.allow=always \
   -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 \
   fetch --quiet --no-tags --depth=1 "https://gitlab.com/$CI_PROJECT_PATH.git" "refs/tags/$CI_COMMIT_TAG"
-[[ "$("${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" rev-parse 'FETCH_HEAD^{commit}')" == "$CI_COMMIT_SHA" ]]
+[[ "$("${tag_env[@]}" /usr/bin/git --git-dir="$tag_git" rev-parse 'FETCH_HEAD^{commit}')" == "$CI_COMMIT_SHA" ]] || refuse 'the public tag does not peel to the pipeline commit'
 "${clean[@]}" /usr/bin/curl --disable --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
   --retry 2 --max-time 240 --output "$work/node.tar.gz" https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz
 printf '%s  %s\n' aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735 "$work/node.tar.gz" | /usr/bin/shasum -a 256 -c -
@@ -56,9 +59,9 @@ node="$work/bin/node"
 "${clean[@]}" CORTANA_MLX_PINNED_MACRO_APPROVAL=1 "$node" scripts/stage-mlx-runtime.mjs build "$PWD" "$work/verified"
 exec="$work/verified/mlx/mlx-embeddings"
 metal="$work/verified/mlx/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
-[[ "$(/usr/bin/xcrun lipo -archs "$exec")" == arm64 ]]
+[[ "$(/usr/bin/xcrun lipo -archs "$exec")" == arm64 ]] || refuse 'MLX executable is not arm64-only'
 /usr/bin/xcrun vtool -show-build "$exec" | grep -Eq 'platform[[:space:]]+MACOS$'
-[[ "$(LC_ALL=C dd if="$metal" bs=4 count=1 2>/dev/null)" == MTLB ]]
+[[ "$(LC_ALL=C dd if="$metal" bs=4 count=1 2>/dev/null)" == MTLB ]] || refuse 'default.metallib is not a Metal library'
 "${clean[@]}" "$node" - "$exec" <<'JS'
 const { spawnSync } = require('node:child_process')
 const p = spawnSync(process.argv[2], [], {
@@ -70,7 +73,7 @@ if (p.error || p.signal || p.status !== 2 || p.stdout !== '' ||
 JS
 "${clean[@]}" "$node" scripts/mlx-handoff.mjs seal "$PWD" "$work/verified"
 export_root=${CORTANA_MLX_EXPORT:-/tmp/cortana-mlx-export}
-[[ ! -e "$export_root" && ! -L "$export_root" ]]
+[[ ! -e "$export_root" && ! -L "$export_root" ]] || refuse 'export path already exists'
 mkdir -m 700 "$export_root"
 mv "$work/verified" "$export_root/cortana-mlx"
 printf 'sealed MLX for %s (%s) in %s\n' "$CI_COMMIT_TAG" "$CI_COMMIT_SHA" "$export_root"
