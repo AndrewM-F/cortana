@@ -45,7 +45,7 @@
         "@adea-ai/app-framework": "0.67.11",
         "@adea-ai/themes": "0.13.8",
         "@adea-ai/ui": "0.164.6",
-        "@lucide/solid": "1.80.0",
+        "@lucide/solid": "1.81.0",
         "@solidjs/web": "2.0.4",
         "@ui-sdk/core": "0.1.0-beta.17",
         "@ui-sdk/solid": "0.1.0-beta.17",
@@ -241,7 +241,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@lucide/solid": ["@lucide/solid@1.80.0", "", { "peerDependencies": { "solid-js": "^2.0.0-rc.0" } }, "sha512-/DJ/EzV6oTo8IuCnT01IVtB43UDJ5wqvbVnQ7efMa7WbSxRrA2tKyYF19ZsY6gLMrpyhlBpqdcf6/BAfFV8wTg=="],
+    "@lucide/solid": ["@lucide/solid@1.81.0", "", { "peerDependencies": { "solid-js": "^2.0.0-rc.0" } }, "sha512-aviP9glz9JShIifWMobv0T/JbJRmpysWBbYtPuHrKsDgPObmgU8+8guOutdYsLHbWmcU9OsIUkxAD2f+NLt3dg=="],
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.2.7", "", { "dependencies": { "@tybys/wasm-util": "^0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3", "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3" } }, "sha512-zJccwplOAbgfZju95IUHazLnx9RAPtPN2YGJXI6UbrgeaR9QfPjGrQL6ERkSAtnVCA4Q+83ApGyaX5zdpCaKkQ=="],
 
@@ -910,6 +910,7 @@
     "yuku-parser": ["yuku-parser@0.19.0", "", { "dependencies": { "@yuku-toolchain/types": "^0.19.0", "yuku-core": "0.19.0" } }, "sha512-XrBh9ZiQK5mJVRxZBAvD6LwRyAYrK3MFtH3+onyuxFL5hFD44EC3QOmIC1FjTj6H2MMwq46/NAI+NZxLZPZgxg=="],
 
     "@adea-ai/app-framework-release-tools/effect": ["effect@4.1.7", "", {}, "sha512-8QUe2XO3auHF5r7+bfIDWxyXlLA0sso4Sia1QYP+vrYA7qb3sq1u2eJmhyXGmKc8yZ+TY2SNxPozeMdyKmWing=="],
+    "@adea-ai/ui/@lucide/solid": ["@lucide/solid@1.80.0", "", { "peerDependencies": { "solid-js": "^2.0.0-rc.0" } }, "sha512-/DJ/EzV6oTo8IuCnT01IVtB43UDJ5wqvbVnQ7efMa7WbSxRrA2tKyYF19ZsY6gLMrpyhlBpqdcf6/BAfFV8wTg=="],
 
     "@ampproject/remapping/@jridgewell/gen-mapping": ["@jridgewell/gen-mapping@0.3.13", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.5.0", "@jridgewell/trace-mapping": "^0.3.24" } }, "sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA=="],
 
