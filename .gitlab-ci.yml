@@ -24,16 +24,12 @@ update-from-main:
 # unconditionally when this repository last moved the pin. The template now makes that dispatch
 # opt-in, and a Releases API tag emits no push event, so without this a release would build nothing.
 #
-# RELEASE_TOOLING_REF names the release helper this job fetches, independently of the include above.
-# 601569e3's template still named cf013e16, which shortened a Retry-After to 60 s and allowed 120 s
-# of waiting for a run; the first real release with it (adea job 18616240116) spent 73 s of that
-# budget in the tagging phase and died on the next throttle. cfdaf274 obeys the header in full and
-# gives a run 300 s. It is named here as well as in the include because the template's own default
-# at cfdaf274 is 076172f9, an unmerged commit that a git gc can reclaim.
+# Pin the deployed helper independently of the template include. This revision keeps
+# throttle safeguards and preserves unreleased changes across multiple components.
 release:
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
-    RELEASE_TOOLING_REF: 'cfdaf274d30bdf31f9f2d74fe2fd19d1ba304062'
+    RELEASE_TOOLING_REF: 'dc75808d39f734d3cbbc1b4721bebdbd749c1135'
 
 # Verification runs once on the integrated train commit; main pushes create no pipeline.
 #
