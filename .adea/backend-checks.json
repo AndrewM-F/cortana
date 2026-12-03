@@ -1,7 +1,16 @@
 {
   "version": 1,
-  "disposition": "protected",
-  "reason": "Cortana's runtime, server, retrieval, MCP and desktop bridge are Rust, with Python connectors in src/cortana. Its TypeScript is the Solid client, Electrobun shell and tooling. These boundaries must remain free of direct Effect dependencies and imports.",
+  "disposition": "backend",
+  "targets": [
+    {
+      "id": "host-tooling",
+      "root": "tools/host",
+      "runtime": "node",
+      "tsconfig": "tools/host/tsconfig.json",
+      "effect": true
+    }
+  ],
+  "commands": ["effect:check"],
   "protected": [
     {
       "id": "web",
@@ -16,7 +25,7 @@
     {
       "id": "tooling",
       "root": "scripts",
-      "reason": "TypeScript build and integration tooling outside the shipped runtime."
+      "reason": "Existing script entry points stay Effect-free while host implementations move into tools/host; remaining scripts still require review."
     }
   ]
 }
