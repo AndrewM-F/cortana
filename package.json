@@ -2,7 +2,8 @@
   "name": "cortana-workspace",
   "private": true,
   "workspaces": [
-    "apps/*"
+    "apps/*",
+    "tools/*"
   ],
   "type": "module",
   "scripts": {
@@ -20,6 +21,7 @@
     "dev": "vp run orch:dev",
     "format:check": "oxfmt --check .",
     "format:write": "oxfmt .",
+    "effect:check": "bun run --cwd tools/host check",
     "fmt": "oxfmt .",
     "lint": "bun scripts/run-lint.mjs",
     "release:check": "uv run python scripts/check-release-consistency.py",

@@ -16,6 +16,7 @@ const input = [
   'tsconfig*.json',
   'vite.config.ts',
   'scripts/**',
+  'tools/host/**',
   'apps/web/**',
   'apps/desktop-electrobun/**',
   '.oxlintrc.json',
