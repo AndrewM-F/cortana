@@ -883,6 +883,62 @@ from React to Solid onto this library's InputGroup, Button and ActionButton.
 from t3code at revision `ff7aa5ace3`, under the MIT License, Copyright (c)
 2026 T3 Tools Inc., reproduced in the floating preview section above.
 
+## Conversation composites translated from T3 Code, bb and AI Elements
+
+`packages/ui/src/components/composites/work-summary/` ports the work-group
+summary sentence from bb `packages/thread-view/src/timeline-view.ts`
+(`explorationDetail`, `completedSummaryPhrase`, `activeSummaryPhrase`,
+`buildTimelineWorkSummaryLabelParts`) at revision `f5af70c`, and its overflow
+clause and failure count from t3code
+`packages/client-runtime/src/work-log/presentation.ts` (`summarizeToolGroup`,
+`toolGroupSummaryKind`) at revision `63130cf7`.
+`packages/ui/src/components/composites/turn-fold/` ports the turn-fold labels
+and unfold rules from t3code `apps/web/src/components/chat/MessagesTimeline.logic.ts`,
+`MessagesTimeline.tsx` and `TimelineWorkGroupRows.tsx` at `63130cf7`, with
+bb's live duration from `apps/app/src/components/thread/timeline/LiveDurationText.tsx`.
+`packages/ui/src/components/composites/search-results/` ports t3code
+`apps/web/src/components/chat/FileSearchResults.tsx`,
+`packages/client-runtime/src/work-log/itemDetail.ts` (`groupFileSearchResults`)
+and `packages/shared/src/paletteSearch.ts` (`splitSearchText`) at `63130cf7`.
+`packages/ui/src/components/composites/change-summary/` follows bb
+`packages/thread-view/src/file-change-summary.ts` and t3code
+`apps/web/src/components/chat/DiffStatLabel.tsx`. All are translated from
+React to Solid onto this library's Trace, Collapsible, FileTree and DiffBlock.
+
+t3code is distributed under the MIT License, Copyright (c) 2026 T3 Tools Inc.,
+reproduced in the floating preview section above. bb is distributed under the
+MIT License:
+
+    MIT License
+
+    Copyright (c) 2026 Michael Yong
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+`packages/ui/src/components/composites/shimmer/`, `snippet/` and `commit/`
+follow the part structure and names of Vercel AI Elements (`shimmer.tsx`,
+`snippet.tsx`, `commit.tsx`, https://elements.ai-sdk.dev, Copyright 2023
+Vercel, Inc.), under the Apache License, Version 2.0 reproduced in the prompt
+input section above. Shimmer uses this library's `text-shimmer` utility in
+place of the motion library; Snippet and Commit are built on InputGroup,
+Collapsible, Avatar, Badge and ActionButton.
+
 # @adea-ai/app-framework 0.67.11 published NOTICE
 
 App framework
