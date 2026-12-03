@@ -518,3 +518,39 @@ desktop-stable:
       scratch="$(mktemp -d "${TMPDIR:-/tmp}/cortana-stable.XXXXXXXX")"
       trap 'rm -rf -- "$scratch"' EXIT
       TMPDIR="$scratch" node_modules/.bin/adea-desktop-release stable
+
+# The unsigned Windows x64 standalone EXE candidate (cortana#216), on the CI-only Windows build host
+# (windows11, the shell runner tagged adea-windows). It builds the exact protected main commit with
+# scripts/stage-windows-exe-candidate.ps1 and keeps the EXE, the update archive and their byte
+# receipt as job artifacts. It publishes nothing and holds no release credentials: the protected
+# release variables a main pipeline carries are removed before the build starts, and the script
+# refuses to run if any is still set. Start it with a web or API pipeline on main that passes
+# CORTANA_WINDOWS_CANDIDATE=1; no schedule, tag or merge request runs it.
+windows-exe-candidate:
+  stage: static
+  tags: [adea-windows, exec-shell]
+  timeout: 180m
+  interruptible: false
+  needs: []
+  rules:
+    - if: $SHADOW_EXPECTED_SHA || $ADEA_QUALIFICATION == "1"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true" && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CORTANA_WINDOWS_CANDIDATE == "1"
+      when: on_success
+    - when: never
+  before_script: []
+  after_script: []
+  script:
+    - >-
+      if ($env:SHADOW_EXPECTED_SHA) { throw 'qualification: this PowerShell job is not a fleet test' }
+    - |
+      $ErrorActionPreference = 'Stop'
+      foreach ($name in @('CLOUDFLARE_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'DESKTOP_UPDATE_SIGNING_KEY_B64', 'CORTANA_ADDON_SIGNING_KEY_B64', 'GITLAB_RELEASE_TOKEN', 'GITLAB_EVIDENCE_TOKEN', 'NPM_ID_TOKEN', 'NPM_TOKEN')) {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+      }
+      & .\scripts\stage-windows-exe-candidate.ps1 -OutputDirectory (Join-Path $env:CI_PROJECT_DIR 'windows-exe-candidate')
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  artifacts:
+    when: on_success
+    expire_in: 30 days
+    paths: [windows-exe-candidate/]
