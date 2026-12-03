@@ -46,10 +46,8 @@ changes, and include screenshots for anything a user can see.
 - Before you mark it ready, make sure it has no conflicts with `main` and every
   review thread has a reply and is resolved. A merge request with an open
   thread can't merge.
-- Mark it ready. The ready queue starts the merge request pipeline and then adds
-  it to the merge train. Tests run on the train against the merged result.
-- If the train run fails, push a fix and the queue arms it again.
-- Nothing merges outside the train.
+- Mark it ready and run its merge request pipeline. Merge when required checks pass.
+- If a check fails, fix the cause before retrying.
 
 ## Releases
 

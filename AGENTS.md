@@ -151,11 +151,8 @@ Never push branches or open pull requests there.
   release-please builds the changelog from the squash commit.
 - Before you mark it ready, make sure it has no conflicts with `main` and every
   review thread is resolved. CI should never run twice on the same change.
-- Marking ready is all you do. The ready queue starts the pipeline and adds the
-  merge request to the merge train, and the tests run on the train. Never merge
-  outside the train.
-- If a train run fails, push a fix. The queue arms it again but never retries a
-  failed run on its own.
+- After marking ready, run the merge request pipeline and merge when required checks pass.
+- If a check fails, fix the cause before retrying.
 
 ### Review threads
 
