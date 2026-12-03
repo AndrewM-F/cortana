@@ -31,8 +31,7 @@ Scope, status and plans live in [GitLab milestones](https://gitlab.com/adea-ai/a
 
 Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. Each change gets one
 branch from `main` and one draft merge request on
-[GitLab](https://gitlab.com/adea-ai/ade/cortana). Tests run on the merge train before anything
-lands on `main`.
+[GitLab](https://gitlab.com/adea-ai/ade/cortana). Required merge request checks must pass before merging; full suites run in nightly qualification.
 
 A development task never authorizes live sources, broad ingestion, recurring sync, embedding
 changes, backup restores, remote access, or deleting migration data. Ask first.
