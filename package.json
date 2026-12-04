@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@adea-ai/app-framework": "0.72.1",
-    "@adea-ai/ui": "0.169.0",
+    "@adea-ai/ui": "0.170.1",
     "@axe-core/playwright": "^4.14.0",
     "@babel/core": "^8.1.0",
     "@babel/parser": "^8.1.0",
