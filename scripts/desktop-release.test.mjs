@@ -42,7 +42,10 @@ test('GitLab runs the whole desktop release lane from a release tag', () => {
   // The stable promotion waits for the daily but runs whatever it did, so a broken build never
   // holds back a promotion that is already qualified.
   const stable = mergedJob(ci, 'desktop-stable')
-  assert.deepEqual(stable.needs, [{ job: 'desktop-daily-linux', artifacts: false, optional: true }])
+  assert.deepEqual(stable.needs, [
+    { job: 'desktop-daily-linux', artifacts: false, optional: true },
+    { job: 'desktop-daily-windows', artifacts: false, optional: true },
+  ])
   assert.equal(stable.rules[0].when, 'always')
   assert.match(ci['desktop-daily-linux'].script.join('\n'), /adea-desktop-release daily/)
   assert.match(stable.script.join('\n'), /adea-desktop-release stable/)
@@ -61,6 +64,22 @@ test('GitLab runs the whole desktop release lane from a release tag', () => {
   assert.deepEqual(mergedJob(ci, 'desktop-daily-linux').needs, [
     { job: 'desktop-daily:macos-arm64', artifacts: false, optional: true },
   ])
+  // The Windows half runs on the Windows build host after Linux, through a thin wrapper that keeps
+  // the release logic in scripts and keeps the receipt as a job artifact.
+  const windows = mergedJob(ci, 'desktop-daily-windows')
+  assert.equal(windows.resource_group, 'cortana-desktop-release')
+  assert.deepEqual(windows.tags, ['adea-windows', 'exec-shell'])
+  assert.ok(
+    windows.rules.some((rule) => rule.if === '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/')
+  )
+  assert.deepEqual(windows.needs, [
+    { job: 'desktop-daily-linux', artifacts: false, optional: true },
+  ])
+  assert.match(windows.script.join('\n'), /scripts\\desktop-release-windows\.ps1/)
+  assert.deepEqual(windows.artifacts.paths, ['desktop-release-receipts/'])
+  const wrapper = read('scripts/desktop-release-windows.ps1')
+  assert.match(wrapper, /ADEA_APP_RENDERER = 'cef'/)
+  assert.match(wrapper, /ci\/desktop-release\.sh" daily/)
 })
 
 test('Cortana MR and train jobs disable test suites and retain Desktop static checks', () => {

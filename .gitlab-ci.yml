@@ -1,7 +1,7 @@
 include:
   - project: adea-ai/misc/ci-templates
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
-    ref: 8dd177e2109e4b0f389cb91ccd692bcef8fe5aba
+    ref: d1300d07bd2bdf339b3987e1e8692688acfc7b42
     file:
       - templates/base.yml
       - templates/security.yml
@@ -514,6 +514,9 @@ desktop-stable:
     - job: desktop-daily-linux
       artifacts: false
       optional: true
+    - job: desktop-daily-windows
+      artifacts: false
+      optional: true
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
       when: always
@@ -529,6 +532,35 @@ desktop-stable:
       scratch="$(mktemp -d "${TMPDIR:-/tmp}/cortana-stable.XXXXXXXX")"
       trap 'rm -rf -- "$scratch"' EXIT
       TMPDIR="$scratch" node_modules/.bin/adea-desktop-release stable
+
+# The Windows x64 daily (cortana#214, cortana#216) on the CI-only Windows build host (windows11, the
+# shell runner tagged adea-windows; hosted GitLab runners are off for the group). A thin wrapper:
+# scripts/desktop-release-windows.ps1 hands the release to the framework's adea-desktop-release under
+# Git Bash, which builds the CEF package and publishes Cortana-<tag>-windows-x64-Setup.zip, the
+# .tar.zst update archive, daily-windows-x64.json and archive-receipt-windows-x64.json into the tag's
+# release. UNSIGNED (no Authenticode certificate yet, #320); the receipt records signed=false.
+# After the Linux half whatever its outcome: both publish into the tag's release.
+desktop-daily-windows:
+  extends: [.desktop-release-lane]
+  tags: [adea-windows, exec-shell]
+  timeout: 180m
+  needs:
+    - job: desktop-daily-linux
+      artifacts: false
+      optional: true
+  before_script: []
+  after_script: []
+  script:
+    - >-
+      if ($env:SHADOW_EXPECTED_SHA) { throw 'qualification: this PowerShell job is not a fleet test' }
+    - |
+      $ErrorActionPreference = 'Stop'
+      & .\scripts\desktop-release-windows.ps1
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [desktop-release-receipts/]
 
 # The unsigned Windows x64 standalone EXE candidate (cortana#216), on the CI-only Windows build host
 # (windows11, the shell runner tagged adea-windows). It builds the exact protected main commit with
