@@ -672,28 +672,30 @@ class _RuntimeRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             if not self._begin_inference():
-                self._respond(503, _error("request_expired", "Model request deadline exceeded"))
-                return
-            if path.path == "/v1/embeddings":
-                response = self._embeddings(payload)
+                status = 503
+                response = _error("request_expired", "Model request deadline exceeded")
             else:
-                response = self._rerank(payload)
+                status = 200
+                response = (
+                    self._embeddings(payload)
+                    if path.path == "/v1/embeddings"
+                    else self._rerank(payload)
+                )
         except _ModelMismatch:
-            self._respond(
-                409, _error("model_conflict", "Requested model does not match this runtime")
-            )
-            return
+            status = 409
+            response = _error("model_conflict", "Requested model does not match this runtime")
         except _InvalidRequest:
-            self._respond(400, _error("invalid_request_error", "Invalid request"))
-            return
+            status = 400
+            response = _error("invalid_request_error", "Invalid request")
         except Exception:
-            self._respond(500, _error("server_error", "Model inference failed"))
-            return
+            status = 500
+            response = _error("server_error", "Model inference failed")
         finally:
             with self._deadline_lock:
                 self._inference_active = False
             self.runtime._inference_slot.release()
-        self._respond(200, response)
+        # A client may send its next request as soon as it sees this response.
+        self._respond(status, response)
 
     def _valid_peer_and_host(self) -> bool:
         try:

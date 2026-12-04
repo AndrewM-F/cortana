@@ -100,7 +100,9 @@ def test_managed_identity_is_loaded_from_the_native_environment(
 
 
 @pytest.mark.parametrize("role", ["embed", "rerank"])
-def test_managed_transport_accepts_only_its_immutable_alias(tmp_path: Path, role: str) -> None:
+def test_managed_transport_accepts_only_its_immutable_alias(
+    tmp_path: Path, role: str, monkeypatch
+) -> None:
     vector = json.loads(
         (Path(__file__).parents[1] / "fixtures/managed-model-identity.synthetic.json").read_text()
     )
@@ -113,6 +115,18 @@ def test_managed_transport_accepts_only_its_immutable_alias(tmp_path: Path, role
     )
     runtime = ModelRuntime(selected, inference=FixtureInference())
     server = runtime.make_server("127.0.0.1", 0)
+    slots_available_at_conflict = []
+    respond = runtime_module._RuntimeRequestHandler._respond
+
+    def capture_slot(handler, status, payload):
+        if status == 409:
+            available = runtime._inference_slot.acquire(blocking=False)
+            slots_available_at_conflict.append(available)
+            if available:
+                runtime._inference_slot.release()
+        respond(handler, status, payload)
+
+    monkeypatch.setattr(runtime_module._RuntimeRequestHandler, "_respond", capture_slot)
     thread, address = start_server(server, tmp_path, "managed-model-identity-http-test")
     try:
         endpoint = "/v1/embeddings" if role == "embed" else "/v1/rerank"
@@ -138,6 +152,7 @@ def test_managed_transport_accepts_only_its_immutable_alias(tmp_path: Path, role
         assert status == 200
         assert isinstance(response, dict)
         assert response["model"] == identity.model_alias
+        assert slots_available_at_conflict == [True, True]
     finally:
         stop_server(server, thread, address, tmp_path)
 
