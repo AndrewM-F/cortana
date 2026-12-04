@@ -63,6 +63,19 @@ test('the packaged release driver guards Cortana’s full download cohort before
   }
 })
 
+test('the Windows daily publishes the standalone Setup EXE beside the Setup ZIP, as a raw download', () => {
+  // The framework's Windows job builds <installer minus .zip>.exe when dailyRequiredDownloadAssets
+  // lists it; the platform pair and the update descriptors stay the Setup ZIP and the archive.
+  const [installer, archive] = releaseConfig.platforms['windows-x64']
+  assert.equal(installer, 'Cortana-{tag}-windows-x64-Setup.zip')
+  assert.equal(archive, 'Cortana-{tag}-windows-x64.tar.zst')
+  assert.ok(releaseConfig.dailyRequiredDownloadAssets.includes(installer.replace(/\.zip$/, '.exe')))
+  for (const name of ['daily-windows-x64.json', 'stable-windows-x64.json'])
+    assert.deepEqual(releaseConfig.descriptors[name].allowedPayloads, [archive])
+  for (const descriptor of Object.values(releaseConfig.descriptors))
+    assert.ok(!descriptor.allowedPayloads.some((name) => name.endsWith('-Setup.exe')))
+})
+
 test('the generic release updater can advance both Bun workspace versions', () => {
   const config = JSON.parse(
     readFileSync(new URL('../release-please-config.json', import.meta.url), 'utf8')
