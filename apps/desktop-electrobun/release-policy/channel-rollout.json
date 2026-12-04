@@ -166,7 +166,7 @@
       "setup": [],
       "install": "flatpak install flathub ai.cortana.desktop.electrobun",
       "upgrade": "flatpak update ai.cortana.desktop.electrobun",
-      "uninstall": "flatpak uninstall ai.cortana.desktop.electrobun",
+      "uninstall": "flatpak uninstall --delete-data ai.cortana.desktop.electrobun",
       "updates": "manager",
       "waitingOn": [
         "confirm the Linux archive bundle root (Cortana) and launcher against a published Cortana tar.zst",

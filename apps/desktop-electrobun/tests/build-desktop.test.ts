@@ -30,7 +30,16 @@ test('stable Windows builds use the patched installer with the app and process e
       },
     }
   )
-  expect(calls).toMatchObject([{ ...base, appRoot: base.appRoot, platform: 'win32', arch: 'x64' }])
+  // Cortana's Windows uninstall removes its user data: the installer registers --delete-data.
+  expect(calls).toMatchObject([
+    {
+      ...base,
+      appRoot: base.appRoot,
+      platform: 'win32',
+      arch: 'x64',
+      uninstall: { deleteUserData: true },
+    },
+  ])
   expect(result).toBe('/synthetic/app/artifacts/win-x64-Cortana-Setup.zip')
 })
 
