@@ -6,7 +6,7 @@
     "check": "effect-tsgo tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.72.1",
+    "@adea-ai/app-framework": "0.73.1",
     "effect": "4.1.6"
   },
   "devDependencies": {

@@ -29,10 +29,10 @@
     "release:extend-plan": "bash ../../scripts/desktop-release-hooks.sh extend-plan"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.72.1"
+    "@adea-ai/app-framework": "0.73.1"
   },
   "devDependencies": {
-    "@adea-ai/app-framework-release-tools": "0.14.0",
+    "@adea-ai/app-framework-release-tools": "0.15.0",
     "electrobun": "2.0.7"
   }
 }
