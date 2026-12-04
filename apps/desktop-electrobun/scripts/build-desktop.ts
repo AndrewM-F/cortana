@@ -37,6 +37,7 @@ export async function buildDesktop(
       platform,
       arch,
       env: tarEnv(env, platform),
+      uninstall: appConfig.uninstall,
     })
   }
   return (builders.runElectrobunBuild ?? runElectrobunBuild)({

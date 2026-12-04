@@ -19,6 +19,10 @@ export const appConfig = {
   renderer: { mac: 'native', win: 'cef', linux: 'native' },
   initialPort: null,
   urlSchemes: [],
+  // Uninstalling Cortana on Windows removes its data with the app (the CEF profile, staged updates,
+  // the saved loopback port) under %LOCALAPPDATA%\ai.cortana.desktop.electrobun, both from
+  // Settings > Apps and quietly. See packaging/windows/README.md.
+  uninstall: { deleteUserData: true },
 } as const
 
 /**
