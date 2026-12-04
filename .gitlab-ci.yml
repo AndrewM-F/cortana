@@ -29,7 +29,7 @@ update-from-main:
 release:
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
-    RELEASE_TOOLING_REF: '328b5b85e6b7535606a813ac9f8299545a75d999'
+    RELEASE_TOOLING_REF: 'a21c89e6b3d2b6c7287b518092bf90c146090836'
 
 # Ready merge requests run verification; main runs the release workflow.
 #
