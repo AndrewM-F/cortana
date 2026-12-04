@@ -11,7 +11,7 @@ include:
       - templates/release.yml
 
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
-# The shared ready queue creates admission; verification stays on the merge train.
+# Ready merge requests run verification without merge trains.
 draft-guard:
   rules:
     - when: never
@@ -29,9 +29,9 @@ update-from-main:
 release:
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
-    RELEASE_TOOLING_REF: 'dc75808d39f734d3cbbc1b4721bebdbd749c1135'
+    RELEASE_TOOLING_REF: '328b5b85e6b7535606a813ac9f8299545a75d999'
 
-# Verification runs once on the integrated train commit; main pushes create no pipeline.
+# Ready merge requests run verification; main runs the release workflow.
 #
 # Merge request pipelines, and fleet qualification runs. test-suite triggers a qualification run on
 # protected main (source `pipeline`) and names the commit it reviewed in SHADOW_EXPECTED_SHA; a
