@@ -31,10 +31,10 @@
     "channels:rehearse": "adea-release channel-rollout release-policy/channel-rollout.json rehearse"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.74.0"
+    "@adea-ai/app-framework": "0.75.1"
   },
   "devDependencies": {
-    "@adea-ai/app-framework-release-tools": "0.15.0",
+    "@adea-ai/app-framework-release-tools": "0.16.0",
     "electrobun": "2.0.7"
   }
 }
