@@ -1,3 +1,4 @@
+import { createRendererProfile } from '@adea-ai/app-framework/renderer-profile'
 import webPackage from '../../web/package.json' with { type: 'json' }
 
 /**
@@ -13,7 +14,9 @@ export const appConfig = {
   identifier: 'ai.cortana.desktop.electrobun',
   sourceUrl: 'https://github.com/adea-ai/cortana',
   version: webPackage.version,
-  renderer: 'native',
+  // Bundled Chromium (CEF) on Windows, so the window does not depend on the machine's WebView2
+  // Runtime; the system webview on macOS and Linux.
+  renderer: { mac: 'native', win: 'cef', linux: 'native' },
   initialPort: null,
   urlSchemes: [],
 } as const
@@ -36,3 +39,7 @@ export const RELEASE_REPOSITORY = 'adea-ai/cortana'
  * electrobun.config.ts copies it there and the updater runs it.
  */
 export const UPDATE_HELPER = 'update-helper.js'
+
+/** The renderer this platform's packaged build bundles; windows and the updater must use it. */
+export const appRenderer = (platform: string = process.platform) =>
+  createRendererProfile(appConfig.renderer).rendererFor(platform)
