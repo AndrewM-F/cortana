@@ -1,14 +1,21 @@
 # Cortana Windows x64 install / upgrade / uninstall check (cortana#216). No GUI interaction: it runs
-# the Setup ZIP's installer unattended, checks the installed tree, launches the installed app in its
-# smoke mode (the bridge must answer desktop_info), upgrades to a newer Setup ZIP, checks the version
-# and that user data survived, and uninstalls. See docs/windows-install-check.md.
+# an installer unattended, checks the installed tree, launches the installed app in its smoke mode
+# (the bridge must answer desktop_info), upgrades with a newer installer, checks the version and that
+# user data survived, and uninstalls. See packaging/windows/README.md.
 #
-#   windows-install-check.ps1 -Step install   -SetupZip <Cortana-vX-windows-x64-Setup.zip> -ExpectVersion X
+# -Installer takes either published Windows installer: the standalone Cortana-<tag>-windows-x64-Setup.exe
+# (run as is, with no arguments) or the Cortana-<tag>-windows-x64-Setup.zip (its Cortana-Setup.exe is
+# run from the expanded ZIP). -SetupZip and -UpgradeZip are the older names of -Installer and
+# -UpgradeInstaller.
+#
+#   windows-install-check.ps1 -Step install   -Installer <Setup.exe or Setup.zip> -ExpectVersion X
 #   windows-install-check.ps1 -Step launch    -ExpectVersion X [-SeedData]
-#   windows-install-check.ps1 -Step upgrade   -SetupZip <newer Setup.zip> -ExpectVersion Y
+#   windows-install-check.ps1 -Step upgrade   -Installer <newer Setup.exe or Setup.zip> -ExpectVersion Y
 #   windows-install-check.ps1 -Step verify-data
 #   windows-install-check.ps1 -Step uninstall
-#   windows-install-check.ps1 -Step all -SetupZip <old> -ExpectVersion X -UpgradeZip <new> -UpgradeVersion Y
+#   windows-install-check.ps1 -Step all -Installer <old> -ExpectVersion X [-UpgradeInstaller <new> -UpgradeVersion Y]
+#
+# Without -UpgradeInstaller, `all` runs install, launch and uninstall only.
 #
 # Every step appends one JSON line to -Evidence (default .\windows-install-check.jsonl) and exits
 # non-zero on failure. Run `launch` from an interactive desktop session: Windows gives a session-0
@@ -18,9 +25,11 @@ param(
   [Parameter(Mandatory = $true)]
   [ValidateSet('install', 'launch', 'upgrade', 'verify-data', 'uninstall', 'all')]
   [string]$Step,
-  [string]$SetupZip,
+  [Alias('SetupZip')]
+  [string]$Installer,
   [string]$ExpectVersion,
-  [string]$UpgradeZip,
+  [Alias('UpgradeZip')]
+  [string]$UpgradeInstaller,
   [string]$UpgradeVersion,
   [switch]$SeedData,
   [int]$TimeoutSeconds = 240,
@@ -86,23 +95,34 @@ function Get-DataDirectory {
   return $file.DirectoryName
 }
 
-function Invoke-Setup([string]$Zip, [string]$Name) {
-  if (-not $Zip -or -not (Test-Path -LiteralPath $Zip -PathType Leaf)) { throw "$Name needs -SetupZip" }
+function Invoke-Setup([string]$Path, [string]$Name) {
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "$Name needs -Installer" }
+  $kind = [IO.Path]::GetExtension($Path).ToLowerInvariant()
+  if ($kind -cne '.exe' -and $kind -cne '.zip') { throw "$Name needs a Setup.exe or a Setup.zip" }
   $staging = Join-Path ([IO.Path]::GetTempPath()) ('cortana-setup-' + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $staging | Out-Null
   try {
-    $zipHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    $saved = $global:ProgressPreference
-    try { $global:ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath $Zip -DestinationPath $staging -Force }
-    finally { $global:ProgressPreference = $saved }
-    $setup = Get-ChildItem -LiteralPath $staging -Filter '*Setup*.exe' -File | Select-Object -First 1
-    if (-not $setup) { throw 'The Setup ZIP has no installer EXE.' }
-    $payload = @(Get-ChildItem -LiteralPath (Join-Path $staging '.installer') -Filter '*.tar.zst' -File -ErrorAction SilentlyContinue)
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $payload = @()
+    if ($kind -ceq '.zip') {
+      $saved = $global:ProgressPreference
+      try { $global:ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath $Path -DestinationPath $staging -Force }
+      finally { $global:ProgressPreference = $saved }
+      $setup = Get-ChildItem -LiteralPath $staging -Filter '*Setup*.exe' -File | Select-Object -First 1
+      if (-not $setup) { throw 'The Setup ZIP has no installer EXE.' }
+      $payload = @(Get-ChildItem -LiteralPath (Join-Path $staging '.installer') -Filter '*.tar.zst' -File -ErrorAction SilentlyContinue)
+    } else {
+      # The standalone EXE carries its Setup and payload; run a private copy, with no arguments.
+      $copy = Join-Path $staging (Split-Path -Leaf $Path)
+      Copy-Item -LiteralPath $Path -Destination $copy
+      $setup = Get-Item -LiteralPath $copy
+    }
     $signature = (Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status.ToString()
     Stop-Cortana
     $savedAutoclose = $env:ELECTROBUN_INSTALLER_UI_AUTOCLOSE
     try {
       # Closes the installer's "Installation complete" dialog, which otherwise waits for a click.
+      # The standalone EXE starts its embedded Setup with this environment.
       $env:ELECTROBUN_INSTALLER_UI_AUTOCLOSE = '1'
       $started = Get-Date
       $process = Start-Process -FilePath $setup.FullName -WorkingDirectory $staging -PassThru
@@ -115,8 +135,15 @@ function Invoke-Setup([string]$Zip, [string]$Name) {
     # The installer opens the app when it is done; this check launches it itself.
     Start-Sleep -Seconds 3
     Stop-Cortana
-    return @{ zip = (Split-Path -Leaf $Zip); zipSha256 = $zipHash; installer = $setup.Name
-      installerPayload = $payload.Count; authenticode = $signature; exitCode = $process.ExitCode; seconds = $seconds }
+    $leftover = @()
+    if ($kind -ceq '.exe') {
+      # The standalone EXE unpacks into a private %TEMP%\af-* folder and must remove it.
+      $leftover = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'af-*' -ErrorAction SilentlyContinue |
+          Where-Object { $_.CreationTime -ge $started.AddSeconds(-1) } | ForEach-Object { $_.Name })
+    }
+    return @{ installerFile = (Split-Path -Leaf $Path); kind = $kind.TrimStart('.'); sha256 = $hash; installer = $setup.Name
+      installerPayload = $payload.Count; authenticode = $signature; exitCode = $process.ExitCode; seconds = $seconds
+      unpackedLeftover = $leftover }
   } finally {
     Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
   }
@@ -242,8 +269,8 @@ $pass = $true
 switch ($Step) {
   'install' {
     if (Test-Path -LiteralPath $installRoot) { throw "Cortana is already installed at %LOCALAPPDATA%\$Identifier; uninstall first." }
-    $pass = Run 'install' { $s = Invoke-Setup $SetupZip 'install'; $t = Test-Tree $ExpectVersion; $t.setup = $s
-      $t.ok = $t.ok -and $s.exitCode -eq 0; $t }
+    $pass = Run 'install' { $s = Invoke-Setup $Installer 'install'; $t = Test-Tree $ExpectVersion; $t.setup = $s
+      $t.ok = $t.ok -and $s.exitCode -eq 0 -and $s.unpackedLeftover.Count -eq 0; $t }
   }
   'launch' {
     $pass = Run 'launch' {
@@ -261,8 +288,9 @@ switch ($Step) {
     }
   }
   'upgrade' {
-    $pass = Run 'upgrade' { $before = Get-InstalledVersion; $s = Invoke-Setup $SetupZip 'upgrade'
-      $t = Test-Tree $ExpectVersion; $t.setup = $s; $t.fromVersion = $before; $t.ok = $t.ok -and $s.exitCode -eq 0; $t }
+    $pass = Run 'upgrade' { $before = Get-InstalledVersion; $s = Invoke-Setup $Installer 'upgrade'
+      $t = Test-Tree $ExpectVersion; $t.setup = $s; $t.fromVersion = $before
+      $t.ok = $t.ok -and $s.exitCode -eq 0 -and $s.unpackedLeftover.Count -eq 0; $t }
   }
   'verify-data' {
     $pass = Run 'verify-data' {
@@ -285,13 +313,16 @@ switch ($Step) {
   'uninstall' { $pass = Run 'uninstall' { Invoke-Uninstall } }
   'all' {
     $self = $PSCommandPath
-    foreach ($args2 in @(
-        @('-Step', 'install', '-SetupZip', $SetupZip, '-ExpectVersion', $ExpectVersion),
-        @('-Step', 'launch', '-ExpectVersion', $ExpectVersion, '-SeedData'),
-        @('-Step', 'upgrade', '-SetupZip', $UpgradeZip, '-ExpectVersion', $UpgradeVersion),
-        @('-Step', 'launch', '-ExpectVersion', $UpgradeVersion),
-        @('-Step', 'verify-data'),
-        @('-Step', 'uninstall'))) {
+    $steps = @(
+      @('-Step', 'install', '-Installer', $Installer, '-ExpectVersion', $ExpectVersion),
+      @('-Step', 'launch', '-ExpectVersion', $ExpectVersion, '-SeedData'))
+    if ($UpgradeInstaller) {
+      $steps += , @('-Step', 'upgrade', '-Installer', $UpgradeInstaller, '-ExpectVersion', $UpgradeVersion)
+      $steps += , @('-Step', 'launch', '-ExpectVersion', $UpgradeVersion)
+      $steps += , @('-Step', 'verify-data')
+    }
+    $steps += , @('-Step', 'uninstall')
+    foreach ($args2 in $steps) {
       & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $self @args2 -Evidence $Evidence -TimeoutSeconds $TimeoutSeconds
       if ($LASTEXITCODE -ne 0) { $pass = $false }
     }

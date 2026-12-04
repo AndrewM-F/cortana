@@ -9,12 +9,18 @@ installs the locked workspace and runs the App Framework's `ci/desktop-release.s
 Bash with `ADEA_APP_RENDERER=cef`. It publishes into the tag's release on
 `https://adea.dev/releases/cortana/<tag>/`:
 
+- `Cortana-<tag>-windows-x64-Setup.exe`: the standalone installer, one file to download and run. The
+  framework's lane (App Framework releases with `adea-release stage-windows-standalone`) builds it
+  after the descriptors are signed, from the Setup ZIP's `Cortana-Setup.exe`, its metadata and the
+  update archive, with a pinned Zig. It unpacks those into a private `%TEMP%` folder, runs the same
+  Setup and removes the folder. It is requested by listing it in `dailyRequiredDownloadAssets`
+  (`apps/desktop-electrobun/release-config.json`); no update descriptor names it.
 - `Cortana-<tag>-windows-x64-Setup.zip`: the Electrobun installer (`Cortana-Setup.exe` plus its
   `.installer` payload)
 - `Cortana-<tag>-windows-x64.tar.zst`: the update archive
 - `daily-windows-x64.json`: the signed update descriptor
 - `archive-receipt-windows-x64.json`: tag, source commit, renderer (`cef`), `signed: false`, runner and
-  job, build times, and the name, size and SHA-256 of each file above. A copy is kept as the job's
+  job, build times, and the name, size and SHA-256 of each file above, the Setup EXE included. A copy is kept as the job's
   artifact (`desktop-release-receipts/`).
 
 The package is **unsigned** (no Authenticode certificate yet, #320). Windows SmartScreen will warn on
@@ -22,25 +28,29 @@ first run. Do not describe it as a trusted or Stable-quality download.
 
 ## Install / upgrade / uninstall check
 
-`scripts/windows-install-check.ps1` checks a Setup ZIP on a Windows machine without clicking anything.
+`scripts/windows-install-check.ps1` checks either installer, the standalone Setup EXE or the Setup ZIP,
+on a Windows machine without clicking anything.
 Run it from an interactive desktop session (an SSH or service session has no window station for the
 renderer), for example through a scheduled task in the logged-in session:
 
 ```powershell
 $check = 'scripts\windows-install-check.ps1'
-& $check -Step all -SetupZip .\Cortana-v0.92.2-windows-x64-Setup.zip -ExpectVersion 0.92.2 `
-  -UpgradeZip .\Cortana-v0.92.3-windows-x64-Setup.zip -UpgradeVersion 0.92.3 -Evidence .\check.jsonl
+& $check -Step all -Installer .\Cortana-v0.92.2-windows-x64-Setup.exe -ExpectVersion 0.92.2 `
+  -UpgradeInstaller .\Cortana-v0.92.3-windows-x64-Setup.exe -UpgradeVersion 0.92.3 -Evidence .\check.jsonl
 ```
+
+`-Installer` and `-UpgradeInstaller` take a `Setup.exe` or a `Setup.zip` (`-SetupZip` and `-UpgradeZip`
+are their older names). Without `-UpgradeInstaller`, `all` runs install, launch and uninstall.
 
 Steps (each also runs alone with `-Step <name>`; each appends one JSON line to `-Evidence`):
 
-| Step          | What it checks                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `install`     | Runs the ZIP's installer with `ELECTROBUN_INSTALLER_UI_AUTOCLOSE=1`; exit 0; the app is under `%LOCALAPPDATA%\ai.cortana.desktop.electrobun`; `launcher.exe`, the `cortana-desktop-bridge.exe` and `cortana.exe` sidecars and the CEF runtime (`libcef.dll`, `icudtl.dat`, `v8_context_snapshot.bin`, `chrome_elf.dll`) are present; the installed `version.json` matches; records the installer's Authenticode status |
-| `launch`      | Starts the installed launcher with `CORTANA_DESKTOP_SMOKE=1`; the bridge must answer `desktop_info` with the expected version. `-SeedData` writes a marker into the app's data directory                                                                                                                                                                                                                               |
-| `upgrade`     | Runs the newer Setup ZIP over the installed app; checks the tree and the new version                                                                                                                                                                                                                                                                                                                                   |
-| `verify-data` | The marker written before the upgrade is still there                                                                                                                                                                                                                                                                                                                                                                   |
-| `uninstall`   | Runs the registered quiet uninstaller, waits for its detached cleanup, records anything it left, then removes leftovers (install folder, shortcuts, uninstall key); no Cortana process may remain                                                                                                                                                                                                                      |
+| Step          | What it checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `install`     | Runs the standalone EXE, or the ZIP's installer, with `ELECTROBUN_INSTALLER_UI_AUTOCLOSE=1`; exit 0; the EXE left no `%TEMP%\af-*` folder; the app is under `%LOCALAPPDATA%\ai.cortana.desktop.electrobun`; `launcher.exe`, the `cortana-desktop-bridge.exe` and `cortana.exe` sidecars and the CEF runtime (`libcef.dll`, `icudtl.dat`, `v8_context_snapshot.bin`, `chrome_elf.dll`) are present; the installed `version.json` matches; records the installer's Authenticode status |
+| `launch`      | Starts the installed launcher with `CORTANA_DESKTOP_SMOKE=1`; the bridge must answer `desktop_info` with the expected version. `-SeedData` writes a marker into the app's data directory                                                                                                                                                                                                                                                                                             |
+| `upgrade`     | Runs the newer installer over the installed app; checks the tree and the new version                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `verify-data` | The marker written before the upgrade is still there                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `uninstall`   | Runs the registered quiet uninstaller, waits for its detached cleanup, records anything it left, then removes leftovers (install folder, shortcuts, uninstall key); no Cortana process may remain                                                                                                                                                                                                                                                                                    |
 
 Windows 11 is covered on windows11. Windows 10 needs a separate machine and is run by hand.
 

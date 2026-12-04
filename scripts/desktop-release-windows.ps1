@@ -3,8 +3,9 @@
 #
 # It prepares the pinned tools, installs the locked workspace and hands the release to Git Bash,
 # where the framework's adea-desktop-release builds the CEF package, signs the descriptors, stages
-# Cortana-<tag>-windows-x64-Setup.zip, Cortana-<tag>-windows-x64.tar.zst, daily-windows-x64.json and
-# the archive receipt (archive-receipt-windows-x64.json), uploads them to the tag's release on
+# Cortana-<tag>-windows-x64-Setup.zip, Cortana-<tag>-windows-x64.tar.zst, daily-windows-x64.json, the
+# standalone Cortana-<tag>-windows-x64-Setup.exe (listed in dailyRequiredDownloadAssets, built with the
+# framework's pinned Zig) and the archive receipt (archive-receipt-windows-x64.json), uploads them to the tag's release on
 # https://adea.dev/releases/cortana/ and links them on the GitLab release. A copy of the receipt is
 # left in desktop-release-receipts/ for the job's artifacts.
 #
