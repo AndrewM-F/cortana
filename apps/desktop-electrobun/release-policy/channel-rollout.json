@@ -30,7 +30,7 @@
       "setup": ["brew tap adea-ai/tap https://gitlab.com/adea-ai/misc/homebrew-tap.git"],
       "install": "brew install --cask adea-ai/tap/cortana",
       "upgrade": "brew upgrade --cask adea-ai/tap/cortana",
-      "uninstall": "brew uninstall --cask adea-ai/tap/cortana",
+      "uninstall": "brew uninstall --zap --cask adea-ai/tap/cortana",
       "updates": "manager",
       "waitingOn": [
         "Developer ID signed and notarized DMG",

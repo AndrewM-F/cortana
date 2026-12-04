@@ -6,7 +6,16 @@
   "homebrew": {
     "artifact": "Cortana-{tag}-macos-arm64.dmg",
     "token": "cortana",
-    "bundle": "Cortana.app"
+    "bundle": "Cortana.app",
+    "zap": [
+      "~/Library/Application Support/ai.cortana.desktop.electrobun",
+      "~/Library/Caches/ai.cortana.desktop.electrobun",
+      "~/Library/Logs/ai.cortana.desktop.electrobun",
+      "~/Library/WebKit/ai.cortana.desktop.electrobun",
+      "~/Library/HTTPStorages/ai.cortana.desktop.electrobun",
+      "~/Library/Preferences/ai.cortana.desktop.electrobun.plist",
+      "~/Library/Saved Application State/ai.cortana.desktop.electrobun.savedState"
+    ]
   },
   "winget": {
     "artifact": "Cortana-{tag}-windows-x64-Setup.zip",

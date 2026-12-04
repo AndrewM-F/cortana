@@ -295,10 +295,10 @@ function Invoke-Uninstall {
   if (Test-Path -LiteralPath $channelRoot) {
     $dataKept = @(Get-ChildItem -LiteralPath $channelRoot -Force | ForEach-Object { $_.Name })
   }
-  # Everything still under the install root, apart from the canary marker planted above.
+  # What is still under the install root (two levels deep), apart from the canary marker planted above.
   $underRoot = @()
   if (Test-Path -LiteralPath $installRoot) {
-    $underRoot = @(Get-ChildItem -LiteralPath $installRoot -Recurse -Force | Where-Object {
+    $underRoot = @(Get-ChildItem -LiteralPath $installRoot -Recurse -Depth 1 -Force | Where-Object {
         $_.FullName -cne (Join-Path $installRoot 'canary') -and $sentinels -notcontains $_.FullName } |
         ForEach-Object { Show-Path $_.FullName })
   }
