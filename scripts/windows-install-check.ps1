@@ -12,10 +12,16 @@
 #   windows-install-check.ps1 -Step launch    -ExpectVersion X [-SeedData]
 #   windows-install-check.ps1 -Step upgrade   -Installer <newer Setup.exe or Setup.zip> -ExpectVersion Y
 #   windows-install-check.ps1 -Step verify-data
-#   windows-install-check.ps1 -Step uninstall
+#   windows-install-check.ps1 -Step uninstall [-DeleteData]
 #   windows-install-check.ps1 -Step all -Installer <old> -ExpectVersion X [-UpgradeInstaller <new> -UpgradeVersion Y]
 #
 # Without -UpgradeInstaller, `all` runs install, launch and uninstall only.
+#
+# uninstall runs the registered quiet uninstaller, which keeps the user's data under
+# %LOCALAPPDATA%\<identifier>\stable (Electrobun's default) and must remove everything it owns: the
+# app, uninstall.exe, its manifest, the self-extraction cache, the uninstall key and the shortcuts.
+# The data it kept is recorded as dataKept. -DeleteData adds --delete-data, after which nothing under
+# %LOCALAPPDATA%\<identifier> may remain. Either way the check then removes what is left.
 #
 # Every step appends one JSON line to -Evidence (default .\windows-install-check.jsonl) and exits
 # non-zero on failure. Run `launch` from an interactive desktop session: Windows gives a session-0
@@ -32,6 +38,7 @@ param(
   [string]$UpgradeInstaller,
   [string]$UpgradeVersion,
   [switch]$SeedData,
+  [switch]$DeleteData,
   [int]$TimeoutSeconds = 240,
   [string]$Evidence = (Join-Path (Get-Location).Path 'windows-install-check.jsonl'),
   [string]$Identifier = 'ai.cortana.desktop.electrobun',
@@ -41,6 +48,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
 
 $installRoot = Join-Path $env:LOCALAPPDATA $Identifier
+$channelRoot = Join-Path $installRoot 'stable'
+$shortcutPaths = @(
+  (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$AppName.lnk"),
+  (Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk"))
 $marker = 'windows-install-check.marker'
 $sidecars = @('cortana-desktop-bridge.exe', 'cortana.exe')
 # CEF's runtime as Electrobun bundles it beside the launcher.
@@ -206,6 +217,20 @@ function Invoke-Launch([string]$Version) {
   return @{ ok = [bool]$ok; verdict = $verdict; desktopVersion = $reported; seconds = $seconds; report = $lines }
 }
 
+function Get-AppOwnedLeft([object[]]$Keys) {
+  # What the registered uninstaller owns: the app, its manager and manifest, the self-extraction
+  # cache, the uninstall key and the shortcuts. Anything else under the channel root is user data.
+  $left = @()
+  foreach ($name in @('app', 'uninstall.exe', '.electrobun-uninstall.json', 'self-extraction')) {
+    if (Test-Path -LiteralPath (Join-Path $channelRoot $name)) { $left += "%LOCALAPPDATA%\$Identifier\stable\$name" }
+  }
+  foreach ($key in $Keys) { if (Test-Path -LiteralPath $key.PSPath) { $left += "HKCU uninstall key $($key.PSChildName)" } }
+  foreach ($path in $shortcutPaths) {
+    if (Test-Path -LiteralPath $path) { $left += $path.Replace($env:APPDATA, '%APPDATA%').Replace($env:USERPROFILE, '%USERPROFILE%') }
+  }
+  return , $left
+}
+
 function Invoke-Uninstall {
   Stop-Cortana
   $removed = @()
@@ -217,27 +242,34 @@ function Invoke-Uninstall {
     $command = $props.QuietUninstallString
     if (-not $command) { $command = $props.UninstallString }
     if ($command) {
+      # The registered quiet uninstall keeps the user's data (Electrobun's default); --delete-data
+      # removes it with the app.
+      if ($DeleteData) { $command = "$command --delete-data" }
       $p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/d', '/c', $command) -PassThru -WindowStyle Hidden
       $null = $p.WaitForExit($TimeoutSeconds * 1000)
       $removed += "uninstaller:$($key.PSChildName)"
       # The uninstaller hands its own deletion to a detached cleanup; wait for it to finish.
       $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-      while ((Get-Date) -lt $deadline -and ((Test-Path -LiteralPath $installRoot) -or (Test-Path -LiteralPath $key.PSPath))) {
+      while ((Get-Date) -lt $deadline) {
+        $pending = (Get-AppOwnedLeft $keys).Count -gt 0
+        if ($DeleteData) { $pending = $pending -or (Test-Path -LiteralPath $installRoot) }
+        if (-not $pending) { break }
         Start-Sleep -Seconds 1
       }
     }
   }
-  $leftByUninstaller = @()
-  if (Test-Path -LiteralPath $installRoot) { $leftByUninstaller += '%LOCALAPPDATA%\' + $Identifier }
-  foreach ($key in $keys) { if (Test-Path -LiteralPath $key.PSPath) { $leftByUninstaller += "HKCU uninstall key $($key.PSChildName)" } }
+  $leftByUninstaller = Get-AppOwnedLeft $keys
+  $dataKept = @()
+  if (Test-Path -LiteralPath $channelRoot) {
+    $dataKept = @(Get-ChildItem -LiteralPath $channelRoot -Force | ForEach-Object { $_.Name })
+  }
+  if ($DeleteData -and (Test-Path -LiteralPath $installRoot)) { $leftByUninstaller += '%LOCALAPPDATA%\' + $Identifier }
   Stop-Cortana
-  foreach ($path in @(
-      $installRoot,
-      (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$AppName.lnk"),
-      (Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk"))) {
+  # Leave the machine clean for the next run, whatever the uninstaller kept.
+  foreach ($path in @($installRoot) + $shortcutPaths) {
     if (Test-Path -LiteralPath $path) {
       Remove-Item -LiteralPath $path -Recurse -Force
-      $removed += $path.Replace($env:LOCALAPPDATA, '%LOCALAPPDATA%').Replace($env:APPDATA, '%APPDATA%')
+      $removed += $path.Replace($env:LOCALAPPDATA, '%LOCALAPPDATA%').Replace($env:APPDATA, '%APPDATA%').Replace($env:USERPROFILE, '%USERPROFILE%')
     }
   }
   foreach ($key in $keys) {
@@ -245,11 +277,9 @@ function Invoke-Uninstall {
   }
   $left = @(Get-CimInstance Win32_Process | Where-Object {
       $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($installRoot.ToLowerInvariant()) })
-  $ok = -not (Test-Path -LiteralPath $installRoot) -and $left.Count -eq 0
-  $keysLeft = @($keys | Where-Object { Test-Path -LiteralPath $_.PSPath }).Count
-  $ok = $ok -and $keysLeft -eq 0
-  return @{ ok = [bool]$ok; registeredUninstaller = $registered; leftByUninstaller = $leftByUninstaller
-    removedByCheck = $removed; processesLeft = $left.Count }
+  $ok = $registered -and $leftByUninstaller.Count -eq 0 -and $left.Count -eq 0
+  return @{ ok = [bool]$ok; registeredUninstaller = $registered; deleteData = [bool]$DeleteData
+    leftByUninstaller = $leftByUninstaller; dataKept = $dataKept; removedByCheck = $removed; processesLeft = $left.Count }
 }
 
 function Run([string]$Name, [scriptblock]$Body) {
@@ -321,7 +351,9 @@ switch ($Step) {
       $steps += , @('-Step', 'launch', '-ExpectVersion', $UpgradeVersion)
       $steps += , @('-Step', 'verify-data')
     }
-    $steps += , @('-Step', 'uninstall')
+    $uninstall = @('-Step', 'uninstall')
+    if ($DeleteData) { $uninstall += '-DeleteData' }
+    $steps += , $uninstall
     foreach ($args2 in $steps) {
       & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $self @args2 -Evidence $Evidence -TimeoutSeconds $TimeoutSeconds
       if ($LASTEXITCODE -ne 0) { $pass = $false }
