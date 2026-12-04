@@ -99,7 +99,10 @@ export function verifyWebBundleBudget() {
     // Solid 2 (a larger @solidjs/web runtime) and ui 0.160, which rebuilds every overlay,
     // menu and form primitive on ui-sdk in place of Kobalte, corvu and Floating UI:
     // 521,625 → 636,167 (2026-11-20, ui 0.160.1, app-framework 0.47.0).
-    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 645_000],
+    // ui 0.164.10 → 0.167.1 on the shadcn ui-sdk base (@ui-sdk/core and @ui-sdk/solid
+    // beta.18 → beta.24, whose shared runtime grows every overlay and menu) measured
+    // 621,905 → 670,313 (2026-12-04). Upstream follow-up: ui work item #32.
+    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 680_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
     // Shared-ui growth through 0.113.0 (the update-channel composite) measured
@@ -117,7 +120,8 @@ export function verifyWebBundleBudget() {
     // own: 1,242,506 → 1,261,975 (2026-11-27).
     // The paged graph explorer's map view (canvas map, force layout and its layout
     // worker), all in the lazy graph chunks: 1,261,975 → 1,273,181 (2026-11-27).
-    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_276_000],
+    // The same ui 0.167.1 / ui-sdk beta.24 move as above: 1,263,645 → 1,315,287 (2026-12-04).
+    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_325_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme
     // CSS plus the deleted local theme blocks measured 207,033 (2026-09-28).
