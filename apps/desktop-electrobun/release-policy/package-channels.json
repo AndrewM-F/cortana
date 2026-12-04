@@ -1,0 +1,94 @@
+{
+  "schema": "framework/package-channels/v1",
+  "appId": "ai.cortana.desktop.electrobun",
+  "name": "Cortana",
+  "description": "Local-first knowledge stack with hybrid retrieval and an agent knowledge base",
+  "homepage": "https://adea.dev/",
+  "license": "Apache-2.0",
+  "releaseBase": "https://adea.dev/releases/cortana/",
+  "downloads": [
+    {
+      "platform": "macos-arm64",
+      "label": "macOS (Apple Silicon)",
+      "artifact": "Cortana-{tag}-macos-arm64.dmg"
+    },
+    {
+      "platform": "windows-x64",
+      "label": "Windows x64",
+      "artifact": "Cortana-{tag}-windows-x64-Setup.zip"
+    },
+    {
+      "platform": "linux-x64",
+      "label": "Linux x64 (.deb)",
+      "artifact": "Cortana-{tag}-linux-x64.deb"
+    },
+    {
+      "platform": "linux-x64",
+      "label": "Linux x64 (AppImage)",
+      "artifact": "Cortana-{tag}-linux-x64.AppImage"
+    }
+  ],
+  "channels": {
+    "homebrew": {
+      "tap": "adea-ai/homebrew-tap",
+      "token": "cortana",
+      "bundle": "Cortana.app",
+      "artifact": "Cortana-{tag}-macos-arm64.dmg"
+    },
+    "winget": {
+      "identifier": "Adea.Cortana",
+      "publisher": "Adea",
+      "artifact": "Cortana-{tag}-windows-x64-Setup.zip",
+      "nestedInstaller": "Cortana-Setup.exe",
+      "silent": "--silent",
+      "silentWithProgress": "--silent"
+    },
+    "apt": {
+      "packageName": "cortana-desktop",
+      "artifact": "Cortana-{tag}-linux-x64.deb",
+      "repository": "https://adea.dev/releases/apt/cortana/",
+      "suite": "stable",
+      "component": "main",
+      "keyUrl": "https://adea.dev/releases/apt/cortana/cortana.gpg"
+    },
+    "pacman": {
+      "packageName": "cortana-bin",
+      "repository": "cortana",
+      "base": "https://adea.dev/releases/arch/cortana/",
+      "keyUrl": "https://adea.dev/releases/arch/cortana/x86_64/adea.gpg"
+    },
+    "rpm": {
+      "packageName": "cortana",
+      "artifact": "Cortana-{tag}-linux-x64.tar.zst",
+      "repoId": "cortana",
+      "repository": "https://adea.dev/releases/rpm/cortana/",
+      "keyUrl": "https://adea.dev/releases/rpm/cortana/cortana.gpg",
+      "bundleRoot": "Cortana",
+      "launcher": "bin/launcher",
+      "executable": "cortana",
+      "requires": ["gtk3", "nss", "webkit2gtk4.1", "libayatana-appindicator-gtk3"],
+      "formatEnvironment": "CORTANA_LINUX_PACKAGE_FORMAT"
+    },
+    "flatpak": {
+      "applicationId": "ai.cortana.desktop.electrobun",
+      "artifact": "Cortana-{tag}-linux-x64.tar.zst",
+      "runtime": "org.freedesktop.Platform",
+      "runtimeVersion": "24.08",
+      "sdk": "org.freedesktop.Sdk",
+      "bundleRoot": "Cortana",
+      "launcher": "bin/launcher",
+      "command": "cortana",
+      "formatEnvironment": "CORTANA_LINUX_PACKAGE_FORMAT",
+      "remote": {
+        "name": "cortana",
+        "url": "https://adea.dev/releases/flatpak/cortana.flatpakrepo"
+      },
+      "permissions": {
+        "network": true,
+        "sockets": ["wayland", "pulseaudio"],
+        "devices": ["dri"],
+        "sessionTalkNames": []
+      }
+    }
+  }
+}

@@ -1,0 +1,177 @@
+{
+  "schema": "framework/channel-rollout/v1",
+  "feed": "https://adea.dev/releases/cortana/",
+  "policy": "package-channels.json",
+  "releaseConfig": "../release-config.json",
+  "stableCatalog": "stable-catalog.json",
+  "aptRepository": "apt-repository.json",
+  "protectedTags": "https://gitlab.com/api/v4/projects/adea-ai%2Fade%2Fcortana/repository/tags/",
+  "environment": {
+    "packagingKey": "CORTANA_PACKAGING_GPG_KEY_B64",
+    "packagingFingerprint": "CORTANA_PACKAGING_KEY_FINGERPRINT",
+    "publish": "CORTANA_CHANNELS_PUBLISH",
+    "tapToken": "HOMEBREW_TAP_TOKEN"
+  },
+  "tapCommitter": {
+    "name": "A. Mahoney-Fernandes",
+    "email": "noreply@andrewmf.com"
+  },
+  "channels": [
+    {
+      "id": "homebrew",
+      "name": "Homebrew",
+      "platform": "macos-arm64",
+      "track": "stable",
+      "state": "staged",
+      "asset": "Cortana-{tag}-macos-arm64.dmg",
+      "generator": "prepare-stable-catalog",
+      "repository": "https://gitlab.com/adea-ai/misc/homebrew-tap.git",
+      "keyFingerprint": null,
+      "setup": ["brew tap adea-ai/tap https://gitlab.com/adea-ai/misc/homebrew-tap.git"],
+      "install": "brew install --cask adea-ai/tap/cortana",
+      "upgrade": "brew upgrade --cask adea-ai/tap/cortana",
+      "uninstall": "brew uninstall --cask adea-ai/tap/cortana",
+      "updates": "manager",
+      "waitingOn": [
+        "Developer ID signed and notarized DMG",
+        "native Homebrew install and upgrade receipt",
+        "cortana cask in the shared adea-ai tap and its push token"
+      ]
+    },
+    {
+      "id": "winget",
+      "name": "WinGet",
+      "platform": "windows-x64",
+      "track": "stable",
+      "state": "staged",
+      "asset": "Cortana-{tag}-windows-x64-Setup.zip",
+      "generator": "prepare-stable-catalog",
+      "repository": "https://github.com/microsoft/winget-pkgs",
+      "keyFingerprint": null,
+      "setup": [],
+      "install": "winget install --exact --id Adea.Cortana",
+      "upgrade": "winget upgrade --exact --id Adea.Cortana",
+      "uninstall": "winget uninstall --exact --id Adea.Cortana",
+      "updates": "manager",
+      "waitingOn": [
+        "Authenticode signed Windows x64 installer",
+        "native Windows 10 and 11 silent install, upgrade and uninstall receipt",
+        "winget-pkgs submission account and publisher review"
+      ]
+    },
+    {
+      "id": "apt",
+      "name": "APT",
+      "platform": "linux-x64",
+      "track": "stable",
+      "state": "staged",
+      "asset": "Cortana-{tag}-linux-x64.deb",
+      "generator": "stage-apt-repository",
+      "repository": "https://adea.dev/releases/apt/cortana/",
+      "keyFingerprint": null,
+      "setup": [
+        "sudo install -d -m 0755 /etc/apt/keyrings",
+        "curl -fsSL https://adea.dev/releases/apt/cortana/cortana.gpg | sudo tee /etc/apt/keyrings/cortana.gpg >/dev/null",
+        "gpg --show-keys --with-colons /etc/apt/keyrings/cortana.gpg | grep -q '^fpr:::::::::{fingerprint}:'",
+        "echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/cortana.gpg] https://adea.dev/releases/apt/cortana stable main' | sudo tee /etc/apt/sources.list.d/cortana.list >/dev/null",
+        "sudo apt update"
+      ],
+      "install": "sudo apt install cortana-desktop",
+      "upgrade": "sudo apt update && sudo apt install --only-upgrade cortana-desktop",
+      "uninstall": "sudo apt remove cortana-desktop",
+      "updates": "manager",
+      "waitingOn": [
+        "Linux x64 .deb in the release (cortana Daily profile)",
+        "APT repository signing key (GPG) in the release context",
+        "apt/ key family served from the release feed Worker",
+        "Ubuntu and Debian install, upgrade and removal receipt"
+      ]
+    },
+    {
+      "id": "pacman",
+      "name": "Pacman",
+      "platform": "linux-x64",
+      "track": "daily",
+      "state": "staged",
+      "asset": "Cortana-{tag}-linux-x64.tar.zst",
+      "generator": "pacman-repo",
+      "repository": "https://adea.dev/releases/arch/cortana/",
+      "keyFingerprint": null,
+      "setup": [
+        "curl -fsSL https://adea.dev/releases/arch/cortana/x86_64/adea.gpg -o /tmp/cortana.gpg",
+        "gpg --show-keys --with-fingerprint --with-colons /tmp/cortana.gpg | grep -q '^fpr:::::::::{fingerprint}:'",
+        "sudo pacman-key --add /tmp/cortana.gpg && sudo pacman-key --lsign-key {fingerprint}",
+        "printf '\\n[cortana]\\nSigLevel = Required TrustedOnly\\nServer = https://adea.dev/releases/arch/cortana/$arch\\n' | sudo tee -a /etc/pacman.conf >/dev/null"
+      ],
+      "install": "sudo pacman -Sy cortana-bin",
+      "upgrade": "sudo pacman -Syu",
+      "uninstall": "sudo pacman -R cortana-bin",
+      "updates": "manager",
+      "waitingOn": [
+        "packaging key fingerprint pinned as archPackage.repository.keyFingerprint in release-config.json",
+        "Omarchy install and upgrade receipt from the signed repository"
+      ]
+    },
+    {
+      "id": "aur",
+      "name": "AUR",
+      "platform": "linux-x64",
+      "track": "daily",
+      "state": "staged",
+      "asset": "Cortana-{tag}-linux-x64.tar.zst",
+      "generator": "publish-arch",
+      "repository": "https://aur.archlinux.org/cortana-bin.git",
+      "keyFingerprint": null,
+      "setup": [],
+      "install": "yay -S cortana-bin",
+      "upgrade": "yay -Syu cortana-bin",
+      "uninstall": "sudo pacman -R cortana-bin",
+      "updates": "manager",
+      "waitingOn": ["AUR account and AUR_SSH_PRIVATE_KEY_B64 in the release context"]
+    },
+    {
+      "id": "rpm",
+      "name": "DNF",
+      "platform": "linux-x64",
+      "track": "stable",
+      "state": "deferred",
+      "asset": "Cortana-{tag}-linux-x64.tar.zst",
+      "generator": "none",
+      "repository": "https://adea.dev/releases/rpm/cortana/",
+      "keyFingerprint": null,
+      "setup": [
+        "curl -fsSL https://adea.dev/releases/rpm/cortana/cortana.gpg -o /tmp/cortana.gpg && gpg --show-keys --with-colons /tmp/cortana.gpg | grep -q '^fpr:::::::::{fingerprint}:' && sudo rpm --import /tmp/cortana.gpg",
+        "sudo curl -fsSLo /etc/yum.repos.d/cortana.repo https://adea.dev/releases/rpm/cortana/cortana.repo"
+      ],
+      "install": "sudo dnf install cortana",
+      "upgrade": "sudo dnf upgrade cortana",
+      "uninstall": "sudo dnf remove cortana",
+      "updates": "manager",
+      "waitingOn": [
+        "confirm the Linux archive bundle root (Cortana) and launcher against a published Cortana tar.zst",
+        "RPM repository signing key",
+        "Fedora install, upgrade and removal receipt"
+      ]
+    },
+    {
+      "id": "flatpak",
+      "name": "Flatpak",
+      "platform": "linux-x64",
+      "track": "stable",
+      "state": "deferred",
+      "asset": "Cortana-{tag}-linux-x64.tar.zst",
+      "generator": "none",
+      "repository": "https://flathub.org/apps/ai.cortana.desktop.electrobun",
+      "keyFingerprint": null,
+      "setup": [],
+      "install": "flatpak install flathub ai.cortana.desktop.electrobun",
+      "upgrade": "flatpak update ai.cortana.desktop.electrobun",
+      "uninstall": "flatpak uninstall ai.cortana.desktop.electrobun",
+      "updates": "manager",
+      "waitingOn": [
+        "confirm the Linux archive bundle root (Cortana) and launcher against a published Cortana tar.zst",
+        "a Cortana Flatpak recipe (recipe.json) and Flathub app id"
+      ]
+    }
+  ]
+}

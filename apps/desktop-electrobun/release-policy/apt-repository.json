@@ -1,0 +1,7 @@
+{
+  "packageName": "cortana-desktop",
+  "architecture": "amd64",
+  "assetName": "Cortana-{tag}-linux-x64.deb",
+  "suite": "daily",
+  "origin": "Cortana"
+}
