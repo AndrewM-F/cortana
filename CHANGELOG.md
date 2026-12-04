@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.93.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.92.2...v0.93.0) (2026-12-04)
+
+
+### Features
+
+* **release:** stage package-manager channels through the shared Framework rollout ([21d89a2](https://gitlab.com/adea-ai/ade/cortana/commit/21d89a25d188d6b1aad520f57557355445f44010))
+* **windows:** CEF renderer, release wrapper and install check for the Windows EXE ([0858054](https://gitlab.com/adea-ai/ade/cortana/commit/085805464eb3a579b57db1297cd142ffcba87799))
+* **windows:** check the standalone Setup EXE the Windows daily publishes ([83b3420](https://gitlab.com/adea-ai/ade/cortana/commit/83b3420d0369062c360e1f32d04428c83b476a1b))
+
+
+### Bug Fixes
+
+* **ci:** pin resilient release evidence helper ([3799e68](https://gitlab.com/adea-ai/ade/cortana/commit/3799e68c85220618df7b387645d8b02548cd5618))
+* **deps:** move to @adea-ai/ui 0.167.1 on the shadcn ui-sdk base ([8bb6be0](https://gitlab.com/adea-ai/ade/cortana/commit/8bb6be095b4f18596fd7b970bc216d0f91a288db))
+* **deps:** update @adea-ai/app-framework to 0.72.1 ([cb45600](https://gitlab.com/adea-ai/ade/cortana/commit/cb45600f964ceb6dbf9ee9480a8e0b9b1018cc9b))
+* **deps:** update @adea-ai/app-framework to 0.73.1 and release-tools to 0.15.0 ([9283ea6](https://gitlab.com/adea-ai/ade/cortana/commit/9283ea685d24ac86598fa76bfd5453adc7daec02))
+* **deps:** update adea-ai design system ([cbb4655](https://gitlab.com/adea-ai/ade/cortana/commit/cbb46556c178a3ca2beb591eab3f1a7cdbb3dd6d))
+* **deps:** update adea-ai design system ([d954900](https://gitlab.com/adea-ai/ade/cortana/commit/d954900d4c461086f165e9e7d7fffe0a4b37f366))
+* **deps:** update adea-ai design system ([70adb15](https://gitlab.com/adea-ai/ade/cortana/commit/70adb15e1204548e64a5c654878d0869102de622))
+* **deps:** update adea-ai design system ([d503f0d](https://gitlab.com/adea-ai/ade/cortana/commit/d503f0d9d8e4e56749ebf8ec8198586f2586eedc))
+* **deps:** update dependency @adea-ai/ui to v0.168.6 ([37c8a56](https://gitlab.com/adea-ai/ade/cortana/commit/37c8a564e78c054357f41f603d21f56a540bdc10))
+* **deps:** update dependency @adea-ai/ui to v0.170.1 ([907104b](https://gitlab.com/adea-ai/ade/cortana/commit/907104bb2d27ac72db641f3553a0603d41f85e29))
+* **deps:** update dependency @lucide/solid to v1.81.0 ([804ab17](https://gitlab.com/adea-ai/ade/cortana/commit/804ab17ed1f9bead83cb65160351a5640bb464aa))
+* **deps:** update external non-major dependencies ([9575075](https://gitlab.com/adea-ai/ade/cortana/commit/95750757c07833daae4b6ab6c975651de9b87cce))
+* **deps:** use the latest [@adea-ai](https://gitlab.com/adea-ai) packages ([cc7dd49](https://gitlab.com/adea-ai/ade/cortana/commit/cc7dd49c51ab46bcec47b6680a415210e41163ef))
+* nightly repair of unit ([afece48](https://gitlab.com/adea-ai/ade/cortana/commit/afece4848a6796a806c24a1f39ca33959df1a391))
+* **release:** make the MLX prepare guards fail under macOS bash 3.2 ([1446adc](https://gitlab.com/adea-ai/ade/cortana/commit/1446adc1aeb5111fe9de2d9c06ec648885569b6d))
+* **runtime:** release inference slot before sending errors ([d5397a4](https://gitlab.com/adea-ai/ade/cortana/commit/d5397a439dafff40347c3082ec719831715d4950))
+* **windows:** tell the uninstaller's kept user data from app files it left ([5019b2f](https://gitlab.com/adea-ai/ade/cortana/commit/5019b2f8e075a727b7a3e6e79eeef990e710da55))
+
+
+### Documentation
+
+* **ci:** update merge workflow guidance ([0db4b43](https://gitlab.com/adea-ai/ade/cortana/commit/0db4b43d60b1b7de82007c0c455cf517fcbe157b))
+
+
+### CI
+
+* give the security scans the one-CPU lane ([69c1185](https://gitlab.com/adea-ai/ade/cortana/commit/69c1185d0dbad8d2c95509f59a5c068c79ec5f05))
+* **release:** pin complete history helper ([5715b74](https://gitlab.com/adea-ai/ade/cortana/commit/5715b7476457cb9ce46d144ef2333b383a8cfe01))
+* **release:** pin the release helper that waits out a throttle ([31a5046](https://gitlab.com/adea-ai/ade/cortana/commit/31a50466049030b1f5ced9e9826fb051b2e1d7d1))
+* **release:** pin the release helper that waits out evidence throttling ([9ddc5e0](https://gitlab.com/adea-ai/ade/cortana/commit/9ddc5e08b5b31cbd55e2232ccef17f3538d66ee4))
+* **windows:** build the unsigned Windows EXE candidate on the GitLab Windows host ([0f58e21](https://gitlab.com/adea-ai/ade/cortana/commit/0f58e21b6fe715563495301a22be7d93fc3639c2))
+
+
+### Maintenance
+
+* **cortana:** orchestrate lint with Effect ([8b58a72](https://gitlab.com/adea-ai/ade/cortana/commit/8b58a724108409377864356f074d116db41bd869))
+* **cortana:** run defaults launcher with Effect ([8918dce](https://gitlab.com/adea-ai/ade/cortana/commit/8918dcec6c6dd52f11cbbf828806a87637190d29))
+* **cortana:** run host launcher with Effect ([332dd65](https://gitlab.com/adea-ai/ade/cortana/commit/332dd65ec003fa1e64df2351bb47eecd9526d26d))
+* **cortana:** stage add-on releases with Effect ([4c637ed](https://gitlab.com/adea-ai/ade/cortana/commit/4c637edd8ceaf0fa4640c726d63396575316b4e9))
+* **cortana:** stage model catalogs with Effect ([6e7959e](https://gitlab.com/adea-ai/ade/cortana/commit/6e7959ee4019a7a28e85cf65aff4039c3eec07ca))
+
 ## [0.92.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.92.1...v0.92.2) (2026-12-02)
 
 
