@@ -1,3 +1,8 @@
+[install]
+# Lucide reaches @solidjs/web through the workspace until its peer is declared.
+# Keep links local so this also resolves when the user enables Bun's shared store.
+globalStore = false
+
 [test]
 # Registers the Solid JSX transform first so .tsx test files compile through
 # @solidjs/compiler, then the happy-dom browser globals so Solid component
