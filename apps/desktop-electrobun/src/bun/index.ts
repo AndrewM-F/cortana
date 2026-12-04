@@ -32,7 +32,7 @@ import {
   registerUpdateServices,
   type UpdateShutdownTiming,
 } from '@adea-ai/app-framework/desktop-updater'
-import { PACKAGED_IDENTITY, UPDATE_HELPER, appConfig } from '../app-config'
+import { PACKAGED_IDENTITY, UPDATE_HELPER, appConfig, appRenderer } from '../app-config'
 import {
   bridgeExecutable,
   cliExecutable,
@@ -221,7 +221,7 @@ try {
     const updater = await createDesktopUpdater({
       release: preparedUpdateStartup.release,
       repository: preparedUpdateStartup.release.repository,
-      renderer: appConfig.renderer,
+      renderer: appRenderer(),
       entryDirectory: import.meta.dir,
       dataDirectory,
       currentVersion: preparedUpdateStartup.currentVersion,
@@ -258,7 +258,7 @@ try {
     portFile: join(dataDirectory, 'desktop-origin-port'),
     initialPort: appConfig.initialPort ?? undefined,
     title: appConfig.name,
-    renderer: appConfig.renderer,
+    renderer: appRenderer(),
     platform: process.platform,
     principal: 'app-window',
     services,

@@ -1,7 +1,8 @@
 # Cortana Desktop shell
 
 The Electrobun shell for Cortana Desktop, built on
-[`@adea-ai/app-framework`](https://gitlab.com/adea-ai/ade/app-framework) with the system webview.
+[`@adea-ai/app-framework`](https://gitlab.com/adea-ai/ade/app-framework): the system webview on
+macOS and Linux, bundled Chromium (CEF) on Windows.
 
 ```sh
 bun run desktop:electrobun:dev
