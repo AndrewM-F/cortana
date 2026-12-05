@@ -92,6 +92,8 @@
     "adea/no-raw-interactive-elements": "error",
     "adea/no-primitive-library-imports": "error",
     "adea/no-interactive-wrappers": "error",
+    "adea/no-component-roles": "error",
+    "adea/no-platform-pickers": "error",
     "adea/no-inline-styles": "error",
     "adea/no-class-list": "error",
     "adea/require-action-button-tooltip": "error",

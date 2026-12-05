@@ -1326,7 +1326,7 @@ test('loading the next page appends only documents that are not already listed',
   fireEvent.click(await screen.findByRole('button', { name: 'Load next page' }))
   await waitFor(() => expect(screen.getByText('3 loaded')).toBeTruthy())
   expect(
-    screen.getAllByRole('option').map((option) => option.id.replace('document-option-', ''))
+    screen.getAllByRole('option').map((option) => option.getAttribute('data-m7-document-row'))
   ).toEqual([first.id, second.id, secondDocumentsPage.documents[0].id])
 })
 
