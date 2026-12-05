@@ -96,7 +96,9 @@
     "adea/no-class-list": "error",
     "adea/require-action-button-tooltip": "error",
     "adea/single-slot-read": "error",
-    "adea/settings-rows-children": "error"
+    "adea/settings-rows-children": "error",
+    "adea/shortcut-in-tooltip": "error",
+    "adea/icon-button-size": "error"
   },
   "overrides": [],
   "ignorePatterns": [

@@ -309,7 +309,8 @@ function headerSlots(props: HeaderProps) {
             size="icon-sm"
             aria-label="Search and reflect"
             aria-keyshortcuts="Control+K Meta+K"
-            tooltip={`Search your knowledge or reflect on this objective (${shortcutLabel('MOD K')}).`}
+            tooltip="Search your knowledge or reflect on this objective."
+            tooltipShortcut={shortcutLabel('MOD K').split(' ')}
           >
             <Show when={props.loading} fallback={<Search aria-hidden="true" />}>
               <Spinner size="md" label="Searching" />
