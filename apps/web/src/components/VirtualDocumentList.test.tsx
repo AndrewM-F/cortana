@@ -6,6 +6,16 @@ import { firstDocumentsPage } from '../test/fixtures'
 
 afterEach(cleanup)
 
+/** The mounted option for a document; option ids belong to the listbox. */
+const optionFor = (id: string) =>
+  document.querySelector<HTMLElement>(`[role="option"][data-m7-document-row="${id}"]`)
+
+/** The document the focused list's aria-activedescendant names, if that option is mounted. */
+function activeDocument(list: HTMLElement) {
+  const id = list.getAttribute('aria-activedescendant')
+  return id ? (document.getElementById(id)?.getAttribute('data-m7-document-row') ?? null) : null
+}
+
 test('keyboard navigation visibly follows the active option without committing selection', () => {
   const documents = firstDocumentsPage.documents.slice(0, 2)
   expect(documents).toHaveLength(2)
@@ -28,8 +38,10 @@ test('keyboard navigation visibly follows the active option without committing s
   fireEvent.keyDown(list, { key: 'ArrowDown' })
   const options = screen.getAllByRole('option')
   expect(list.getAttribute('aria-activedescendant')).toBe(options[1].id)
-  expect(options[1].hasAttribute('data-selected')).toBe(true)
-  expect(options[0].hasAttribute('data-selected')).toBe(false)
+  // The listbox marks the keyboard cursor as highlighted, and only the open
+  // document as selected.
+  expect(options[1].hasAttribute('data-highlighted')).toBe(true)
+  expect(options[0].hasAttribute('data-highlighted')).toBe(false)
   expect(options[0].getAttribute('aria-selected')).toBe('true')
   expect(options[1].getAttribute('aria-selected')).toBe('false')
   expect(opened).toBe('')
@@ -143,22 +155,16 @@ test('keeps measuring mounted rows after the observed row is filtered out', asyn
     flush()
     list.scrollTop = 2_400
     fireEvent.scroll(list)
-    await waitFor(() =>
-      expect(list.getAttribute('aria-activedescendant')).toBe('document-option-measured-50')
-    )
+    await waitFor(() => expect(activeDocument(list)).toBe('measured-50'))
     rowHeight = 96
     rowObserver.notify()
-    await waitFor(() =>
-      expect(list.getAttribute('aria-activedescendant')).toBe('document-option-measured-27')
-    )
-    expect(document.getElementById('document-option-measured-27')).toBeTruthy()
+    await waitFor(() => expect(activeDocument(list)).toBe('measured-27'))
+    expect(optionFor('measured-27')).toBeTruthy()
     list.scrollTop = 0
     fireEvent.scroll(list)
     rowHeight = 48
     rowObserver.notify()
-    await waitFor(() =>
-      expect(list.getAttribute('aria-activedescendant')).toBe('document-option-measured-4')
-    )
+    await waitFor(() => expect(activeDocument(list)).toBe('measured-4'))
     setDocuments(all.slice(0, 4))
     flush()
     expect([...rowObserver.targets].every((target) => target.isConnected)).toBe(true)
@@ -197,10 +203,8 @@ test('manual scrolling keeps the focused listbox active descendant mounted', asy
   flush()
   list.scrollTop = 1_400
   fireEvent.scroll(list)
-  await waitFor(() => expect(document.getElementById('document-option-scroll-50')).toBeTruthy())
-  const activeId = list.getAttribute('aria-activedescendant')
-  expect(activeId).toBe('document-option-scroll-50')
-  expect(document.getElementById(activeId!)).toBeTruthy()
+  await waitFor(() => expect(optionFor('scroll-50')).toBeTruthy())
+  expect(activeDocument(list)).toBe('scroll-50')
   expect(selected).toBe('')
   fireEvent.keyDown(list, { key: 'ArrowDown' })
   fireEvent.keyDown(list, { key: 'Enter' })
@@ -225,11 +229,11 @@ test('focusing a previously scrolled list activates a mounted option', async () 
   const list = screen.getByRole('listbox', { name: 'Documents' })
   list.scrollTop = 1_400
   fireEvent.scroll(list)
-  await waitFor(() => expect(document.getElementById('document-option-refocus-50')).toBeTruthy())
+  await waitFor(() => expect(optionFor('refocus-50')).toBeTruthy())
   expect(list.getAttribute('aria-activedescendant')).toBeNull()
   list.focus()
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refocus-50')
+  expect(activeDocument(list)).toBe('refocus-50')
 })
 
 test('external selection keeps the focused active option mounted', () => {
@@ -253,10 +257,8 @@ test('external selection keeps the focused active option mounted', () => {
   flush()
   setSelected('external-80')
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-external-80')
-  expect(
-    document.getElementById('document-option-external-80')?.getAttribute('aria-selected')
-  ).toBe('true')
+  expect(activeDocument(list)).toBe('external-80')
+  expect(optionFor('external-80')?.getAttribute('aria-selected')).toBe('true')
 })
 
 test('refreshing an unchanged selection does not pull a scrolled list back', async () => {
@@ -281,29 +283,25 @@ test('refreshing an unchanged selection does not pull a scrolled list back', asy
   flush()
   list.scrollTop = 1_400
   fireEvent.scroll(list)
-  await waitFor(() =>
-    expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-50')
-  )
+  await waitFor(() => expect(activeDocument(list)).toBe('refresh-50'))
   setDocuments([...initial])
   flush()
   expect(list.scrollTop).toBe(1_400)
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-50')
+  expect(activeDocument(list)).toBe('refresh-50')
   setDocuments([...initial.slice(1, 81), initial[0], ...initial.slice(81)])
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-0')
-  expect(document.getElementById('document-option-refresh-0')).toBeTruthy()
+  expect(activeDocument(list)).toBe('refresh-0')
+  expect(optionFor('refresh-0')).toBeTruthy()
   list.scrollTop = 1_400
   fireEvent.scroll(list)
-  await waitFor(() =>
-    expect(list.getAttribute('aria-activedescendant')).not.toBe('document-option-refresh-0')
-  )
+  await waitFor(() => expect(activeDocument(list)).not.toBe('refresh-0'))
   const replacement = { ...initial[0], id: 'refresh-replacement' }
   // Both writes land in one flush, as one update.
   setDocuments([...initial.slice(1, 81), replacement, ...initial.slice(81)])
   setSelected(replacement.id)
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-refresh-replacement')
-  expect(document.getElementById('document-option-refresh-replacement')).toBeTruthy()
+  expect(activeDocument(list)).toBe('refresh-replacement')
+  expect(optionFor('refresh-replacement')).toBeTruthy()
 })
 
 test('End and Home keep the active option mounted in a large virtualized list', () => {
@@ -353,18 +351,20 @@ test('scrolling rebinds the mounted rows instead of building new ones', async ()
   const list = screen.getByRole('listbox', { name: 'Documents' })
   list.scrollTop = 700
   fireEvent.scroll(list)
-  await waitFor(() => expect(document.getElementById('document-option-recycled-25')).toBeTruthy())
+  await waitFor(() => expect(optionFor('recycled-25')).toBeTruthy())
   const mounted = new Set(screen.getAllByRole('option'))
   list.scrollTop = 1_400
   fireEvent.scroll(list)
-  await waitFor(() => expect(document.getElementById('document-option-recycled-50')).toBeTruthy())
+  await waitFor(() => expect(optionFor('recycled-50')).toBeTruthy())
   const rows = screen.getAllByRole('option')
   expect(rows).toHaveLength(mounted.size)
   expect(rows.every((row) => mounted.has(row))).toBe(true)
   // Each rebound row carries its new document in DOM order, and acts on it.
-  const ids = rows.map((row) => Number(row.id.replace('document-option-recycled-', '')))
+  const ids = rows.map((row) =>
+    Number(row.getAttribute('data-m7-document-row')!.replace('recycled-', ''))
+  )
   expect(ids).toEqual(ids.map((_, offset) => ids[0] + offset))
-  const row = document.getElementById('document-option-recycled-50')!
+  const row = optionFor('recycled-50')!
   expect(row.textContent).toContain('Recycled 50')
   fireEvent.click(row)
   expect(opened).toEqual(['recycled-50'])
@@ -389,7 +389,7 @@ test('scrolling leaves the rows that stay visible in place and focused', async (
   const list = screen.getByRole('listbox', { name: 'Documents' })
   list.scrollTop = 700
   fireEvent.scroll(list)
-  await waitFor(() => expect(document.getElementById('document-option-kept-30')).toBeTruthy())
+  await waitFor(() => expect(optionFor('kept-30')).toBeTruthy())
   const visible = screen.getAllByRole('option')
   const focused = visible[visible.length - 3]
   const focusedId = focused.id
@@ -405,7 +405,7 @@ test('scrolling leaves the rows that stay visible in place and focused', async (
   observer.observe(item.parentElement!, { childList: true })
   list.scrollTop = 840
   fireEvent.scroll(list)
-  await waitFor(() => expect(document.getElementById('document-option-kept-24')).toBeNull())
+  await waitFor(() => expect(optionFor('kept-24')).toBeNull())
   observer.disconnect()
   const after = new Set(screen.getAllByRole('option').map((row) => row.id))
   const left = before.filter((id) => !after.has(id)).length
@@ -473,18 +473,18 @@ test('the keyboard cursor follows the selected document when the list changes ar
   const list = screen.getByRole('listbox', { name: 'Documents' })
   list.focus()
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-b')
+  expect(activeDocument(list)).toBe('b')
   // An appended page keeps the selected row where it was.
   setDocuments(make(['a', 'b', 'c', 'd']))
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-b')
+  expect(activeDocument(list)).toBe('b')
   // A reordered list moves the cursor to the selected row's new place.
   setDocuments(make(['d', 'c', 'a', 'b']))
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-b')
+  expect(activeDocument(list)).toBe('b')
   setDocuments(make(['x', 'y']))
   flush()
-  expect(list.getAttribute('aria-activedescendant')).toBe('document-option-x')
+  expect(activeDocument(list)).toBe('x')
 })
 
 test('infinite scroll re-arms when a load settles without a loading transition', async () => {
@@ -521,4 +521,32 @@ test('infinite scroll re-arms when a load settles without a loading transition',
   await Promise.resolve()
   fireEvent.scroll(list)
   expect(calls).toBe(3)
+})
+
+test('pressing the open document again reopens it, and only it is current', () => {
+  const documents = firstDocumentsPage.documents.slice(0, 2)
+  const opened: string[] = []
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument={documents[0].id}
+      loading
+      hasMore={false}
+      onSelect={(id) => opened.push(id)}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  expect(list.getAttribute('aria-busy')).toBe('true')
+  const [open, other] = screen.getAllByRole('option')
+  expect(open.getAttribute('aria-current')).toBe('true')
+  expect(other.hasAttribute('aria-current')).toBe(false)
+  fireEvent.click(open)
+  list.focus()
+  flush()
+  fireEvent.keyDown(list, { key: 'Enter' })
+  expect(opened).toEqual([documents[0].id, documents[0].id])
+  // Browsing does not move the current document.
+  fireEvent.keyDown(list, { key: 'ArrowDown' })
+  expect(other.hasAttribute('aria-current')).toBe(false)
 })

@@ -102,7 +102,10 @@ export function verifyWebBundleBudget() {
     // ui 0.164.10 → 0.167.1 on the shadcn ui-sdk base (@ui-sdk/core and @ui-sdk/solid
     // beta.18 → beta.24, whose shared runtime grows every overlay and menu) measured
     // 621,905 → 670,313 (2026-12-04). Upstream follow-up: ui work item #32.
-    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 680_000],
+    // The Sources panel's document list on ui Listbox (ui-sdk listbox engine, which
+    // SourcePanel loads at startup) in place of its hand-written keyboard code:
+    // 672,006 → 702,864 (2026-12-05).
+    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 710_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
     // Shared-ui growth through 0.113.0 (the update-channel composite) measured
@@ -121,7 +124,9 @@ export function verifyWebBundleBudget() {
     // The paged graph explorer's map view (canvas map, force layout and its layout
     // worker), all in the lazy graph chunks: 1,261,975 → 1,273,181 (2026-11-27).
     // The same ui 0.167.1 / ui-sdk beta.24 move as above: 1,263,645 → 1,315,287 (2026-12-04).
-    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_325_000],
+    // ui 0.175 (Meter, Toolbar, Listbox) measured 1,327,628, and the document list on
+    // ui Listbox 1,346,464 (2026-12-05).
+    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_355_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme
     // CSS plus the deleted local theme blocks measured 207,033 (2026-09-28).
