@@ -1168,13 +1168,16 @@ fn idf_overlap(query: &str, chunks: &[StoredChunk]) -> HashMap<String, f32> {
     if query_terms.is_empty() || chunks.is_empty() {
         return HashMap::new();
     }
-    // Tokens of "title content", without building that string per chunk.
+    // Keep only terms that can affect this query's score. Ordinary lowercase
+    // ASCII words are borrowed. Use the same normalization and weight order
+    // as for the query.
     let chunk_terms = chunks
         .iter()
         .map(|chunk| {
-            let mut terms = tokenize(&chunk.title);
-            terms.extend(tokenize(&chunk.content));
-            terms
+            normalized_terms(&chunk.title)
+                .chain(normalized_terms(&chunk.content))
+                .filter_map(|term| query_terms.get(term.as_ref()).map(String::as_str))
+                .collect::<HashSet<_>>()
         })
         .collect::<Vec<_>>();
     let mut document_frequency = HashMap::<&str, usize>::new();
@@ -1183,7 +1186,7 @@ fn idf_overlap(query: &str, chunks: &[StoredChunk]) -> HashMap<String, f32> {
             term,
             chunk_terms
                 .iter()
-                .filter(|terms| terms.contains(term))
+                .filter(|terms| terms.contains(term.as_str()))
                 .count(),
         );
     }
@@ -1202,7 +1205,7 @@ fn idf_overlap(query: &str, chunks: &[StoredChunk]) -> HashMap<String, f32> {
         .map(|(chunk, terms)| {
             let matched = weights
                 .iter()
-                .filter(|(term, _)| terms.contains(*term))
+                .filter(|(term, _)| terms.contains(term.as_str()))
                 .map(|(_, weight)| *weight)
                 .sum::<f32>();
             (chunk.id.clone(), matched / denominator)
@@ -1211,6 +1214,14 @@ fn idf_overlap(query: &str, chunks: &[StoredChunk]) -> HashMap<String, f32> {
 }
 
 fn tokenize(value: &str) -> HashSet<String> {
+    normalized_terms(value)
+        .map(std::borrow::Cow::into_owned)
+        .collect()
+}
+
+fn normalized_terms(value: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+
     const STOPWORDS: [&str; 32] = [
         "a", "an", "and", "are", "be", "can", "did", "do", "does", "for", "from", "how", "i", "in",
         "is", "it", "my", "of", "on", "or", "our", "should", "the", "this", "to", "was", "were",
@@ -1219,16 +1230,31 @@ fn tokenize(value: &str) -> HashSet<String> {
     value
         .split(|character: char| !character.is_alphanumeric() && character != '_')
         .filter(|token| token.len() > 1)
-        .map(str::to_lowercase)
-        .filter(|token| !STOPWORDS.contains(&token.as_str()))
+        .map(|token| {
+            if token
+                .bytes()
+                .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+            {
+                Cow::Borrowed(token)
+            } else {
+                Cow::Owned(token.to_lowercase())
+            }
+        })
+        .filter(|token| !STOPWORDS.contains(&token.as_ref()))
         .map(|token| {
             if token.len() > 4 && token.ends_with("ly") {
-                token[..token.len() - 2].to_string()
+                let length = token.len() - 2;
+                match token {
+                    Cow::Borrowed(word) => Cow::Borrowed(&word[..length]),
+                    Cow::Owned(mut word) => {
+                        word.truncate(length);
+                        Cow::Owned(word)
+                    }
+                }
             } else {
                 token
             }
         })
-        .collect()
 }
 
 fn evidence(
@@ -1423,6 +1449,35 @@ mod tests {
             previous_key: None,
             next_key: None,
         }
+    }
+
+    #[test]
+    fn idf_overlap_counts_each_matching_term_once_and_preserves_normalization() {
+        let chunks = [
+            chunk("all", "FAST ΟΣ", "fast fast speedily and unrelated content"),
+            chunk("common", "fast", "fast FAST"),
+            chunk("none", "Elsewhere", "unrelated text"),
+        ];
+        let scores = idf_overlap("fast ΟΣ speedily and", &chunks);
+        let common = (4.0_f32 / 3.0).ln() + 1.0;
+        let rare = (4.0_f32 / 2.0).ln() + 1.0;
+        assert_eq!(scores["all"], 1.0);
+        assert!((scores["common"] - common / (common + 2.0 * rare)).abs() < 1e-6);
+        assert_eq!(scores["none"], 0.0);
+        assert!(idf_overlap("and the", &chunks).is_empty());
+        // Stopwords are removed before suffix stemming, just as before.
+        assert_eq!(
+            idf_overlap("withly", &[chunk("match", "", "withly")])["match"],
+            1.0
+        );
+        assert_eq!(
+            idf_overlap("withly", &[chunk("miss", "", "with")])["miss"],
+            0.0
+        );
+        assert_eq!(
+            tokenize("ΟΔΥΣΣΕΎΣ").into_iter().collect::<Vec<_>>(),
+            ["οδυσσεύς"]
+        );
     }
 
     #[test]
