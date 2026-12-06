@@ -272,7 +272,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.177.5 published dist/NOTICE
+# @adea-ai/ui 0.177.9 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
