@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.94.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.93.0...v0.94.0) (2026-12-06)
+
+
+### Features
+
+* **release:** remove Cortana's data on Homebrew zap (app-framework 0.75.1, release-tools 0.16.0) ([8418eb3](https://gitlab.com/adea-ai/ade/cortana/commit/8418eb3b2866d5bfb3c1762ea9c9b58dadfe9639))
+* **web:** document list on ui Listbox, enable no-component-roles ([b949722](https://gitlab.com/adea-ai/ade/cortana/commit/b94972202d9a533702a91cacf1374df567b3aa73))
+* **windows:** remove Cortana's user data on uninstall (app-framework 0.74.0) ([841e61e](https://gitlab.com/adea-ai/ade/cortana/commit/841e61eda9fd1febd0c3044ae51f6b512594b2bc))
+
+
+### Bug Fixes
+
+* **build:** keep Cortana Bun dependency links local ([118f2dd](https://gitlab.com/adea-ai/ade/cortana/commit/118f2dd32b2c14300d000f4f206b3d2152e44adb))
+* **deps:** align App Framework and Voice at 0.77.11 ([ae8e3ab](https://gitlab.com/adea-ai/ade/cortana/commit/ae8e3ab0e1044ed449219761f9fd5be07dea3482))
+* **deps:** align app-framework and voice at 0.77.8 ([7d4593d](https://gitlab.com/adea-ai/ade/cortana/commit/7d4593d86ff3c330c22c40b24475a1379a066d9b))
+* **deps:** pin verified App Framework 0.77.12 ([3338edd](https://gitlab.com/adea-ai/ade/cortana/commit/3338edd47283f94d826aab7991217744dec5ab45))
+* **deps:** update adea-ai design system ([50d7ba1](https://gitlab.com/adea-ai/ade/cortana/commit/50d7ba13e26099b739d35b714291c2bdb2961e7d))
+* **deps:** update adea-ai design system ([3919ba1](https://gitlab.com/adea-ai/ade/cortana/commit/3919ba1dcd161ae3ac0cd6f204391303228ba05a))
+* **deps:** update adea-ai design system ([e2e7aa2](https://gitlab.com/adea-ai/ade/cortana/commit/e2e7aa2bcbbc5770f8195388b1e3ef15159a02dd))
+* **deps:** update adea-ai design system ([d51d4c6](https://gitlab.com/adea-ai/ade/cortana/commit/d51d4c64f13836c4c153c9a4cbcd47f6353461e2))
+* **deps:** update app-framework to 0.77.6 ([2a73e06](https://gitlab.com/adea-ai/ade/cortana/commit/2a73e066ba8ab85fdaa273448e80a1c30eeecfff))
+* **deps:** update dependency @adea-ai/themes to v0.13.13 ([4055c3e](https://gitlab.com/adea-ai/ade/cortana/commit/4055c3e520a15512678884cb96b8925b73b376b1))
+* **deps:** update dependency @adea-ai/ui to v0.177.11 ([d80f7e6](https://gitlab.com/adea-ai/ade/cortana/commit/d80f7e68a99f1439430745392bf4fe80fc03e506))
+* **deps:** update dependency @adea-ai/ui to v0.177.9 ([8159d2f](https://gitlab.com/adea-ai/ade/cortana/commit/8159d2fe2889fbb1036b8f9d872d262b9a9d6abb))
+* **deps:** update external non-major dependencies ([4fe0295](https://gitlab.com/adea-ai/ade/cortana/commit/4fe02956d849dccf5d848699f3f2c9b71e59640f))
+
+
+### Performance
+
+* **retrieval:** keep only matching IDF terms ([41f3b23](https://gitlab.com/adea-ai/ade/cortana/commit/41f3b23a30a09d65cbe2d42bb579b98143a0e6fd))
+
+
+### CI
+
+* **release:** pin aws-cli in mise for the Linux release lane ([5d571a2](https://gitlab.com/adea-ai/ade/cortana/commit/5d571a23e5517bdffb31d55795b962160122b32d))
+* **release:** pin the release helper to a21c89e ([eb43b14](https://gitlab.com/adea-ai/ade/cortana/commit/eb43b14d5f8db7681bb64a6f74682583c152f10a))
+* **release:** run the Windows x64 CEF daily in the GitLab release lane ([9ac595f](https://gitlab.com/adea-ai/ade/cortana/commit/9ac595ff1f2dd649f0c20209ef83f98d1fea8dbb))
+
+
+### Maintenance
+
+* **deps:** update external non-major dependencies ([4e86b22](https://gitlab.com/adea-ai/ade/cortana/commit/4e86b22c882e148413681cf633923a7ffefaaae8))
+
 ## [0.93.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.92.2...v0.93.0) (2026-12-04)
 
 
