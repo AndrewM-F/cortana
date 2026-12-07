@@ -663,7 +663,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cortana"
-version = "0.94.1" # x-release-please-version
+version = "0.94.2" # x-release-please-version
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "cortana-core"
-version = "0.94.1" # x-release-please-version
+version = "0.94.2" # x-release-please-version
 dependencies = [
  "anyhow",
  "axum",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "cortana-mcp"
-version = "0.94.1" # x-release-please-version
+version = "0.94.2" # x-release-please-version
 dependencies = [
  "anyhow",
  "chrono",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "cortana-retrieval"
-version = "0.94.1" # x-release-please-version
+version = "0.94.2" # x-release-please-version
 dependencies = [
  "anyhow",
  "async-trait",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "cortana-server"
-version = "0.94.1" # x-release-please-version
+version = "0.94.2" # x-release-please-version
 dependencies = [
  "anyhow",
  "async-trait",
