@@ -37,8 +37,8 @@ const safeFilename = /^[a-zA-Z0-9][a-zA-Z0-9+ ._-]{0,180}$/
 // portable attestation.
 //
 // GitLab: a protected tag pipeline of this project on gitlab.com, on native Apple silicon. The
-// prepare job and the daily that consumes it run in the same pipeline, so the ids match by
-// construction; a workspace carried from any other pipeline is refused.
+// prepare and daily share the pipeline ids, not the job id. The parent artifact is selected by
+// the named GitLab needs edge; its dotenv report identifies the actual producing job.
 function identity(env, host) {
   if (
     host.platform !== 'darwin' ||
@@ -189,14 +189,12 @@ export function sealMlxWorkspace({ root, workspace, env = process.env, host = pr
   })
 }
 
-export function importMlxWorkspace({
-  root,
-  workspace,
-  sidecars,
-  env = process.env,
-  host = process,
-}) {
-  const scope = identity(env, host)
+export function verifyMlxWorkspace({ root, workspace, env = process.env, host = process }) {
+  const consumer = identity(env, host)
+  const producerJob = env.CORTANA_MLX_PREPARE_JOB_ID
+  if (!positive.test(producerJob ?? '') || producerJob === consumer.job)
+    throw Error('MLX handoff requires the separate preparation job from the same pipeline')
+  const scope = { ...consumer, job: producerJob }
   requireLock(root)
   validateTopLevel(workspace)
   const incoming = join(workspace, 'mlx')
@@ -204,6 +202,18 @@ export function importMlxWorkspace({
   // No receipt-provided path ever opens a file. Compare with a fresh physical inventory.
   const expected = { schema, scope, inventory: inventory(incoming) }
   assert.deepEqual(recorded, expected, 'MLX workspace receipt or digest mismatch')
+  return expected
+}
+
+export function importMlxWorkspace({
+  root,
+  workspace,
+  sidecars,
+  env = process.env,
+  host = process,
+}) {
+  const expected = verifyMlxWorkspace({ root, workspace, env, host })
+  const incoming = join(workspace, 'mlx')
   const scratch = mkdtempSync(join(sidecars, '.mlx-verified-'))
   try {
     stageBuiltMlxRuntime({ binaryDirectory: incoming, sidecarDirectory: scratch })
@@ -217,7 +227,8 @@ export function importMlxWorkspace({
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [verb, root, workspace, ...rest] = process.argv.slice(2)
-  if (verb !== 'seal' || !root || !workspace || rest.length)
-    throw Error('Usage: mlx-handoff.mjs seal ROOT WORKSPACE')
-  sealMlxWorkspace({ root, workspace })
+  if (!['seal', 'verify'].includes(verb) || !root || !workspace || rest.length)
+    throw Error('Usage: mlx-handoff.mjs <seal|verify> ROOT WORKSPACE')
+  if (verb === 'seal') sealMlxWorkspace({ root, workspace })
+  else verifyMlxWorkspace({ root, workspace })
 }

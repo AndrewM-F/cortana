@@ -471,8 +471,11 @@ desktop-prepare-mlx:macos:
   script:
     - !reference [.adea-qualification-guard, script]
     - bash scripts/prepare-mlx-release-workspace.sh
+    - printf 'CORTANA_MLX_PREPARE_JOB_ID=%s\n' "$CI_JOB_ID" > "$CORTANA_MLX_EXPORT/producer.env"
   artifacts:
     paths: [cortana-mlx-export/]
+    reports:
+      dotenv: cortana-mlx-export/producer.env
     expire_in: 1 day
 
 # The macOS arm64 daily. The MLX workspace is carried in from the job above at the fixed path
@@ -492,9 +495,19 @@ desktop-daily:macos-arm64:
     - |
       set -euo pipefail
       test "$(uname -sm)" = 'Darwin arm64'
+      handoff="$CI_PROJECT_DIR/cortana-mlx-export"
+      test "$CORTANA_MLX_STAGE_WORKSPACE" = /tmp/cortana-mlx-input/cortana-mlx
+      test -d "$handoff"
+      test ! -L "$handoff"
+      test -f "$handoff/producer.env"
+      test ! -L "$handoff/producer.env"
+      cmp -s "$handoff/producer.env" <(printf 'CORTANA_MLX_PREPARE_JOB_ID=%s\n' "$CORTANA_MLX_PREPARE_JOB_ID")
+      node scripts/mlx-handoff.mjs verify "$CI_PROJECT_DIR" "$handoff/cortana-mlx"
       rm -rf /tmp/cortana-mlx-input
-      mkdir -p /tmp/cortana-mlx-input
-      cp -R "$CI_PROJECT_DIR/cortana-mlx-export/cortana-mlx" /tmp/cortana-mlx-input/cortana-mlx
+      mkdir -m 700 /tmp/cortana-mlx-input
+      mv "$handoff/cortana-mlx" "$CORTANA_MLX_STAGE_WORKSPACE"
+      rm "$handoff/producer.env"
+      rmdir "$handoff"
       bun install --frozen-lockfile
       node_modules/.bin/adea-desktop-release daily
 

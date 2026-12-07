@@ -14,7 +14,12 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { importMlxWorkspace, sealMlxWorkspace, shouldImportMlxRelease } from './mlx-handoff.mjs'
+import {
+  importMlxWorkspace,
+  sealMlxWorkspace,
+  shouldImportMlxRelease,
+  verifyMlxWorkspace,
+} from './mlx-handoff.mjs'
 
 const host = { platform: 'darwin', arch: 'arm64' }
 const env = {
@@ -28,7 +33,12 @@ const env = {
   CI_COMMIT_TAG: 'v1.2.3',
   CI_COMMIT_SHA: 'a'.repeat(40),
 }
-const workspaceEnv = { ...env, CORTANA_MLX_STAGE_WORKSPACE: '/tmp/cortana-mlx-input/cortana-mlx' }
+const workspaceEnv = {
+  ...env,
+  CI_JOB_ID: '18539153591',
+  CORTANA_MLX_PREPARE_JOB_ID: env.CI_JOB_ID,
+  CORTANA_MLX_STAGE_WORKSPACE: '/tmp/cortana-mlx-input/cortana-mlx',
+}
 
 function write(dir, file, data, mode = 0o644) {
   const dest = join(dir, file)
@@ -57,7 +67,7 @@ function fixture(t) {
     root,
     workspace,
     sidecars,
-    env,
+    env: workspaceEnv,
     host,
     metal,
     mlx,
@@ -96,6 +106,7 @@ test('hosted arm64 tag requires fixed workspace and never falls back, legacy pat
 
 test('imports exact workspace after normal sidecar cleanup without copying receipt into app', (t) => {
   const f = fixture(t)
+  assert.equal(verifyMlxWorkspace(f).scope.job, env.CI_JOB_ID)
   importMlxWorkspace(f)
   assert.equal(readFileSync(join(f.sidecars, 'mlx', f.metal), 'utf8'), 'stub compiled shaders')
   assert.equal(readFileSync(join(f.sidecars, 'cortana'), 'utf8'), 'other sidecar')
@@ -109,13 +120,15 @@ test('rejects wrong source, tag, pipeline, workflow, target, or pin', (t) => {
     ['CI_COMMIT_TAG', 'v1.2.4'],
     ['CI_PIPELINE_ID', '3139139999'],
     ['CI_PIPELINE_IID', '9999'],
-    ['CI_JOB_ID', '18539999999'],
+    ['CI_JOB_ID', env.CI_JOB_ID],
+    ['CORTANA_MLX_PREPARE_JOB_ID', undefined],
+    ['CORTANA_MLX_PREPARE_JOB_ID', '18539999999'],
     ['CI_PROJECT_PATH', 'adea-ai/ade/adea'],
     ['CI_SERVER_URL', 'https://gitlab.example.com'],
     ['CI_COMMIT_REF_PROTECTED', 'false'],
   ])
     assert.throws(
-      () => importMlxWorkspace({ ...f, env: { ...env, [name]: value } }),
+      () => importMlxWorkspace({ ...f, env: { ...workspaceEnv, [name]: value } }),
       /handoff|mismatch/
     )
   assert.throws(() => importMlxWorkspace({ ...f, host: { ...host, arch: 'x64' } }), /Apple silicon/)
