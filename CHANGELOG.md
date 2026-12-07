@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.94.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.94.1...v0.94.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **release:** verify and move the sealed MLX handoff before packaging ([30ba560](https://gitlab.com/adea-ai/ade/cortana/commit/30ba5600f4b70a3252cde9b5e6cf8e057d0c44dc))
+
 ## [0.94.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.94.0...v0.94.1) (2026-12-07)
 
 
