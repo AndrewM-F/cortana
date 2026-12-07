@@ -8,7 +8,7 @@ The web application incorporates the shared UI and theme packages listed below,
 each distributed under the Apache License, Version 2.0. The full published
 notices record their design, component, and palette provenance.
 
-# @adea-ai/themes 0.13.14 published NOTICE
+# @adea-ai/themes 0.13.15 published NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -272,7 +272,7 @@ is blended toward the palette's own foreground, which is recorded on the entry a
 reported on every build. No colour is ever invented: every value in the catalogue is
 a value from the palette it is attributed to, viewed at a different brightness.
 
-# @adea-ai/ui 0.177.13 published dist/NOTICE
+# @adea-ai/ui 0.177.14 published dist/NOTICE
 
 Copyright 2026 0xPlayerOne
 
@@ -939,7 +939,7 @@ input section above. Shimmer uses this library's `text-shimmer` utility in
 place of the motion library; Snippet and Commit are built on InputGroup,
 Collapsible, Avatar, Badge and ActionButton.
 
-# @adea-ai/app-framework 0.77.12 published NOTICE
+# @adea-ai/app-framework 0.77.22 published NOTICE
 
 App framework
 
