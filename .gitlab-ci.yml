@@ -575,6 +575,37 @@ desktop-daily-windows:
     expire_in: 30 days
     paths: [desktop-release-receipts/]
 
+# Public distribution is downstream of all currently configured Daily builders.
+# The publisher also requires the complete existing download matrix on the live
+# exact-tag Daily feed, not just success from the three build jobs.
+desktop-github-installers:
+  extends: [.adea-linux, .desktop-release-lane]
+  tags: [linux-x64, size-small]
+  timeout: 45m
+  environment:
+    name: github-public-installers
+    action: prepare
+  variables:
+    MISE_DISABLE_TOOLS: java
+    ADEA_RUNNER_SIZE: size-small
+  needs:
+    - job: desktop-daily:macos-arm64
+      artifacts: false
+    - job: desktop-daily-linux
+      artifacts: false
+    - job: desktop-daily-windows
+      artifacts: false
+  rules:
+    - if: $SHADOW_EXPECTED_SHA || $ADEA_QUALIFICATION == "1"
+      when: never
+    - if: $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CORTANA_GITHUB_INSTALLERS_ENABLED == "1"
+      when: on_success
+    - when: never
+  # GitLab/R2 remains the source. A mirror failure cannot roll back its release.
+  allow_failure: true
+  script:
+    - bun scripts/release/github-installer-publish.mjs
+
 # The unsigned Windows x64 standalone EXE candidate (cortana#216), on the CI-only Windows build host
 # (windows11, the shell runner tagged adea-windows). It builds the exact protected main commit with
 # scripts/stage-windows-exe-candidate.ps1 and keeps the EXE, the update archive and their byte
