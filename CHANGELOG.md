@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.94.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.94.0...v0.94.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** bind the verified App Framework 0.77.21 release ([2a6e281](https://gitlab.com/adea-ai/ade/cortana/commit/2a6e2811ed4850818700954e7e9c34ebb1eae7e0))
+* **deps:** update dependency @adea-ai/ui to v0.177.12 ([9376e79](https://gitlab.com/adea-ai/ade/cortana/commit/9376e791df862cc8259b186bb0c96b10e419146e))
+* **deps:** update dependency @adea-ai/ui to v0.177.13 ([96b82e7](https://gitlab.com/adea-ai/ade/cortana/commit/96b82e7fc13584d2d7861d5e80acf09f0a71b49f))
+
 ## [0.94.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.93.0...v0.94.0) (2026-12-06)
 
 
