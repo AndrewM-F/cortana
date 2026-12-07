@@ -31,7 +31,7 @@
     "channels:rehearse": "adea-release channel-rollout release-policy/channel-rollout.json rehearse"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.77.12"
+    "@adea-ai/app-framework": "0.77.21"
   },
   "devDependencies": {
     "@adea-ai/app-framework-release-tools": "0.16.4",
