@@ -55,11 +55,18 @@ test('GitLab runs the whole desktop release lane from a release tag', () => {
   const prepare = mergedJob(ci, 'desktop-prepare-mlx:macos')
   assert.match(prepare.script.join('\n'), /scripts\/prepare-mlx-release-workspace\.sh/)
   assert.deepEqual(prepare.artifacts.paths, ['cortana-mlx-export/'])
+  assert.equal(prepare.artifacts.reports.dotenv, 'cortana-mlx-export/producer.env')
+  assert.match(prepare.script.join('\n'), /CORTANA_MLX_PREPARE_JOB_ID.*CI_JOB_ID/)
   assert.ok(prepare.extends.includes('.adea-macos'))
   const mac = mergedJob(ci, 'desktop-daily:macos-arm64')
   assert.deepEqual(mac.needs, [{ job: 'desktop-prepare-mlx:macos', artifacts: true }])
   assert.equal(mac.variables.CORTANA_MLX_STAGE_WORKSPACE, '/tmp/cortana-mlx-input/cortana-mlx')
-  assert.match(mac.script.join('\n'), /cp -R .*cortana-mlx-export\/cortana-mlx/)
+  const macSteps = mac.script.join('\n')
+  assert.match(
+    macSteps,
+    /mlx-handoff\.mjs verify[\s\S]*mv "\$handoff\/cortana-mlx" "\$CORTANA_MLX_STAGE_WORKSPACE"[\s\S]*rmdir "\$handoff"[\s\S]*adea-desktop-release daily/
+  )
+  assert.doesNotMatch(macSteps, /--allow-dirty|--skip-clean/)
   // The Linux half runs after macOS whatever its outcome.
   assert.deepEqual(mergedJob(ci, 'desktop-daily-linux').needs, [
     { job: 'desktop-daily:macos-arm64', artifacts: false, optional: true },
