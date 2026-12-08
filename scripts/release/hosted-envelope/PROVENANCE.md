@@ -1,11 +1,11 @@
 The shared control, transport, intake Python modules and native age pins are
-byte-identical copies from protected Test Suite merge 9d8d708ff424a5160781741769944be695f37085 (!1098):
+byte-identical copies from protected Test Suite merge f58251afb36bfb4f0a1919dbecd2f59ecd53ada8 (!1101):
 
-- shadow/hosted_desktop_release.py: SHA-256 61ec0ba0b27acfc2dcf48911cb4fdededcd9fb1c8bdd90c0cab791035f6493a2
+- shadow/hosted_desktop_release.py: SHA-256 2ddc21830caa1964ce05f15378b34c8cf5d569aa40b7b1dc2e7a7e12376ef243
 - shadow/hosted_release_admission.py: SHA-256 9a89984da765bdf5c1f4c695d9ecb108e4f2f2f68c049c13d6f92bea3fb041eb
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
 - shadow/hosted_release_intake.py: SHA-256 99738721c73418479f1c7a065e2449aabe47a0f5214ad98593bf672ad3e489cb
-- shadow/hosted_release_intake_cli.py: SHA-256 30957d30789079a24ac397094bd58ea9007091c1222a428fbe53397420767730
+- shadow/hosted_release_intake_cli.py: SHA-256 ce0af927ec2ad34e7c100bd677d26e8c0264d03ea925bcad4ef6e722dce4e82a
 - qualification/fleet/hosted-release-age.json: SHA-256 a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e
 
 The public runner reads the public recipient from exact GitLab job evidence. It

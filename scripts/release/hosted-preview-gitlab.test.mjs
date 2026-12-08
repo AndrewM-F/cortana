@@ -37,7 +37,7 @@ test('release routing is pinned without setting any project arming flags in sour
 test('shared protected release vendor and age pins match the reviewed Suite bytes', () => {
   const directory = new URL('hosted-envelope/', import.meta.url)
   const provenance = readFileSync(new URL('PROVENANCE.md', directory), 'utf8')
-  assert.match(provenance, /9d8d708ff424a5160781741769944be695f37085/)
+  assert.match(provenance, /f58251afb36bfb4f0a1919dbecd2f59ecd53ada8/)
   const lines = [
     ...provenance.matchAll(
       /^- (?:shadow|qualification\/fleet)\/([^:]+): SHA-256 ([a-f0-9]{64})$/gm
