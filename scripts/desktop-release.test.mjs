@@ -123,8 +123,16 @@ test('Cortana MR and train jobs disable test suites and retain Desktop static ch
 
 test('verification runs on the merge train and pre-train admission performs no checks', () => {
   const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
-  // Besides merge requests, only a fleet qualification run for the exact commit it names.
   assert.deepEqual(ci.workflow.rules, [
+    // Only the protected GitLab API may admit an explicitly armed GitHub preview tag.
+    // The next rule rejects every other tag before the general API/web/schedule rules.
+    {
+      if:
+        '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true" && ' +
+        '$DESKTOP_GITHUB_RELEASE_ENABLED == "1" && $DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"',
+      auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },
+    },
+    { if: '$CI_COMMIT_TAG', when: 'never' },
     { if: '$SHADOW_EXPECTED_SHA && $CI_COMMIT_SHA != $SHADOW_EXPECTED_SHA', when: 'never' },
     {
       if: '$SHADOW_EXPECTED_SHA && ($CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "api")',
@@ -133,8 +141,6 @@ test('verification runs on the merge train and pre-train admission performs no c
     { if: '$CI_PIPELINE_SOURCE == "schedule"' },
     { if: '$CI_PIPELINE_SOURCE == "web"' },
     { if: '$CI_PIPELINE_SOURCE == "api"' },
-    // A release tag runs the desktop release lane and no template job.
-    { if: '$CI_COMMIT_TAG', auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' } },
     {
       if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH',
       auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },
