@@ -12,24 +12,32 @@ def test_runtime_version_matches_package_metadata() -> None:
     assert __version__ == version("cortana-brain")
 
 
-def test_uv_lock_keeps_its_release_marker_on_the_project_entry() -> None:
-    """A lock refresh must not drop the annotation Release Please rewrites.
-
-    `uv lock` and dependency-maintenance PRs regenerate `uv.lock` without
-    comments. The generic updater configured for the file only bumps lines that
-    carry the annotation, so losing it leaves the lock one release behind.
-    """
-    release_config = json.loads((ROOT / "release-please-config.json").read_text())
-    manifest = json.loads((ROOT / ".release-please-manifest.json").read_text())
-    uv_lock_lines = (ROOT / "uv.lock").read_text().splitlines()
-
-    assert {"type": "generic", "path": "uv.lock"} in release_config["extra-files"]
-    marked = [
-        index for index, line in enumerate(uv_lock_lines) if "x-release-please-version" in line
+def editable_lock_version(lock: dict) -> str:
+    editable = [
+        package
+        for package in lock["package"]
+        if package["name"] == "cortana-brain" and package["source"].get("editable") == "."
     ]
-    assert len(marked) == 1, f"expected exactly one release marker in uv.lock, found {len(marked)}"
-    assert uv_lock_lines[marked[0] - 1] == 'name = "cortana-brain"'
-    assert uv_lock_lines[marked[0]] == f'version = "{manifest["."]}" # x-release-please-version'
+    assert len(editable) == 1, (
+        "uv.lock must contain exactly one local editable cortana-brain package"
+    )
+    return editable[0]["version"]
+
+
+def test_release_updater_targets_only_the_editable_uv_lock_entry() -> None:
+    """Lock regenerations discard comments, so releases must use the TOML entry selector."""
+    release_config = json.loads((ROOT / "release-please-config.json").read_text())
+    lock_updates = [entry for entry in release_config["extra-files"] if entry["path"] == "uv.lock"]
+    assert lock_updates == [
+        {
+            "type": "toml",
+            "path": "uv.lock",
+            "jsonpath": (
+                "$.package[?(@.name.value == 'cortana-brain' && @.source.editable"
+                " && @.source.editable.value == '.')].version"
+            ),
+        }
+    ]
 
 
 def test_release_manifest_has_one_shared_application_version() -> None:
@@ -37,13 +45,9 @@ def test_release_manifest_has_one_shared_application_version() -> None:
     release_config = json.loads((ROOT / "release-please-config.json").read_text())
     cargo = tomllib.loads((ROOT / "Cargo.toml").read_text())
     python = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    uv_lock_text = (ROOT / "uv.lock").read_text()
-    uv_lock = tomllib.loads(uv_lock_text)
+    uv_lock = tomllib.loads((ROOT / "uv.lock").read_text())
     web = json.loads((ROOT / "apps/web/package.json").read_text())
     bun_lock_text = (ROOT / "bun.lock").read_text()
-    uv_lock_version = next(
-        package["version"] for package in uv_lock["package"] if package["name"] == "cortana-brain"
-    )
 
     assert list(manifest) == ["."]
     assert list(release_config["packages"]) == ["."]
@@ -52,13 +56,9 @@ def test_release_manifest_has_one_shared_application_version() -> None:
         cargo["package"]["version"],
         python["project"]["version"],
         web["version"],
-        uv_lock_version,
+        editable_lock_version(uv_lock),
         __version__,
     } == {manifest["."]}
-    assert (
-        f'name = "cortana-brain"\nversion = "{manifest["."]}" # x-release-please-version'
-        in uv_lock_text
-    )
     assert (
         bun_lock_text.count('"version": "' + manifest["."] + '", // x-release-please-version') == 1
     )
