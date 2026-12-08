@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.95.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.94.2...v0.95.0) (2026-12-08)
+
+
+### Features
+
+* **release:** mirror qualified Cortana installers to GitHub ([3826a4d](https://gitlab.com/adea-ai/ade/cortana/commit/3826a4dac30020533bb9d36cac2c0f3bbd33ddf8))
+* **release:** prepare encrypted Cortana hosted desktop builds ([f445fcb](https://gitlab.com/adea-ai/ade/cortana/commit/f445fcbb2e6d045ba06218f11b812aa453ef9b54))
+
+
+### Bug Fixes
+
+* **deps:** bind verified App Framework 0.77.22 ([389e288](https://gitlab.com/adea-ai/ade/cortana/commit/389e28845044a3cba475cb1c19ec59a5ac9f78fe))
+* **deps:** pin Intel-compatible App Framework 0.77.25 ([45edac6](https://gitlab.com/adea-ai/ade/cortana/commit/45edac69d0f6e86825baf52ea044a4c9a3bde0e9))
+* **deps:** update adea-ai design system ([cb052e0](https://gitlab.com/adea-ai/ade/cortana/commit/cb052e0ad746b44f44c3c32a36d4d456adb072ac))
+* **deps:** update dependency @adea-ai/ui to v0.177.15 ([32b89d7](https://gitlab.com/adea-ai/ade/cortana/commit/32b89d717c10ce0ddc44f4d1fa4c29082d0f11e4))
+* **release:** verify GitHub assets without publishing credentials ([e9fbd1e](https://gitlab.com/adea-ai/ade/cortana/commit/e9fbd1e72e015965b723876bf9da55ad1d3f347c))
+
+
+### Maintenance
+
+* **ci:** retire Cortana legacy GitHub workflows ([df69aa2](https://gitlab.com/adea-ai/ade/cortana/commit/df69aa29bbc442ba50a53c73d74fde1ece2c5133))
+* **deps:** lock file maintenance ([ce886ed](https://gitlab.com/adea-ai/ade/cortana/commit/ce886edc8bd49c8e10af39dbffd0e04c40f5fc01))
+
 ## [0.94.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.94.1...v0.94.2) (2026-12-07)
 
 
