@@ -23,6 +23,7 @@
  *
  * Usage: bun scripts/stage.ts [--release]
  */
+import { hostedIntelVoiceInputs } from './hosted-intel-voice'
 import {
   chmodSync,
   copyFileSync,
@@ -58,12 +59,13 @@ if (!existsSync(join(webDist, 'index.html')))
  * The directory always exists afterwards (empty where no helper is published for this platform).
  */
 async function stageVoice() {
+  const intel = hostedIntelVoiceInputs({ release })
   const outDir = join(packageRoot, 'build/voice-helpers')
   const result = await stageAppVoiceHelpers({
-    appRoot: packageRoot,
+    appRoot: intel?.appRoot ?? packageRoot,
     outDir,
     mode: release ? 'release' : 'development',
-    cacheDir: join(packageRoot, '.cache/voice-helpers'),
+    cacheDir: intel?.cacheDir ?? join(packageRoot, '.cache/voice-helpers'),
     env: process.env,
     log: (line) => console.log(line),
   })

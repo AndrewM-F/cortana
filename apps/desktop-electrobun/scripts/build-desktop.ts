@@ -6,6 +6,7 @@ import {
   type BuildEnv,
   type DesktopBuildEnvironment,
 } from '@adea-ai/app-framework/desktop-build'
+import { hostedIntelVoiceInputs } from './hosted-intel-voice'
 import { verifyArchivedVoiceHelpers } from '@adea-ai/app-framework/voice-build'
 import { buildPatchedWindowsInstaller } from '@adea-ai/app-framework/windows-extractor-build'
 import { join } from 'node:path'
@@ -78,8 +79,12 @@ export function verifyPackagedVoiceHelpers(
     'artifacts',
     `stable-macos-${arch}-${options.appName}.app.tar.zst`
   )
+  const intel = hostedIntelVoiceInputs({
+    release: true,
+    host: { platform, arch },
+  })
   verify({
-    appRoot: options.appRoot,
+    appRoot: intel?.appRoot ?? options.appRoot,
     archive,
     appName: options.appName,
     target: arch === 'arm64' ? 'macos-arm64' : 'macos-x64',

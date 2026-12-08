@@ -71,23 +71,44 @@ test('an Actions-only checkout contains exactly five dispatch-only read-only pro
   assert.equal(upload.length, 1)
   assert.ok(seal < lane.steps.indexOf(upload[0]))
   assert.equal(upload[0].with.path, '${{ runner.temp }}/cortana-desktop-ciphertext/*.age')
+  const intel = workflow.jobs['desktop-intel']
+  assert.equal(intel.environment, 'desktop-preview-intel')
+  assert.equal(intel.name, lane.name)
+  assert.equal(intel.if, lane.if)
+  assert.deepEqual(intel.env, lane.env)
+  assert.deepEqual(intel.steps, lane.steps)
+  assert.deepEqual(intel.strategy.matrix.include, [
+    { platform: 'macos-x64', runner: 'macos-26-intel' },
+  ])
   assert.deepEqual(
-    lane.strategy.matrix.include.map(({ platform: lanePlatform, runner }) => [
-      lanePlatform,
-      runner,
-    ]),
+    lane.strategy.matrix.include.map(({ platform: target, runner }) => [target, runner]),
     [
       ['linux-x64', 'ubuntu-24.04'],
       ['linux-arm64', 'ubuntu-24.04-arm'],
       ['macos-arm64', 'macos-26'],
-      ['macos-x64', 'macos-26-intel'],
       ['windows-x64', 'windows-2025'],
     ]
   )
-  assert.doesNotMatch(
-    read('.github/workflows/desktop-release.yml'),
-    /secrets\.|id-token:|contents: write/
+  const receive = lane.steps.findIndex((step) =>
+    step.run?.endsWith('receive_intel_voice.py receive')
   )
+  const cleanup = lane.steps.findIndex((step) =>
+    step.run?.endsWith('receive_intel_voice.py cleanup')
+  )
+  assert.ok(verify < receive && receive < build)
+  assert.ok(seal < cleanup && cleanup < lane.steps.indexOf(upload[0]))
+  assert.equal(lane.steps[receive].if, "matrix.platform == 'macos-x64'")
+  assert.deepEqual(lane.steps[receive].env, {
+    INTEL_VOICE_CAPSULE_URL: '${{ vars.INTEL_VOICE_CAPSULE_URL }}',
+    INTEL_VOICE_CAPSULE_SHA256: '${{ vars.INTEL_VOICE_CAPSULE_SHA256 }}',
+    INTEL_VOICE_AGE_IDENTITY: '${{ secrets.INTEL_VOICE_AGE_IDENTITY }}',
+  })
+  const text = read('.github/workflows/desktop-release.yml')
+  assert.deepEqual(
+    [...text.matchAll(/secrets\.([A-Z_]+)/g)].map((m) => m[1]),
+    ['INTEL_VOICE_AGE_IDENTITY']
+  )
+  assert.doesNotMatch(text, /id-token:|contents: write/)
 })
 
 test('all five platform payload pairs match the trusted release configuration', () => {
