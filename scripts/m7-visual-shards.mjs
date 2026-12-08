@@ -9,15 +9,13 @@ export const LEAD_SHARD_EXTRA_THEME_COST = 5
 
 export function parseShard(value) {
   const [index, count] = (value ?? '1/1').split('/').map(Number)
-  if (
-    !(
-      Number.isInteger(count) &&
-      Number.isInteger(index) &&
-      count >= 1 &&
-      index >= 1 &&
-      index <= count
-    )
-  ) {
+  if (!(
+    Number.isInteger(count) &&
+    Number.isInteger(index) &&
+    count >= 1 &&
+    index >= 1 &&
+    index <= count
+  )) {
     throw new Error(`Invalid --shard ${value}`)
   }
   return { index, count }
