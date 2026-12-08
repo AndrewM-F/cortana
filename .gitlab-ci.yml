@@ -22,9 +22,15 @@ desktop-github-release-admission:
     - !reference [.adea-qualification-guard, script]
 
 desktop-github-dispatch:
+  environment:
+    name: github-public-installers
+    action: prepare
   before_script: *desktop-qualification-guard
 
 desktop-github-publish:
+  environment:
+    name: github-public-installers
+    action: prepare
   before_script: *desktop-qualification-guard
 
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
