@@ -5,7 +5,7 @@
     "": {
       "name": "cortana-workspace",
       "devDependencies": {
-        "@adea-ai/app-framework": "0.77.22",
+        "@adea-ai/app-framework": "0.77.25",
         "@adea-ai/ui": "0.177.15",
         "@axe-core/playwright": "^4.14.0",
         "@babel/core": "^8.1.0",
@@ -31,7 +31,7 @@
       "name": "@cortana/desktop-electrobun",
       "version": "0.0.0",
       "dependencies": {
-        "@adea-ai/app-framework": "0.77.22",
+        "@adea-ai/app-framework": "0.77.25",
       },
       "devDependencies": {
         "@adea-ai/app-framework-release-tools": "0.16.4",
@@ -42,7 +42,7 @@
       "name": "@cortana/web",
       "version": "0.94.2", // x-release-please-version
       "dependencies": {
-        "@adea-ai/app-framework": "0.77.22",
+        "@adea-ai/app-framework": "0.77.25",
         "@adea-ai/themes": "0.13.15",
         "@adea-ai/ui": "0.177.15",
         "@lucide/solid": "1.82.0",
@@ -62,7 +62,7 @@
     "tools/host": {
       "name": "@cortana/host-tooling",
       "dependencies": {
-        "@adea-ai/app-framework": "0.77.22",
+        "@adea-ai/app-framework": "0.77.25",
         "effect": "4.1.7",
       },
       "devDependencies": {
@@ -79,7 +79,7 @@
     "seroval-plugins": "1.8.0",
   },
   "packages": {
-    "@adea-ai/app-framework": ["@adea-ai/app-framework@0.77.22", "", { "dependencies": { "@adea-ai/voice": "0.8.11", "tar": "^8.0.0" }, "peerDependencies": { "@adea-ai/ui": "^0.177.13", "@lucide/solid": "^1.77.0", "@solidjs/web": "^2.0.3", "solid-js": "^2.0.3" }, "bin": { "adea-cef-helper": "dist/cli/cef-helper-cli.js", "create-adea-app": "dist/cli/create-application-cli.js", "adea-cut-release": "dist/cli/release-cut-cli.js", "adea-publish-arch": "dist/cli/release-arch-cli.js", "adea-release-step": "dist/cli/release-step-cli.js", "adea-sign-release": "dist/cli/release-sign-cli.js", "adea-developer-app": "dist/cli/developer-app-cli.js", "adea-desktop-release": "ci/desktop-release.sh", "adea-promote-release": "dist/cli/release-promote-cli.js", "adea-publish-release": "dist/cli/release-publish-cli.js", "adea-finalize-release": "dist/cli/release-finalize-cli.js", "adea-toolchain-identity": "dist/cli/toolchain-identity-cli.js", "adea-plan-release-assets": "dist/cli/release-assets-plan-cli.js", "adea-update-app-framework": "dist/cli/framework-update-cli.js", "adea-verify-macos-signing": "dist/cli/macos-signing-cli.js", "adea-patch-windows-runtime": "dist/cli/windows-runtime-patch-cli.js", "adea-build-windows-installer": "dist/cli/windows-installer-build-cli.js", "adea-sign-release-descriptors": "dist/cli/release-descriptor-staging-cli.js", "adea-patch-electrobun-shortcuts": "dist/cli/electrobun-shortcut-patch-cli.js" } }, "sha512-ktEwk+nbdTGoS9C70qBijtJXCpyVHwS2KAvzm4yWJpa/aWQv8e4EIgJ+x79+EkF8BOeDTrfCmImuuTnf5Vqd3w=="],
+    "@adea-ai/app-framework": ["@adea-ai/app-framework@0.77.25", "", { "dependencies": { "@adea-ai/voice": "0.8.11", "tar": "^8.0.0" }, "peerDependencies": { "@adea-ai/ui": "^0.177.15", "@lucide/solid": "^1.77.0", "@solidjs/web": "^2.0.3", "solid-js": "^2.0.3" }, "bin": { "adea-cef-helper": "dist/cli/cef-helper-cli.js", "create-adea-app": "dist/cli/create-application-cli.js", "adea-cut-release": "dist/cli/release-cut-cli.js", "adea-publish-arch": "dist/cli/release-arch-cli.js", "adea-release-step": "dist/cli/release-step-cli.js", "adea-sign-release": "dist/cli/release-sign-cli.js", "adea-developer-app": "dist/cli/developer-app-cli.js", "adea-desktop-release": "ci/desktop-release.sh", "adea-promote-release": "dist/cli/release-promote-cli.js", "adea-publish-release": "dist/cli/release-publish-cli.js", "adea-finalize-release": "dist/cli/release-finalize-cli.js", "adea-toolchain-identity": "dist/cli/toolchain-identity-cli.js", "adea-plan-release-assets": "dist/cli/release-assets-plan-cli.js", "adea-update-app-framework": "dist/cli/framework-update-cli.js", "adea-verify-macos-signing": "dist/cli/macos-signing-cli.js", "adea-patch-windows-runtime": "dist/cli/windows-runtime-patch-cli.js", "adea-build-windows-installer": "dist/cli/windows-installer-build-cli.js", "adea-sign-release-descriptors": "dist/cli/release-descriptor-staging-cli.js", "adea-patch-electrobun-shortcuts": "dist/cli/electrobun-shortcut-patch-cli.js" } }, "sha512-tmUpaBUuShBzeJn06utubhl13S/0rfZNVQRUDyXP+YcbcQm+W5nXsLBD17ooJWptZePhtDFZX7qHLD24hn6/nw=="],
 
     "@adea-ai/app-framework-release-tools": ["@adea-ai/app-framework-release-tools@0.16.4", "", { "dependencies": { "@aws-sdk/client-s3": "3.1185.0", "effect": "4.2.0", "tar": "^8.0.0" }, "bin": { "adea-release": "dist/cli.js" } }, "sha512-733Q8QmGAiljYpQv8xX2353KhdGM087XAEOaSK5ov+PNKq9mqjnxsZbzet8aPH5ax4yCfoPyqp+dAfJZhTPcAA=="],
 

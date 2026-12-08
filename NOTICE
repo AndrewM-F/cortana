@@ -939,7 +939,7 @@ input section above. Shimmer uses this library's `text-shimmer` utility in
 place of the motion library; Snippet and Commit are built on InputGroup,
 Collapsible, Avatar, Badge and ActionButton.
 
-# @adea-ai/app-framework 0.77.22 published NOTICE
+# @adea-ai/app-framework 0.77.25 published NOTICE
 
 App framework
 
