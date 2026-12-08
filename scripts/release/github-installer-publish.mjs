@@ -43,7 +43,7 @@ async function download(url, file, asset) {
   )
 }
 
-export async function mirrorPublish({ tag, source, assets, gh, upload, prepare }) {
+export async function mirrorPublish({ tag, source, assets, gh, readPublic, upload, prepare }) {
   const marker = `<!-- cortana-gitlab-installer-mirror:${source} -->`
   const commit = await gh('GET', `/commits/tags/${tag}`)
   assert(commit?.sha === source, 'GitHub has not mirrored the exact protected GitLab tag')
@@ -85,8 +85,7 @@ export async function mirrorPublish({ tag, source, assets, gh, upload, prepare }
     'Refusing to modify a GitHub release not owned by this mirror job'
   )
   const expected = new Map(assets.map((a) => [a.name, a]))
-  const checkRemote = async () => {
-    const rows = await gh('GET', `/releases/${row.id}/assets?per_page=100`)
+  const verifiedAssets = (rows) => {
     assert(Array.isArray(rows) && rows.length < 100, 'Unbounded GitHub asset list')
     const present = new Set()
     for (const r of rows) {
@@ -103,9 +102,26 @@ export async function mirrorPublish({ tag, source, assets, gh, upload, prepare }
     }
     return present
   }
+  const checkRemote = async () =>
+    verifiedAssets(await gh('GET', `/releases/${row.id}/assets?per_page=100`))
+  const verifyPublic = async (prerelease) => {
+    const publicRelease = await readPublic(`/releases/tags/${tag}`)
+    assert(
+      publicRelease?.id === row.id &&
+        publicRelease.tag_name === tag &&
+        publicRelease.draft === false &&
+        publicRelease.prerelease === prerelease,
+      'Verified release is not visible to unauthenticated GitHub clients'
+    )
+    assert(
+      verifiedAssets(publicRelease.assets).size === expected.size,
+      'Public GitHub release is missing verified assets'
+    )
+  }
   const existing = await checkRemote()
   if (row.draft === false) {
     assert(existing.size === assets.length, 'Published GitHub release is incomplete')
+    await verifyPublic(row.prerelease)
     return
   }
   assert(row.draft === true && row.prerelease === true, 'Unexpected release publication state')
@@ -132,6 +148,7 @@ export async function mirrorPublish({ tag, source, assets, gh, upload, prepare }
     result?.tag_name === tag && result.draft === false && result.prerelease === true,
     'GitHub prerelease did not publish'
   )
+  await verifyPublic(true)
 }
 
 async function main() {
@@ -158,6 +175,16 @@ async function main() {
       tag,
       source,
       assets,
+      readPublic: async (path) => {
+        // Public success must not depend on the publishing credential.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const response = await request(repoApi + path, { cache: 'no-store' })
+          if (response.ok) return response.json()
+          await response.body?.cancel()
+          if (response.status !== 404 || attempt === 2) return null
+          await new Promise((resolve) => setTimeout(resolve, 2_000))
+        }
+      },
       gh: async (method, path, body, optional = false) => {
         const r = await request(repoApi + path, {
           method,
