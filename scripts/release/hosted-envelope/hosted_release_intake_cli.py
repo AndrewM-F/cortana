@@ -11,7 +11,7 @@ import tempfile
 
 from hosted_desktop_release import (
     REPOSITORIES, RECIPIENT, Candidate, Refused, admission, api_client, env_number,
-    identifier, require, require_preview_policy,
+    github_action_credential, identifier, require, require_preview_policy,
 )
 from hosted_release_envelope import bounded_read, install_age, source_file
 from hosted_release_intake import artifact_download, intake
@@ -104,9 +104,9 @@ def main(argv=None):
     try:
         environ = os.environ
         candidate = protected_context(environ)
-        gh_read = environ.get('DESKTOP_GITHUB_ARTIFACT_READ_TOKEN', '')
+        gh_read = github_action_credential(environ, 'DESKTOP_GITHUB_ARTIFACT_READ_TOKEN')
         gitlab_read = environ.get('DESKTOP_GITLAB_ADMISSION_READ_TOKEN', '')
-        require(bool(gh_read), 'missing scoped read-only GitHub Actions token')
+        require(bool(gh_read), 'missing approved GitHub artifact access')
         # Keep HTTP read credentials in process memory, never in child crypto process environment.
         # This is a dedicated CLI process; its parent shell and later signer are not modified.
         environ.clear()

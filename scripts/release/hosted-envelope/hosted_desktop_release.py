@@ -308,13 +308,32 @@ def dispatch_from_gitlab(environ, gitlab, github):
                     preview=environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1')
 
 
+def github_action_credential(environ, slot):
+    """Use the owner's existing protected token only for the approved preview jobs."""
+    jobs = {'DESKTOP_GITHUB_DISPATCH_TOKEN': 'desktop-github-dispatch',
+            'DESKTOP_GITHUB_ARTIFACT_READ_TOKEN': 'desktop-github-publish'}
+    require(slot in jobs, 'unsupported GitHub Actions credential slot')
+    scoped = environ.get(slot)
+    if scoped:
+        return scoped
+    if (environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1'
+            and environ.get('CI_JOB_NAME') == jobs[slot]
+            and environ.get('CI_COMMIT_REF_PROTECTED') == 'true'
+            and environ.get('GITLAB_CI') == 'true'
+            and environ.get('DESKTOP_GITHUB_RELEASE_ENABLED') == '1'):
+        return environ.get('ADEA_GITHUB_RELEASE_TOKEN')
+    return None
+
+
 def main(environ=os.environ):
     try:
         protected_candidate(environ)
         gitlab_token = environ.get('DESKTOP_GITLAB_ADMISSION_READ_TOKEN')
-        github_token = environ.get('DESKTOP_GITHUB_DISPATCH_TOKEN')
-        require(bool(gitlab_token) and bool(github_token), 'missing scoped release dispatch credential')
-        gitlab = api_client('https://gitlab.com/api/v4', {'PRIVATE-TOKEN': gitlab_token})
+        github_token = github_action_credential(environ, 'DESKTOP_GITHUB_DISPATCH_TOKEN')
+        preview = environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1'
+        require(bool(github_token) and (bool(gitlab_token) or preview), 'missing scoped release dispatch credential')
+        # Release receipt and provenance are public metadata for the two known products.
+        gitlab = api_client('https://gitlab.com/api/v4', {'PRIVATE-TOKEN': gitlab_token} if gitlab_token else {})
         github = api_client('https://api.github.com', {
             'Authorization': f'Bearer {github_token}',
             'Accept': 'application/vnd.github+json',
