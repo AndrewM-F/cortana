@@ -22,6 +22,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { hostedDesktopIdentity } from './release/hosted-desktop-build.mjs'
 
 const REQUIRED_BUNDLES = [
   'mlx-swift_Cmlx.bundle',
@@ -45,12 +46,13 @@ const REVIEWED_MACRO = {
 
 function macroBuildEnvironment(lock, derivedData, env) {
   if (env.CORTANA_MLX_PINNED_MACRO_APPROVAL === undefined) return undefined
-  if (
-    env.CORTANA_MLX_PINNED_MACRO_APPROVAL !== '1' ||
-    env.GITLAB_CI !== 'true' ||
-    !/^[1-9][0-9]{0,19}$/.test(env.CI_PIPELINE_ID ?? '') ||
-    !/^[1-9][0-9]{0,19}$/.test(env.CI_JOB_ID ?? '')
-  )
+  const gitlab =
+    env.GITLAB_CI === 'true' &&
+    /^[1-9][0-9]{0,19}$/.test(env.CI_PIPELINE_ID ?? '') &&
+    /^[1-9][0-9]{0,19}$/.test(env.CI_JOB_ID ?? '')
+  const github =
+    env.GITHUB_ACTIONS === 'true' && hostedDesktopIdentity(env).platform === 'macos-arm64'
+  if (env.CORTANA_MLX_PINNED_MACRO_APPROVAL !== '1' || (!gitlab && !github))
     throw new Error('Pinned MLX macro approval requires an opted-in CI build')
   if (createHash('sha256').update(lock).digest('hex') !== REVIEWED_MACRO_LOCK_SHA256)
     throw new Error('Pinned MLX macro approval requires the exact reviewed Swift lock')

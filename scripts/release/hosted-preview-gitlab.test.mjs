@@ -1,0 +1,55 @@
+import { createHash } from 'node:crypto'
+import { test } from 'bun:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+const ci = Bun.YAML.parse(readFileSync(new URL('../../.gitlab-ci.yml', import.meta.url), 'utf8'))
+
+test('a preview tag cannot select any legacy R2, mirror or Stable job', () => {
+  const refusePreview = { if: '$DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"', when: 'never' }
+  for (const job of ['.desktop-release-lane', 'desktop-stable', 'desktop-github-installers']) {
+    assert.deepEqual(ci[job].rules[0], refusePreview, job)
+    assert.ok(ci[job].rules.slice(1).some((rule) => rule.if?.includes('$CI_COMMIT_TAG')))
+  }
+  for (const job of [
+    'desktop-daily-linux',
+    'desktop-prepare-mlx:macos',
+    'desktop-daily:macos-arm64',
+    'desktop-daily-windows',
+  ]) {
+    assert.ok(ci[job].extends.includes('.desktop-release-lane'), job)
+    assert.equal(ci[job].rules, undefined, job)
+  }
+})
+
+test('release routing is pinned without setting any project arming flags in source', () => {
+  const release = ci.include.find(({ file }) => file.includes('templates/release.yml'))
+  assert.deepEqual(release.file, ['templates/release.yml', 'templates/desktop-github-preview.yml'])
+  assert.equal(release.project, 'adea-ai/misc/ci-templates')
+  assert.equal(release.ref, 'ae9a5b2e136f6050c9c98f1da501928884691f19')
+  assert.equal(ci.release.variables.RELEASE_TOOLING_REF, 'e7d506f95d0b145c51ad48e8904883669788e921')
+  for (const key of ['DESKTOP_GITHUB_RELEASE_ENABLED', 'DESKTOP_GITHUB_UNSIGNED_PREVIEW']) {
+    assert.equal(ci.variables?.[key], undefined)
+    assert.equal(ci.release.variables[key], undefined)
+  }
+})
+
+test('shared protected release vendor and age pins match the reviewed Suite bytes', () => {
+  const directory = new URL('hosted-envelope/', import.meta.url)
+  const provenance = readFileSync(new URL('PROVENANCE.md', directory), 'utf8')
+  assert.match(provenance, /9d8d708ff424a5160781741769944be695f37085/)
+  const lines = [
+    ...provenance.matchAll(
+      /^- (?:shadow|qualification\/fleet)\/([^:]+): SHA-256 ([a-f0-9]{64})$/gm
+    ),
+  ]
+  assert.equal(lines.length, 6)
+  for (const [, name, hash] of lines) {
+    assert.equal(
+      createHash('sha256')
+        .update(readFileSync(new URL(name, directory)))
+        .digest('hex'),
+      hash
+    )
+  }
+})

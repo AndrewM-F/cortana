@@ -43,6 +43,7 @@ param(
   [string]$UpgradeInstaller,
   [string]$UpgradeVersion,
   [switch]$SeedData,
+  [switch]$HostedNativePreview,
   [ValidateSet('QuietUninstallString', 'UninstallString')]
   [string]$Via = 'QuietUninstallString',
   [switch]$AllowDataKept,
@@ -136,6 +137,9 @@ function Invoke-Setup([string]$Path, [string]$Name) {
       $setup = Get-Item -LiteralPath $copy
     }
     $signature = (Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status.ToString()
+    if ($HostedNativePreview -and $signature -cnotin @('NotSigned', 'Valid')) {
+      throw "The preview installer has an invalid Authenticode status: $signature"
+    }
     Stop-Cortana
     $savedAutoclose = $env:ELECTROBUN_INSTALLER_UI_AUTOCLOSE
     try {
@@ -170,7 +174,8 @@ function Invoke-Setup([string]$Path, [string]$Name) {
 function Test-Tree([string]$Version) {
   $launcher = Find-One $installRoot 'launcher.exe'
   $found = @{}
-  foreach ($name in $sidecars + $cefFiles) { $found[$name] = [bool](Find-One $installRoot $name) }
+  $required = if ($HostedNativePreview) { $sidecars } else { $sidecars + $cefFiles }
+  foreach ($name in $required) { $found[$name] = [bool](Find-One $installRoot $name) }
   $version = Get-InstalledVersion
   $shortcuts = @(
     (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$AppName.lnk"),
@@ -220,7 +225,8 @@ function Invoke-Launch([string]$Version) {
   }
   $reported = $null
   if ($info -and ($info.PSObject.Properties.Name -contains 'desktop_version')) { $reported = $info.desktop_version }
-  $ok = $verdict -ceq 'pass' -and ((-not $Version) -or $reported -ceq $Version)
+  $ok = $verdict -ceq 'pass' -and ((-not $Version) -or $reported -ceq $Version) -and
+    ((-not $HostedNativePreview) -or $lines -ccontains 'CORTANA_DESKTOP_SMOKE_RENDERER=loaded')
   return @{ ok = [bool]$ok; verdict = $verdict; desktopVersion = $reported; seconds = $seconds; report = $lines }
 }
 
@@ -391,9 +397,11 @@ switch ($Step) {
   'uninstall' { $pass = Run 'uninstall' { Invoke-Uninstall } }
   'all' {
     $self = $PSCommandPath
+    $launch = @('-Step', 'launch', '-ExpectVersion', $ExpectVersion)
+    if (-not $HostedNativePreview -or $UpgradeInstaller) { $launch += '-SeedData' }
     $steps = @(
       @('-Step', 'install', '-Installer', $Installer, '-ExpectVersion', $ExpectVersion),
-      @('-Step', 'launch', '-ExpectVersion', $ExpectVersion, '-SeedData'))
+      $launch)
     if ($UpgradeInstaller) {
       $steps += , @('-Step', 'upgrade', '-Installer', $UpgradeInstaller, '-ExpectVersion', $UpgradeVersion)
       $steps += , @('-Step', 'launch', '-ExpectVersion', $UpgradeVersion)
@@ -403,6 +411,7 @@ switch ($Step) {
     if ($AllowDataKept) { $uninstall += '-AllowDataKept' }
     $steps += , $uninstall
     foreach ($args2 in $steps) {
+      if ($HostedNativePreview) { $args2 += '-HostedNativePreview' }
       & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $self @args2 -Evidence $Evidence -TimeoutSeconds $TimeoutSeconds
       if ($LASTEXITCODE -ne 0) { $pass = $false }
     }

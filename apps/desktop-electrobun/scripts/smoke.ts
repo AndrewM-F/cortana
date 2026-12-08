@@ -21,7 +21,12 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { SMOKE_ENV, SMOKE_RESULT_FILE_ENV, SMOKE_RESULT_PREFIX } from '../src/bun/smoke'
+import {
+  SMOKE_ENV,
+  SMOKE_RENDERER_PREFIX,
+  SMOKE_RESULT_FILE_ENV,
+  SMOKE_RESULT_PREFIX,
+} from '../src/bun/smoke'
 
 /** Electrobun's selected build directory, e.g. `stable-win-x64`. */
 export function buildDirectoryName(
@@ -214,7 +219,12 @@ function macDefaultKeychain(env: NodeJS.ProcessEnv): 'available' | 'unavailable'
   return result.status === 0 ? 'available' : 'unavailable'
 }
 
-export async function runSmoke(launcher: string, timeoutMs: number, reportToFile: boolean) {
+export async function runSmoke(
+  launcher: string,
+  timeoutMs: number,
+  reportToFile: boolean,
+  expectedVersion?: string
+) {
   const mac = process.platform === 'darwin'
   const home = mkdtempSync(
     join(mac ? realpathSync(tmpdir()) : tmpdir(), 'cortana-electrobun-smoke-')
@@ -302,6 +312,16 @@ export async function runSmoke(launcher: string, timeoutMs: number, reportToFile
     )
   if (result.code !== 0)
     throw new Error(`The app reported a pass but exited with ${result.code ?? result.signal}`)
+  if (expectedVersion !== undefined) {
+    const lines = output.split(/\r?\n/)
+    const receipt = lines.find((line) => line.startsWith(SMOKE_RESULT_PREFIX + 'pass '))
+    const actual = receipt && JSON.parse(receipt.slice((SMOKE_RESULT_PREFIX + 'pass ').length))
+    if (
+      actual?.desktop_version !== expectedVersion ||
+      !lines.includes(SMOKE_RENDERER_PREFIX + 'loaded')
+    )
+      throw new Error('Installed release did not load its renderer and report the exact version')
+  }
   console.log('Electrobun launch smoke passed: the bridge answered desktop_info')
 }
 

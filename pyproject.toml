@@ -33,8 +33,16 @@ packages = ["src/cortana"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# Vendored agent skills keep their upstream text.
-extend-exclude = [".agents"]
+# Keep independently reviewed Test Suite vendor bytes unchanged. The Cortana
+# wrapper and its tests remain covered by this repository's formatter and lint.
+extend-exclude = [
+  ".agents",
+  "scripts/release/hosted-envelope/hosted_desktop_release.py",
+  "scripts/release/hosted-envelope/hosted_release_admission.py",
+  "scripts/release/hosted-envelope/hosted_release_envelope.py",
+  "scripts/release/hosted-envelope/hosted_release_intake.py",
+  "scripts/release/hosted-envelope/hosted_release_intake_cli.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
