@@ -59,8 +59,9 @@
       "jsonpath": "$.project.version"
     },
     {
-      "type": "generic",
-      "path": "uv.lock"
+      "type": "toml",
+      "path": "uv.lock",
+      "jsonpath": "$.package[?(@.name.value == 'cortana-brain' && @.source.editable && @.source.editable.value == '.')].version"
     },
     {
       "type": "generic",
