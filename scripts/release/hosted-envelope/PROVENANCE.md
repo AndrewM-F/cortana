@@ -17,6 +17,6 @@ Intel-only input verifier: byte-identical to Test Suite !1100 protected merge
 `9012104d038158e1e1194a3bc3d6b2472b613d90`, path
 `shadow/verify_intel_voice_capsule.py`, SHA-256
 `3c78ff8e20d96bea983ab39c1fa1469a3c07e7e5a725b277f6c2422c03e19496`.
-The approved anonymous HTTPS carrier can serve ciphertext only. The Intel
-environment alone supplies the short-lived input identity to one step; it is
-never sent to GitLab, persisted through the build environment, or uploaded.
+The GitHub Intel job downloads only the digest-pinned Voice archive from the existing adea.dev Voice channel. Desktop build outputs are not uploaded there.
+It uses no app, repository or environment credentials; the extracted bytes stay in
+the job's private build directory. This does not change installer handoff encryption.

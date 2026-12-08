@@ -63,12 +63,8 @@ jobs:
           python-version: '3.14'
       - name: Require the successful protected GitLab job before building
         run: python scripts/release/hosted-envelope/cortana_admission.py verify
-      - name: Receive the exact encrypted Intel Voice input
+      - name: Verify the production Intel Voice helper asset
         if: matrix.platform == 'macos-x64'
-        env:
-          INTEL_VOICE_CAPSULE_URL: ${{ vars.INTEL_VOICE_CAPSULE_URL }}
-          INTEL_VOICE_CAPSULE_SHA256: ${{ vars.INTEL_VOICE_CAPSULE_SHA256 }}
-          INTEL_VOICE_AGE_IDENTITY: ${{ secrets.INTEL_VOICE_AGE_IDENTITY }}
         run: python scripts/release/hosted-envelope/receive_intel_voice.py receive
       - name: Install pinned Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -116,7 +112,6 @@ jobs:
   desktop-intel:
     name: Build Cortana ${{ matrix.platform }}
     if: *exact_tag
-    environment: desktop-preview-intel
     strategy:
       fail-fast: false
       matrix:
