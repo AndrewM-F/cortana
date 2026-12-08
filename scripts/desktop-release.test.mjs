@@ -121,6 +121,13 @@ test('Cortana MR and train jobs disable test suites and retain Desktop static ch
   assert.ok(ci.include[0].file.includes('templates/security.yml'))
 })
 
+test('only the hosted dispatch and publisher use the scoped GitLab environment', () => {
+  const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
+  for (const name of ['desktop-github-dispatch', 'desktop-github-publish'])
+    assert.deepEqual(ci[name].environment, { name: 'github-public-installers', action: 'prepare' })
+  assert.equal(ci['desktop-github-release-admission'].environment, undefined)
+})
+
 test('verification runs on the merge train and pre-train admission performs no checks', () => {
   const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
   assert.deepEqual(ci.workflow.rules, [

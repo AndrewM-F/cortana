@@ -83,11 +83,15 @@ def admitted_recipient(candidate, get=read_json, now=None):
         isinstance(jobs, list) and len(jobs) < 100 and all(isinstance(job, dict) for job in jobs),
         "incomplete GitLab job listing",
     )
-    ids = [job.get("id") for job in jobs if job.get("name") == ADMISSION_JOB]
-    require(len(ids) == 1 and identifier(ids[0]), "missing or ambiguous GitLab admission job")
-    job_id = ids[0]
-    job = get(f"{root}/jobs/{job_id}")
-    require(isinstance(job, dict) and job.get("id") == job_id, "wrong GitLab admission job")
+    matches = [job for job in jobs if job.get("name") == ADMISSION_JOB]
+    require(
+        len(matches) == 1 and identifier(matches[0].get("id")),
+        "missing or ambiguous GitLab admission job",
+    )
+    # The public pipeline listing contains the full job metadata; the standalone job API
+    # requires a credential. Keep the public build runner credential-free.
+    job = matches[0]
+    job_id = job["id"]
     proof = get(f"{root}/jobs/{job_id}/artifacts/desktop-release-admission.json")
     admission(candidate, tag, pipeline, job, proof)
     require_preview(proof, now if now is not None else datetime.now(UTC))

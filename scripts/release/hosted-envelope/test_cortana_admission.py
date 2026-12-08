@@ -33,17 +33,18 @@ class CortanaAdmission(unittest.TestCase):
                 "ref": TAG,
                 "tag": True,
             },
-            JOBS_PATH: [{"id": JOB, "name": ADMISSION_JOB}],
-            JOB_PATH: {
-                "id": JOB,
-                "name": ADMISSION_JOB,
-                "pipeline": {"id": PIPELINE},
-                "commit": {"id": SHA},
-                "ref": TAG,
-                "tag": True,
-                "status": "success",
-                "allow_failure": False,
-            },
+            JOBS_PATH: [
+                {
+                    "id": JOB,
+                    "name": ADMISSION_JOB,
+                    "pipeline": {"id": PIPELINE},
+                    "commit": {"id": SHA},
+                    "ref": TAG,
+                    "tag": True,
+                    "status": "success",
+                    "allow_failure": False,
+                }
+            ],
             PROOF_PATH: {
                 "schema": ADMISSION_SCHEMA,
                 "app": "cortana",
@@ -61,17 +62,27 @@ class CortanaAdmission(unittest.TestCase):
         }
 
     def test_reads_exact_approved_recipient(self):
-        self.assertEqual(admitted_recipient(CANDIDATE, self.responses.__getitem__, NOW), RECIPIENT)
+        calls = []
+
+        def get(path):
+            calls.append(path)
+            return self.responses[path]
+
+        self.assertEqual(admitted_recipient(CANDIDATE, get, NOW), RECIPIENT)
+        self.assertEqual(calls, [TAG_PATH, PIPELINE_PATH, JOBS_PATH, PROOF_PATH])
 
     def test_rejects_wrong_metadata_and_nonhybrid_recipient(self):
         for path, patch in [
             (TAG_PATH, {"protected": False}),
             (PIPELINE_PATH, {"tag": False}),
             (PIPELINE_PATH, {"project_id": 77}),
-            (JOB_PATH, {"id": JOB + 1}),
-            (JOB_PATH, {"status": "running"}),
-            (JOB_PATH, {"allow_failure": True}),
-            (JOB_PATH, {"pipeline": {"id": 77}}),
+            (JOBS_PATH, {"id": JOB + 1}),
+            (JOBS_PATH, {"id": 0}),
+            (JOBS_PATH, {"tag": False}),
+            (JOBS_PATH, {"ref": "main"}),
+            (JOBS_PATH, {"status": "running"}),
+            (JOBS_PATH, {"allow_failure": True}),
+            (JOBS_PATH, {"pipeline": {"id": 77}}),
             (PROOF_PATH, {"sourceSha": "b" * 40}),
             (PROOF_PATH, {"qualification": False}),
             (PROOF_PATH, {"artifactRecipient": "age1" + "q" * 1955}),
@@ -81,7 +92,13 @@ class CortanaAdmission(unittest.TestCase):
         ]:
             with self.subTest(path=path, patch=patch.keys()):
                 responses = deepcopy(self.responses)
-                responses[path].update(patch)
+                target = responses[path][0] if path == JOBS_PATH else responses[path]
+                target.update(patch)
+                if path == JOBS_PATH and patch.get("id") == JOB + 1:
+                    wrong_proof_path = (
+                        f"{ROOT}/jobs/{JOB + 1}/artifacts/desktop-release-admission.json"
+                    )
+                    responses[wrong_proof_path] = responses[PROOF_PATH]
                 with self.assertRaises(Refused):
                     admitted_recipient(CANDIDATE, responses.__getitem__, NOW)
 
