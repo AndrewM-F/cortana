@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.95.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.0...v0.95.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @adea-ai/themes to v0.13.16 ([c2d4162](https://gitlab.com/adea-ai/ade/cortana/commit/c2d4162293efd25818a1d6f8294b67e833420e15))
+* **deps:** update dependency @adea-ai/ui to v0.177.18 ([47ef25d](https://gitlab.com/adea-ai/ade/cortana/commit/47ef25df8eeaf42694d2bfff396c6a4cd99d89ed))
+* **release:** qualify the protected Cortana GitHub preview ([016f7f3](https://gitlab.com/adea-ai/ade/cortana/commit/016f7f32e419eb1f6060bbdb8506a9431eac20be))
+* **release:** stage Cortana Intel Voice from the verified preview capsule ([ac6f53a](https://gitlab.com/adea-ai/ade/cortana/commit/ac6f53af34a4d23662cb9304b71e330793fbb58b))
+* **release:** update the editable Cortana package in uv.lock ([ead2189](https://gitlab.com/adea-ai/ade/cortana/commit/ead2189ef59c89b9bb88cd5d83a2fddbd5740b4c))
+* **release:** use the approved GitHub preview token ([309712c](https://gitlab.com/adea-ai/ade/cortana/commit/309712c1ce154383a8f6649fc9fbefaedf08bd10))
+* **release:** use the production Intel Voice input ([47e0b1d](https://gitlab.com/adea-ai/ade/cortana/commit/47e0b1d5ea9d105160fa7d98a6018f02eac5b107))
+
+
+### Tests
+
+* align Cortana with the reviewed preview pins ([6e7431e](https://gitlab.com/adea-ai/ade/cortana/commit/6e7431e794032d5195f2ec446bc415ec125ebd9a))
+
+
+### Maintenance
+
+* Apply the approved Cortana preview deadline ([81856a2](https://gitlab.com/adea-ai/ade/cortana/commit/81856a2426f3cfc9579c2ee0ba5a7a989be1572d))
+
 ## [0.95.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.94.2...v0.95.0) (2026-12-08)
 
 
