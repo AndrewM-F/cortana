@@ -308,14 +308,16 @@ test('describeSourceJob includes the source operation and current state', () => 
 test('failed cancellation can restore a running job for retry', () => {
   const running = jobOf('retry-cancellation', 'running')
   const { result } = renderHook(() => useSourceJobs())
+  let rollback!: () => void
   act(() => {
     result.remember({ ...running, acl: [...running.acl] })
-    const rollback = result.remember({ ...running, status: 'cancelling', summary: 'Cancelling…' })
+    rollback = result.remember({ ...running, status: 'cancelling', summary: 'Cancelling…' })
     // An older running poll must not cancel the optimistic transition.
     result.remember(running)
-    expect(result.jobs[0]?.status).toBe('cancelling')
-    rollback()
   })
+  // Solid's published store is visible after act flushes, not during the render batch.
+  expect(result.jobs[0]?.status).toBe('cancelling')
+  act(() => rollback())
   expect(result.jobs[0]?.status).toBe('running')
   expect(result.jobs[0]?.summary).toBe(running.summary)
 })

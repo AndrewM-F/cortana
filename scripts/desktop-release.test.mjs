@@ -21,7 +21,7 @@ const mergedJob = (ci, name, seen = []) => {
   return { ...inherited, ...job }
 }
 
-test('GitLab runs the whole desktop release lane from a release tag', () => {
+test('GitLab legacy tagged jobs refuse the GitHub preview before considering tag rules', () => {
   const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
   for (const name of [
     'desktop-prepare-mlx:macos',
@@ -34,6 +34,11 @@ test('GitLab runs the whole desktop release lane from a release tag', () => {
     // The Mac jobs take their runner from the shared macOS template; the Linux ones name the tier.
     if (name.includes('macos')) assert.ok(job.extends.includes('.adea-macos'), name)
     else assert.equal(job.tags[0], 'linux-x64', name)
+    assert.deepEqual(
+      job.rules[0],
+      { if: '$DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"', when: 'never' },
+      name
+    )
     assert.ok(
       job.rules.some((rule) => rule.if === '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/'),
       name
@@ -46,7 +51,10 @@ test('GitLab runs the whole desktop release lane from a release tag', () => {
     { job: 'desktop-daily-linux', artifacts: false, optional: true },
     { job: 'desktop-daily-windows', artifacts: false, optional: true },
   ])
-  assert.equal(stable.rules[0].when, 'always')
+  assert.deepEqual(stable.rules.slice(1), [
+    { if: '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/', when: 'always' },
+    { when: 'never' },
+  ])
   assert.match(ci['desktop-daily-linux'].script.join('\n'), /adea-desktop-release daily/)
   assert.match(stable.script.join('\n'), /adea-desktop-release stable/)
 
@@ -76,6 +84,10 @@ test('GitLab runs the whole desktop release lane from a release tag', () => {
   const windows = mergedJob(ci, 'desktop-daily-windows')
   assert.equal(windows.resource_group, 'cortana-desktop-release')
   assert.deepEqual(windows.tags, ['adea-windows', 'exec-shell'])
+  assert.deepEqual(windows.rules[0], {
+    if: '$DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"',
+    when: 'never',
+  })
   assert.ok(
     windows.rules.some((rule) => rule.if === '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/')
   )
