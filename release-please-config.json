@@ -109,6 +109,11 @@
       "type": "toml",
       "path": "crates/mcp/Cargo.toml",
       "jsonpath": "$.package.version"
+    },
+    {
+      "type": "yaml",
+      "path": "CITATION.cff",
+      "jsonpath": "$.version"
     }
   ],
   "draft": true,

@@ -8,6 +8,7 @@ const notice = readFileSync(resolve(root, 'NOTICE'), 'utf8')
 for (const [name, publishedNotice] of [
   ['ui', 'dist/NOTICE'],
   ['themes', 'NOTICE'],
+  ['app-framework', 'NOTICE'],
 ]) {
   test(`reproduces the actual published ${name} notice and version`, () => {
     // Resolve through the app's module graph rather than a node_modules path:

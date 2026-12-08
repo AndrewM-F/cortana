@@ -223,6 +223,11 @@ unit:
     UNIT_LANE_SKIP: eval web
     # scripts/run-js-tests.mjs writes one file per test group and the pytest lane one more.
     CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
+  # GitLab replaces a job's script list instead of merging it, so the lane the shared bun template
+  # defines is referenced verbatim and the provenance gate is the one addition to it.
+  script:
+    - !reference [.adea-bun-lane, script]
+    - bun scripts/check-provenance.mjs
   artifacts:
     when: always
     expire_in: 7 days
