@@ -43,8 +43,19 @@ async function download(url, file, asset) {
   )
 }
 
-export async function mirrorPublish({ tag, source, assets, gh, readPublic, upload, prepare }) {
-  const marker = `<!-- cortana-gitlab-installer-mirror:${source} -->`
+export async function mirrorPublish({
+  tag,
+  source,
+  assets,
+  gh,
+  readPublic,
+  upload,
+  prepare,
+  preview,
+}) {
+  const marker = preview
+    ? `<!-- cortana-hosted-unsigned-preview:${source}:${preview.runId}:${preview.runAttempt} -->`
+    : `<!-- cortana-gitlab-installer-mirror:${source} -->`
   const commit = await gh('GET', `/commits/tags/${tag}`)
   assert(commit?.sha === source, 'GitHub has not mirrored the exact protected GitLab tag')
   const tagRef = await gh('GET', `/git/ref/tags/${tag}`)
@@ -65,12 +76,15 @@ export async function mirrorPublish({ tag, source, assets, gh, readPublic, uploa
       assert(page < 10, 'GitHub draft lookup exceeded its bound')
     }
   }
-  const body = `Verified Cortana installers built by GitLab for ${tag}.\n\n[Source release](https://gitlab.com/adea-ai/ade/cortana/-/releases/${tag})\n\n${marker}`
+  const body = preview
+    ? `Cortana unsigned preview for ${tag}. macOS is not Developer ID signed/notarized and Windows is not Authenticode signed. Not Stable.\n\n${marker}`
+    : `Verified Cortana installers built by GitLab for ${tag}.\n\n[Source release](https://gitlab.com/adea-ai/ade/cortana/-/releases/${tag})\n\n${marker}`
+  preview?.authorize()
   const row =
     known ??
     (await gh('POST', '/releases', {
       tag_name: tag,
-      name: `Cortana ${tag} Daily`,
+      name: preview ? `Cortana ${tag} Unsigned Preview` : `Cortana ${tag} Daily`,
       body,
       draft: true,
       prerelease: true,
@@ -120,6 +134,7 @@ export async function mirrorPublish({ tag, source, assets, gh, readPublic, uploa
   }
   const existing = await checkRemote()
   if (row.draft === false) {
+    assert(!preview || row.prerelease === true, 'Refusing to reuse a Stable release for preview')
     assert(existing.size === assets.length, 'Published GitHub release is incomplete')
     await verifyPublic(row.prerelease)
     return
@@ -139,6 +154,7 @@ export async function mirrorPublish({ tag, source, assets, gh, readPublic, uploa
     (await gh('GET', `/commits/tags/${tag}`))?.sha === source,
     'GitHub tag changed during upload'
   )
+  preview?.authorize()
   const result = await gh('PATCH', `/releases/${row.id}`, {
     draft: false,
     prerelease: true,

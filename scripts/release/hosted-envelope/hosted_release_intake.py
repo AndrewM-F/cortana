@@ -1,0 +1,381 @@
+"""Read-only staged intake. A successful intake neither signs nor authorizes publication."""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import tempfile
+from time import monotonic
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener
+import zipfile
+
+from hosted_desktop_release import (
+    PLATFORMS, REPOSITORIES, WORKFLOW, Candidate, NoRedirect, Refused, admission, allowed_build_assets,
+    build_cohort, env_number, identifier, require, verify_asset, MAX_ASSET,
+)
+from hosted_release_envelope import MANIFEST, MAX_MANIFEST, MAX_OVERHEAD, unseal
+
+
+# Exact repo path is selected by Candidate; no external API path or archive origin is configurable.
+WORKFLOW_PATH = f'.github/workflows/{WORKFLOW}'
+RUNNERS = {
+    'linux-x64': 'ubuntu-24.04',
+    'linux-arm64': 'ubuntu-24.04-arm',
+    'macos-arm64': 'macos-26',
+    'macos-x64': 'macos-26-intel',
+    'windows-x64': 'windows-2025',
+}
+ADEA_RUNNERS = {**RUNNERS, 'macos-arm64': 'macos-15', 'macos-x64': 'macos-15-intel'}
+CIPHERTEXT_STEP = 'Hand off only ciphertext for protected qualification'
+REQUIRED_STEPS = {
+    'adea': ('Build and verify staged desktop files',
+             'Encrypt complete staging output to the admitted GitLab recipient', CIPHERTEXT_STEP),
+    'cortana': ('Require the successful protected GitLab job before building',
+                'Build and measure staged desktop files',
+                'Install and launch the exact unsigned preview installers',
+                'Encrypt with the exact admitted public recipient', CIPHERTEXT_STEP),
+}
+ADEA_PREFLIGHT_STEPS = ('Require an exact tag ref before checkout',)
+ARCHIVE_LIMIT = 4 * 1024 ** 3
+COHORT_LIMIT = 12 * 1024 ** 3
+CHUNK = 1024 ** 2
+
+
+def timestamp(value):
+    require(isinstance(value, str) and re.fullmatch(
+        r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z', value), 'invalid hosted evidence time')
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def same_repo(meta, candidate, repository):
+    return (isinstance(meta, dict) and meta.get('id') == repository
+            and isinstance(meta.get('full_name'), str)
+            and meta['full_name'].lower() == candidate.repository.lower())
+
+
+def successful(value):
+    return (isinstance(value, dict) and value.get('status') == 'completed'
+            and value.get('conclusion') == 'success')
+
+
+def verified_inventory(candidate, run_id, attempt, github, *, now=None):
+    """Accept only a first-attempt exact tagged run; GitHub artifacts are not attempt-scoped."""
+    require(identifier(run_id) and type(attempt) is int and attempt == 1,
+            'only the initial exact hosted workflow attempt can be ingested')
+    now = now or datetime.now(timezone.utc)
+    root = f'/repos/{candidate.repository}'
+    workflow = github(f'{root}/actions/workflows/{WORKFLOW}')
+    workflow_id = workflow.get('id')
+    require(identifier(workflow_id) and workflow.get('path') == WORKFLOW_PATH
+            and workflow.get('state') == 'active', 'unknown or disabled hosted workflow')
+    mirrored = github(f'{root}/commits/{candidate.tag}')
+    require(mirrored.get('sha') == candidate.source, 'the GitHub release tag no longer matches')
+    path = f'{root}/actions/runs/{run_id}'
+    run = github(path)
+    exact_attempt = github(f'{path}/attempts/{attempt}')
+    require(isinstance(run.get('repository'), dict), 'missing hosted repository')
+    repo = run['repository'].get('id')
+    require(identifier(repo), 'invalid hosted workflow repository')
+    for evidence in (run, exact_attempt):
+        require(successful(evidence) and evidence.get('id') == run_id
+                and evidence.get('run_attempt') == attempt and evidence.get('workflow_id') == workflow_id
+                and evidence.get('head_sha') == candidate.source and evidence.get('head_branch') == candidate.tag
+                and evidence.get('event') == 'workflow_dispatch'
+                and evidence.get('path') in (WORKFLOW_PATH, f'{WORKFLOW_PATH}@refs/tags/{candidate.tag}')
+                and same_repo(evidence.get('repository'), candidate, repo)
+                and same_repo(evidence.get('head_repository'), candidate, repo),
+                'hosted workflow run or attempt does not match the accepted release')
+    started = timestamp(run.get('run_started_at'))
+    updated = timestamp(run.get('updated_at'))
+    require(started <= updated <= now, 'hosted workflow completion time is inconsistent')
+    jobs = github(f'{path}/attempts/{attempt}/jobs?per_page=100')
+    items = jobs.get('jobs')
+    names = {f'Build {candidate.app.capitalize()} {platform}': platform for platform in PLATFORMS}
+    if candidate.app == 'adea':
+        names['preflight'] = 'preflight'
+    labels_by_platform = ADEA_RUNNERS if candidate.app == 'adea' else RUNNERS
+    require(isinstance(items, list) and jobs.get('total_count') == len(names)
+            and len(items) == len(names), 'unexpected hosted build job inventory')
+    completed = {}
+    job_ids = set()
+    preflight = False
+    for job in items:
+        require(isinstance(job, dict), 'invalid hosted build job')
+        platform = names.get(job.get('name'))
+        label = 'ubuntu-24.04' if platform == 'preflight' else labels_by_platform.get(platform)
+        require(label and platform not in completed and successful(job)
+                and identifier(job.get('id')) and job['id'] not in job_ids
+                and job.get('run_id') == run_id and job.get('head_sha') == candidate.source
+                and identifier(job.get('runner_id')) and job.get('runner_group_name') == 'GitHub Actions'
+                and job.get('labels') == [label],
+                'hosted build job does not match its fixed platform runner')
+        begin, finish = timestamp(job.get('started_at')), timestamp(job.get('completed_at'))
+        require(started <= begin <= finish <= updated, 'hosted build job time does not match the run')
+        job_ids.add(job['id'])
+        required_steps = ADEA_PREFLIGHT_STEPS if platform == 'preflight' else REQUIRED_STEPS[candidate.app]
+        steps = job.get('steps')
+        require(isinstance(steps, list) and all(isinstance(step, dict) for step in steps),
+                'missing hosted build job steps')
+        numbers = []
+        for required in required_steps:
+            matches = [step for step in steps if step.get('name') == required]
+            require(len(matches) == 1 and successful(matches[0]) and identifier(matches[0].get('number')),
+                    'required hosted job step did not pass')
+            numbers.append(matches[0]['number'])
+        require(all(earlier < later for earlier, later in zip(numbers, numbers[1:])),
+                'required hosted job steps are out of order')
+        if platform == 'preflight':
+            require(not preflight, 'duplicate hosted preflight')
+            preflight = True
+            continue
+        completed[platform] = (job['id'], begin, finish)
+    require(set(completed) == set(PLATFORMS) and (preflight or candidate.app != 'adea'),
+            'hosted build job inventory is incomplete')
+
+    listing = github(f'{path}/artifacts?per_page=100')
+    assets = listing.get('artifacts')
+    require(isinstance(assets, list) and listing.get('total_count') == len(PLATFORMS)
+            and len(assets) == len(PLATFORMS), 'expected exactly five encrypted hosted artifacts')
+    keys = {f'desktop-{platform}': platform for platform in PLATFORMS}
+    verified = {}
+    ids = set()
+    total = 0
+    for artifact in assets:
+        require(isinstance(artifact, dict), 'invalid hosted artifact')
+        platform = keys.get(artifact.get('name'))
+        source = artifact.get('workflow_run')
+        digest, size = artifact.get('digest'), artifact.get('size_in_bytes')
+        require(platform and platform not in verified and identifier(artifact.get('id'))
+                and artifact['id'] not in ids and artifact.get('expired') is False
+                and type(size) is int and 0 < size <= ARCHIVE_LIMIT
+                and isinstance(digest, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', digest)
+                and isinstance(source, dict) and source.get('id') == run_id
+                and source.get('repository_id') == repo and source.get('head_repository_id') == repo
+                and source.get('head_sha') == candidate.source and source.get('head_branch') == candidate.tag,
+                'bad hosted artifact provenance, size, or digest')
+        job_id, begin, finish = completed[platform]
+        created = timestamp(artifact.get('created_at'))
+        require(begin <= created <= finish and created <= now < timestamp(artifact.get('expires_at')),
+                'hosted artifact is expired or outside its exact job execution')
+        total += size
+        ids.add(artifact['id'])
+        verified[platform] = (artifact['id'], job_id, size, digest)
+    require(total <= COHORT_LIMIT, 'encrypted hosted cohort exceeds its size limit')
+    return verified
+
+
+def save_zip(stream, destination, size, digest):
+    h = hashlib.sha256()
+    n = 0
+    deadline = monotonic() + 600
+    with destination.open('xb') as output:
+        while chunk := stream.read(CHUNK):
+            n += len(chunk)
+            require(monotonic() <= deadline, 'hosted artifact read exceeded its time limit')
+            require(n <= size, 'hosted artifact exceeds its authenticated size')
+            h.update(chunk)
+            output.write(chunk)
+    require(n == size and f'sha256:{h.hexdigest()}' == digest,
+            'hosted artifact archive size or digest does not match GitHub')
+
+
+def unpack_ciphertext(candidate, platform, source, output):
+    """Extract just one bounded set of flat regular ciphertext files."""
+    manifest = MANIFEST + '.age'
+    allowed = {name + '.age' for name in allowed_build_assets(candidate, platform)} | {manifest}
+    # Screen central-directory size and member count before ZipFile allocates its metadata list.
+    with source.open('rb') as handle:
+        end = zipfile._EndRecData(handle)
+    require(end is not None and end[1] == end[2] == 0 and end[3] == end[4]
+            and 1 <= end[4] <= len(allowed) and 0 < end[5] <= 128 * 1024,
+            'invalid hosted ciphertext ZIP directory')
+    with zipfile.ZipFile(source) as archive:
+        entries = archive.infolist()
+        names = {entry.filename for entry in entries}
+        require(len(entries) == len(names) and len(names) <= len(allowed) and manifest in names
+                and names <= allowed, 'hosted archive has missing, extra, or duplicate ciphertext names')
+        for entry in entries:
+            bound = (MAX_MANIFEST if entry.filename == manifest else MAX_ASSET) + MAX_OVERHEAD
+            mode = entry.external_attr >> 16
+            require(entry.orig_filename == entry.filename and not entry.is_dir()
+                    and stat.S_IFMT(mode) in (0, stat.S_IFREG)
+                    and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    and entry.flag_bits & 1 == 0 and 0 < entry.file_size <= bound,
+                    'invalid hosted ciphertext ZIP member type or size')
+        require(sum(entry.file_size for entry in entries) <= ARCHIVE_LIMIT,
+                'expanded ciphertext archive is too large')
+        output.mkdir(mode=0o700)
+        for entry in entries:
+            count = 0
+            with archive.open(entry) as original, (output / entry.filename).open('xb') as target:
+                while chunk := original.read(CHUNK):
+                    count += len(chunk)
+                    require(count <= entry.file_size, 'ciphertext expanded beyond its ZIP declaration')
+                    target.write(chunk)
+            require(count == entry.file_size, 'ciphertext ZIP member is truncated')
+
+
+def checked_blob(url):
+    require(isinstance(url, str) and len(url) <= 8192, 'invalid hosted archive redirect')
+    link = urlsplit(url)
+    host = link.hostname or ''
+    require(link.scheme == 'https' and link.netloc == host and not link.fragment
+            and link.path.startswith('/') and not link.path.startswith('//') and bool(link.query)
+            and (host == 'results-receiver.actions.githubusercontent.com'
+                 or bool(re.fullmatch(r'productionresultssa[a-z0-9]+\.blob\.core\.windows\.net', host))),
+            'unapproved hosted archive storage origin')
+    return url
+
+
+@contextmanager
+def artifact_download(repository, token, artifact_id, *, opener=None):
+    """One fixed authenticated Actions API read, then an anonymous HTTPS storage request."""
+    require(repository in {value[1] for value in REPOSITORIES.values()}
+            and identifier(artifact_id) and bool(token), 'invalid hosted artifact download request')
+    opener = opener or build_opener(NoRedirect())
+    try:
+        request = Request(f'https://api.github.com/repos/{repository}/actions/artifacts/{artifact_id}/zip',
+                          headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
+                                   'X-GitHub-Api-Version': '2026-03-10'})
+        try:
+            response = opener.open(request, timeout=30)
+        except HTTPError as redirect:
+            try:
+                require(redirect.code == 302, 'hosted artifact download refused by GitHub')
+                signed = checked_blob(redirect.headers.get('Location'))
+            finally:
+                redirect.close()
+        else:
+            response.close()
+            raise Refused('expected an exact GitHub artifact redirect')
+        with opener.open(Request(signed, headers={'Accept-Encoding': 'identity'}), timeout=60) as blob:
+            require(blob.status == 200 and blob.headers.get('Content-Encoding') in (None, 'identity'),
+                    'hosted artifact storage did not serve its original bytes')
+            yield blob
+    except (OSError, ValueError, URLError) as e:
+        if isinstance(e, Refused):
+            raise
+        raise Refused('could not finish the exact hosted artifact download') from None
+
+
+def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, download,
+           age, identity, recipient_of_identity, destination, now=None, refresh_admission=None):
+    """Stage verified plaintext in fresh private scratch for the protected signer.
+
+    `recipient_of_identity` is the locally trusted age-keygen recovery of the public recipient
+    from the private native key. No signing or upload function can be called by this adapter.
+    """
+    # Shared review-time policy mandatory; absence on an older Suite revision must fail closed.
+    from hosted_desktop_release import require_preview_policy
+
+    def active():
+        admission(candidate, tag, pipeline, job, proof)
+        require_preview_policy(proof, now=now)
+        if refresh_admission is not None:
+            current = refresh_admission()
+            admission(candidate, *current)
+            require_preview_policy(current[3], now=now)
+            require(current[3] == proof, 'the exact protected GitLab admission receipt changed')
+
+    active()
+    require(recipient_of_identity(identity) == proof['artifactRecipient'],
+            'the protected decryption key is not the admitted public recipient')
+    records = verified_inventory(candidate, run_id, attempt, github, now=now)
+    target = Path(destination)
+    parent = target.parent
+    require(not target.exists() and not target.is_symlink(), 'expected a fresh hosted intake target')
+    state = parent.lstat()
+    require(stat.S_ISDIR(state.st_mode) and state.st_mode & 0o077 == 0 and state.st_uid == os.getuid(),
+            'hosted intake target parent must be private to the protected job')
+    with tempfile.TemporaryDirectory(prefix='.hosted-intake-', dir=parent) as scratch:
+        scratch = Path(scratch)
+        aggregate = scratch / 'staged'
+        aggregate.mkdir(mode=0o700)
+        manifests = []
+        for platform in PLATFORMS:
+            active()
+            artifact_id, _, size, digest = records[platform]
+            archive, encrypted, result = scratch / 'artifact.zip', scratch / 'encrypted', scratch / platform
+            with download(artifact_id) as stream:
+                save_zip(stream, archive, size, digest)
+            try:
+                unpack_ciphertext(candidate, platform, archive, encrypted)
+            except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+                raise Refused('invalid hosted ciphertext archive') from None
+            doc = unseal(age, identity, encrypted, result)
+            require(doc.get('platform') == platform, 'encrypted receipt is bound to the wrong hosted job')
+            manifests.append(doc)
+            archive.unlink()
+            shutil.rmtree(encrypted)
+        assets = build_cohort(candidate, run_id, attempt, manifests)
+        for doc in manifests:
+            platform = doc['platform']
+            update_assets = {name for name in allowed_build_assets(candidate, platform)
+                             if name.endswith('.tar.zst')}
+            require(update_assets <= {asset['name'] for asset in doc['assets']},
+                    'hosted cohort is missing the updater archive for a platform')
+        for doc in manifests:
+            for asset in doc['assets']:
+                origin = scratch / doc['platform']
+                verify_asset(origin, asset)
+                (origin / asset['name']).rename(aggregate / asset['name'])
+        active()
+        require(verified_inventory(candidate, run_id, attempt, github, now=now) == records,
+                'the hosted run, attempt, or artifact inventory changed during intake')
+        receipt = {'schema': 'adea/hosted-desktop-intake/v1', 'app': candidate.app,
+                   'sourceSha': candidate.source, 'tag': candidate.tag,
+                   'gitlabPipelineId': candidate.pipeline, 'gitlabAdmissionJobId': job['id'],
+                   'githubRunId': run_id, 'githubRunAttempt': attempt, 'releaseAuthorized': False,
+                   'artifacts': {platform: {'id': record[0], 'jobId': record[1],
+                                            'size': record[2], 'digest': record[3]}
+                                 for platform, record in records.items()},
+                   'assets': assets}
+        with (aggregate / 'hosted-intake.json').open('x', encoding='utf-8') as output:
+            json.dump(receipt, output, sort_keys=True)
+            output.write('\n')
+        require(not target.exists() and not target.is_symlink(), 'hosted intake target changed')
+        aggregate.rename(target)
+        return receipt
+
+
+def protected_intake(environ, *, gitlab, github, download, age, identity, recipient_of_identity,
+                     destination):
+    """Adapter entry point for a dedicated artifact-intake job, not a build or signer job.
+
+    Clients are GET-only callables accepting a fixed-origin relative path. Use separate scoped
+    Actions read access, never the dispatcher or publisher token. The caller supplies the exact
+    approved native age binary, its local recipient reader, and a private workspace destination.
+    """
+    require(environ.get('GITLAB_CI') == 'true'
+            and environ.get('CI_COMMIT_REF_PROTECTED') == 'true'
+            and environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1'
+            and environ.get('CI_JOB_NAME') == 'desktop-github-intake',
+            'hosted intake is not armed on the protected GitLab release job')
+    project = env_number(environ, 'CI_PROJECT_ID')
+    app = next((item for item, value in REPOSITORIES.items() if value[0] == project), '')
+    candidate = Candidate(app, environ.get('CI_COMMIT_TAG'), environ.get('CI_COMMIT_SHA'),
+                          env_number(environ, 'CI_PIPELINE_ID'))
+    job_id = env_number(environ, 'DESKTOP_GITHUB_ADMISSION_JOB_ID')
+    run_id = env_number(environ, 'DESKTOP_GITHUB_WORKFLOW_RUN_ID')
+    attempt = env_number(environ, 'DESKTOP_GITHUB_WORKFLOW_RUN_ATTEMPT')
+    root = f'/projects/{project}'
+
+    def load_admission():
+        tag = gitlab(f'{root}/repository/tags/{candidate.tag}')
+        pipeline = gitlab(f'{root}/pipelines/{candidate.pipeline}')
+        job = gitlab(f'{root}/jobs/{job_id}')
+        require(isinstance(job, dict) and job.get('id') == job_id, 'the GitLab admission job changed')
+        proof = gitlab(f'{root}/jobs/{job_id}/artifacts/desktop-release-admission.json')
+        return tag, pipeline, job, proof
+
+    return intake(candidate, *load_admission(), run_id=run_id, attempt=attempt, github=github,
+                  download=download, age=age, identity=identity,
+                  recipient_of_identity=recipient_of_identity, destination=destination,
+                  refresh_admission=load_admission)

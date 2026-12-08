@@ -1,0 +1,106 @@
+name: Cortana hosted desktop builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Exact admitted GitLab version tag
+        required: true
+        type: string
+      source_sha:
+        description: Exact protected GitLab source commit mirrored to GitHub
+        required: true
+        type: string
+      gitlab_pipeline_id:
+        description: GitLab pipeline that admitted the release
+        required: true
+        type: string
+
+# Source-only lanes; GitLab independently verifies the run, then qualifies and signs the result.
+# These jobs cannot publish, set a version tag or advance a channel.
+permissions:
+  contents: read
+
+concurrency:
+  group: cortana-desktop-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    name: Build Cortana ${{ matrix.platform }}
+    if: >-
+      github.repository == 'AndrewM-F/cortana' &&
+      github.ref == format('refs/tags/{0}', inputs.tag) &&
+      github.sha == inputs.source_sha
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-26
+          - platform: macos-x64
+            runner: macos-26-intel
+          - platform: windows-x64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      DESKTOP_RELEASE_TAG: ${{ inputs.tag }}
+      DESKTOP_SOURCE_SHA: ${{ inputs.source_sha }}
+      DESKTOP_GITLAB_PIPELINE_ID: ${{ inputs.gitlab_pipeline_id }}
+      DESKTOP_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Checkout admitted tag commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install Python for exact admission and ciphertext handoff
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Require the successful protected GitLab job before building
+        run: python scripts/release/hosted-envelope/cortana_admission.py verify
+      - name: Install pinned Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Install pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+      - name: Install pinned Rust
+        run: rustup toolchain install
+      - name: Install Linux WebKit and packaging prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential pkg-config \
+            unzip zstd dpkg-dev xz-utils libwebkit2gtk-4.1-0 libayatana-appindicator3-1 \
+            libgtk-3-0t64 xvfb xauth dbus-x11 gnome-keyring libsecret-tools
+      - name: Select reviewed Xcode on macOS
+        if: runner.os == 'macOS'
+        run: |
+          test -d /Applications/Xcode_26.6.app/Contents/Developer
+          echo 'DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer' >> "$GITHUB_ENV"
+      - name: Install the locked workspaces
+        run: bun install --frozen-lockfile
+      - name: Build and measure staged desktop files
+        run: bun scripts/release/hosted-desktop-build.mjs
+      - name: Install and launch the exact unsigned preview installers
+        run: bun scripts/release/hosted-preview-smoke.ts
+      - name: Encrypt with the exact admitted public recipient
+        run: python scripts/release/hosted-envelope/cortana_admission.py seal
+      - name: Hand off only ciphertext for protected qualification
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: ${{ runner.temp }}/cortana-desktop-ciphertext/*.age
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
