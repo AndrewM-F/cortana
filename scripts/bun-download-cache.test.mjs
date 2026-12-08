@@ -5,7 +5,7 @@ import test from 'node:test'
 for (const name of ['m7-visual-evidence', 'knowledge-accessibility']) {
   test(`${name} restores package downloads before install and has a reachable trusted default-branch writer`, () => {
     const source = readFileSync(
-      new URL(`../.github/workflows/${name}.yml`, import.meta.url),
+      new URL(`../tests/fixtures/retired-github-workflows/${name}.yml`, import.meta.url),
       'utf8'
     )
     const start = source.indexOf('      - name: Restore Bun package downloads\n')

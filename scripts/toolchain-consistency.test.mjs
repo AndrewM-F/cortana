@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 
 const root = new URL('../', import.meta.url)
@@ -19,19 +19,23 @@ function tomlString(source, key) {
 }
 
 function workflowValues(key) {
-  const workflows = new URL('../.github/workflows/', import.meta.url)
+  const workflows = [
+    new URL('../.github/workflows/', import.meta.url),
+    new URL('../tests/fixtures/retired-github-workflows/', import.meta.url),
+  ]
   const values = []
-  for (const filename of readdirSync(workflows).filter((name) => /\.ya?ml$/.test(name))) {
-    const source = readFileSync(new URL(filename, workflows), 'utf8')
-    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
-    const pattern = new RegExp(
-      `^\\s*${key}:\\s*(?:"([^"]+)"|'([^']+)'|([^\\s#]+))\\s*(?:#.*)?$`,
-      'gm'
-    )
-    for (const match of source.matchAll(pattern)) {
-      values.push({ filename, value: match[1] ?? match[2] ?? match[3] })
+  for (const workflowDir of workflows.filter((path) => existsSync(path)))
+    for (const filename of readdirSync(workflowDir).filter((name) => /\.ya?ml$/.test(name))) {
+      const source = readFileSync(new URL(filename, workflowDir), 'utf8')
+      // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
+      const pattern = new RegExp(
+        `^\\s*${key}:\\s*(?:"([^"]+)"|'([^']+)'|([^\\s#]+))\\s*(?:#.*)?$`,
+        'gm'
+      )
+      for (const match of source.matchAll(pattern)) {
+        values.push({ filename, value: match[1] ?? match[2] ?? match[3] })
+      }
     }
-  }
   return values
 }
 

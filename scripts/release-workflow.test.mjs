@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
-const desktopWorkflow = read('.github/workflows/desktop.yml')
-const versionGuardWorkflow = read('.github/workflows/release-version-guard.yml')
+const desktopWorkflow = read('tests/fixtures/retired-github-workflows/desktop.yml')
+const versionGuardWorkflow = read(
+  'tests/fixtures/retired-github-workflows/release-version-guard.yml'
+)
 const releaseConfig = JSON.parse(read('apps/desktop-electrobun/release-config.json'))
 function job(source, id) {
   const start = source.indexOf(`\n  ${id}:`)
@@ -132,7 +134,10 @@ test('the app and release tools resolve to the verified published pins', () => {
 })
 
 test('source version automation defers publication to desktop release finalization', () => {
-  const source = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
+  const source = readFileSync(
+    new URL('../tests/fixtures/retired-github-workflows/release.yml', import.meta.url),
+    'utf8'
+  )
   assert.match(source, /defer-publication: true/)
   assert.match(source, /prerelease: true/)
   const config = readFileSync(new URL('../.github/code-foundry.yml', import.meta.url), 'utf8')

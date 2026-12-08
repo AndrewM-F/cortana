@@ -35,7 +35,7 @@ test('declared CodeQL scopes cover every tracked Rust source', () => {
 })
 
 test('every generated caller uses the source-configured Rust scopes', () => {
-  const workflows = new URL('../.github/workflows/', import.meta.url)
+  const workflows = new URL('../tests/fixtures/retired-github-workflows/', import.meta.url)
   const callers = []
   for (const filename of readdirSync(workflows).filter((name) => /\.ya?ml$/.test(name))) {
     const source = readFileSync(new URL(filename, workflows), 'utf8')

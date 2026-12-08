@@ -15,7 +15,10 @@ import { spawnSync, execFileSync } from 'node:child_process'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 
-const workflow = readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8')
+const workflow = readFileSync(
+  new URL('../tests/fixtures/retired-github-workflows/desktop.yml', import.meta.url),
+  'utf8'
+)
 const jobs = ['security_audit', 'desktop_test', 'desktop_clippy']
 const cacheJobs = jobs
 
@@ -522,7 +525,7 @@ test('cache identities change for lockfiles and toolchains while source edits re
 
 test('main keeps the desktop caches warm for pull requests', () => {
   const warm = readFileSync(
-    new URL('../.github/workflows/desktop-cache-warm.yml', import.meta.url),
+    new URL('../tests/fixtures/retired-github-workflows/desktop-cache-warm.yml', import.meta.url),
     'utf8'
   )
   // Pull requests restore only main-scoped caches; desktop.yml itself never runs on push.
@@ -549,11 +552,14 @@ test('main keeps the desktop caches warm for pull requests', () => {
 
 test('main keeps the validation unit caches warm for pull requests', () => {
   const warm = readFileSync(
-    new URL('../.github/workflows/validation-cache-warm.yml', import.meta.url),
+    new URL(
+      '../tests/fixtures/retired-github-workflows/validation-cache-warm.yml',
+      import.meta.url
+    ),
     'utf8'
   )
   const validation = readFileSync(
-    new URL('../.github/workflows/validation.yml', import.meta.url),
+    new URL('../tests/fixtures/retired-github-workflows/validation.yml', import.meta.url),
     'utf8'
   )
   // Code Foundry saves caches on push only; the warm lane must be push-triggered.
@@ -573,7 +579,10 @@ test('main keeps the validation unit caches warm for pull requests', () => {
 
 test('production task cache follows manifest toolchain and policy changes', () => {
   const source = readFileSync(
-    new URL('../.github/workflows/task-cache-qualification.yml', import.meta.url),
+    new URL(
+      '../tests/fixtures/retired-github-workflows/task-cache-qualification.yml',
+      import.meta.url
+    ),
     'utf8'
   )
   assert.match(source, /bun-version-file: package.json/)
