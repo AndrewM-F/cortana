@@ -16,8 +16,9 @@ This repository keeps none of it.
   covers it. Nothing else belongs in it.
 - A code comment explains why a line is the way it is when the code cannot say it. Anything longer
   is a docs page.
-- The only files outside the README are machine-read inputs and dated audit records, and each one
-  names the script, test or issue that reads it. Do not add one otherwise.
+- The only files outside the README are machine-read inputs, dated audit records and an internal
+  runbook that must not be published. Each one names the script, test, issue or service it serves.
+  Do not add one otherwise.
 - If a fact is not read by a machine and is not an audit record, do not write it down. Prefer
   deleting stale documentation to updating it.
 
