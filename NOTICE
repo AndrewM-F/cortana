@@ -1,12 +1,106 @@
-Copyright (C) 2026 0xPlayerOne
+Cortana
+Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
 
-This repository is distributed under the Apache License, Version 2.0
-(Apache-2.0). The complete license text is available in LICENSE and at
-https://www.apache.org/licenses/LICENSE-2.0.
+Cortana is free software, distributed under the Apache License, Version 2.0. The
+terms are in LICENSE and at https://www.apache.org/licenses/LICENSE-2.0.
 
-The web application incorporates the shared UI and theme packages listed below,
-each distributed under the Apache License, Version 2.0. The full published
-notices record their design, component, and palette provenance.
+This file has two parts. Part 1 is Cortana's own notice: the third-party works
+this repository contains, and where each one lives. Part 2 reproduces, verbatim,
+the published notices of the three Adea packages Cortana bundles into its builds,
+because their attribution has to travel with the bundle. Part 2 is copied and not
+edited here; change it at its source.
+
+It grants no rights of its own, and Cortana is not affiliated with, endorsed by
+or sponsored by any project named below.
+
+================================================================================
+PART 1 — THIRD-PARTY WORKS IN THIS REPOSITORY
+
+
+1. React and React DOM 18.3.1    MIT
+   https://github.com/facebook/react
+   Copyright (c) Facebook, Inc. and its affiliates.
+   Portions:
+     design/b1-canvas/project/support.js
+     The file is a vendored bundle: react.production.min.js and
+     react-dom.production.min.js are embedded unmodified, under the @license
+     headers the upstream build emits.
+
+2. Modernizr 3.0.0pre            MIT
+   https://github.com/Modernizr/Modernizr
+   Copyright (c) Modernizr contributors
+   Portions:
+     design/b1-canvas/project/support.js
+     The feature-detection preamble in the same bundle.
+
+3. Space Grotesk, JetBrains Mono  SIL Open Font License 1.1
+   https://github.com/floriankarsten/space-grotesk
+   https://github.com/JetBrains/JetBrainsMono
+   Copyright (c) 2020 Space Grotesk Project Authors
+   Copyright (c) 2020 JetBrains Mono Project Authors
+   Portions:
+     design/b1-canvas/harness/assets/google-fonts/
+     Nine .woff2 files with their OFL-1.1 texts (OFL-*.txt), a manifest.json
+     recording each file's source URL and SHA-256, and a README. The licence
+     texts ship next to the fonts they cover.
+
+4. simple-icons 16.40.0          CC0-1.0
+   https://github.com/simple-icons/simple-icons
+   Copyright (c) simple-icons contributors
+   Portions:
+     apps/web/src/components/sourceIconData.ts
+     Icon path data copied from the release. The brand marks themselves belong
+     to Apple, Discord, GitHub, Gmail, Google Drive, Google Calendar and Slack,
+     and are used only to name the source they identify. A test keeps the copied
+     paths equal to the upstream release.
+
+5. web-quality-skills            MIT
+   https://github.com/addyosmani/web-quality-skills
+   Copyright the web-quality-skills authors, named in the skill front matter
+   Portions:
+     .agents/skills/accessibility/
+     The skill document records its upstream author and MIT licence in its
+     front matter.
+
+6. shadcn/ui documentation       MIT
+   https://github.com/shadcn-ui/ui
+   Copyright (c) 2023 shadcn
+   Portions:
+     .agents/skills/shadcn/
+     Documentation synced from the upstream project.
+
+7. vercel-labs/ui                Apache-2.0
+   https://github.com/vercel-labs/ui
+   Revision b4dbe88
+   Portions:
+     .agents/skills/ui-sdk/
+     skills-lock.json records the source, commit and hash of each synced file.
+
+Models named in packaging/models/catalog-v1.json are not distributed with this
+repository. The catalogue is metadata: the app downloads each model from its
+publisher on the user's machine, so the publisher's terms, not this notice,
+govern that download.
+
+All three entries are Apache-2.0, confirmed against the publishers' own model
+cards and, for EmbeddingGemma 2, Google's documentation. Google's model card
+labels the model "Apache 2.0" and links that label to
+https://ai.google.dev/gemma/docs/gemma_4_license, which is Google's own mismatch;
+the catalogue now points at the Apache-2.0 text, and a test in
+crates/core/src/model_catalog.rs fails if a licence label and its link disagree
+again.
+
+
+================================================================================
+PART 2 — NOTICES OF BUNDLED ADEA PACKAGES
+
+The three notices below are reproduced exactly as the published packages ship
+them, for the versions Cortana pins in bun.lock. They cover design and component
+provenance in the packages, not in this repository.
+
+--- BEGIN VERBATIM UPSTREAM NOTICES ---
+Everything between these two markers is reproduced from the published packages.
+The file paths inside it belong to those packages, not to this repository.
+
 
 # @adea-ai/themes 0.13.16 published NOTICE
 
@@ -971,3 +1065,5 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--- END VERBATIM UPSTREAM NOTICES ---

@@ -614,6 +614,20 @@ mod tests {
                 .all(|model| !model.license.requires_acceptance)
         );
 
+        // A licence label and its link have to describe the same instrument.
+        // google/embeddinggemma-2 shipped with an Apache-2.0 label pointing at
+        // Google's Gemma licence page, because Google's own model card links the
+        // words "Apache 2.0" to that page.
+        for model in &catalog.models {
+            if model.license.id == "Apache-2.0" {
+                assert_eq!(
+                    model.license.url, "https://www.apache.org/licenses/LICENSE-2.0",
+                    "{} declares Apache-2.0 but links {}",
+                    model.id, model.license.url
+                );
+            }
+        }
+
         let qwen = catalog
             .models
             .iter()

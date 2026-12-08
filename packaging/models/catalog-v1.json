@@ -71,7 +71,7 @@
       "max_tokens": 8192,
       "license": {
         "id": "Apache-2.0",
-        "url": "https://ai.google.dev/gemma/docs/gemma_4_license",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0",
         "requires_acceptance": false
       },
       "supported_runtimes": ["sentence-transformers"],

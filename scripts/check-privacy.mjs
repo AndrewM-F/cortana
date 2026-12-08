@@ -35,6 +35,8 @@ export const HOSTS = {
   'www.apple.com': 'The Apple plist DTD in generated launch agents; never requested.',
   'schemas.openxmlformats.org': 'XML namespace names in Office documents; never requested.',
   'purl.oclc.org': 'XML namespace names in Office documents; never requested.',
+  'www.apache.org':
+    'The licence link a model catalogue entry carries; shown to the user, never requested.',
 }
 
 /** Analytics, crash-reporting, session-replay and tracing-export SDKs no manifest may name. */

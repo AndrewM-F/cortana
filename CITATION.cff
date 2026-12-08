@@ -1,0 +1,31 @@
+# Citation metadata for Cortana.
+#
+# This file tells GitHub, Zenodo and reference tools how to cite the project.
+# It is not a license and not an attribution notice: LICENSE carries the terms
+# and NOTICE carries the third-party attribution those terms require.
+cff-version: 1.2.0
+message: 'If you use Cortana in your work, please cite it using the metadata below.'
+title: 'Cortana'
+type: software
+authors:
+  - given-names: 'Andrew'
+    family-names: 'Mahoney-Fernandes'
+    alias: 'AndrewM-F'
+    website: 'https://github.com/AndrewM-F'
+abstract: >-
+  Cortana is a local-first, agent-native knowledge stack. It reads the sources you
+  approve, embeds and indexes them, keeps the index current, and serves small, cited
+  context to you and your agents through a desktop app, an MCP stdio server, a local HTTP
+  API or the CLI.
+license: 'Apache-2.0'
+version: '0.95.1'
+repository-code: 'https://gitlab.com/adea-ai/ade/cortana'
+url: 'https://adea.dev/docs/reference/cortana/'
+keywords:
+  - 'knowledge base'
+  - 'second brain'
+  - 'retrieval augmented generation'
+  - 'RAG'
+  - 'local-first'
+  - 'MCP'
+  - 'agent memory'
