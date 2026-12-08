@@ -26,8 +26,9 @@ test('release routing is pinned without setting any project arming flags in sour
   const release = ci.include.find(({ file }) => file.includes('templates/release.yml'))
   assert.deepEqual(release.file, ['templates/release.yml', 'templates/desktop-github-preview.yml'])
   assert.equal(release.project, 'adea-ai/misc/ci-templates')
-  assert.equal(release.ref, 'ae9a5b2e136f6050c9c98f1da501928884691f19')
-  assert.equal(ci.release.variables.RELEASE_TOOLING_REF, 'e7d506f95d0b145c51ad48e8904883669788e921')
+  const reviewedTemplateRevision = 'ea6a72f778dd58f20f3f65a0fa37d309599f321f'
+  assert.equal(release.ref, reviewedTemplateRevision)
+  assert.equal(ci.release.variables.RELEASE_TOOLING_REF, reviewedTemplateRevision)
   for (const key of ['DESKTOP_GITHUB_RELEASE_ENABLED', 'DESKTOP_GITHUB_UNSIGNED_PREVIEW']) {
     assert.equal(ci.variables?.[key], undefined)
     assert.equal(ci.release.variables[key], undefined)
