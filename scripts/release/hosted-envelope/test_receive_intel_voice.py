@@ -1,63 +1,99 @@
 import hashlib
+import tarfile
 import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from hosted_desktop_release import Refused
-from receive_intel_voice import CAPSULE_URL, MAX_CIPHERTEXT, carrier, download
+from production_intel_voice import ASSET, capsule_from_release, download
+
+PAYLOAD = b"known fixture"
 
 
-class IntelCapsuleCarrierTest(unittest.TestCase):
-    def test_contract_refuses_wrong_origin_case_query_or_digest(self):
-        correct = {
-            "INTEL_VOICE_CAPSULE_URL": CAPSULE_URL,
-            "INTEL_VOICE_CAPSULE_SHA256": "a" * 64,
-        }
-        self.assertEqual(carrier(correct), (CAPSULE_URL, "a" * 64))
-        for url in (
-            CAPSULE_URL + "?private_token=test",
-            CAPSULE_URL + "#fragment",
-            CAPSULE_URL.replace("0.4.0", "0.4.1"),
-            CAPSULE_URL.replace("gitlab.com", "example.invalid"),
+def response(payload, url=ASSET, encoding="identity"):
+    result = BytesIO(payload)
+    result.status = 200
+    result.geturl = lambda: url
+    result.headers = {"Content-Encoding": encoding}
+    return result
+
+
+def tar_fixture(*, name="voice-intel.tar", link=False, extra=False):
+    result = BytesIO()
+    with tarfile.open(fileobj=result, mode="w") as writer:
+        capsule = tarfile.TarInfo(name)
+        if link:
+            capsule.type = tarfile.SYMTYPE
+            capsule.linkname = "THIRD-PARTY-NOTICES.txt"
+            writer.addfile(capsule)
+        else:
+            capsule.size = len(PAYLOAD)
+            writer.addfile(capsule, BytesIO(PAYLOAD))
+        notice = tarfile.TarInfo("THIRD-PARTY-NOTICES.txt")
+        notice.size = 3
+        writer.addfile(notice, BytesIO(b"MIT"))
+        if extra:
+            writer.addfile(tarfile.TarInfo("extra"))
+    return result.getvalue()
+
+
+class ProductionIntelVoiceTest(unittest.TestCase):
+    def test_accepts_only_exact_regular_capsule_and_notice(self):
+        digest = hashlib.sha256(PAYLOAD).hexdigest()
+        self.assertEqual(
+            capsule_from_release(tar_fixture(), size=len(PAYLOAD), sha=digest), PAYLOAD
+        )
+        for invalid in (
+            tar_fixture(name="../voice-intel.tar"),
+            tar_fixture(link=True),
+            tar_fixture(extra=True),
         ):
-            with self.subTest(url=url), self.assertRaises(Refused):
-                carrier({**correct, "INTEL_VOICE_CAPSULE_URL": url})
-        for sha in ("", "aa", "F" * 64):
             with self.assertRaises(Refused):
-                carrier({**correct, "INTEL_VOICE_CAPSULE_SHA256": sha})
+                capsule_from_release(invalid, size=len(PAYLOAD), sha=digest)
+        with self.assertRaises(Refused):
+            capsule_from_release(tar_fixture(), size=len(PAYLOAD), sha="0" * 64)
 
-    def test_download_bounds_hashes_and_never_writes_untrusted_bytes(self):
-        data = b"synthetic ciphertext"
-        sha = hashlib.sha256(data).hexdigest()
-        with tempfile.TemporaryDirectory() as work:
-            output = Path(work) / "approved.age"
-            for text, code, final_url, expected in (
-                (data, 302, CAPSULE_URL, sha),
-                (data, 200, "https://example.invalid/", sha),
-                (data, 200, CAPSULE_URL, "a" * 64),
-                (b"x" * (MAX_CIPHERTEXT + 1), 200, CAPSULE_URL, sha),
-            ):
-                source = BytesIO(text)
-                source.status = code
-                source.geturl = lambda final=final_url: final
-                opener = Mock()
-                opener.open.return_value = source
+    def test_reads_only_pinned_bytes_and_sends_no_authentication(self):
+        expected = hashlib.sha256(PAYLOAD).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "helper.tar"
+            for invalid in (PAYLOAD[:-1], PAYLOAD + b"x", b"x" * len(PAYLOAD)):
+                client = Mock()
+                client.open.return_value = response(invalid)
                 with self.assertRaises(Refused):
-                    download(CAPSULE_URL, expected, output, opener)
-                self.assertFalse(output.exists())
-            source = BytesIO(data)
-            source.status = 200
-            source.geturl = lambda: CAPSULE_URL
-            opener = Mock()
-            opener.open.return_value = source
-            download(CAPSULE_URL, sha, output, opener)
-            self.assertEqual(output.read_bytes(), data)
-            request = opener.open.call_args.args[0]
+                    download(path, opener=client, size=len(PAYLOAD), sha=expected)
+                self.assertFalse(path.exists())
+            client = Mock()
+            client.open.return_value = response(PAYLOAD)
+            with patch(
+                "production_intel_voice.capsule_from_release", return_value=PAYLOAD
+            ) as decode:
+                download(path, opener=client, size=len(PAYLOAD), sha=expected)
+                decode.assert_called_once_with(PAYLOAD)
+            self.assertEqual(path.read_bytes(), PAYLOAD)
+            request = client.open.call_args.args[0]
+            self.assertEqual(request.full_url, ASSET)
             self.assertIsNone(request.get_header("Authorization"))
-            self.assertIsNone(request.get_header("PRIVATE-TOKEN"))
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_refuses_every_redirect_wrong_response_origin_and_compression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "helper.tar"
+            client = Mock()
+            client.open.side_effect = HTTPError(
+                ASSET, 302, "", {"Location": "https://example.invalid/"}, BytesIO()
+            )
+            with self.assertRaises(HTTPError):
+                download(path, opener=client)
+            client.open.assert_called_once()
+            for invalid in (
+                response(PAYLOAD, "https://example.invalid/"),
+                response(PAYLOAD, encoding="gzip"),
+            ):
+                client = Mock()
+                client.open.return_value = invalid
+                with self.assertRaises(Refused):
+                    download(path, opener=client)
+                self.assertFalse(path.exists())

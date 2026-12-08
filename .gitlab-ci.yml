@@ -15,6 +15,18 @@ include:
       - templates/release.yml
       - templates/desktop-github-preview.yml
 
+# Hosted tag jobs are never part of source qualification. Apply the same fail-closed
+# guard as every other job before any hosted release work can touch external systems.
+desktop-github-release-admission:
+  before_script: &desktop-qualification-guard
+    - !reference [.adea-qualification-guard, script]
+
+desktop-github-dispatch:
+  before_script: *desktop-qualification-guard
+
+desktop-github-publish:
+  before_script: *desktop-qualification-guard
+
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
 # Ready merge requests run verification without merge trains.
 draft-guard:
