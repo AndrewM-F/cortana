@@ -144,6 +144,14 @@ function remote(options = {}) {
         }
         throw new Error('unexpected request')
       },
+      readPublic: async (path) => {
+        events.push(`public ${path}`)
+        if (options.hidden) return null
+        return {
+          ...row,
+          assets: options.publicMissing ? stored.slice(1) : stored,
+        }
+      },
       prepare: async (a) => {
         events.push(`verified ${a.name}`)
         if (options.badDownload) throw new Error('checksum')
@@ -162,7 +170,7 @@ test('verifies the full set before the first upload, then publishes and retries 
   await mirrorPublish(r.args)
   const firstUpload = r.events.findIndex((x) => x.startsWith('upload '))
   expect(r.events.slice(0, firstUpload).filter((x) => x.startsWith('verified '))).toHaveLength(7)
-  expect(r.events.at(-1)).toBe('PATCH /releases/9')
+  expect(r.events.slice(-2)).toEqual(['PATCH /releases/9', `public /releases/tags/${tag}`])
   r.events.length = 0
   await mirrorPublish(r.args)
   expect(r.events.some((x) => /^(POST|PATCH|upload)/.test(x))).toBe(false)
@@ -182,5 +190,18 @@ test('leaves a draft unpublished on a checksum mismatch or an unexpected remote 
     const r = remote(o)
     await expect(mirrorPublish(r.args)).rejects.toThrow()
     expect(r.events.some((x) => /^(PATCH|upload)/.test(x))).toBe(false)
+  }
+})
+
+test('does not count a private-only or incomplete GitHub release as publicly verified', async () => {
+  for (const [options, message] of [
+    [{ hidden: true }, 'not visible to unauthenticated'],
+    [{ publicMissing: true }, 'missing verified assets'],
+  ]) {
+    const r = remote(options)
+    await expect(mirrorPublish(r.args)).rejects.toThrow(message)
+    r.events.length = 0
+    await expect(mirrorPublish(r.args)).rejects.toThrow(message)
+    expect(r.events.some((x) => /^(POST|PATCH|upload)/.test(x))).toBe(false)
   }
 })
