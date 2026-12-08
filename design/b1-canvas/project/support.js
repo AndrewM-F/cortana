@@ -10015,15 +10015,13 @@
         const a = t.get(this.__name),
           f = a.Logic,
           _ = this.logic.constructor
-        if (
-          !(
-            f === _ ||
-            (!f && _ === I) ||
-            (f === this.__failedLogic &&
-              a.ver === this.__failedVer &&
-              Ue(this.__userProps(), this.__failedUserProps))
-          )
-        ) {
+        if (!(
+          f === _ ||
+          (!f && _ === I) ||
+          (f === this.__failedLogic &&
+            a.ver === this.__failedVer &&
+            Ue(this.__userProps(), this.__failedUserProps))
+        )) {
           if (!this.__needsDidMount)
             try {
               this.logic.componentWillUnmount()

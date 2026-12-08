@@ -13,7 +13,7 @@
     "@adea-ai/app-framework": "0.77.25",
     "@adea-ai/themes": "0.13.16",
     "@adea-ai/ui": "0.177.18",
-    "@lucide/solid": "1.82.0",
+    "@lucide/solid": "1.85.0",
     "@solidjs/web": "2.0.4",
     "@ui-sdk/core": "0.1.0-beta.24",
     "@ui-sdk/solid": "0.1.0-beta.24",
