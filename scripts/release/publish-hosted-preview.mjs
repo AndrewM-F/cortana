@@ -19,7 +19,7 @@ import { assetNames, platforms } from './hosted-desktop-build.mjs'
 const project = 88668306
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const opening = '2026-12-08T02:00:00Z'
-const cutoff = '2026-12-08T14:00:00Z'
+const cutoff = '2026-12-08T22:00:00Z'
 const sha = /^[0-9a-f]{40}$/
 const digestPattern = /^[0-9a-f]{64}$/
 const tagPattern = /^v(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})$/

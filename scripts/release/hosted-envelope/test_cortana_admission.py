@@ -101,7 +101,7 @@ class CortanaAdmission(unittest.TestCase):
     def test_preview_expires_at_exact_cutoff(self):
         with self.assertRaises(Refused):
             admitted_recipient(
-                CANDIDATE, self.responses.__getitem__, datetime(2026, 12, 8, 14, tzinfo=UTC)
+                CANDIDATE, self.responses.__getitem__, datetime(2026, 12, 8, 22, tzinfo=UTC)
             )
 
     def test_process_context_requires_exact_workflow_tag(self):

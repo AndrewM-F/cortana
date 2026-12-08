@@ -34,7 +34,7 @@ function fixture() {
     qualification: 'passed',
     qualificationPipelineId: 12,
     releasePolicy: 'github-unsigned-preview',
-    previewExpiresAt: '2026-12-08T14:00:00Z',
+    previewExpiresAt: '2026-12-08T22:00:00Z',
     artifactRecipient: 'age1pq1' + 'q'.repeat(1952),
   }
   const receipt = {

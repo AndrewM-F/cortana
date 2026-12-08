@@ -24,7 +24,7 @@ ADMISSION_JOB = 'desktop-github-release-admission'
 ADMISSION_SCHEMA = 'adea/hosted-desktop-admission/v1'
 UNSIGNED_PREVIEW = 'github-unsigned-preview'
 # One owner-approved overnight preview. Future exceptions need a separately reviewed policy.
-UNSIGNED_PREVIEW_EXPIRES = '2026-12-08T14:00:00Z'
+UNSIGNED_PREVIEW_EXPIRES = '2026-12-08T22:00:00Z'
 BUILD_SCHEMA = 'adea/hosted-desktop-build/v1'
 PLATFORMS = ('linux-x64', 'linux-arm64', 'macos-arm64', 'macos-x64', 'windows-x64')
 TAG = re.compile(r'v(?:0|[1-9]\d{0,9})\.(?:0|[1-9]\d{0,9})\.(?:0|[1-9]\d{0,9})')

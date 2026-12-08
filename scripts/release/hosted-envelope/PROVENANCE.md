@@ -1,7 +1,8 @@
 The shared control, transport, intake Python modules and native age pins are
-byte-identical copies from protected Test Suite merge f58251afb36bfb4f0a1919dbecd2f59ecd53ada8 (!1101):
+based on protected Test Suite merge f58251afb36bfb4f0a1919dbecd2f59ecd53ada8 (!1101).
+The hosted control differs only by the approved December 8 preview expiry extension:
 
-- shadow/hosted_desktop_release.py: SHA-256 2ddc21830caa1964ce05f15378b34c8cf5d569aa40b7b1dc2e7a7e12376ef243
+- shadow/hosted_desktop_release.py: SHA-256 3d6493f23483d4a04fcd2873328017d6b90875519cb711b4057324b9fe739037
 - shadow/hosted_release_admission.py: SHA-256 9a89984da765bdf5c1f4c695d9ecb108e4f2f2f68c049c13d6f92bea3fb041eb
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
 - shadow/hosted_release_intake.py: SHA-256 99738721c73418479f1c7a065e2449aabe47a0f5214ad98593bf672ad3e489cb

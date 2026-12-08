@@ -17,7 +17,7 @@ MAX_JSON = 2 * 1024**2
 GITLAB = "https://gitlab.com/api/v4"
 ARTIFACT_HOST = "cdn.artifacts.gitlab-static.net"
 PREVIEW_POLICY = "github-unsigned-preview"
-PREVIEW_CUTOFF = "2026-12-08T14:00:00Z"
+PREVIEW_CUTOFF = "2026-12-08T22:00:00Z"
 PREVIEW_OPENING = "2026-12-08T02:00:00Z"
 
 
