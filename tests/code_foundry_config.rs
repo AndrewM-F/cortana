@@ -179,7 +179,7 @@ fn rust_codeql_shards_standalone_manifests() {
     assert_eq!(config_value("codeql_rust_threads"), "4");
     assert_eq!(config_value("codeql_rust_max_parallel"), "4");
 
-    let caller = read(".github/workflows/validation.yml");
+    let caller = read("tests/fixtures/retired-github-workflows/validation.yml");
     assert!(
         caller.contains(
             "rust-shards: '[\"src\",\"crates\",\"tests\",\"apps/desktop/core\",\"build.rs\"]'"
@@ -203,7 +203,7 @@ fn single_canonical_validation_caller() {
             "legacy generated caller {legacy}.yml must be removed by the configured sync"
         );
     }
-    let caller = read(".github/workflows/validation.yml");
+    let caller = read("tests/fixtures/retired-github-workflows/validation.yml");
     assert!(
         caller.contains(&format!(
             "uses: 0xPlayerOne/code-foundry/.github/workflows/validation.yml@{}",
@@ -218,8 +218,8 @@ fn single_canonical_validation_caller() {
 /// lane scans every main push regardless of its commit subject.
 #[test]
 fn validation_caller_pins_runtime_and_has_no_push_trigger() {
-    let caller = read(".github/workflows/validation.yml");
-    let audit_caller = read(".github/workflows/validation-audit.yml");
+    let caller = read("tests/fixtures/retired-github-workflows/validation.yml");
+    let audit_caller = read("tests/fixtures/retired-github-workflows/validation-audit.yml");
     // Mode-job checkout ref and orchestrator input must both be the pinned tag.
     assert_eq!(
         caller
@@ -315,7 +315,7 @@ fn job_header(block: &str) -> &str {
 /// acceptable and failing only on failure or cancellation.
 #[test]
 fn desktop_bridge_checks_are_gated() {
-    let desktop = read(".github/workflows/desktop.yml");
+    let desktop = read("tests/fixtures/retired-github-workflows/desktop.yml");
 
     // Workflow topology assertions.
     assert!(desktop.contains("pull_request:"));
@@ -504,7 +504,7 @@ fn assert_tail_has_sccache_wrap_then_one_check(
 /// hit.
 #[test]
 fn desktop_audit_caches_cargo_audit_binary() {
-    let desktop = read(".github/workflows/desktop.yml");
+    let desktop = read("tests/fixtures/retired-github-workflows/desktop.yml");
 
     // The cache step must restore the binary before the install check runs.
     let cache_start = desktop
@@ -606,7 +606,7 @@ fn direct_topology_removes_staging_promotion_caller() {
 /// preflight exists: there is no staging branch to gate against.
 #[test]
 fn release_caller_targets_main_without_staging_preflight() {
-    let release = read(".github/workflows/release.yml");
+    let release = read("tests/fixtures/retired-github-workflows/release.yml");
 
     // The caller triggers on pushes to main and nothing else.
     assert!(
@@ -686,7 +686,7 @@ fn release_caller_targets_main_without_staging_preflight() {
 /// stable concurrency group and never adds staging promotion gating.
 #[test]
 fn release_preflight_metadata_contract_stays_in_runtime() {
-    let release = read(".github/workflows/release.yml");
+    let release = read("tests/fixtures/retired-github-workflows/release.yml");
     assert!(
         !release.contains("RELEASE_FILES:"),
         "direct release caller must not duplicate the Release Please metadata contract"

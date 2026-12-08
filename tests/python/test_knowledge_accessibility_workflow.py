@@ -1,7 +1,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ROOT / ".github/workflows/knowledge-accessibility.yml"
+WORKFLOW = ROOT / "tests/fixtures/retired-github-workflows/knowledge-accessibility.yml"
 
 
 def test_standalone_renderer_workflow_exports_provenance_and_large_fixture() -> None:

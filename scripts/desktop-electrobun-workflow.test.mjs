@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
-const workflow = readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8')
+const workflow = readFileSync(
+  new URL('../tests/fixtures/retired-github-workflows/desktop.yml', import.meta.url),
+  'utf8'
+)
 const rootPackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
 function job(id) {
