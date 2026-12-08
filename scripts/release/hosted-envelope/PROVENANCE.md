@@ -12,3 +12,11 @@ The public runner reads the public recipient from exact GitLab job evidence. It
 does not receive a decryption identity, signing keys, a GitLab API token or any
 publishing credentials. Protected GitLab jobs perform dispatch, intake and
 publication; the private intake files are never uploaded as GitLab artifacts.
+
+Intel-only input verifier: byte-identical to Test Suite !1100 protected merge
+`9012104d038158e1e1194a3bc3d6b2472b613d90`, path
+`shadow/verify_intel_voice_capsule.py`, SHA-256
+`3c78ff8e20d96bea983ab39c1fa1469a3c07e7e5a725b277f6c2422c03e19496`.
+The approved anonymous HTTPS carrier can serve ciphertext only. The Intel
+environment alone supplies the short-lived input identity to one step; it is
+never sent to GitLab, persisted through the build environment, or uploaded.

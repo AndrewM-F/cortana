@@ -28,7 +28,7 @@ concurrency:
 jobs:
   desktop:
     name: Build Cortana ${{ matrix.platform }}
-    if: >-
+    if: &exact_tag >-
       github.repository == 'AndrewM-F/cortana' &&
       github.ref == format('refs/tags/{0}', inputs.tag) &&
       github.sha == inputs.source_sha
@@ -42,18 +42,16 @@ jobs:
             runner: ubuntu-24.04-arm
           - platform: macos-arm64
             runner: macos-26
-          - platform: macos-x64
-            runner: macos-26-intel
           - platform: windows-x64
             runner: windows-2025
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
-    env:
+    env: &build_env
       DESKTOP_RELEASE_TAG: ${{ inputs.tag }}
       DESKTOP_SOURCE_SHA: ${{ inputs.source_sha }}
       DESKTOP_GITLAB_PIPELINE_ID: ${{ inputs.gitlab_pipeline_id }}
       DESKTOP_PLATFORM: ${{ matrix.platform }}
-    steps:
+    steps: &build_steps
       - name: Checkout admitted tag commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -65,6 +63,13 @@ jobs:
           python-version: '3.14'
       - name: Require the successful protected GitLab job before building
         run: python scripts/release/hosted-envelope/cortana_admission.py verify
+      - name: Receive the exact encrypted Intel Voice input
+        if: matrix.platform == 'macos-x64'
+        env:
+          INTEL_VOICE_CAPSULE_URL: ${{ vars.INTEL_VOICE_CAPSULE_URL }}
+          INTEL_VOICE_CAPSULE_SHA256: ${{ vars.INTEL_VOICE_CAPSULE_SHA256 }}
+          INTEL_VOICE_AGE_IDENTITY: ${{ secrets.INTEL_VOICE_AGE_IDENTITY }}
+        run: python scripts/release/hosted-envelope/receive_intel_voice.py receive
       - name: Install pinned Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -96,6 +101,9 @@ jobs:
         run: bun scripts/release/hosted-preview-smoke.ts
       - name: Encrypt with the exact admitted public recipient
         run: python scripts/release/hosted-envelope/cortana_admission.py seal
+      - name: Remove the Intel Voice staging directory
+        if: always() && matrix.platform == 'macos-x64'
+        run: python scripts/release/hosted-envelope/receive_intel_voice.py cleanup
       - name: Hand off only ciphertext for protected qualification
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -104,3 +112,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  desktop-intel:
+    name: Build Cortana ${{ matrix.platform }}
+    if: *exact_tag
+    environment: desktop-preview-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-x64
+            runner: macos-26-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env: *build_env
+    steps: *build_steps
