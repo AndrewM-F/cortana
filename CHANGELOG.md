@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.95.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.1...v0.95.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **ci:** require the hosted tag route for Cortana ([7648309](https://gitlab.com/adea-ai/ade/cortana/commit/7648309cb9c77e1c4fd2b0eff9c6dfc158bfecce))
+
+
+### Tests
+
+* Verify Cortana’s protected GitHub preview tag route ([dd700f7](https://gitlab.com/adea-ai/ade/cortana/commit/dd700f7859e25cd664ea3584fe6321442944dbb2))
+
 ## [0.95.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.0...v0.95.1) (2026-12-08)
 
 
