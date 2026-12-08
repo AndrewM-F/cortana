@@ -37,16 +37,18 @@ update-from-main:
   rules:
     - when: never
 
-# The shared release job starts the tag pipeline that .desktop-release-lane runs, which it did
-# unconditionally when this repository last moved the pin. The template now makes that dispatch
-# opt-in, and a Releases API tag emits no push event, so without this a release would build nothing.
-#
-# Pin the deployed helper independently of the template include. This revision keeps
-# throttle safeguards and preserves unreleased changes across multiple components.
+# Only the protected release job can fetch the reviewed release helper. Reject
+# a stale project variable before it can trigger an older tag workflow.
+
 release:
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
     RELEASE_TOOLING_REF: '5d4e2f65923947df32f000199d4b390899c82f89'
+  script:
+    - |
+      [ "${RELEASE_TOOLING_REF:-}" = "5d4e2f65923947df32f000199d4b390899c82f89" ] ||
+        { echo 'Release tooling ref does not match the reviewed helper'; exit 1; }
+    - !reference [.release-please, script]
 
 # Ready merge requests run verification; main runs the release workflow.
 #
@@ -57,6 +59,16 @@ release:
 # template jobs skip main through .adea-rules.skip-main-push.
 workflow:
   rules:
+    # GitLab emits a push pipeline when Release Please creates a tag. Only the
+    # explicitly armed GitHub handoff may run tag jobs; never fall back to R2.
+    - if: >-
+        $CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true" &&
+        $DESKTOP_GITHUB_RELEASE_ENABLED == "1" && $DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"
+      auto_cancel:
+        on_new_commit: none
+        on_job_failure: none
+    - if: $CI_COMMIT_TAG
+      when: never
     # A qualification run for a commit that is no longer the one named creates no pipeline at all.
     - if: $SHADOW_EXPECTED_SHA && $CI_COMMIT_SHA != $SHADOW_EXPECTED_SHA
       when: never
@@ -69,11 +81,6 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "api"
-    # A release tag runs its legacy lane or the explicitly armed hosted preview lane.
-    - if: $CI_COMMIT_TAG
-      auto_cancel:
-        on_new_commit: none
-        on_job_failure: none
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       auto_cancel:
         on_new_commit: none
