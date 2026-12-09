@@ -7,7 +7,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Cortana desktop logic and the stdio bridge the desktop host runs"
 license = "Apache-2.0"
-repository = "https://github.com/adea-ai/cortana"
+repository = "https://gitlab.com/adea-ai/ade/cortana"
 publish = false
 
 [lib]

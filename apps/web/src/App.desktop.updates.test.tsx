@@ -24,7 +24,9 @@ test('the shared updater release link uses the native URL bridge', async () => {
     )
     await openUpdaterFromMenu()
     fireEvent.click(await screen.findByRole('button', { name: 'View releases' }))
-    await waitFor(() => expect(state.openUrlCalls).toEqual(['https://github.com/adea-ai/cortana']))
+    await waitFor(() =>
+      expect(state.openUrlCalls).toEqual(['https://gitlab.com/adea-ai/ade/cortana'])
+    )
   } finally {
     state.openUrlError = originalError
   }

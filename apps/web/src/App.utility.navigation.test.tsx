@@ -163,9 +163,9 @@ test('the help dialog composes project links from the shared help page', () => {
   render(() => <HelpCenterDialog open onClose={() => {}} />)
   const dialog = screen.getByRole('dialog', { name: 'Help Center' })
   const openProject = within(dialog).getByRole('link', {
-    name: /GitHub project/,
+    name: /GitLab project/,
   })
-  expect(openProject.getAttribute('href')).toBe('https://github.com/adea-ai/cortana')
+  expect(openProject.getAttribute('href')).toBe('https://gitlab.com/adea-ai/ade/cortana')
 })
 test('search history arrows navigate previous and next queries', async () => {
   state.answer = (query?: string) =>
@@ -233,13 +233,13 @@ test('Help lists the real keyboard shortcuts and project links', async () => {
   expect(within(dialog).getByText('Open the document filter')).toBeTruthy()
   expect(within(dialog).getByText('Close panels and the palette')).toBeTruthy()
   const project = within(dialog).getByRole('link', {
-    name: /GitHub project/,
+    name: /GitLab project/,
   })
-  expect(project.getAttribute('href')).toBe('https://github.com/adea-ai/cortana')
+  expect(project.getAttribute('href')).toBe('https://gitlab.com/adea-ai/ade/cortana')
   const docs = within(dialog).getByRole('link', {
     name: /Documentation/,
   })
-  expect(docs.getAttribute('href')).toBe('https://github.com/adea-ai/cortana/tree/main/docs')
+  expect(docs.getAttribute('href')).toBe('https://adea.dev/docs/reference/cortana/')
   // Without the desktop bridge the links stay plain anchors, not intercepted.
   expect(docs.getAttribute('rel')).toContain('noopener')
 
@@ -287,7 +287,7 @@ test('web support links treat noopener popups returning null as successful opens
     const about = await screen.findByRole('dialog', { name: 'About Cortana' })
     fireEvent.click(within(about).getByRole('link', { name: 'View source' }))
     await waitFor(() => expect(openedUrls).toHaveLength(2))
-    expect(openedUrls[1]).toBe('https://github.com/adea-ai/cortana')
+    expect(openedUrls[1]).toBe('https://gitlab.com/adea-ai/ade/cortana')
     expect(screen.queryByRole('alert') === null).toBe(true)
   } finally {
     if (originalOpen) Object.defineProperty(window, 'open', originalOpen)

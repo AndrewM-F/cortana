@@ -12,7 +12,7 @@ export const appConfig = {
   slug: 'cortana-desktop-electrobun',
   name: 'Cortana',
   identifier: 'ai.cortana.desktop.electrobun',
-  sourceUrl: 'https://github.com/adea-ai/cortana',
+  sourceUrl: 'https://gitlab.com/adea-ai/ade/cortana',
   version: webPackage.version,
   // Bundled Chromium (CEF) on Windows, so the window does not depend on the machine's WebView2
   // Runtime; the system webview on macOS and Linux.

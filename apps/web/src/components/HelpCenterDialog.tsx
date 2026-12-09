@@ -26,19 +26,19 @@ function workspaceShortcuts(): readonly HelpShortcut[] {
 
 const PROJECT_LINKS: readonly HelpLink[] = [
   {
-    label: 'GitHub project',
+    label: 'GitLab project',
     description: 'Source, releases, and issues.',
     url: PROJECT_URL,
   },
   {
     label: 'Documentation',
     description: 'Architecture, ingestion, query, and operations guides.',
-    url: `${PROJECT_URL}/tree/main/docs`,
+    url: 'https://adea.dev/docs/reference/cortana/',
   },
   {
     label: 'Release notes',
     description: 'What changed in every shipped version.',
-    url: `${PROJECT_URL}/releases`,
+    url: 'https://gitlab.com/adea-ai/ade/cortana/-/releases',
   },
 ]
 
