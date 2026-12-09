@@ -1,7 +1,7 @@
 // Shared harness for the App utility-view suites (App.utility.*.test.tsx): the
 // mocked API and its per-test state, graph fixtures and the navigation helpers.
 // Importing it registers the API module mock, so each suite runs in its own Bun
-// process (see scripts/run-js-tests.mjs).
+// process (see scripts/ci/run-js-tests.mjs).
 import { act } from './act'
 import { afterEach, beforeEach, expect, mock } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor, within } from './render'

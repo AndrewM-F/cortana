@@ -6,13 +6,13 @@ on:
     paths:
       - '.github/workflows/knowledge-accessibility.yml'
       - 'apps/web/**'
-      - 'scripts/knowledge-accessibility-acceptance.mjs'
-      - 'scripts/knowledge-accessibility-browser.mjs'
-      - 'scripts/knowledge-accessibility-browser.test.mjs'
-      - 'scripts/knowledge-accessibility-matrix.mjs'
-      - 'scripts/knowledge-accessibility-matrix.test.mjs'
-      - 'scripts/static-web-server.mjs'
-      - 'scripts/static-web-server.test.mjs'
+      - 'scripts/eval/knowledge-accessibility-acceptance.mjs'
+      - 'scripts/eval/knowledge-accessibility-browser.mjs'
+      - 'scripts/eval/knowledge-accessibility-browser.test.mjs'
+      - 'scripts/eval/knowledge-accessibility-matrix.mjs'
+      - 'scripts/eval/knowledge-accessibility-matrix.test.mjs'
+      - 'scripts/desktop/static-web-server.mjs'
+      - 'scripts/desktop/static-web-server.test.mjs'
       - 'bun.lock'
       - 'package.json'
   pull_request:
@@ -21,13 +21,13 @@ on:
     paths:
       - '.github/workflows/knowledge-accessibility.yml'
       - 'apps/web/**'
-      - 'scripts/knowledge-accessibility-acceptance.mjs'
-      - 'scripts/knowledge-accessibility-browser.mjs'
-      - 'scripts/knowledge-accessibility-browser.test.mjs'
-      - 'scripts/knowledge-accessibility-matrix.mjs'
-      - 'scripts/knowledge-accessibility-matrix.test.mjs'
-      - 'scripts/static-web-server.mjs'
-      - 'scripts/static-web-server.test.mjs'
+      - 'scripts/eval/knowledge-accessibility-acceptance.mjs'
+      - 'scripts/eval/knowledge-accessibility-browser.mjs'
+      - 'scripts/eval/knowledge-accessibility-browser.test.mjs'
+      - 'scripts/eval/knowledge-accessibility-matrix.mjs'
+      - 'scripts/eval/knowledge-accessibility-matrix.test.mjs'
+      - 'scripts/desktop/static-web-server.mjs'
+      - 'scripts/desktop/static-web-server.test.mjs'
       - 'bun.lock'
       - 'package.json'
   workflow_dispatch:
@@ -93,7 +93,7 @@ jobs:
           CORTANA_KNOWLEDGE_SERVER: preview
         run: bun run test:knowledge-accessibility
       - name: Run user journey E2E
-        run: node scripts/e2e-journeys.mjs
+        run: node scripts/eval/e2e-journeys.mjs
       - name: Upload non-secret evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

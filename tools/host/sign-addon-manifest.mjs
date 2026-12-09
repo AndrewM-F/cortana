@@ -3,8 +3,8 @@
 // shared release-local-desktop.sh runs it for cortana after release:publish
 // has staged the R2 tree, and runs `--check` before building.
 //
-//   node scripts/sign-addon-manifest.mjs --check
-//   node scripts/sign-addon-manifest.mjs <tag> <platform> <staged-tree>
+//   node scripts/desktop/sign-addon-manifest.mjs --check
+//   node scripts/desktop/sign-addon-manifest.mjs <tag> <platform> <staged-tree>
 //
 // The add-on artifact is the `cortana` runtime that `build:release`
 // (scripts/stage.ts --release) leaves in apps/desktop-electrobun/build/sidecars.

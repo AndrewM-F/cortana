@@ -7,7 +7,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
-    "cortana_live_index_evaluation", ROOT / "scripts/evaluate-live-index.py"
+    "cortana_live_index_evaluation", ROOT / "scripts/eval/evaluate-live-index.py"
 )
 assert SPEC and SPEC.loader
 live = importlib.util.module_from_spec(SPEC)

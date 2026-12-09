@@ -4815,7 +4815,7 @@ fn stabilize_identifiers(text: &str, seen: &mut BTreeMap<String, String>) -> Str
 
 /// The status and derived-memory bodies the web and Desktop clients decode
 /// (`parseBrainStatus`, `parseDerivedMemoryResponse`), produced by the real
-/// routes over a synthetic store. `scripts/wire-schema-contract.test.mjs`
+/// routes over a synthetic store. `scripts/checks/wire-schema-contract.test.mjs`
 /// feeds the same file to the maintained TypeScript parsers.
 #[tokio::test]
 async fn status_and_memory_wire_examples_match_native_serialization() {

@@ -4,7 +4,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$scriptPath = Join-Path $RepositoryRoot 'scripts/setup-windows-ci.ps1'
+$scriptPath = Join-Path $RepositoryRoot 'scripts/ci/setup-windows-ci.ps1'
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)

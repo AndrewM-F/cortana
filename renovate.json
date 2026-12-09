@@ -3,8 +3,8 @@
   "extends": ["local>adea-ai/misc/renovate-config"],
   "minimumReleaseAge": "7 days",
   "postUpgradeTasks": {
-    "commands": ["node scripts/sync-dependency-evidence.mjs"],
-    "fileFilters": ["bun.lock", "NOTICE", "scripts/release-package-pins.json"],
+    "commands": ["node scripts/release/sync-dependency-evidence.mjs"],
+    "fileFilters": ["bun.lock", "NOTICE", "scripts/release/release-package-pins.json"],
     "executionMode": "branch"
   },
   "lockFileMaintenance": {

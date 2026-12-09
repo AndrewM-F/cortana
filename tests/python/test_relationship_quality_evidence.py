@@ -38,7 +38,7 @@ REQUIRED_CASE_METRICS = {
 }
 SPEC = importlib.util.spec_from_file_location(
     "cortana_relationship_quality_evidence",
-    ROOT / "scripts/verify-relationship-evidence.py",
+    ROOT / "scripts/eval/verify-relationship-evidence.py",
 )
 assert SPEC and SPEC.loader
 relationship = importlib.util.module_from_spec(SPEC)

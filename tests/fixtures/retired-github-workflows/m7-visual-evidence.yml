@@ -7,8 +7,8 @@ on:
     paths:
       - '.github/workflows/m7-visual-evidence.yml'
       - 'apps/web/**'
-      - 'scripts/capture-m7-visuals.mjs'
-      - 'scripts/m7-visual-shards.mjs'
+      - 'scripts/eval/capture-m7-visuals.mjs'
+      - 'scripts/eval/m7-visual-shards.mjs'
       - 'bun.lock'
       - 'package.json'
   push:
@@ -16,8 +16,8 @@ on:
     paths:
       - '.github/workflows/m7-visual-evidence.yml'
       - 'apps/web/**'
-      - 'scripts/capture-m7-visuals.mjs'
-      - 'scripts/m7-visual-shards.mjs'
+      - 'scripts/eval/capture-m7-visuals.mjs'
+      - 'scripts/eval/m7-visual-shards.mjs'
       - 'bun.lock'
       - 'package.json'
   workflow_dispatch:
@@ -97,7 +97,7 @@ jobs:
           exit 1
       - name: Capture final shadcn application
         run: >-
-          bun scripts/capture-m7-visuals.mjs
+          bun scripts/eval/capture-m7-visuals.mjs
           --base-url http://127.0.0.1:4173
           --output artifacts/m7-shadcn/final
           --browser ${{ matrix.browser }}

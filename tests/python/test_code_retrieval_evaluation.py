@@ -9,7 +9,7 @@ import pytest
 
 
 def load_evaluator() -> ModuleType:
-    path = Path("scripts/evaluate-code-retrieval.py")
+    path = Path("scripts/eval/evaluate-code-retrieval.py")
     spec = importlib.util.spec_from_file_location("evaluate_code_retrieval", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

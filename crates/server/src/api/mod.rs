@@ -1570,7 +1570,7 @@ async fn shutdown_signal() {
 ///
 /// `schema_for!` generates each wire type's JSON Schema from the Rust
 /// definition; the committed fixture is the contract the bun test
-/// (`scripts/wire-schema-contract.test.mjs`) asserts the hand-mirror
+/// (`scripts/checks/wire-schema-contract.test.mjs`) asserts the hand-mirror
 /// against. When a wire type changes intentionally, re-run with
 /// `CORTANA_REGEN_WIRE_SCHEMAS=1` to regenerate the fixture and update the
 /// hand-mirror in the same commit.

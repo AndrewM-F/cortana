@@ -141,7 +141,9 @@ class SyncReposTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         for path in self.tmp.rglob("*"):
-            if path.is_file():
+            # env_path() links the real git binary in here. is_file() follows symlinks, so without
+            # the is_symlink() check a root run would chmod the real binary to 0644.
+            if path.is_file() and not path.is_symlink():
                 with contextlib.suppress(OSError):
                     os.chmod(path, 0o644)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -157,9 +159,7 @@ class SyncReposTest(unittest.TestCase):
         return os.pathsep.join([str(bindir), "/usr/bin", "/bin"])
 
     def git(self, cwd: Path, *args: str) -> str:
-        proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, env=self.env()
-        )
+        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=self.env())
         if proc.returncode != 0:
             raise AssertionError(f"git {' '.join(args)}: {proc.stderr or proc.stdout}")
         return proc.stdout.strip()
@@ -215,9 +215,7 @@ class SyncReposTest(unittest.TestCase):
         self.assertIn("pull project:", second.stdout)
         self.assertNotIn("ok   project", second.stdout)
         self.assertEqual((self.project / "file.txt").read_text(), "two\n")
-        self.assertEqual(
-            self.git(self.project, "rev-parse", "HEAD"), self.git(self.seed, "rev-parse", "HEAD")
-        )
+        self.assertEqual(self.git(self.project, "rev-parse", "HEAD"), self.git(self.seed, "rev-parse", "HEAD"))
 
     def test_dirty_checkout_is_left_alone(self) -> None:
         head = self.git(self.project, "rev-parse", "HEAD")
@@ -259,9 +257,7 @@ class SyncReposTest(unittest.TestCase):
         self.assertIn("FAIL project:", proc.stdout)
         self.assertNotIn("ok   project", proc.stdout)
 
-    @unittest.skipIf(
-        hasattr(os, "geteuid") and os.geteuid() == 0, "root can read an unreadable index"
-    )
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read an unreadable index")
     def test_status_failure_fails_closed(self) -> None:
         index = self.project / ".git" / "index"
         os.chmod(index, 0o000)
