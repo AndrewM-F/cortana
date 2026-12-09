@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 
 const root = new URL('../../', import.meta.url)
@@ -19,28 +19,26 @@ function tomlString(source, key) {
 }
 
 function workflowValues(key) {
-  const workflows = [
-    new URL('../../.github/workflows/', import.meta.url),
-    new URL('../../tests/fixtures/retired-github-workflows/', import.meta.url),
-  ]
+  // Retired workflow fixtures preserve old behavior for migration tests. They cannot
+  // satisfy (or fail) a check of the executable workflows shipped by this checkout.
+  const workflowDir = new URL('../../.github/workflows/', import.meta.url)
   const values = []
-  for (const workflowDir of workflows.filter((path) => existsSync(path)))
-    for (const filename of readdirSync(workflowDir).filter((name) => /\.ya?ml$/.test(name))) {
-      const source = readFileSync(new URL(filename, workflowDir), 'utf8')
-      // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
-      const pattern = new RegExp(
-        `^\\s*${key}:\\s*(?:"([^"]+)"|'([^']+)'|([^\\s#]+))\\s*(?:#.*)?$`,
-        'gm'
-      )
-      for (const match of source.matchAll(pattern)) {
-        values.push({ filename, value: match[1] ?? match[2] ?? match[3] })
-      }
+  for (const filename of readdirSync(workflowDir).filter((name) => /\.ya?ml$/.test(name))) {
+    const source = readFileSync(new URL(filename, workflowDir), 'utf8')
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- pattern built from a repo constant or escaped value, anchored; not attacker input
+    const pattern = new RegExp(
+      `^\\s*${key}:\\s*(?:"([^"]+)"|'([^']+)'|([^\\s#]+))\\s*(?:#.*)?$`,
+      'gm'
+    )
+    for (const match of source.matchAll(pattern)) {
+      values.push({ filename, value: match[1] ?? match[2] ?? match[3] })
     }
+  }
   return values
 }
 
-function assertAllMatch(values, expected, description) {
-  assert.ok(values.length > 0, `expected at least one ${description}`)
+function assertAllMatch(values, expected, description, { required = true } = {}) {
+  if (required) assert.ok(values.length > 0, `expected at least one ${description}`)
   for (const { filename, value } of values) {
     assert.equal(value, expected, `${description} in ${filename}`)
   }
@@ -55,12 +53,15 @@ test('mise runtime pins match the package and Rust toolchain declarations', () =
   assert.equal(tomlString(mise, 'rust'), tomlString(rustToolchain, 'channel'))
 })
 
-test('hard-coded CI runtime pins match package.json and version-file setup uses it', () => {
-  assertAllMatch(workflowValues('node-version'), packageManifest.engines.node, 'Node pins')
+test('live workflow runtime setup derives versions from package.json', () => {
+  assertAllMatch(workflowValues('node-version'), packageManifest.engines.node, 'Node pins', {
+    required: false,
+  })
   assertAllMatch(
     workflowValues('bun-version'),
     /^bun@(.+)$/.exec(packageManifest.packageManager ?? '')?.[1],
-    'Bun pins'
+    'Bun pins',
+    { required: false }
   )
   assertAllMatch(
     workflowValues('node-version-file'),
