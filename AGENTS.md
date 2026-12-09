@@ -12,8 +12,9 @@ This repository keeps none of it.
 
 - Do not add a documentation page, ADR, plan or runbook here. Write it in the docs repository, in
   its own merge request, and link it from here.
-- The README says what the repository is, how to build and test it, and links the docs page that
-  covers it. Nothing else belongs in it.
+- The README is for someone deciding whether to download: an overview, the core features with
+  screenshots, install steps, then short build and contributing notes that link out. Do not
+  commit new images for it: hotlink the site's renders or reuse captures already in the repository.
 - A code comment explains why a line is the way it is when the code cannot say it. Anything longer
   is a docs page.
 - `docs/` may hold machine-read inputs, dated audit records and internal runbooks only. Its
