@@ -7,7 +7,7 @@
   },
   "dependencies": {
     "@adea-ai/app-framework": "0.77.25",
-    "effect": "4.1.7"
+    "effect": "4.2.0"
   },
   "devDependencies": {
     "@effect/language-service": "0.87.5",
