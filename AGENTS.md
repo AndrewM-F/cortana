@@ -16,9 +16,8 @@ This repository keeps none of it.
   covers it. Nothing else belongs in it.
 - A code comment explains why a line is the way it is when the code cannot say it. Anything longer
   is a docs page.
-- The only files outside the README are machine-read inputs, dated audit records and an internal
-  runbook that must not be published. Each one names the script, test, issue or service it serves.
-  Do not add one otherwise.
+- The only files outside the README are machine-read inputs and dated audit records, and each one
+  names the script, test or issue that reads it. Do not add one otherwise.
 - If a fact is not read by a machine and is not an audit record, do not write it down. Prefer
   deleting stale documentation to updating it.
 
@@ -208,7 +207,8 @@ Run `scripts/ops/preflight` before `but push` to catch these locally. `scripts/o
 local Git, GitButler and glab setup; `scripts/ops/sync-repos` pulls clean checkouts and repairs broken
 GitButler workspaces without touching dirty or unpushed work. `scripts/ops/install-hooks` installs the
 same commit-msg and pre-push checks in the global hooks directory (it backs up existing hooks).
-`scripts/new-project` creates a project from the template and prints its settings-registry entry.
+The template repository's new-project script creates a project from the template and prints its
+settings-registry entry.
 
 <!-- adea-agent-config:policy:end -->
 
@@ -240,6 +240,8 @@ daily. `mise run agent-config-check` runs the same check locally and needs a Git
 
 When you work in an adea-ai repository:
 
+- Use the repository's GitLab pipelines and the shared GitLab templates as the source of truth
+  for CI and release automation. Do not use old provider configs or docs from repository history.
 - Use `but` for every version-control write. Never run `git commit`, `git push`, `git checkout`,
   `git stash` or `git rebase`, and never create a worktree without the maintainer's approval.
 - Treat another agent's uncommitted files and applied branches as theirs. Do not stash, restore,
@@ -252,5 +254,13 @@ When you work in an adea-ai repository:
 - Never delete or rewrite documentation in a code repository while its destination in
   `adea-ai/misc/docs` is still an unmerged MR. Create the docs pages, pass `bun run lint` and
   `bun run build`, then open the source-repo cleanup separately.
+- Backend code (Effect): before adding a contract, service or helper, search for the canonical one
+  and reuse its owner module. Declare dependencies and expected failures, follow the lifecycle
+  patterns in <https://adea.dev/docs/handbook/backend-checks/>, and run `mise run backend-check`
+  while you edit backend code.
+- An exception to a backend rule needs a bounded reason, a tracking issue and a test that covers the
+  escape. Type checks do not prove semantic duplication or business correctness.
+- UI, client, native host, published SDK and future Rust or GPUI code stay outside the blanket Effect
+  rules. Do not add Effect or `@effect/*` to them; their own `.adea/backend-checks.json` says so.
 
 <!-- adea-agent-config:shared:end -->
