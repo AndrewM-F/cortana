@@ -102,367 +102,379 @@ Everything between these two markers is reproduced from the published packages.
 The file paths inside it belong to those packages, not to this repository.
 
 
-# @adea-ai/themes 0.13.16 published NOTICE
-
-Copyright 2026 0xPlayerOne
-
-The Adea theme catalogue is distributed under the Apache License, Version 2.0.
-You may obtain a copy of the License at:
-
-https://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software distributed
-under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
-CONDITIONS OF ANY KIND, either express or implied. See the License for the
-specific language governing permissions and limitations under the License.
-
----
-
-# Palette provenance
-
-Six themes are Adea-authored: the composed Adea Light and Dark defaults, and the Slate
-and High Contrast light/dark variants. The other forty themes reproduce
-third-party palettes. This section records the sources, terms, and where those values
-came from. The per-theme machine-readable form is on each catalogue entry's
-`provenance` field, and `tests/provenance.test.ts` asserts the published source values.
-
-## The chain of custody
-
-The colour values in `palettes/` were not typed in by hand, and they are not read
-from any package at runtime. They were produced once, by
-`scripts/vendor-palettes.ts`, which reproduces the Base24 scheme for each theme from
-one pinned revision of:
-
-- **oklch-terminal-themes**: https://github.com/williamzujkowski/oklch-terminal-themes,
-  revision `9e800e7fe760081d4c10317498038ed4227341d6`, MIT.
-  This is the bootstrap dataset. Its Base24 schemes are, in turn, derived from the
-  terminal ports published in:
-- **iTerm2-Color-Schemes**: https://github.com/mbadolato/iTerm2-Color-Schemes, MIT.
-
-Omarchy's built-in themes do not come through that chain. They are reproduced from
-one pinned revision of Omarchy itself, reading each theme's `themes/<name>/colors.toml`
-and mapping its keys to Base24 slots (the map is in `scripts/vendor-palettes.ts`):
-
-- **Omarchy**: https://github.com/omacom/omarchy (also served as
-  https://github.com/basecamp/omarchy), revision
-  `cafb6981b6ebfbac8fc7164b32f94f20397f731c`, MIT, Copyright (c) David Heinemeier
-  Hansson.
-
-`oklch-terminal-themes` is a build-time input only. It is not a dependency of this
-package, in either `dependencies` or `devDependencies`, and nothing here reads it at
-run time. What it contributed is a starting set of values, which was then checked
-against each palette's own project before being committed.
-
-## The palettes, and the terms they are used under
-
-Each entry names the project the palette belongs to, the place its design is
-defined and the authority on what "Catppuccin Mocha" means, and the licence the
-vendored values are used under. `tests/provenance.test.ts` asserts that the
-background and foreground of every one of these matches the project's published
-palette.
-
-| Family | Project | Licence | Vendored values |
-| --- | --- | --- | --- |
-| Adea (defaults) | this package | Apache-2.0 plus donor terms below | composed from GitHub's palette (below) |
-| Aardvark | https://github.com/mbadolato/iTerm2-Color-Schemes | MIT | via the chain above |
-| GitHub | https://github.com/primer/primitives | MIT | via the chain above |
-| Nord | https://github.com/nordtheme/nord | MIT | via the chain above |
-| Catppuccin | https://github.com/catppuccin/catppuccin | MIT | via the chain above |
-| Tokyo Night | https://github.com/folke/tokyonight.nvim | Apache-2.0 | via the chain above |
-| Rosé Pine | https://github.com/rose-pine/rose-pine-theme | MIT | via the chain above |
-| Gruvbox | https://github.com/morhetz/gruvbox | MIT | via the chain above |
-| Nord | https://github.com/nordtheme/nord | MIT | via the chain above |
-| Dracula | https://github.com/dracula/dracula-theme | MIT | via the chain above |
-| One Dark | https://github.com/atom/one-dark-syntax | MIT | Atom's own palette |
-| Solarized | https://github.com/altercation/solarized | MIT | via the chain above |
-| Everforest | https://github.com/sainnhe/everforest | MIT | via the chain above |
-| Ayu | https://github.com/ayu-theme/ayu-colors | MIT | via the chain above |
-| Kanagawa | https://github.com/rebelot/kanagawa.nvim | MIT | via the chain above |
-| Vesper | https://github.com/raunofreiberg/vesper | MIT | via the chain above |
-| Monokai | https://monokai.pro (design origin) | MIT | via the chain above |
-| Omarchy | https://github.com/omacom/omarchy | MIT | Omarchy's own `colors.toml` |
-| Flexoki | https://github.com/kepano/flexoki | MIT | via Omarchy |
-| Last Horizon | https://github.com/HANCORE-linux/omarchy-lasthorizon-theme | MIT | via Omarchy |
-| Starship To Orbit | https://github.com/erikrjohansson/omarchy-starship-to-orbit-theme | MIT | via Omarchy |
-| Matte Black | https://github.com/tahayvr/matte-black-theme (design origin) | MIT | via Omarchy |
-| Miasma | https://github.com/xero/miasma.nvim (design origin, CC0-1.0) | MIT | via Omarchy |
-
-### First-party Adea palettes
-
-Slate and High Contrast retain the semantic and ANSI values from Adea's existing product theme
-definitions. Their records identify Adea and Apache-2.0; this package makes no upstream or
-third-party source claim for those ANSI constants. The exact retained ANSI values are asserted in
-`tests/provenance.test.ts`.
-
-### Adea's two defaults are composed from three of these
-
-Neither default is a copy of a published palette and neither is hand-authored. Each is
-built in the vendor step from two donors, named in its `palettes/*.json` under
-`source.composedFrom`:
-
-| | canvas | canvas hue | hues |
-| --- | --- | --- | --- |
-| **Adea Dark** | Aardvark Ink `#0f141f` | 265° | GitHub Dark Default |
-| **Adea Light** | Nord Light `#e3e9f4` | 262° | GitHub Dark Default |
-
-Both take their hues from the same palette, so a red is the same red and a blue the same
-blue in each; only their canvases come from different projects, each chosen for the
-canvas rather than for its colours. The composition exists because those two properties
-are in tension inside a single palette: one tuned for a comfortable canvas mutes its hues
-to agree with it, and one tuned for vivid syntax colours tends to sit on a canvas that is
-very dark or very flat.
-
-All three donors are MIT-licensed through the same iTerm2-Color-Schemes chain as the rest
-of the catalogue, so the composed results are used under MIT as well as under this
-package's Apache-2.0.
-
-**Neither canvas was adjusted to make the composition work, and no hue was either.**
-GitHub's hues measure between 7.2:1 and 8.8:1 against Aardvark Ink's canvas, *more*
-contrast than they have against GitHub's own, so the dark theme's vibrant set arrives
-intact. On Nord Light's canvas the same hues measure between 2.5:1 and 4.1:1, which is
-legible as an accent and not as terminal text, so the whole set is **transposed down by
-one common step of 0.244 in lightness**; hue and chroma are untouched, and the relative
-brightness ordering that makes an ANSI palette an ANSI palette is preserved. Both facts
-are asserted rather than assumed.
-
-One value *is* a deliberate deviation, and it is aesthetic rather than a correction:
-Nord Light's canvas carries 0.010 of chroma against Aardvark Ink's 0.024, so rendering
-the same hue at half the tint made the light theme read as neutral grey beside a partner
-that is plainly navy. The light canvas is deepened to 0.016, two thirds of the dark
-theme's, at the same lightness and hue, so no contrast pairing moves. It is recorded in
-`COMPOSED_SOURCES` and can be reverted by deleting one line.
-
-### Two entries that need a note
-
-**Gruvbox** grants the MIT/X11 licence in the *Licence* section of its README and
-ships no `LICENSE` file, which is why automated licence detection reports nothing
-for the repository. The README is the grant, and it is recorded here as MIT. The
-source for this statement is
-https://github.com/morhetz/gruvbox#license.
-
-**Monokai** is the one family whose own repository carries no licence at all: the
-repository under the Monokai organisation has none, so there is no permissively
-licensed artefact of Monokai's own to vendor from. The values in this package are
-therefore taken from the MIT-licensed iTerm2-Color-Schemes port through the chain
-above, which is the artefact the MIT licence attaches to, and Monokai is credited as
-the design's origin without a licence claim being made on its behalf. If Monokai's
-terms are ever clarified, this entry should be revisited, and if they turn out to
-be incompatible, `monokai` should be removed from `VENDORED_SOURCES` and the
-catalogue regenerated, which is a one-line change plus a rebuild.
-
-### Omarchy's built-in themes
-
-The Omarchy family (Anduril BlueChip, Ethereal, Hackerman, Jade Horse, Lumon, Lupine
-and Retro 82) was authored in Omarchy, by its maintainers or contributed there
-directly, so Omarchy is both the design's origin and the artefact the MIT licence
-attaches to. The origins of the others were read from Omarchy's history for each theme
-folder and from the origin projects' own repositories:
-
-- **Flexoki** is Steph Ango's palette, MIT. Omarchy's Flexoki Light uses its paper and
-  ink values unchanged.
-- **Last Horizon** is HANCORE's theme, MIT in its own repository, added to Omarchy
-  with credit to its author.
-- **Starship** is adapted from Erik Johansson's Starship To Orbit, MIT in its own
-  repository; Omarchy's commit records the adaptation and the copyright. Its SpaceX
-  photographs are not part of this package.
-- **Matte Black** was written for Omarchy by Taha Nejad (tahayvr). His own theme
-  repository carries no licence, so, as with Monokai, the values are used under the MIT
-  grant of the artefact they are taken from, Omarchy, and the author is credited as the
-  design's origin.
-- **Miasma** ports xero's miasma.nvim, whose files are dedicated to the public domain
-  under CC0-1.0. CC0 is not on this catalogue's licence list, so the licence recorded is
-  the MIT grant of the Omarchy artefact the values are read from, and miasma.nvim is
-  credited as the origin. Omarchy's values match miasma.nvim's own exactly.
-
-Four of Omarchy's built-in themes are not included. **Ristretto** is the Ristretto
-filter of Monokai Pro, a commercial palette, and Omarchy's MIT grant cannot extend to
-it. **Solitude** (HANCORE, MIT), **Vantablack** and **White** are deliberately
-monochrome: every accent candidate is a grey, so they cannot meet the accent floor, and
-the catalogue fails them rather than inventing a colour. Osaka Jade is no longer a
-built-in at the pinned revision; it moved to its own repository and Jade Horse replaced
-it.
-
-### Omarchy MIT permission notice
-
-Copyright (c) David Heinemeier Hansson
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-### One deliberate deviation from the vendored values
-
-**One Dark** is normalized from Atom's own editor palette rather than from the
-terminal port. iTerm2's One Dark port darkens the canvas to `#21252b` so that a
-terminal window reads as a distinct surface, but "One Dark" as a design means Atom's
-`hsl(220, 13%, 18%)` = `#282c34`, with comments at `#5c6370` rather than the port's
-`#767676`. Adea themes an application, so the project's value is the one used. The
-substitution is declared in `src/sources.ts` and reported as a finding on every
-build.
-
----
-
-# Syntax colours
-
-Syntax colours for a code view come from each theme's own VS Code colour theme,
-not from its terminal palette, so that a theme looks in Adea's editor the way it
-looks in VS Code. `scripts/vendor-syntax.ts` downloads the pinned package VS Code
-installs, from Open VSX (https://open-vsx.org), checks it against the registry's
-published SHA-256, checks it carries an MIT grant, and resolves each syntax role
-from the theme's `tokenColors` with the rules VS Code itself applies. The resolved
-hex values are committed in `palettes/syntax/`, and each catalogue entry records
-the package and its digest on its `syntaxProvenance` field. Nothing is fetched at
-build or run time.
-
-| Themes                            | Editor theme package                            | Licence |
-| --------------------------------- | ----------------------------------------------- | ------- |
-| Adea (six variants)               | GitHub/github-vscode-theme 6.3.5 (primer)       | MIT     |
-| Ayu, Ayu Mirage, Ayu Light        | teabyii/ayu 1.6.0                               | MIT     |
-| Catppuccin (four flavours)        | Catppuccin/catppuccin-vsc 3.19.0                | MIT     |
-| Dracula                           | dracula-theme/theme-dracula 2.25.1              | MIT     |
-| Everforest Dark, Light            | sainnhe/everforest 0.3.0                        | MIT     |
-| Gruvbox Dark, Light               | jdinhlife/gruvbox 1.29.2                        | MIT     |
-| Kanagawa                          | metaphore/kanagawa-vscode-color-theme 0.5.0     | MIT     |
-| Monokai, Solarized Dark and Light | Visual Studio Code 1.95.3 built-ins (Microsoft) | MIT     |
-| Nord                              | arcticicestudio/nord-visual-studio-code 0.19.0  | MIT     |
-| One Dark                          | zhuangtongfa/material-theme 3.20.6 (One Dark Pro) | MIT   |
-| Rosé Pine, Moon, Dawn             | mvllow/rose-pine 2.15.2                         | MIT     |
-| Tokyo Night Night, Storm          | enkia/tokyo-night 1.1.2                         | MIT     |
-| Vesper                            | raunofreiberg/vesper 0.0.39                     | MIT     |
-
-Aardvark, Nord Light and Tokyo Night Day have no editor theme of their own
-(Tokyo Night's "Light" VS Code theme is a different palette from Day), and keep
-syntax roles derived from their ANSI colours.
-
----
-
-# Contrast repairs
-
-Some themes in this catalogue do not ship the exact colour a palette specifies for
-every role, because the palette's own value fails a contrast floor on the palette's
-own background. Solarized Light's body text is the clearest case: `#657b83` on
-`#fdf6e3` measures 4.28:1, below the WCAG AA floor of 4.5:1.
-
-Where that happens, the value's **lightness** is moved by the smallest amount that
-clears the floor, and nothing else is changed, OKLCH makes that a single-axis edit
-that preserves hue and chroma exactly, and `tests/provenance.test.ts` asserts the hue
-is unmoved. In the rare case where lightness alone cannot reach the floor, the colour
-is blended toward the palette's own foreground, which is recorded on the entry and
-reported on every build. No colour is ever invented: every value in the catalogue is
-a value from the palette it is attributed to, viewed at a different brightness.
-
-# @adea-ai/ui 0.177.18 published dist/NOTICE
-
-Copyright 2026 0xPlayerOne
-
-The Adea UI design system is distributed under the Apache License, Version 2.0.
-You may obtain a copy of the License at:
-
-https://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software distributed
-under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
-CONDITIONS OF ANY KIND, either express or implied. See the License for the
-specific language governing permissions and limitations under the License.
-
----
-
-## Design language derived from KiroCrew
-
-The visual language of this design system — its surface ladder, accent role,
-spacing rhythm, control density, radius scale, focus treatment, glass surfaces,
-and scrollbar affordances — is substantially translated and modified from
-KiroCrew (https://github.com/kirodotdev/KiroCrew):
-
-    Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-    KiroCrew is licensed under the Apache License, Version 2.0, and includes
-    software developed at Amazon.com, Inc. (https://www.amazon.com/).
-
-The translation is deliberate and total: KiroCrew's React components and its
-bespoke CSS custom properties are re-expressed here as SolidJS components built
-on ui-sdk primitives, styled through the shadcn/ui semantic token
-vocabulary carried in OKLCH. No KiroCrew source file is reproduced verbatim.
-
-## Consumed libraries
-
-Components are built on these upstream dependencies, which are consumed rather
-than copied:
-
-    ui-sdk (@ui-sdk/solid, core)   Apache License 2.0
-    SolidJS (solid-js, @solidjs/web) MIT License
-    lucide (@lucide/solid)         ISC License
-    Tailwind CSS                   MIT License
-    cn (cn@0.4.0)                  MIT License; generated tables retain the
-                                   upstream notice in `src/lib/cn-tables.generated.ts`
-
-The shadcn/ui design vocabulary is used throughout the system. Its NativeSelect
-and Kbd sources are translated in two components and separately attributed
-below.
-
-The component architecture — the folder-per-component layout, the registry
-build, and the convention of composing higher-level blocks on top of an
-unmodified primitive layer — follows patterns established by the
-shadcn-storybook-template (MIT), Kibo UI (MIT), and Dice UI (MIT) projects.
-
-Origin UI / coss (AGPL-3.0-or-later) was consulted for visual ideas only. No
-code, class string, or asset from that project is reproduced here, because its
-licence is incompatible with this distribution.
-
-## Kbd translated from shadcn/ui
-
-`packages/ui/src/components/ui/kbd/kbd.tsx` translates shadcn/ui's `Kbd` and
-`KbdGroup` from `apps/v4/registry/new-york-v4/ui/kbd.tsx`. The Solid component
-keeps the upstream cap (UI face, `text-xs`, muted fill, no border) and adds
-a compact size and a chord helper. It is distributed under the same MIT
-licence as NativeSelect below.
-
-## NativeSelect translated from shadcn/ui
-
-`packages/ui/src/components/ui/native-select/native-select.tsx` translates
-shadcn/ui's native select wrapper from
-`apps/v4/registry/new-york-v4/ui/native-select.tsx`, pinned at
-`98a1fe67b439324ddc857f47fbdce056600a4329`. The Solid component preserves the
-native `<select>` and its browser-owned form, option, value, and accessibility
-behavior while adapting the wrapper, icon package, and classes to this design
-system. The upstream component is distributed under MIT:
-
-    MIT License
-
-    Copyright (c) 2023 shadcn
-
-    Permission is hereby granted, free of charge, to any person obtaining a copy
-    of this software and associated documentation files (the "Software"), to deal
-    in the Software without restriction, including without limitation the rights
-    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-    copies of the Software, and to permit persons to whom the Software is
-    furnished to do so, subject to the following conditions:
-
-    The above copyright notice and this permission notice shall be included in all
-    copies or substantial portions of the Software.
-
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-    SOFTWARE.
-
+# @adea-ai/themes 0.13.19 published NOTICE
+
+Adea Themes
+Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
+
+Adea Themes is free software, distributed under the Apache License, Version 2.0.
+The terms are in LICENSE and at https://www.apache.org/licenses/LICENSE-2.0.
+
+This file is the notice Apache-2.0 section 4(d) asks us to carry. It records the
+works this catalogue derives its palettes from, who owns them, what licence each
+one is under, and where in this repository the derived palettes live. It grants
+no rights of its own.
+
+--------------------------------------------------------------------------------
+HOW THE CATALOGUE IS BUILT
+
+Every palette under palettes/ is normalised from an upstream design by the same
+pipeline: surface roles, 16 ANSI colours, a cursor and a selection, converted to
+OKLCH. palettes/syntax/ holds the editor syntax palettes, and
+src/generated/themes/ is generated from both. Each generated theme carries a
+provenance record naming its upstream and the commit it came from.
+
+Six palettes are Adea's own. They are composed by the same pipeline from donor
+palettes, and each palette's provenance record names the donors it used.
+
+Adea is not affiliated with, endorsed by or sponsored by any upstream author
+named here. Each work remains the property of its authors.
+
+--------------------------------------------------------------------------------
+PALETTE UPSTREAMS
+
+  Aardvark          https://github.com/mbadolato/iTerm2-Color-Schemes
+                    Copyright (c) 2011 to Present Mark Badolato, and each
+                    theme's own author as recorded in that repository — MIT
+  Ayu               https://github.com/ayu-theme/ayu-colors
+                    Copyright (c) Konstantin Pschera — MIT
+  Catppuccin        https://github.com/catppuccin/catppuccin
+                    Copyright (c) 2021 Catppuccin — MIT
+  Dracula           https://github.com/dracula/dracula-theme
+                    Copyright (c) 2023 Dracula Theme — MIT
+  Everforest        https://github.com/sainnhe/everforest
+                    Copyright (c) 2019 sainnhe — MIT
+  Flexoki           https://github.com/kepano/flexoki
+                    Copyright (c) 2023 Steph Ango — MIT
+  GitHub Primer     https://github.com/primer/primitives
+                    Copyright (c) 2018 GitHub Inc. — MIT
+  Gruvbox           https://github.com/morhetz/gruvbox
+                    No licence file is published upstream. The palette is
+                    reproduced as its author publishes it; see the note below.
+  Kanagawa          https://github.com/rebelot/kanagawa.nvim
+                    Copyright (c) 2021 Tommaso Laurenzi — MIT
+  Last Horizon      https://github.com/HANCORE-linux — Copyright HANCORE — MIT
+  Matte Black       https://github.com/tahayvr/matte-black-theme
+                    Copyright Taha Nejad. No licence file is published
+                    upstream; see the note below.
+  Miasma            https://github.com/xero/miasma.nvim
+                    Copyright xero — MIT, with its design released CC0-1.0
+  Monokai           https://monokai.pro
+                    A design reference only: no upstream source file is copied.
+  Nord              https://github.com/nordtheme/nord
+                    Copyright (c) 2016-present Sven Greb — MIT
+  One Dark          https://github.com/atom/one-dark-syntax
+                    Copyright (c) 2016 GitHub Inc. — MIT
+  Omarchy           https://github.com/omacom/omarchy
+                    Copyright (c) David Heinemeier Hansson — MIT
+  Rosé Pine         https://github.com/rose-pine/rose-pine-theme
+                    Copyright (c) 2023 Rosé Pine — MIT
+  Solarized         https://github.com/altercation/solarized
+                    Copyright (c) 2011 Ethan Schoonover — MIT
+  Starship To Orbit https://github.com/erikrjohansson — Copyright Erik
+                    Johansson — MIT
+  Tokyo Night       https://github.com/folke/tokyonight.nvim
+                    Copyright the tokyonight.nvim authors — Apache-2.0
+  Vesper            https://github.com/raunofreiberg/vesper
+                    Copyright (c) 2023 Rauno Freiberg — MIT
+
+Two upstreams publish no licence file: Gruvbox and Matte Black. Their palettes
+are reproduced with attribution and nothing more, and they are the only entries
+here whose terms are not stated by the author. If you redistribute this
+catalogue, treat those two as unresolved.
+
+The derivation runs through two intermediary MIT collections, whose own
+structure shaped the pipeline:
+
+  iTerm2-Color-Schemes  https://github.com/mbadolato/iTerm2-Color-Schemes
+                        Copyright (c) 2011 to Present Mark Badolato — MIT
+  oklch-terminal-themes https://github.com/williamzujkowski/oklch-terminal-themes
+                        Revision 9e800e7
+                        Copyright (c) 2026 William Zujkowski — MIT
+
+--------------------------------------------------------------------------------
+EDITOR SYNTAX PALETTES
+
+palettes/syntax/ derives from these editor themes, each MIT and each named in
+the generated theme's provenance record:
+
+  Primer GitHub Theme      https://github.com/primer/github-vscode-theme
+                           Copyright (c) 2020 Primer
+  VS Code Ayu              https://github.com/ayu-theme/vscode-ayu
+                           Copyright (c) 2016 Ike Kurghinyan
+  Catppuccin for VSCode    https://github.com/catppuccin/vscode
+                           Copyright (c) 2021 Catppuccin
+  Everforest for VSCode    https://github.com/sainnhe/everforest-vscode
+                           Copyright (c) 2020 sainnhe
+  Gruvbox for VSCode       https://github.com/jdinhify/vscode-theme-gruvbox
+                           Copyright © 2017 JD
+  Rosé Pine for VS Code    https://github.com/rose-pine/vscode
+                           Copyright (c) 2021 Rosé Pine
+  Tokyo Night for VSCode   https://github.com/enkia/tokyo-night-vscode-theme
+                           Copyright (c) 2018-present Enkia
+  VS Code default themes   https://github.com/microsoft/vscode
+                           Copyright (c) Microsoft Corporation
+  Dracula for VS Code      https://github.com/dracula/visual-studio-code
+                           Copyright (c) 2016 Dracula Theme
+  Kanagawa for VSCode      https://github.com/metapho-re/kanagawa-vscode-theme
+                           Copyright (c) 2025 Pierre-Alain Castella
+  Nord for VS Code         https://github.com/nordtheme/visual-studio-code
+                           Copyright (c) 2016-present Sven Greb
+  One Dark Pro             https://github.com/Binaryify/OneDark-Pro
+                           Copyright (c) 2013-2022 Binaryify
+
+Further editor packages are recorded by their Open VSX identifier in
+src/sources.ts, with the licence each one declares. Nothing is copied from them
+beyond the colour values the provenance record names.
+
+--------------------------------------------------------------------------------
+APPENDIX A — MIT PERMISSION NOTICE
+
+The permission notice below applies to every portion marked MIT above, together
+with the copyright line given for that upstream:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Each MIT upstream's copyright line is stated in its entry above.
+
+--------------------------------------------------------------------------------
+APPENDIX B — APACHE-2.0 AND CC0 UPSTREAMS
+
+Tokyo Night (folke/tokyonight.nvim) is licensed under the Apache License,
+Version 2.0; the terms in LICENSE apply to the palettes derived from it. The
+upstream publishes no NOTICE file.
+
+Miasma's design is released under CC0-1.0. Its palette is reproduced with
+attribution; CC0 places no notice requirement on the derived values.
+
+# @adea-ai/ui 0.177.25 published dist/NOTICE
+
+Adea UI
+Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
+
+Adea UI is free software, distributed under the Apache License, Version 2.0. The
+terms are in LICENSE and at https://www.apache.org/licenses/LICENSE-2.0.
+
+This file is the notice Apache-2.0 section 4(d) asks us to carry. It records the
+works Adea UI contains portions of, who owns them, what licence each one is
+under, and where in this repository the portions live. It grants no rights of
+its own.
+
+--------------------------------------------------------------------------------
+THIRD-PARTY WORKS
+
+Adea UI contains code translated, ported and adapted from the projects below.
+Each entry gives the upstream, its address, the upstream copyright line, the
+licence, and the files here that carry the portion.
+
+Adea is not affiliated with, endorsed by or sponsored by any of these projects.
+Each one remains the property of its authors.
+
+For every entry marked MIT or ISC, the notice in Appendix A applies together
+with the copyright line given in that entry. For every entry marked Apache-2.0,
+the Apache License, Version 2.0 applies (LICENSE); where the upstream ships a
+NOTICE file, its attribution is reproduced in Appendix B.
+
+1. KiroCrew          Apache-2.0
+   https://github.com/kirodotdev/KiroCrew
+   Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+   Revision 283e136c0f902e965a535a7c9548c57c7504fed0
+   Portions:
+     packages/ui/src/components/conversation/ime-guard.ts, scroll-follow-core.ts,
+     scroll-follow.ts, busy-send-button.tsx, chat-composer.tsx,
+     paste-tokens.ts, paste-token-editor.tsx, transcript-grouping.ts,
+     transcript-folding.ts, transcript-composition.tsx
+     packages/ui/src/lib/scroll-geometry.ts
+     packages/ui/src/components/composites/catalog-browser/
+       the design language in theme.css came with these
+     packages/ui/src/components/composites/work-summary/, turn-fold/, search-results/,
+     change-summary/
+   The same portions are also published under packages/ui/public/r/src/components/.
+   The catalog transport, account and entitlement state, and the installation
+   and execution authority are not part of this port.
+
+2. Zeron             MIT
+   https://github.com/zeronsh/zeron
+   Copyright (c) 2026 Wing
+   Revision 30a9a9537c5ec96226c87f4bf349b6f77c5dfb59
+   Portions:
+     packages/ui/src/components/composites/appearance-editor/
+     packages/ui/src/lib/theme-defaults.ts, accent-roles.ts, theme-surface.ts, font-zoom.ts,
+     preference-store.ts
+     packages/ui/src/components/theme/theme-script.ts
+
+3. t3code            MIT
+   https://github.com/pingdotgg/t3code
+   Copyright (c) 2026 T3 Tools Inc.
+   Revisions 77bca8b, 63130cf7, ff7aa5a
+   Portions:
+     packages/ui/src/components/layout/floating-preview/model.ts
+     packages/ui/src/components/ui/annotation-surface/
+     packages/ui/src/components/ui/message/message.tsx
+     packages/ui/src/components/composites/prompt-input/, work-summary/, turn-fold/,
+     search-results/, change-summary/
+     The same portions are also published under packages/ui/public/r/src/components/.
+
+4. bb                MIT
+   https://github.com/get-bb/bb
+   Copyright (c) 2026 Michael Yong
+   Revision f5af70c
+   Portions:
+     packages/ui/src/components/layout/split-layout/model.ts
+     packages/ui/src/components/composites/work-summary/, turn-fold/, change-summary/
+     The same portions are also published under packages/ui/public/r/src/components/.
+
+5. Muxy              Apache-2.0
+   https://github.com/muxy-app/muxy
+   Copyright (c) 2026 Muxy
+   Revision 5c5be86
+   Portions:
+     packages/ui/src/components/layout/split-layout/model.ts, components/layout/geometry.ts
+     (the split-layout model is Muxy's SplitNode, from
+     Muxy/Models/Workspace/SplitNode.swift)
+     The same portions are also published under packages/ui/public/r/src/components/.
+
+6. Vercel AI Elements  Apache-2.0
+   https://github.com/vercel/ai-elements
+   Copyright 2023 Vercel, Inc.
+   Portions:
+     packages/ui/src/components/composites/prompt-input/, shimmer/, snippet/, commit/
+     packages/ui/src/components/ui/message/
+     The same portions are also published under packages/ui/public/r/src/components/.
+
+7. Terax             Apache-2.0
+   https://github.com/crynta/terax-ai
+   Copyright (c) 2026 Crynta
+   Revision b02a7dc
+   Portions:
+     packages/ui/src/components/composites/tree/
+     The same portions are also published under packages/ui/public/r/src/components/.
+
+8. Adea              Apache-2.0, first party
+   https://github.com/adea-ai/adea
+   Revision 0322ab0
+   Portions moved here from Adea itself:
+     packages/ui/src/components/composites/scene-controls/
+     packages/ui/src/components/layout/split-layout/model.ts (Dev View)
+     packages/ui/src/components/ui/annotation-surface/ (Dev View)
+
+9. shadcn/ui          MIT
+   https://github.com/shadcn-ui/ui
+   Copyright (c) 2023 shadcn
+   Revision 98a1fe67b439324ddc857f47fbdce056600a4329
+   Portions:
+     packages/ui/src/components/ui/kbd/kbd.tsx, components/ui/native-select/native-select.tsx
+     packages/ui/src/lib/cn-tables.generated.ts, generated from the shadcn registry
+
+10. Lucide            ISC
+    https://github.com/lucide-icons/lucide
+    Copyright (c) 2026 Lucide Icons and Contributors
+    Portions:
+      apps/storybook/.storybook/toolbar-icons.tsx
+      Icon paths are vendored verbatim from the @lucide/solid release.
+
+11. happy-dom         MIT
+    https://github.com/capricorn86/happy-dom
+    Copyright (c) 2019 David Ortner (capricorn86)
+    Portions:
+      packages/ui/tests/helpers/dom.ts
+      Browser globals copied from a happy-dom window.
+
+12. vercel-labs/ui    Apache-2.0
+    https://github.com/vercel-labs/ui
+    Revision 0bb3e62
+    Portions:
+      .agents/skills/ui-sdk/
+      Skill documentation synced from the upstream repository; skills-lock.json
+      records the source, commit and hash.
+
+Fonts are consumed from the @fontsource-variable packages for Space Grotesk,
+JetBrains Mono and Geist, which remain under the SIL Open Font License 1.1;
+each package ships its own OFL text.
+
+--------------------------------------------------------------------------------
+APPENDIX A — MIT AND ISC NOTICES
+
+The MIT permission notice applies to every portion marked MIT above, together
+with the copyright line given in its entry:
+
+  Copyright (c) 2026 Wing                       (Zeron)
+  Copyright (c) 2026 T3 Tools Inc.              (t3code)
+  Copyright (c) 2026 Michael Yong               (bb)
+  Copyright (c) 2023 shadcn                     (shadcn/ui)
+  Copyright (c) 2019 David Ortner (capricorn86) (happy-dom)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The ISC notice applies to the Lucide portion above:
+
+  Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+--------------------------------------------------------------------------------
+APPENDIX B — UPSTREAM NOTICES REPRODUCED
+
+KiroCrew ships this attribution in its NOTICE file, and Apache-2.0 section 4(d)
+requires it to travel with the portions listed under KiroCrew above:
+
+  KiroCrew
+  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+  KiroCrew is licensed under the Apache License, Version 2.0, and includes
+  software developed at Amazon.com, Inc. (https://www.amazon.com/).
+
+Muxy, Vercel AI Elements, Terax and Adea are licensed under the Apache License,
+Version 2.0. None of them publishes a NOTICE file for the portions used here;
+the attribution above and the licence text in LICENSE apply.
+
+--------------------------------------------------------------------------------
+APPENDIX C — COMPONENT-LEVEL PROVENANCE
+
+These notes preserve the original scope of the portions listed above. The
+license and copyright information in the upstream entries and Appendices A and B
+continues to apply.
 
 ## Composer IME input ownership translated from KiroCrew
 
@@ -628,192 +640,6 @@ optimizer, React/Lexical/Framer runtime, persistence, undo/history, and
 application transport or restoration behavior are not copied. This is the
 selected editor unit, not a claim of full Chat or product adoption.
 
-## Appearance editor translated from Zeron
-
-The System/Light/Dark miniature composition, palette bands, theme selectors,
-compact divided settings rows, accent helper and surface helper treatment in
-`packages/ui/src/components/composites/appearance-editor/` are substantially
-translated from Zeron (https://github.com/zeronsh/zeron), pinned at:
-
-    30a9a9537c5ec96226c87f4bf349b6f77c5dfb59
-    crates/ui/src/settings/appearance.rs
-    crates/ui/src/settings/widgets.rs
-
-This preserves Adea's previously accepted Zeron port. Rust/GPUI rendering is
-re-expressed in Solid and ui-sdk with semantic design-system tokens and palettes
-supplied by the host from @adea-ai/themes. The library imports theme types only;
-it does not acquire GPUI, global theme storage, normalization or native effects.
-Save/Cancel/Reset, custom accent validation, reduced transparency and capability
-reporting preserve accepted Adea issue #425 amendments. Typeface controls are
-outside that accepted surface. The accent row stacks to retain readable helper
-copy in a narrow popup; both theme selectors remain independently visible.
-
-Relevant donor tests for three mode cards, both appearance catalogues, and accent
-and surface helper copy are translated into browser assertions alongside
-keyboard, nested-menu, snapshot, pending-save and responsive accessibility checks.
-Font-specific donor tests are excluded with the corresponding controls. Catalogue
-counts are host data, so tests retain both appearance lanes without hard-coding
-Zeron's catalogue sizes.
-
-Zeron's MIT notice applies to the translated portions:
-
-MIT License
-
-Copyright (c) 2026 Wing
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-## Theme resolution fallback translated from Zeron
-
-`resolveVariant` in `packages/ui/src/lib/theme-defaults.ts` translates the fallback order
-of Zeron's `ThemeRegistry::resolve` (https://github.com/zeronsh/zeron), as Adea's
-accepted port of it in `packages/ui/src/components/appearance.ts` expresses it:
-an id the registry does not hold resolves to the default variant of the same
-appearance, then to any variant of that appearance, and never to a variant of the
-other one. The provider's use of it, which leaves the stored id untouched, is the
-Adea behaviour that port retains.
-
-    Copyright (c) 2026 Wing
-    Licensed under the MIT License.
-
-Zeron's MIT notice, reproduced in full under "Appearance editor translated from
-Zeron" above, applies to the translated portion. The ThemeProvider's preview,
-persistence and document-application seams are written against Adea's provider
-contract and introduce no further upstream source.
-
-## Accent roles and colour helpers translated from Zeron
-
-`packages/ui/src/lib/accent-roles.ts` translates Zeron's `Color` helpers and
-`AccentRoles` derivation (https://github.com/zeronsh/zeron), as Adea's accepted
-port of them in `packages/ui/src/components/appearance.ts` expresses it: the hex
-parser and serialiser, the alpha-compositing contrast measure, the contrast
-repair that raises a colour to a floor, the 3:1 interaction
-gate applied to a custom accent, and the per-element paint of an accent's roles.
-The colour engine, the preset values and the role derivation they feed remain
-`@adea-ai/themes`'; the `#rrggbb` selection grammar and the use of the gate in the
-provider are Adea behaviour that port retains.
-
-    Copyright (c) 2026 Wing
-    Licensed under the MIT License.
-
-Zeron's MIT notice, reproduced in full under "Appearance editor translated from
-Zeron" above, applies to the translated portion.
-
-## Surface policy and font-zoom chords translated from Zeron
-
-`packages/ui/src/lib/theme-surface.ts` and `packages/ui/src/lib/font-zoom.ts`
-are moved from Adea's accepted port of Zeron (https://github.com/zeronsh/zeron),
-`packages/ui/src/components/appearance.ts` and `packages/ui/src/components/font-zoom.ts`,
-so the shared provider and Adea run one implementation. The first carries Zeron's
-`SurfacePreference.resolve` as that port extends it: the translucent capability
-gate (a request the host cannot render paints the tokenized frosted surface) and
-the reduced-transparency policy (the operating system's setting or the user's own
-forces the opaque surface), plus the opacity each surface paints. The second maps
-the platform zoom chords (Cmd or Ctrl with `=`, `+`, `-`, `0`) onto the three text
-sizes. The frost rule and `--surface-*` tokens in `packages/ui/src/styles/theme.css`
-are Adea's, written for that port, and introduce no further upstream source.
-
-    Copyright (c) 2026 Wing
-    Licensed under the MIT License.
-
-Both files retain that header. Zeron's MIT notice, reproduced in full under
-"Appearance editor translated from Zeron" above, applies to the translated portion.
-
-## Preference store recovery translated from Zeron
-
-`packages/ui/src/lib/preference-store.ts` is moved from Adea's accepted port of
-Zeron (https://github.com/zeronsh/zeron), `packages/ui/src/components/appearance.ts`,
-so the shared provider and Adea run one implementation. It carries the recovery
-behaviour of that port: an unreadable or unsupported stored document is quarantined
-byte for byte into a recovery envelope at read time, before any write can touch the
-main key; the legacy single-key value is read only while the main key is absent and
-is never deleted; and blocked storage reads as nothing stored. The envelope shape is
-unchanged. The no-flash boot script in `packages/ui/src/components/theme/theme-script.ts`
-is rewritten from that port's `appearanceThemeScript` to read the same document, carries
-the same header, and introduces no further upstream source.
-
-    Copyright (c) 2026 Wing
-    Licensed under the MIT License.
-
-`preference-store.ts` and `theme-script.ts` retain that header. Zeron's MIT notice,
-reproduced in full under "Appearance editor translated from Zeron" above, applies to
-the translated portion.
-
-## Strict binary layout extracted from the accepted Adea donor port
-
-`packages/ui/src/components/layout/split-layout/model.ts` is extracted from
-Adea `packages/dev-view/src/layout/operations.ts` at
-`0322ab09ff5e9775bfddc0bf2d81e1df436dbef7`, whose MIT portions substantially
-translate bb `apps/app/src/lib/split-layout/ops.ts` at
-`52a9256373d4d36f9b60e9e2a7f333464091a2ac` and Muxy
-`Muxy/Models/Workspace/SplitNode.swift` at
-`5c5be8697c57a2fe70cda97fdbaf7c912e2e31b6`.
-
-Copyright (c) 2026 Michael Yong
-Copyright (c) 2026 Muxy
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-The accepted strict binary representation, reading-order insertion, parent
-collapse, exact leaf identity, resize/normalize, move-at-cap and undo semantics
-are retained. Opaque host leaves replace private domain types and the host
-supplies the last-pane placeholder. Construction validates visual identities
-and structural bounds; application scope/persistence, thread/runtime identity,
-harness launch and process authority are excluded. Nearest test behavior from
-Adea `packages/dev-view/tests/layout.test.ts` and bb `ops.test.ts` is preserved
-where it applies to the accepted binary model. The accessible renderer and
-application adoption remain separate gates under UI issue #22.
-
-### Binary frame renderer continuation
-
-`geometry.ts` translates `areaFrames` from the pinned Muxy source above. Its
-fractional frames, horizontal/vertical offsets and exact node references are
-retained; ratio repair uses the accepted 0.1–0.9 range rather than Muxy's 0–1.
-`split-layout.tsx` adapts the accepted Adea pane-header/close/focus behavior
-through generic callbacks, stable keyed leaf owners and ui-sdk separators.
-It excludes application commands, persistence, harness/thread authority and
-manual pointer listeners. This renderer is independently written against the
-accepted model; it is not a port of Muxy's native UI or an additional layout tree.
-The MIT attribution and permission above cover the translated frame algorithm.
-
-The pane-drag continuation retains Adea's nearest-edge placement ordering and
-pane-title gesture, replacing plaintext leaf IDs and string casts with typed
-intent, an instance-local active drag payload, and cancellation/removal checks.
-Header action composition injects application keyboard controls without owning
-shortcuts or domain transitions. No new upstream source or license is introduced.
-
 ## Shared transcript composition translated from KiroCrew
 
 `packages/ui/src/components/conversation/transcript-grouping.ts`,
@@ -848,89 +674,6 @@ Redux and Framer Motion ownership. Relevant test contracts come from
 exercised in headless Chromium, WebKit and native Node SSR. Full runtime projection,
 durable application storage and production Chat adoption remain host-owned gates.
 
-## Floating preview geometry translated from t3code
-
-`packages/ui/src/components/layout/floating-preview/model.ts` translates the
-host-independent fitting, clamping, obstacle-avoidance and aspect-preserving
-resize behavior from `apps/web/src/components/preview/previewMiniPlayerLayout.ts`
-and its tests in t3code, issue #422, pinned at revision
-`77bca8b2d76a1f42552e5eee7d277fcb1160347a`.
-
-    MIT License
-
-    Copyright (c) 2026 T3 Tools Inc.
-
-    Permission is hereby granted, free of charge, to any person obtaining a copy
-    of this software and associated documentation files (the "Software"), to deal
-    in the Software without restriction, including without limitation the rights
-    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-    copies of the Software, and to permit persons to whom the Software is
-    furnished to do so, subject to the following conditions:
-
-    The above copyright notice and this permission notice shall be included in all
-    copies or substantial portions of the Software.
-
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-    SOFTWARE.
-
-The shared component owns reusable geometry and pointer/keyboard controls only.
-T3 runtime state, streaming, Electron services, native picture-in-picture,
-notifications and content rendering are not included.
-
-## Annotation viewport adapted from Adea Dev View
-
-`packages/ui/src/components/ui/annotation-surface/` supplies the shared,
-pixel-free viewport, normalized pointer capture and keyboard start behavior for
-Adea's BrowserPane annotation adapter. That adapter is issue #718 and traces its
-region drag interaction to t3code's annotation implementation, pinned at
-`77bca8b2d76a1f42552e5eee7d277fcb1160347a`; the MIT license and copyright for
-that revision are recorded in the t3code section above. Adea's host captures a
-screenshot only when an annotation is submitted, so this shared component never
-reads or renders live pixels and receives no screenshot or permission authority.
-It owns presentation and pointer capture; the host owns normalized domain
-geometry, keyboard edits, annotation commands and capture timing.
-
-## Catalog browser translated from KiroCrew (issue #425 selected unit)
-
-`packages/ui/src/components/composites/catalog-browser/` translates the
-category, search, discover/installed, result-detail and focus-return composition
-from `website/src/pages/apps/DiscoverPage.tsx` and
-`website/src/components/appstore/CategoryRail.tsx`, pinned at KiroCrew revision
-`283e136c0f902e965a535a7c9548c57c7504fed0`.
-
-    Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-    This product includes software developed at Amazon.com, Inc.
-    (https://www.amazon.com/). Licensed under the Apache License, Version 2.0.
-
-The translated presentation keeps stable host-ordered categories, discover and
-installed views, bounded category expansion, native search, item details, and
-focus return to the selected result. `CatalogDetail` supplies a shared summary,
-action and section frame; hosts own verified records, filtering, installed
-truth, permissions, recovery, install effects and detail copy. The nearest
-donor behavior tests are `website/playwright/apps.spec.ts` and
-`website/src/test/appstoreCategories.test.ts`.
-
-KiroCrew's React/runtime, catalog transport, account and entitlement state,
-installation/execution authority, provider data and app-specific services are
-excluded. Its distinct `/apps/library` core-app launchpad is also excluded:
-this selected unit is the external verified plugin marketplace adapter, while
-Adea's #757 App Library remains a separate core-view and rail-management flow.
-
-## Scene controls adapted from Adea
-
-`packages/ui/src/components/composites/scene-controls/scene-controls.tsx` adapts
-the d-pad, jump and zoom composition, rounded scrim grouping surfaces and held-input lifecycle from
-`packages/ui/src/components/on-screen-controls.tsx` in the Adea application
-repository (https://github.com/adea-ai/adea), licensed under Apache-2.0.
-The grouping uses the shared `glass-scrim` policy and 48px button variant. The
-component reports typed pressed/released callbacks; it does not copy the host's
-synthetic keyboard events, scene placement or camera behavior.
-
 ## Windowed tree row composition translated from Terax
 
 `packages/ui/src/components/composites/tree/` translates the file-row hierarchy
@@ -950,88 +693,17 @@ React, Tauri, Hugeicons, and Terax runtime state are not included. The donor
 contains no Tree ARIA or row-focus contract, so those semantics are supplied by
 this Solid component and are checked under the packed consumer.
 
-## Prompt input and message actions translated from AI Elements and t3code
+## Binary frame renderer continuation
 
-`packages/ui/src/components/composites/prompt-input/prompt-input.tsx` and the
-`MessageAction` part in `packages/ui/src/components/ui/message/message.tsx`
-follow the part structure and names of Vercel AI Elements
-(`prompt-input.tsx`, `message.tsx`, https://elements.ai-sdk.dev), translated
-from React to Solid onto this library's InputGroup, Button and ActionButton.
+`packages/ui/src/components/layout/split-layout/geometry.ts` adapts fractional frame
+calculation from the pinned Muxy source listed above. The pane header, focus and
+separators in `split-layout.tsx` adapt the accepted Adea layout through generic
+callbacks and UI primitives, without importing application process authority.
 
-    Copyright 2023 Vercel, Inc.
-
-    Licensed under the Apache License, Version 2.0 (the "License");
-    you may not use this file except in compliance with the License.
-    You may obtain a copy of the License at
-
-        http://www.apache.org/licenses/LICENSE-2.0
-
-    Unless required by applicable law or agreed to in writing, software
-    distributed under the License is distributed on an "AS IS" BASIS,
-    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    See the License for the specific language governing permissions and
-    limitations under the License.
-
-`PromptInputControl` and the prompt card translate
-`apps/web/src/components/chat/ComposerControl.tsx` and `ComposerSurface.tsx`
-from t3code at revision `ff7aa5ace3`, under the MIT License, Copyright (c)
-2026 T3 Tools Inc., reproduced in the floating preview section above.
-
-## Conversation composites translated from T3 Code, bb and AI Elements
-
-`packages/ui/src/components/composites/work-summary/` ports the work-group
-summary sentence from bb `packages/thread-view/src/timeline-view.ts`
-(`explorationDetail`, `completedSummaryPhrase`, `activeSummaryPhrase`,
-`buildTimelineWorkSummaryLabelParts`) at revision `f5af70c`, and its overflow
-clause and failure count from t3code
-`packages/client-runtime/src/work-log/presentation.ts` (`summarizeToolGroup`,
-`toolGroupSummaryKind`) at revision `63130cf7`.
-`packages/ui/src/components/composites/turn-fold/` ports the turn-fold labels
-and unfold rules from t3code `apps/web/src/components/chat/MessagesTimeline.logic.ts`,
-`MessagesTimeline.tsx` and `TimelineWorkGroupRows.tsx` at `63130cf7`, with
-bb's live duration from `apps/app/src/components/thread/timeline/LiveDurationText.tsx`.
-`packages/ui/src/components/composites/search-results/` ports t3code
-`apps/web/src/components/chat/FileSearchResults.tsx`,
-`packages/client-runtime/src/work-log/itemDetail.ts` (`groupFileSearchResults`)
-and `packages/shared/src/paletteSearch.ts` (`splitSearchText`) at `63130cf7`.
-`packages/ui/src/components/composites/change-summary/` follows bb
-`packages/thread-view/src/file-change-summary.ts` and t3code
-`apps/web/src/components/chat/DiffStatLabel.tsx`. All are translated from
-React to Solid onto this library's Trace, Collapsible, FileTree and DiffBlock.
-
-t3code is distributed under the MIT License, Copyright (c) 2026 T3 Tools Inc.,
-reproduced in the floating preview section above. bb is distributed under the
-MIT License:
-
-    MIT License
-
-    Copyright (c) 2026 Michael Yong
-
-    Permission is hereby granted, free of charge, to any person obtaining a copy
-    of this software and associated documentation files (the "Software"), to deal
-    in the Software without restriction, including without limitation the rights
-    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-    copies of the Software, and to permit persons to whom the Software is
-    furnished to do so, subject to the following conditions:
-
-    The above copyright notice and this permission notice shall be included in all
-    copies or substantial portions of the Software.
-
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-    SOFTWARE.
-
-`packages/ui/src/components/composites/shimmer/`, `snippet/` and `commit/`
-follow the part structure and names of Vercel AI Elements (`shimmer.tsx`,
-`snippet.tsx`, `commit.tsx`, https://elements.ai-sdk.dev, Copyright 2023
-Vercel, Inc.), under the Apache License, Version 2.0 reproduced in the prompt
-input section above. Shimmer uses this library's `text-shimmer` utility in
-place of the motion library; Snippet and Commit are built on InputGroup,
-Collapsible, Avatar, Badge and ActionButton.
+The pane-drag continuation retains Adea’s nearest-edge positioning and pane-title
+gesture with typed intent, an instance-local drag payload and cancellation/removal
+checks. Header actions keep application-level commands and keyboard policy outside
+this renderer. No additional upstream source is introduced by the drag continuation.
 
 # @adea-ai/app-framework 0.77.25 published NOTICE
 
@@ -1065,5 +737,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
---- END VERBATIM UPSTREAM NOTICES ---
