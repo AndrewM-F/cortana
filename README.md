@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="design/b1-canvas/project/knowledge-review/KnowledgeAnswerProvenance.png" width="100%" alt="Cortana answering 'How do releases work?' with a cited evidence brief, the retrieval diagnostics and the four source documents it used." />
+  <img src="https://gitlab.com/adea-ai/misc/site/-/raw/main/public/assets/readme/cortana-ask.webp" width="100%" alt="Asking Cortana how releases work and getting a brief that cites each source document." />
 </p>
 
 ## Why Cortana
@@ -57,49 +57,40 @@ records.
 
 </td>
 <td width="50%">
-  <img src="design/b1-canvas/project/knowledge-review/KnowledgeDocumentChunks.png" width="100%" alt="A document open in Cortana with its indexed chunks listed beside it." />
+  <img src="https://gitlab.com/adea-ai/misc/site/-/raw/main/public/assets/readme/cortana-document.webp" width="100%" alt="Opening indexed documents one after another, each with its source, chunks and metadata." />
 </td>
 </tr>
 <tr>
 <td width="50%" valign="middle">
 
-### Memory you control
+### See how it connects
 
-Agents can propose what to remember. You approve, edit, supersede or forget each memory, and
-memories never count as a source citation.
+The knowledge graph shows how workspaces, sources and documents relate. Filter by relationship,
+origin or confidence and open any node.
 
 </td>
 <td width="50%">
-  <img src="design/b1-canvas/project/knowledge-review/SetMemoryTimeline.png" width="100%" alt="The memory timeline with a pending candidate, an active memory and approve, edit, supersede and redact actions." />
+  <img src="https://gitlab.com/adea-ai/misc/site/-/raw/main/public/assets/readme/cortana-graph.webp" width="100%" alt="Filtering the knowledge graph and opening a document node." />
 </td>
 </tr>
 <tr>
 <td width="50%" valign="middle">
 
-### Watch the whole stack
+### Hand your agents cited context
 
-See documents, chunks, cache hits, source health and the local model runtime in one place, and
-fix problems without a terminal.
-
-</td>
-<td width="50%">
-  <img src="design/b1-canvas/project/knowledge-review/IndexStackDashboard.png" width="100%" alt="The Index page: last query, managed runtimes, source sync health and live metrics." />
-</td>
-</tr>
-<tr>
-<td width="50%" valign="middle">
-
-### Local models in a few clicks
-
-Cortana checks your hardware, recommends an embedding model, downloads it and runs it for you.
-Or point it at any OpenAI-compatible endpoint.
+Agents get a small, token-bounded bundle of cited passages. They can propose what to remember;
+you approve, edit or forget each memory, and memories never count as a source.
 
 </td>
 <td width="50%">
-  <img src="design/b1-canvas/project/guided-embedding/SetEmbeddingGuidedVerified.png" width="100%" alt="Guided local model setup with the recommended embedding model installed and verified." />
+  <img src="https://gitlab.com/adea-ai/misc/site/-/raw/main/public/assets/readme/cortana-agents.webp" width="100%" alt="The context bundle an agent receives: retrieval mode, token budget and the cited documents." />
 </td>
 </tr>
 </table>
+
+Cortana also checks your hardware, recommends a local embedding model, downloads it and runs it
+for you, or you can point it at any OpenAI-compatible endpoint. The Index page shows documents,
+cache hits, source health and the model runtime in one place.
 
 ## Sources
 
@@ -120,7 +111,6 @@ cortana serve         # local HTTP API and web UI on 127.0.0.1
 cortana context "How do releases work?"   # a cited, token-bounded bundle
 ```
 
-Agents get a small, token-bounded bundle of cited evidence, with memory labeled separately.
 Shared agents use a scoped key that you can rotate or revoke. See
 [Connect Cortana over MCP](https://adea.dev/docs/cookbook/connect-cortana-over-mcp/).
 
