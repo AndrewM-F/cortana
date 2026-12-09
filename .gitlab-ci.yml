@@ -69,7 +69,7 @@ workflow:
     # explicitly armed GitHub handoff may run tag jobs; never fall back to R2.
     - if: >-
         $CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true" &&
-        $DESKTOP_GITHUB_RELEASE_ENABLED == "1"
+        $DESKTOP_GITHUB_RELEASE_ENABLED == "1" && $DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"
       auto_cancel:
         on_new_commit: none
         on_job_failure: none
