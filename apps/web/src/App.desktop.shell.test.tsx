@@ -279,7 +279,7 @@ test('desktop Help links use the native external URL bridge', async () => {
   })
   fireEvent.click(documentation)
   await waitFor(() =>
-    expect(state.openUrlCalls).toEqual(['https://github.com/adea-ai/cortana/tree/main/docs'])
+    expect(state.openUrlCalls).toEqual(['https://adea.dev/docs/reference/cortana/'])
   )
 })
 test('desktop Help links surface native browser failures', async () => {
@@ -301,7 +301,7 @@ test('desktop Help links surface native browser failures', async () => {
   await waitFor(() =>
     expect(screen.getByText('Could not open this help resource. Please try again.')).toBeTruthy()
   )
-  expect(state.openUrlCalls).toEqual(['https://github.com/adea-ai/cortana/tree/main/docs'])
+  expect(state.openUrlCalls).toEqual(['https://adea.dev/docs/reference/cortana/'])
 })
 test('desktop feedback opens the prefilled Cortana feedback form', async () => {
   render(() => <App />)
@@ -443,7 +443,7 @@ test('the utilities menu opens the identity dialog with the packaged version', a
           name: /View source/,
         })
         .getAttribute('href')
-    ).toBe('https://github.com/adea-ai/cortana')
+    ).toBe('https://gitlab.com/adea-ai/ade/cortana')
     fireEvent.click(
       within(dialog).getByRole('button', {
         name: 'Close',
