@@ -367,7 +367,7 @@ NOTICE file, its attribution is reproduced in Appendix B.
      The same portions are also published under packages/ui/public/r/src/components/.
 
 8. Adea              Apache-2.0, first party
-   https://gitlab.com/adea-ai/ade/adea
+   https://github.com/adea-ai/adea
    Revision 0322ab0
    Portions moved here from Adea itself:
      packages/ui/src/components/composites/scene-controls/
