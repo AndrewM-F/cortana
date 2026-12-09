@@ -102,7 +102,7 @@ Everything between these two markers is reproduced from the published packages.
 The file paths inside it belong to those packages, not to this repository.
 
 
-# @adea-ai/themes 0.13.19 published NOTICE
+# @adea-ai/themes 0.13.26 published NOTICE
 
 Adea Themes
 Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
@@ -263,7 +263,7 @@ upstream publishes no NOTICE file.
 Miasma's design is released under CC0-1.0. Its palette is reproduced with
 attribution; CC0 places no notice requirement on the derived values.
 
-# @adea-ai/ui 0.177.25 published dist/NOTICE
+# @adea-ai/ui 0.177.39 published dist/NOTICE
 
 Adea UI
 Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
@@ -367,7 +367,7 @@ NOTICE file, its attribution is reproduced in Appendix B.
      The same portions are also published under packages/ui/public/r/src/components/.
 
 8. Adea              Apache-2.0, first party
-   https://github.com/adea-ai/adea
+   https://gitlab.com/adea-ai/ade/adea
    Revision 0322ab0
    Portions moved here from Adea itself:
      packages/ui/src/components/composites/scene-controls/
