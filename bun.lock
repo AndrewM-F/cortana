@@ -6,7 +6,7 @@
       "name": "cortana-workspace",
       "devDependencies": {
         "@adea-ai/app-framework": "0.77.25",
-        "@adea-ai/ui": "0.177.41",
+        "@adea-ai/ui": "0.177.43",
         "@axe-core/playwright": "^4.14.0",
         "@babel/core": "^8.1.0",
         "@babel/parser": "^8.1.0",
@@ -44,7 +44,7 @@
       "dependencies": {
         "@adea-ai/app-framework": "0.77.25",
         "@adea-ai/themes": "0.13.28",
-        "@adea-ai/ui": "0.177.41",
+        "@adea-ai/ui": "0.177.43",
         "@lucide/solid": "1.86.0",
         "@solidjs/web": "2.0.4",
         "@ui-sdk/core": "0.1.0-beta.24",
@@ -85,7 +85,7 @@
 
     "@adea-ai/themes": ["@adea-ai/themes@0.13.28", "", {}, "sha512-OIAURejgG5SFa25w4b9d+gGa0tBBFIMnc7nEDB5v4y3Wlf9ICcdTVyBdVaJcxPswg+aiXGLLZ6ZfANVbblvJOA=="],
 
-    "@adea-ai/ui": ["@adea-ai/ui@0.177.41", "", { "dependencies": { "@adea-ai/themes": "^0.13.26", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@lucide/solid": "1.85.0", "@ui-sdk/core": "0.1.0-beta.24", "@ui-sdk/solid": "0.1.0-beta.24", "class-variance-authority": "^0.7.1", "cn": "^0.5.2", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.1.4", "@babel/parser": "^8.1.3", "@babel/preset-typescript": "^8.0.7", "@solidjs/web": "^2.0.4", "chart.js": "^4.6.2", "solid-js": "^2.0.4", "vite": "^8.4.1" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "chart.js", "vite"] }, "sha512-mKbSaAJSqH+Iyk5EGpcLAw8n8cvCbDwOmrCzetzIDQ2W0aIj9qhrK91PoPOjJ2tsFV3a31wXjKN6bZv3r9oxDw=="],
+    "@adea-ai/ui": ["@adea-ai/ui@0.177.43", "", { "dependencies": { "@adea-ai/themes": "^0.13.26", "@fontsource-variable/geist": "^5.3.0", "@fontsource-variable/geist-mono": "^5.3.0", "@fontsource-variable/jetbrains-mono": "^5.3.0", "@fontsource-variable/space-grotesk": "^5.3.0", "@lucide/solid": "1.86.0", "@ui-sdk/core": "0.1.0-beta.24", "@ui-sdk/solid": "0.1.0-beta.24", "class-variance-authority": "^0.7.1", "cn": "^0.5.2", "tw-animate-css": "^1.4.0" }, "peerDependencies": { "@babel/core": "^8.1.5", "@babel/parser": "^8.1.5", "@babel/preset-typescript": "^8.1.5", "@solidjs/web": "^2.0.4", "chart.js": "^4.6.2", "solid-js": "^2.0.4", "vite": "^8.4.1" }, "optionalPeers": ["@babel/core", "@babel/parser", "@babel/preset-typescript", "chart.js", "vite"] }, "sha512-k9CKHGyMrA1BdPK6K6R6TRDDlA5eNQE1SU8q0DVRnrV13IbN44y4irqaw05b1IjYLILH7wuC2/eOBeB4ttTZsQ=="],
 
     "@adea-ai/voice": ["@adea-ai/voice@0.8.11", "", { "dependencies": { "phonon-tts": "0.8.1" }, "bin": { "adea-voice-helpers": "dist/cli/helpers-cli.js" } }, "sha512-yCpnd2aJJHGj0ySiwmcUv3LjH3l0AJazt4rbQPdkwHSAZoq7tO9PT7FYM3UNULfITAZbyW3jbgTBVPGDWpIMIA=="],
 
@@ -916,8 +916,6 @@
     "yuku-parser": ["yuku-parser@0.19.0", "", { "dependencies": { "@yuku-toolchain/types": "^0.19.0", "yuku-core": "0.19.0" } }, "sha512-XrBh9ZiQK5mJVRxZBAvD6LwRyAYrK3MFtH3+onyuxFL5hFD44EC3QOmIC1FjTj6H2MMwq46/NAI+NZxLZPZgxg=="],
 
     "zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
-
-    "@adea-ai/ui/@lucide/solid": ["@lucide/solid@1.85.0", "", { "peerDependencies": { "solid-js": "^2.0.0-rc.0" } }, "sha512-blN4RgdlZcPoy2lQOWZRtIrWECDLApuP90qXsoavfPFP9zWzjITkdvjLXawECM6JPg604Ob5sVlXyUqZNaZTSQ=="],
 
     "@ampproject/remapping/@jridgewell/gen-mapping": ["@jridgewell/gen-mapping@0.3.13", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.5.0", "@jridgewell/trace-mapping": "^0.3.24" } }, "sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA=="],
 
