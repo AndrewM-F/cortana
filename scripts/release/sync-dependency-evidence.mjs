@@ -21,6 +21,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
+import { readBounded, requireEvidence, untilInterrupted } from './dependency-evidence-io.mjs'
 
 export const REGISTRY = 'https://registry.npmjs.org'
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
@@ -90,10 +91,12 @@ export function readTar(tar) {
 }
 
 /** One verified published archive: its integrity and its files. */
-export async function verifiedArchive(name, version, fetchImpl) {
-  const meta = await fetchImpl(`${REGISTRY}/${name.replace('/', '%2f')}`)
+export async function verifiedArchive(name, version, fetchImpl, signal) {
+  const request = (url) => untilInterrupted(() => fetchImpl(url, { signal }), signal)
+  const meta = await request(`${REGISTRY}/${name.replace('/', '%2f')}`)
   if (!meta.ok) throw new Error(`${name}: registry metadata returned HTTP ${meta.status}`)
-  const packument = await meta.json()
+  const metadata = await readBounded(meta, MAX_TARBALL_BYTES, name, signal)
+  const packument = JSON.parse(new TextDecoder().decode(metadata))
   if (packument?.name !== name) throw new Error(`The registry does not list ${name}`)
   const dist = packument.versions?.[version]?.dist
   if (!dist) throw new Error(`${name}@${version} is not published on ${REGISTRY}`)
@@ -101,9 +104,9 @@ export async function verifiedArchive(name, version, fetchImpl) {
   if (dist.tarball !== url) throw new Error(`${name}@${version} is not served from ${url}`)
   if (typeof dist.integrity !== 'string' || !SHA512_INTEGRITY.test(dist.integrity))
     throw new Error(`${name}@${version} has no sha512 integrity`)
-  const response = await fetchImpl(url)
+  const response = await request(url)
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
-  const bytes = new Uint8Array(await response.arrayBuffer())
+  const bytes = await readBounded(response, MAX_TARBALL_BYTES, `${name}@${version}`, signal)
   if (bytes.length === 0 || bytes.length > MAX_TARBALL_BYTES)
     throw new Error(`${name}@${version}: unexpected tarball size ${bytes.length}`)
   const actual = `sha512-${createHash('sha512').update(bytes).digest('base64')}`
@@ -187,12 +190,13 @@ export async function verifiedPins(manifests, archive) {
 }
 
 /** Every file this script owns, as it should read for the declared versions. */
-export async function syncEvidence(read, fetchImpl) {
+export async function syncEvidence(read, fetchImpl, signal) {
+  requireEvidence(signal)
   const manifests = Object.fromEntries(MANIFESTS.map((path) => [path, JSON.parse(read(path))]))
   const cache = new Map()
   const archive = (name, version) => {
     const key = `${name}@${version}`
-    if (!cache.has(key)) cache.set(key, verifiedArchive(name, version, fetchImpl))
+    if (!cache.has(key)) cache.set(key, verifiedArchive(name, version, fetchImpl, signal))
     return cache.get(key)
   }
   return {
@@ -202,15 +206,19 @@ export async function syncEvidence(read, fetchImpl) {
   }
 }
 
-const read = (path) => readFileSync(resolve(ROOT, path), 'utf8')
-
-async function main(argv) {
+export async function runEvidenceCommand(
+  argv,
+  { root = ROOT, fetchImpl = fetch, write = writeFileSync, signal } = {}
+) {
+  requireEvidence(signal)
+  const read = (path) => readFileSync(resolve(root, path), 'utf8')
   const check = argv.includes('--check')
   if (argv.some((arg) => arg !== '--check')) {
     console.error('usage: node scripts/release/sync-dependency-evidence.mjs [--check]')
     return 2
   }
-  const next = await syncEvidence(read, (url) => fetch(url))
+  const next = await syncEvidence(read, fetchImpl, signal)
+  requireEvidence(signal)
   const stale = Object.keys(next).filter((path) => next[path] !== read(path))
   if (stale.length === 0) {
     console.log('Dependency release evidence matches the declared, published versions.')
@@ -221,16 +229,28 @@ async function main(argv) {
     console.error('Run: node scripts/release/sync-dependency-evidence.mjs')
     return 1
   }
-  for (const path of stale) writeFileSync(resolve(ROOT, path), next[path])
+  // Once started, complete this write set as before. A cancellation cannot leave
+  // the lock, notice and integrity receipts at different versions.
+  for (const path of stale) write(resolve(root, path), next[path])
+  requireEvidence(signal)
   console.log(`Updated from verified registry bytes: ${stale.join(', ')}`)
   return 0
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const controller = new AbortController()
+  const stop = () => controller.abort()
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
   try {
-    process.exitCode = await main(process.argv.slice(2))
+    process.exitCode = await runEvidenceCommand(process.argv.slice(2), {
+      signal: controller.signal,
+    })
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1
+  } finally {
+    process.off('SIGINT', stop)
+    process.off('SIGTERM', stop)
   }
 }
