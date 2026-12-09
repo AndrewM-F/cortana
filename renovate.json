@@ -8,8 +8,7 @@
     "executionMode": "branch"
   },
   "lockFileMaintenance": {
-    "enabled": true,
-    "schedule": ["before 10am on monday"]
+    "enabled": true
   },
   "packageRules": [
     {
@@ -52,7 +51,7 @@
       "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: a human marks each batch ready and merges it once the gates pass.",
       "matchUpdateTypes": ["patch", "minor", "pin", "digest"],
       "groupName": "external non-major dependencies",
-      "schedule": ["after 8am and before 8pm every weekday"],
+      "schedule": ["before 10am on monday"],
       "matchPackageNames": ["!/^@adea-ai//"]
     },
     {
