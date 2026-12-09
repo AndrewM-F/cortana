@@ -131,12 +131,12 @@ test('only the hosted dispatch and publisher use the scoped GitLab environment',
 test('verification runs on the merge train and pre-train admission performs no checks', () => {
   const ci = Bun.YAML.parse(read('.gitlab-ci.yml'))
   assert.deepEqual(ci.workflow.rules, [
-    // Only the protected GitLab API may admit the release tag test-suite's fleet handoff starts.
+    // Only the protected GitLab API may admit an explicitly armed GitHub preview tag.
     // The next rule rejects every other tag before the general API/web/schedule rules.
     {
       if:
         '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true" && ' +
-        '$DESKTOP_GITHUB_RELEASE_ENABLED == "1"',
+        '$DESKTOP_GITHUB_RELEASE_ENABLED == "1" && $DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"',
       auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },
     },
     { if: '$CI_COMMIT_TAG', when: 'never' },
