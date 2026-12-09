@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.95.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.3...v0.95.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** check managed Python runtime pins before merge ([9422892](https://gitlab.com/adea-ai/ade/cortana/commit/942289231e4a250a14e72722ca1825c1a1d82d5a))
+* **ci:** verify live runtime pins and restore the upstream UI notice ([9c72dab](https://gitlab.com/adea-ai/ade/cortana/commit/9c72dab7fabd3ae66b633f75a56be302a8e86413))
+* **deps:** update adea-ai design system ([1bf4730](https://gitlab.com/adea-ai/ade/cortana/commit/1bf4730246402e7cc9b0bc82c5104d4088951caa))
+* **deps:** update external non-major dependencies ([75b5dbd](https://gitlab.com/adea-ai/ade/cortana/commit/75b5dbd74facfbddf05470ed37030a55955ab6db))
+* **release:** tag the full desktop lane from the fleet handoff ([38d56c4](https://gitlab.com/adea-ai/ade/cortana/commit/38d56c4d2a3a81f7c6cbbc4d35cf66f907625149))
+* **runtime:** follow transformers 5.25.0 in the evidence and its tests ([1d7f585](https://gitlab.com/adea-ai/ade/cortana/commit/1d7f5852b0413e056bd9ddde4506c4a8ae7e30c9))
+
+
+### Documentation
+
+* animated README clips from the current app ([5e390e3](https://gitlab.com/adea-ai/ade/cortana/commit/5e390e317f557af33fd3a2f1abe4889e3e294454))
+
+
+### Tests
+
+* **ci:** follow the workflow rule the full desktop release route uses ([f3c97de](https://gitlab.com/adea-ai/ade/cortana/commit/f3c97dea2ee58537e1c43db7fc732067ccefdf34))
+* **release:** pin the ci-templates revision the config now includes ([65e34f2](https://gitlab.com/adea-ai/ade/cortana/commit/65e34f23505be0a4dc336fbc43b2cb0b78f11df0))
+
 ## [0.95.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.2...v0.95.3) (2026-12-09)
 
 
