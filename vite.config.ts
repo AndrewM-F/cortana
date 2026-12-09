@@ -6,7 +6,7 @@ import { expectedId } from '@adea-ai/app-framework/toolchain-identity'
 const root = dirname(fileURLToPath(import.meta.url))
 const toolchain = expectedId(root)
 // A Node launcher sets the task environment without POSIX-only shell syntax.
-const prefix = `node scripts/orch-command.mjs ${toolchain} `
+const prefix = `node scripts/tooling/orch-command.mjs ${toolchain} `
 const preflight = ['orch:toolchain']
 const input = [
   { auto: true },

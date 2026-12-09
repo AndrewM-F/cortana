@@ -295,7 +295,7 @@ export type ConfiguredSourceSummary = {
   } | null
 }
 
-// Exported for scripts/wire-schema-contract.test.mjs, which reads the hand-mirrors by name.
+// Exported for scripts/checks/wire-schema-contract.test.mjs, which reads the hand-mirrors by name.
 export type IngestionStatus = {
   mode: 'manual' | 'scheduled'
   scheduled: boolean

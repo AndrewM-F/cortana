@@ -4,7 +4,7 @@
 
 A release tag runs `desktop-daily-windows` (`.gitlab-ci.yml`) on the CI-only Windows build host, the
 self-hosted shell runner tagged `adea-windows` (windows11). Hosted GitLab runners are off for the
-group. The job only calls `scripts/desktop-release-windows.ps1`, which sets up the pinned tools,
+group. The job only calls `scripts/desktop/desktop-release-windows.ps1`, which sets up the pinned tools,
 installs the locked workspace and runs the App Framework's `ci/desktop-release.sh daily` under Git
 Bash with `ADEA_APP_RENDERER=cef`. It publishes into the tag's release on
 `https://adea.dev/releases/cortana/<tag>/`:
@@ -28,13 +28,13 @@ first run. Do not describe it as a trusted or Stable-quality download.
 
 ## Install / upgrade / uninstall check
 
-`scripts/windows-install-check.ps1` checks either installer, the standalone Setup EXE or the Setup ZIP,
+`scripts/desktop/windows-install-check.ps1` checks either installer, the standalone Setup EXE or the Setup ZIP,
 on a Windows machine without clicking anything.
 Run it from an interactive desktop session (an SSH or service session has no window station for the
 renderer), for example through a scheduled task in the logged-in session:
 
 ```powershell
-$check = 'scripts\windows-install-check.ps1'
+$check = 'scripts\desktop\windows-install-check.ps1'
 & $check -Step all -Installer .\Cortana-v0.92.2-windows-x64-Setup.exe -ExpectVersion 0.92.2 `
   -UpgradeInstaller .\Cortana-v0.92.3-windows-x64-Setup.exe -UpgradeVersion 0.92.3 -Evidence .\check.jsonl
 ```

@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
 
-from scripts.benchmark_query import percentile, summarize
+from scripts.eval.benchmark_query import percentile, summarize
 
 
 def test_percentile_uses_nearest_rank_without_interpolation() -> None:

@@ -54,7 +54,7 @@ function renderShell(systemActions: () => JSX.Element = () => <span>System</span
  * on the second row and still be tabbed before the trailing group, so the
  * focus would drop to the second row and return to the first: the finding
  * #2599 recorded for the top bar's two-row layout. The browser audit
- * (`scripts/capture-m7-visuals.mjs`) proves the two orders agree on a wrapped
+ * (`scripts/eval/capture-m7-visuals.mjs`) proves the two orders agree on a wrapped
  * bar; this test keeps the structure that makes them agree.
  */
 test('the header keeps its controls in the order the bar draws them', async () => {

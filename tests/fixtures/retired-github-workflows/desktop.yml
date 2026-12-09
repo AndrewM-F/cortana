@@ -59,7 +59,7 @@ jobs:
               apps/web/src/*.test.ts|apps/web/src/*.test.tsx) return 1 ;;
             esac
             case "$1" in
-              .github/workflows/desktop.yml|bun.lock|package.json|Cargo.toml|Cargo.lock|rust-toolchain.toml|.mise.toml|.github/code-foundry.yml|CHANGELOG.md|pyproject.toml|uv.lock|vite.config.ts|vite.config.mts|tsconfig.json|.npmrc|README.md|LICENSE|scripts/prepare-desktop-resources.mjs|scripts/backup-restore-drill.sh|scripts/desktop-cache.test.mjs|scripts/desktop-electrobun-workflow.test.mjs|scripts/release-workflow.test.mjs|scripts/knowledge-accessibility-acceptance.mjs|scripts/knowledge-accessibility-browser.mjs|scripts/knowledge-accessibility-browser.test.mjs|scripts/knowledge-accessibility-matrix.mjs|scripts/knowledge-accessibility-matrix.test.mjs|scripts/static-web-server.mjs|scripts/static-web-server.test.mjs)
+              .github/workflows/desktop.yml|bun.lock|package.json|Cargo.toml|Cargo.lock|rust-toolchain.toml|.mise.toml|.github/code-foundry.yml|CHANGELOG.md|pyproject.toml|uv.lock|vite.config.ts|vite.config.mts|tsconfig.json|.npmrc|README.md|LICENSE|scripts/desktop/prepare-desktop-resources.mjs|scripts/ops/backup-restore-drill.sh|scripts/ci/desktop-cache.test.mjs|scripts/ci/desktop-electrobun-workflow.test.mjs|scripts/release/release-workflow.test.mjs|scripts/eval/knowledge-accessibility-acceptance.mjs|scripts/eval/knowledge-accessibility-browser.mjs|scripts/eval/knowledge-accessibility-browser.test.mjs|scripts/eval/knowledge-accessibility-matrix.mjs|scripts/eval/knowledge-accessibility-matrix.test.mjs|scripts/desktop/static-web-server.mjs|scripts/desktop/static-web-server.test.mjs)
                 return 0
                 ;;
             esac
@@ -85,7 +85,7 @@ jobs:
           worktree_setup=false
           while IFS= read -r -d '' path; do
             case "$path" in
-              scripts/setup-worktree.sh|scripts/setup-worktree.test.mjs|scripts/test-cargo-worktree-isolation.sh)
+              scripts/ops/setup-worktree.sh|scripts/ops/setup-worktree.test.mjs|scripts/ops/test-cargo-worktree-isolation.sh)
                 worktree_setup=true
                 ;;
             esac
@@ -113,7 +113,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       - name: Build tiny Cargo crate in two isolated checkout roots
-        run: bash scripts/test-cargo-worktree-isolation.sh
+        run: bash scripts/ops/test-cargo-worktree-isolation.sh
 
   # The desktop bridge (apps/desktop/core) is its own Cargo workspace. Its
   # dependency audit, tests and clippy run as independent jobs so one failure

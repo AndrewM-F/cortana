@@ -10,7 +10,7 @@ from types import ModuleType
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "evaluate-code-retrieval.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "eval" / "evaluate-code-retrieval.py"
 
 
 @pytest.fixture

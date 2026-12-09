@@ -75,8 +75,8 @@ const lintEffect = Effect.gen(function* () {
         ['bun', ['apps/web/tooling/generate-ui-tailwind-sources.ts']],
         ['oxlint', ['--deny-warnings']],
       ]),
-      chain([['bun', ['scripts/check-web-ui-contract.mjs']]]),
-      chain([['bun', ['scripts/check-privacy.mjs']]]),
+      chain([['bun', ['scripts/checks/check-web-ui-contract.mjs']]]),
+      chain([['bun', ['scripts/checks/check-privacy.mjs']]]),
       chain([['knip', []]]),
     ],
     { concurrency: 'unbounded' }

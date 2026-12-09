@@ -205,7 +205,7 @@ release-consistency-guard:
   script:
     # This job sets its own empty before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
-    - python3 scripts/check-release-consistency.py
+    - python3 scripts/release/check-release-consistency.py
 
 # The unit job's eval lane (cargo test --test evaluation) is part of rust-test, and its web lane
 # (apps/web build) is the build job, so CI skips both here and runs each once.
@@ -221,13 +221,13 @@ unit:
     - when: never
   variables:
     UNIT_LANE_SKIP: eval web
-    # scripts/run-js-tests.mjs writes one file per test group and the pytest lane one more.
+    # scripts/ci/run-js-tests.mjs writes one file per test group and the pytest lane one more.
     CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
   # GitLab replaces a job's script list instead of merging it, so the lane the shared bun template
   # defines is referenced verbatim and the provenance gate is the one addition to it.
   script:
     - !reference [.adea-bun-lane, script]
-    - bun scripts/check-provenance.mjs
+    - bun scripts/checks/check-provenance.mjs
   artifacts:
     when: always
     expire_in: 7 days
@@ -248,9 +248,9 @@ rust-test:
     RUST_TEST_THREADS: '2'
     CORTANA_JUNIT_DIR: $CI_PROJECT_DIR/junit-reports
   # The template's command, through a wrapper that also writes the JUnit report cargo cannot
-  # (scripts/cargo-test-junit.sh). The log and the exit status are cargo's own.
+  # (scripts/ci/cargo-test-junit.sh). The log and the exit status are cargo's own.
   script:
-    - scripts/cargo-test-junit.sh rust-test --workspace --locked
+    - scripts/ci/cargo-test-junit.sh rust-test --workspace --locked
   artifacts:
     when: always
     expire_in: 7 days
@@ -304,7 +304,7 @@ desktop-core-test:
     # This job sets its own before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    # node runs the JUnit converter (scripts/libtest-junit.mjs); bun runs the desktop bridge suite.
+    # node runs the JUnit converter (scripts/ci/libtest-junit.mjs); bun runs the desktop bridge suite.
     - mise install --yes rust node bun
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
@@ -324,7 +324,7 @@ desktop-core-test:
     # looks, and runs that file.
     - |
       failed=""
-      scripts/cargo-test-junit.sh desktop-core-test --manifest-path apps/desktop/core/Cargo.toml --locked || failed="$failed desktop-core-test"
+      scripts/ci/cargo-test-junit.sh desktop-core-test --manifest-path apps/desktop/core/Cargo.toml --locked || failed="$failed desktop-core-test"
       built="${CARGO_TARGET_DIR:-$CI_PROJECT_DIR/target}/debug"
       if cargo build --manifest-path apps/desktop/core/Cargo.toml --locked --bin cortana-desktop-bridge &&
         mkdir -p apps/desktop/core/target/debug target/debug &&
@@ -372,7 +372,7 @@ hardware-linux-x64:
     # This job sets its own before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    # node runs the JUnit converter (scripts/libtest-junit.mjs).
+    # node runs the JUnit converter (scripts/ci/libtest-junit.mjs).
     - mise install --yes rust node
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
@@ -382,9 +382,9 @@ hardware-linux-x64:
     # Every suite runs, whatever the others did; the job fails at the end if any of them failed.
     - |
       failed=""
-      scripts/cargo-test-junit.sh hardware-core -p cortana-core hardware::tests --lib --locked || failed="$failed hardware-core"
-      scripts/cargo-test-junit.sh hardware-cli -p cortana --test hardware_cli --locked || failed="$failed hardware-cli"
-      scripts/cargo-test-junit.sh hardware-runtime-bootstrap -p cortana --test runtime_bootstrap_cli --locked || failed="$failed hardware-runtime-bootstrap"
+      scripts/ci/cargo-test-junit.sh hardware-core -p cortana-core hardware::tests --lib --locked || failed="$failed hardware-core"
+      scripts/ci/cargo-test-junit.sh hardware-cli -p cortana --test hardware_cli --locked || failed="$failed hardware-cli"
+      scripts/ci/cargo-test-junit.sh hardware-runtime-bootstrap -p cortana --test runtime_bootstrap_cli --locked || failed="$failed hardware-runtime-bootstrap"
       if [ -n "$failed" ]; then echo "Failed suites:$failed"; exit 1; fi
 
 # Fleet qualification dispatches the reviewed test jobs. Run backend checks in product CI.
@@ -446,7 +446,7 @@ publish:
       missing=$(for p in $pkgs; do dpkg -s "$p" >/dev/null 2>&1 || printf ' %s' "$p"; done)
       if [ -n "$missing" ]; then
         echo "installing user packages:$missing"
-        bash scripts/linux-user-packages.sh $missing
+        bash scripts/desktop/linux-user-packages.sh $missing
         . "$BASH_ENV"
       fi
       if ! command -v aws >/dev/null; then
@@ -497,7 +497,7 @@ desktop-daily-linux:
 
 # The MLX sidecar, compiled and sealed on the Mac runner before the daily. It is a separate job on
 # purpose: the compile gets no release credentials, no context and its own isolated homes
-# (scripts/prepare-mlx-release-workspace.sh), and it hands on one closed, sealed workspace. The daily
+# (scripts/release/prepare-mlx-release-workspace.sh), and it hands on one closed, sealed workspace. The daily
 # imports it and never rebuilds it.
 desktop-prepare-mlx:macos:
   extends: [.adea-macos, .desktop-release-lane]
@@ -507,7 +507,7 @@ desktop-prepare-mlx:macos:
     CORTANA_MLX_EXPORT: $CI_PROJECT_DIR/cortana-mlx-export
   script:
     - !reference [.adea-qualification-guard, script]
-    - bash scripts/prepare-mlx-release-workspace.sh
+    - bash scripts/release/prepare-mlx-release-workspace.sh
     - printf 'CORTANA_MLX_PREPARE_JOB_ID=%s\n' "$CI_JOB_ID" > "$CORTANA_MLX_EXPORT/producer.env"
   artifacts:
     paths: [cortana-mlx-export/]
@@ -516,7 +516,7 @@ desktop-prepare-mlx:macos:
     expire_in: 1 day
 
 # The macOS arm64 daily. The MLX workspace is carried in from the job above at the fixed path
-# scripts/mlx-handoff.mjs requires, so the daily imports the sealed runtime instead of rebuilding it.
+# scripts/release/mlx-handoff.mjs requires, so the daily imports the sealed runtime instead of rebuilding it.
 desktop-daily:macos-arm64:
   extends: [.adea-macos, .desktop-release-lane]
   timeout: 180m
@@ -539,7 +539,7 @@ desktop-daily:macos-arm64:
       test -f "$handoff/producer.env"
       test ! -L "$handoff/producer.env"
       cmp -s "$handoff/producer.env" <(printf 'CORTANA_MLX_PREPARE_JOB_ID=%s\n' "$CORTANA_MLX_PREPARE_JOB_ID")
-      node scripts/mlx-handoff.mjs verify "$CI_PROJECT_DIR" "$handoff/cortana-mlx"
+      node scripts/release/mlx-handoff.mjs verify "$CI_PROJECT_DIR" "$handoff/cortana-mlx"
       rm -rf /tmp/cortana-mlx-input
       mkdir -m 700 /tmp/cortana-mlx-input
       mv "$handoff/cortana-mlx" "$CORTANA_MLX_STAGE_WORKSPACE"
@@ -587,7 +587,7 @@ desktop-stable:
 
 # The Windows x64 daily (cortana#214, cortana#216) on the CI-only Windows build host (windows11, the
 # shell runner tagged adea-windows; hosted GitLab runners are off for the group). A thin wrapper:
-# scripts/desktop-release-windows.ps1 hands the release to the framework's adea-desktop-release under
+# scripts/desktop/desktop-release-windows.ps1 hands the release to the framework's adea-desktop-release under
 # Git Bash, which builds the CEF package and publishes Cortana-<tag>-windows-x64-Setup.zip, the
 # .tar.zst update archive, daily-windows-x64.json and archive-receipt-windows-x64.json into the tag's
 # release. UNSIGNED (no Authenticode certificate yet, #320); the receipt records signed=false.
@@ -607,7 +607,7 @@ desktop-daily-windows:
       if ($env:SHADOW_EXPECTED_SHA) { throw 'qualification: this PowerShell job is not a fleet test' }
     - |
       $ErrorActionPreference = 'Stop'
-      & .\scripts\desktop-release-windows.ps1
+      & .\scripts\desktop\desktop-release-windows.ps1
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   artifacts:
     when: always
@@ -649,7 +649,7 @@ desktop-github-installers:
 
 # The unsigned Windows x64 standalone EXE candidate (cortana#216), on the CI-only Windows build host
 # (windows11, the shell runner tagged adea-windows). It builds the exact protected main commit with
-# scripts/stage-windows-exe-candidate.ps1 and keeps the EXE, the update archive and their byte
+# scripts/desktop/stage-windows-exe-candidate.ps1 and keeps the EXE, the update archive and their byte
 # receipt as job artifacts. It publishes nothing and holds no release credentials: the protected
 # release variables a main pipeline carries are removed before the build starts, and the script
 # refuses to run if any is still set. Start it with a web or API pipeline on main that passes
@@ -676,7 +676,7 @@ windows-exe-candidate:
       foreach ($name in @('CLOUDFLARE_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'DESKTOP_UPDATE_SIGNING_KEY_B64', 'CORTANA_ADDON_SIGNING_KEY_B64', 'GITLAB_RELEASE_TOKEN', 'GITLAB_EVIDENCE_TOKEN', 'NPM_ID_TOKEN', 'NPM_TOKEN')) {
         Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
       }
-      & .\scripts\stage-windows-exe-candidate.ps1 -OutputDirectory (Join-Path $env:CI_PROJECT_DIR 'windows-exe-candidate')
+      & .\scripts\desktop\stage-windows-exe-candidate.ps1 -OutputDirectory (Join-Path $env:CI_PROJECT_DIR 'windows-exe-candidate')
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   artifacts:
     when: on_success

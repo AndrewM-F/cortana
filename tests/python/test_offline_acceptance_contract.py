@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
 
-from scripts.offline_acceptance_contract import (
+from scripts.eval.offline_acceptance_contract import (
     DOCUMENT,
     MEMORY_CONTENT,
     MEMORY_TITLE,

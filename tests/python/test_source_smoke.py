@@ -1,4 +1,4 @@
-"""Deterministic regression tests for scripts/source-smoke.sh.
+"""Deterministic regression tests for scripts/ops/source-smoke.sh.
 
 The smoke probe invokes a fake Cortana binary that records its arguments, so
 the tests assert the generated commands without touching a real connector,
@@ -49,7 +49,7 @@ sources = [
 ]
 """
 
-SMOKE_SCRIPT = Path(__file__).parents[2] / "scripts" / "source-smoke.sh"
+SMOKE_SCRIPT = Path(__file__).parents[2] / "scripts" / "ops" / "source-smoke.sh"
 
 pytestmark = pytest.mark.smoke
 

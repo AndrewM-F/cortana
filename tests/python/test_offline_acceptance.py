@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 spec = importlib.util.spec_from_file_location(
-    "offline_acceptance", Path(__file__).parents[2] / "scripts" / "offline_acceptance.py"
+    "offline_acceptance", Path(__file__).parents[2] / "scripts" / "eval" / "offline_acceptance.py"
 )
 assert spec and spec.loader
 module = importlib.util.module_from_spec(spec)
@@ -96,7 +96,7 @@ def test_container_is_removed_even_when_failure_log_collection_fails(
     import json
     import sys
 
-    sys.path.insert(0, str(Path(__file__).parents[2] / "scripts"))
+    sys.path.insert(0, str(Path(__file__).parents[2] / "scripts" / "eval"))
     monkeypatch.setattr(module, "verify_model", lambda *args: None)
     monkeypatch.setattr(module, "architecture", lambda: "arm64")
     monkeypatch.setattr(module, "host_container_user", lambda: "1234:5678")

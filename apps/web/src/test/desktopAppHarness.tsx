@@ -1,7 +1,7 @@
 // Shared harness for the desktop App suites (App.desktop.*.test.tsx): the mocked
 // desktop API and its recorded state, the per-test reset, fixtures and the
 // navigation helpers. Importing it registers the API module mock, so each suite
-// runs in its own Bun process (see scripts/run-js-tests.mjs).
+// runs in its own Bun process (see scripts/ci/run-js-tests.mjs).
 import { isActionDisabled } from './actionState'
 import { act } from './act'
 import { afterEach, expect, mock } from 'bun:test'

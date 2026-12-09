@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-SCRIPT = Path(__file__).parents[2] / "scripts" / "check-release-version.py"
+SCRIPT = Path(__file__).parents[2] / "scripts" / "release" / "check-release-version.py"
 SPEC = importlib.util.spec_from_file_location("check_release_version", SCRIPT)
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)

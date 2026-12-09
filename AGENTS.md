@@ -41,7 +41,7 @@ This repository keeps none of it.
 - Use shared controls for interactive elements. Do not import or re-export the bare shared `Button`; use `ActionButton` or an interactive `ListRow` for actions. Every app-rendered shared `ActionButton` (including aliases, local re-exports, and values passed through an `as` prop) and every interactive `ListRow` (`as="button"`, `as="a"`, or with `onClick`) must have a helpful explicit `tooltip` prop; punctuation-only placeholders and prop spreads do not satisfy this help contract. Shared compound controls such as `SideRail` own their own help. A semantic shared `FieldSet` needs a shared `FieldLegend` child or explicit `aria-label`/`aria-labelledby`; use the shared `FieldGroup` for layout-only grouping. Do not add raw interactive HTML controls (including `<details>` and `<summary>`) or dynamically select native controls.
 - Let `@adea-ai/ui` own theme tokens and shared component visuals. App CSS may style native domain content and layout with shared tokens; it must not redefine theme tokens or visually restyle shared components through custom classes or `data-slot` selectors. Do not set padding or block sizing on shared controls; choose their shared size variant. Keep width and flex placement in the app layout, and keep a shared control's root display mode; put grid/block/flex arrangement on an inner domain wrapper. A contextual `display: none` may hide a shared control when needed.
 - Do not use JSX inline styles or `classList` in the application; use shared layout primitives for geometry and static object-form classes for conditional classes. Do not weaken shared UI rules in overrides or add class exemptions. The rules above are the contract.
-- Run `bun scripts/check-web-ui-contract.mjs`, `bun test scripts/check-web-ui-contract.test.mjs`, and `bunx oxlint --deny-warnings apps/web/src` when changing the web UI or its contract.
+- Run `bun scripts/checks/check-web-ui-contract.mjs`, `bun test scripts/checks/check-web-ui-contract.test.mjs`, and `bunx oxlint --deny-warnings apps/web/src` when changing the web UI or its contract.
 
 ## Solid 2 and ui-sdk
 
@@ -111,8 +111,8 @@ Themes owns palettes and provenance. Cortana owns domain behavior and app layout
 Follow the Shared web UI and theme section above.
 
 For visual or interaction changes, build and preview the production web app, then
-follow that document's `scripts/capture-m7-visuals.mjs` and
-`node scripts/e2e-journeys.mjs` instructions. Retain its dark-theme, breakpoint,
+follow that document's `scripts/eval/capture-m7-visuals.mjs` and
+`node scripts/eval/e2e-journeys.mjs` instructions. Retain its dark-theme, breakpoint,
 keyboard, zoom, contrast and Axe coverage. The M7 visual workflow exercises Chromium
 and WebKit. Browser demo evidence does not establish packaged native acceptance.
 
@@ -204,9 +204,9 @@ rules, so a paid plan is not required:
 - **Files:** `file-policy` rejects tracked files over 5 MB and secret-looking names. Add `files` to
   `ADEA_REPO_SHAPE_SKIP` only for a repository whose large files are the product.
 
-Run `scripts/preflight` before `but push` to catch these locally. `scripts/doctor` checks the
-local Git, GitButler and glab setup; `scripts/sync-repos` pulls clean checkouts and repairs broken
-GitButler workspaces without touching dirty or unpushed work. `scripts/install-hooks` installs the
+Run `scripts/ops/preflight` before `but push` to catch these locally. `scripts/ops/doctor` checks the
+local Git, GitButler and glab setup; `scripts/ops/sync-repos` pulls clean checkouts and repairs broken
+GitButler workspaces without touching dirty or unpushed work. `scripts/ops/install-hooks` installs the
 same commit-msg and pre-push checks in the global hooks directory (it backs up existing hooks).
 `scripts/new-project` creates a project from the template and prints its settings-registry entry.
 

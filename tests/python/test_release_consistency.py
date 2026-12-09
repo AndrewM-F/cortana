@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "check-release-consistency.py"
+SCRIPT = ROOT / "scripts" / "release" / "check-release-consistency.py"
 
 spec = importlib.util.spec_from_file_location("check_release_consistency", SCRIPT)
 assert spec is not None and spec.loader is not None

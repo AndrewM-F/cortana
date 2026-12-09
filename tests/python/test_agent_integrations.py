@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-INSTALLER = ROOT / "scripts" / "install-agent-integrations.sh"
+INSTALLER = ROOT / "scripts" / "ops" / "install-agent-integrations.sh"
 
 pytestmark = pytest.mark.integration
 

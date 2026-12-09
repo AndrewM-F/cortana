@@ -33,10 +33,12 @@ packages = ["src/cortana"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# Keep independently reviewed Test Suite vendor bytes unchanged. The Cortana
-# wrapper and its tests remain covered by this repository's formatter and lint.
+# Keep independently reviewed Test Suite vendor bytes and the template-managed
+# shared scripts unchanged: the template owns their bytes. The Cortana wrapper
+# and its tests remain covered by this repository's formatter and lint.
 extend-exclude = [
   ".agents",
+  "scripts/tests/test_shared_scripts.py",
   "scripts/release/hosted-envelope/hosted_desktop_release.py",
   "scripts/release/hosted-envelope/hosted_release_admission.py",
   "scripts/release/hosted-envelope/hosted_release_envelope.py",

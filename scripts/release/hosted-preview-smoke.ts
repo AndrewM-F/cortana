@@ -63,7 +63,7 @@ if (mode === '--launch') {
     } else if (process.platform === 'linux') {
       const launch = (file: string) =>
         command('bash', [
-          'scripts/run-linux-desktop-smoke-session.sh',
+          'scripts/desktop/run-linux-desktop-smoke-session.sh',
           process.execPath,
           'scripts/release/hosted-preview-smoke.ts',
           '--launch',
@@ -85,7 +85,7 @@ if (mode === '--launch') {
         '-NoProfile',
         '-NonInteractive',
         '-File',
-        'scripts/windows-install-check.ps1',
+        'scripts/desktop/windows-install-check.ps1',
         '-Step',
         'all',
         '-Installer',

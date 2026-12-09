@@ -4,7 +4,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$scriptPath = Join-Path $RepositoryRoot 'scripts/restore-windows-source.ps1'
+$scriptPath = Join-Path $RepositoryRoot 'scripts/desktop/restore-windows-source.ps1'
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)

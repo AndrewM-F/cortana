@@ -25,8 +25,8 @@
     "release:cut": "bun node_modules/@adea-ai/app-framework/dist/cli/release-cut-cli.js",
     "release:promote": "bun node_modules/@adea-ai/app-framework/dist/cli/release-promote-cli.js",
     "release:finalize": "bun node_modules/@adea-ai/app-framework/dist/cli/release-finalize-cli.js",
-    "release:preflight": "bash ../../scripts/desktop-release-hooks.sh preflight",
-    "release:extend-plan": "bash ../../scripts/desktop-release-hooks.sh extend-plan",
+    "release:preflight": "bash ../../scripts/desktop/desktop-release-hooks.sh preflight",
+    "release:extend-plan": "bash ../../scripts/desktop/desktop-release-hooks.sh extend-plan",
     "channels:check": "adea-release channel-rollout release-policy/channel-rollout.json check",
     "channels:rehearse": "adea-release channel-rollout release-policy/channel-rollout.json rehearse"
   },
