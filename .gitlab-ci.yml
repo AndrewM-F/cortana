@@ -10,7 +10,7 @@ include:
       - templates/python.yml
   - project: adea-ai/misc/ci-templates
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
-    ref: 5d4e2f65923947df32f000199d4b390899c82f89
+    ref: 8f3ac91d4c746d74fe51a283d5b90e025eb1797e
     file:
       - templates/release.yml
       - templates/desktop-github-preview.yml
@@ -49,10 +49,10 @@ update-from-main:
 release:
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
-    RELEASE_TOOLING_REF: '5d4e2f65923947df32f000199d4b390899c82f89'
+    RELEASE_TOOLING_REF: '8f3ac91d4c746d74fe51a283d5b90e025eb1797e'
   script:
     - |
-      [ "${RELEASE_TOOLING_REF:-}" = "5d4e2f65923947df32f000199d4b390899c82f89" ] ||
+      [ "${RELEASE_TOOLING_REF:-}" = "8f3ac91d4c746d74fe51a283d5b90e025eb1797e" ] ||
         { echo 'Release tooling ref does not match the reviewed helper'; exit 1; }
     - !reference [.release-please, script]
 
@@ -69,7 +69,7 @@ workflow:
     # explicitly armed GitHub handoff may run tag jobs; never fall back to R2.
     - if: >-
         $CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true" &&
-        $DESKTOP_GITHUB_RELEASE_ENABLED == "1" && $DESKTOP_GITHUB_UNSIGNED_PREVIEW == "1"
+        $DESKTOP_GITHUB_RELEASE_ENABLED == "1"
       auto_cancel:
         on_new_commit: none
         on_job_failure: none
