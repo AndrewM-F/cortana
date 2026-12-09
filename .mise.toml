@@ -24,3 +24,7 @@ run = "scripts/mr"
 [tasks.hooks]
 description = "Install the shared commit-msg and pre-push hooks"
 run = "scripts/install-hooks"
+
+[tasks.backend-check]
+description = "Check the backend map, Effect boundaries and declared backend commands"
+run = "scripts/check-backend"
