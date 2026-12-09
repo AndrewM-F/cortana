@@ -10,14 +10,14 @@ runtime with a Python connector package, a Solid web app, and an Electrobun desk
 All Adea documentation lives in `adea-ai/misc/docs` and is published at <https://adea.dev/docs/>.
 This repository keeps none of it.
 
-- Do not create a `docs/` directory, a Markdown page, an ADR, a plan or a runbook here. Write the
-  page in the docs repository, in its own merge request, and link it from here.
-- The README says what the repository is, how to build and test it, and links to the docs page that
+- Do not add a documentation page, ADR, plan or runbook here. Write it in the docs repository, in
+  its own merge request, and link it from here.
+- The README says what the repository is, how to build and test it, and links the docs page that
   covers it. Nothing else belongs in it.
 - A code comment explains why a line is the way it is when the code cannot say it. Anything longer
   is a docs page.
-- The only files outside the README are machine-read inputs and dated audit records, and each one
-  names the script, test or issue that reads it. Do not add one otherwise.
+- `docs/` may hold machine-read inputs, dated audit records and internal runbooks only. Its
+  `README.md` says which they are and points at <https://adea.dev/docs/>. Do not add a page there.
 - If a fact is not read by a machine and is not an audit record, do not write it down. Prefer
   deleting stale documentation to updating it.
 
