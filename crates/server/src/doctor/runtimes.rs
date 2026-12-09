@@ -200,6 +200,52 @@ mod tests {
     use super::*;
     use crate::supervisor::RuntimeChildStatus;
 
+    struct FixtureListener {
+        socket: Option<tokio::net::TcpListener>,
+        closed: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl FixtureListener {
+        async fn bind() -> (
+            Self,
+            std::net::SocketAddr,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let (closed, observed) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    socket: Some(socket),
+                    closed: Some(closed),
+                },
+                address,
+                observed,
+            )
+        }
+    }
+
+    impl axum::serve::Listener for FixtureListener {
+        type Io = tokio::net::TcpStream;
+        type Addr = std::net::SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            axum::serve::Listener::accept(self.socket.as_mut().unwrap()).await
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.socket.as_ref().unwrap().local_addr()
+        }
+    }
+
+    impl Drop for FixtureListener {
+        fn drop(&mut self) {
+            // Observe this fixture's socket closing, not whether a later listener reused its port.
+            drop(self.socket.take());
+            let _ = self.closed.take().unwrap().send(());
+        }
+    }
+
     fn config(data: &std::path::Path) -> crate::config::Config {
         let mut config = crate::config::Config {
             data_dir: data.to_path_buf(),
@@ -384,8 +430,7 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let (listener, address, mut listener_closed) = FixtureListener::bind().await;
         std::fs::write(&ledger, serde_json::to_vec(&serde_json::json!({"owner":"Doctor embedding ordering regression","state":"listening","address":address.to_string()})).unwrap()).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
@@ -438,7 +483,10 @@ mod tests {
         let healthy = super::super::inspect(&config_path).await;
         let _ = stop.send(());
         server.await.unwrap();
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(
+            listener_closed.try_recv().is_ok(),
+            "fixture socket must close"
+        );
         std::fs::write(&ledger, br#"{"owner":"Doctor embedding ordering regression","state":"stopped_joined_port_closed"}"#).unwrap();
         assert_eq!(
             codes,
@@ -493,8 +541,7 @@ mod tests {
                 Json(serde_json::json!({"model":if selected.load(Ordering::SeqCst) { alias } else { "wrong-model".into() }, "results":[{"index":0,"relevance_score":0.5}]}))
             }
         }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let (listener, address, mut listener_closed) = FixtureListener::bind().await;
         std::fs::write(&ledger, serde_json::to_vec(&serde_json::json!({"owner":"Doctor rerank regression","state":"listening","address":address.to_string()})).unwrap()).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
@@ -536,7 +583,10 @@ mod tests {
         let healthy = inspect_with_probe(&config, async { Some(true) }).await;
         let _ = stop.send(());
         server.await.unwrap();
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(
+            listener_closed.try_recv().is_ok(),
+            "fixture socket must close"
+        );
         std::fs::write(
             &ledger,
             br#"{"owner":"Doctor rerank regression","state":"stopped_joined_port_closed"}"#,
