@@ -37,6 +37,10 @@ const MAX_TARBALL_BYTES = 64 * 1024 * 1024
 const MARKER = '// x-release-please-version'
 const WEB_WORKSPACE = { path: 'apps/web', name: '@cortana/web' }
 const NOTICE_HEADER = /^# (@adea-ai\/[a-z0-9-]+) (\S+) published (\S+)$/gm
+// The gate in scripts/checks/check-provenance.mjs exempts the reproduced notices from its path
+// check between these two markers, so a regeneration has to keep both of them (cortana#215).
+const VERBATIM_BEGIN = '--- BEGIN VERBATIM UPSTREAM NOTICES ---'
+const VERBATIM_END = '--- END VERBATIM UPSTREAM NOTICES ---'
 const RECEIPT = 'scripts/release/release-package-pins.json'
 const PINNED_PACKAGES = ['@adea-ai/app-framework', '@adea-ai/app-framework-release-tools']
 
@@ -145,6 +149,11 @@ export function restoreReleaseMarker(lock, webVersion) {
 export async function regenerateNotice(notice, manifests, archive) {
   const headers = [...notice.matchAll(NOTICE_HEADER)]
   if (headers.length === 0) throw new Error('NOTICE has no published package sections')
+  // Everything from the end marker on belongs to the file, not to the reproduced region.
+  const endMarker = notice.indexOf(VERBATIM_END)
+  if (notice.includes(VERBATIM_BEGIN) && endMarker === -1)
+    throw new Error('NOTICE opens the verbatim notice region without closing it')
+  const regionEnd = endMarker === -1 ? notice.length : endMarker
   let out = notice.slice(0, headers[0].index)
   for (const [index, header] of headers.entries()) {
     const [, name, , file] = header
@@ -152,13 +161,16 @@ export async function regenerateNotice(notice, manifests, archive) {
     const { files } = await archive(name, version)
     const body = files.get(`package/${file}`)
     if (body === undefined) throw new Error(`${name}@${version} does not publish ${file}`)
-    const end = index + 1 < headers.length ? headers[index + 1].index : notice.length
+    const end = index + 1 < headers.length ? headers[index + 1].index : regionEnd
     const old = notice.slice(header.index + header[0].length, end)
     // Keep the blank lines that separate this section from the next one exactly as they are.
     const gap = index + 1 < headers.length ? /\n*$/.exec(old)[0] : ''
     const text = new TextDecoder().decode(body).replace(/\n+$/, '')
     out += `# ${name} ${version} published ${file}\n\n${text}\n${gap.length > 1 ? gap.slice(1) : ''}`
-    if (index + 1 === headers.length && !out.endsWith('\n')) out += '\n'
+    if (index + 1 === headers.length) {
+      if (!out.endsWith('\n')) out += '\n'
+      if (endMarker !== -1) out += `\n${VERBATIM_END}\n`
+    }
   }
   return out
 }
