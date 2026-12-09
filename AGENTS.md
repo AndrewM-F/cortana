@@ -203,9 +203,9 @@ rules, so a paid plan is not required:
 - **Files:** `file-policy` rejects tracked files over 5 MB and secret-looking names. Add `files` to
   `ADEA_REPO_SHAPE_SKIP` only for a repository whose large files are the product.
 
-Run `scripts/ops/preflight` before `but push` to catch these locally. `scripts/ops/doctor` checks the
-local Git, GitButler and glab setup; `scripts/ops/sync-repos` pulls clean checkouts and repairs broken
-GitButler workspaces without touching dirty or unpushed work. `scripts/ops/install-hooks` installs the
+Run `scripts/preflight` before `but push` to catch these locally. `scripts/doctor` checks the
+local Git, GitButler and glab setup; `scripts/sync-repos` pulls clean checkouts and repairs broken
+GitButler workspaces without touching dirty or unpushed work. `scripts/install-hooks` installs the
 same commit-msg and pre-push checks in the global hooks directory (it backs up existing hooks).
 The template repository's new-project script creates a project from the template and prints its
 settings-registry entry.
