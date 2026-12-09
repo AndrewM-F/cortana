@@ -165,7 +165,7 @@ import type {
 } from './types'
 import { useDesktopForeground } from './lib/foreground'
 import { createBoundedCache } from './lib/boundedCache'
-import { NEW_ISSUE_URL, PROJECT_URL } from './lib/project'
+import { NEW_ISSUE_URL, PROJECT_URL, PUBLIC_RELEASES_URL } from './lib/project'
 import './shadcn.css'
 const loadSettingsView = () => import('./components/SettingsView')
 // Only the graph view merges graph pages, so the merge code loads with it.
@@ -500,7 +500,8 @@ function CortanaApplication() {
       confirm(
         `Install signed Cortana ${expectedVersion} and restart? The signature is verified first.`
       ),
-    openExternal: (url: string) => openExternal(url),
+    // Browse public releases without changing the updater's trust identity.
+    openExternal: () => openExternal(PUBLIC_RELEASES_URL),
     onStatus: setDesktopUpdate,
     isDesktopRuntime: () => isDesktopApp,
     pollIntervalMs: pollIntervals.updateDialogMs,
