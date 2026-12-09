@@ -14,7 +14,7 @@ import {
   utilitiesTrigger,
 } from './test/desktopAppHarness'
 
-test('the shared updater release link uses the native URL bridge', async () => {
+test('the shared updater opens public GitHub releases through the native URL bridge', async () => {
   const originalError = state.openUrlError
   state.openUrlError = new Error('browser unavailable')
   try {
@@ -25,7 +25,7 @@ test('the shared updater release link uses the native URL bridge', async () => {
     await openUpdaterFromMenu()
     fireEvent.click(await screen.findByRole('button', { name: 'View releases' }))
     await waitFor(() =>
-      expect(state.openUrlCalls).toEqual(['https://gitlab.com/adea-ai/ade/cortana'])
+      expect(state.openUrlCalls).toEqual(['https://github.com/AndrewM-F/cortana/releases'])
     )
   } finally {
     state.openUrlError = originalError
