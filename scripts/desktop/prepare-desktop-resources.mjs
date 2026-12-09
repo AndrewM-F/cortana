@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import {
   copyPythonBootstrapResource,
@@ -30,7 +31,7 @@ function sleep(milliseconds) {
   Atomics.wait(new Int32Array(buffer), 0, 0, milliseconds)
 }
 
-function acquireLock(lockPath) {
+function* lockAttempts(lockPath) {
   const startedAt = Date.now()
   while (true) {
     try {
@@ -55,32 +56,73 @@ function acquireLock(lockPath) {
           cause: error,
         })
       }
-      sleep(LOCK_WAIT_MS)
+      yield LOCK_WAIT_MS
     }
   }
 }
 
+function requireStaging(signal) {
+  if (signal?.aborted) throw new Error('Desktop resource staging interrupted')
+}
+
+function acquireLock(lockPath) {
+  const attempts = lockAttempts(lockPath)
+  while (true) {
+    const next = attempts.next()
+    if (next.done) return next.value
+    sleep(next.value)
+  }
+}
+
+async function acquireInterruptibleLock(lockPath, signal) {
+  const attempts = lockAttempts(lockPath)
+  while (true) {
+    requireStaging(signal)
+    const next = attempts.next()
+    if (next.done) return next.value
+    try {
+      await delay(next.value, undefined, { signal })
+    } catch (error) {
+      requireStaging(signal)
+      throw error
+    }
+  }
+}
+
+function resourceDestination(root) {
+  // Electrobun copies these resources into the installed app bundle.
+  const destination = resolve(root, 'apps/desktop-electrobun/build/cortana-connectors')
+  mkdirSync(dirname(destination), { recursive: true })
+  return destination
+}
+
 export function prepareResources(
   root = resolve(dirname(fileURLToPath(import.meta.url)), '../..'),
+  options = {}
+) {
+  const destination = resourceDestination(root)
+  return materializeResources(root, destination, acquireLock(`${destination}.lock`), options)
+}
+
+function materializeResources(
+  root,
+  destination,
+  releaseLock,
   {
     renameDirectory = renameSync,
     bootstrapArchive,
     bootstrapPlatform = process.platform,
     bootstrapArch = process.arch,
-  } = {}
+    signal,
+  }
 ) {
   const source = resolve(root, 'src/cortana')
-  // Electrobun copies build/cortana-connectors into the app bundle, where the
-  // bridge's installer builds the connector environment from it.
-  const destination = resolve(root, 'apps/desktop-electrobun/build/cortana-connectors')
   const parent = dirname(destination)
-  mkdirSync(parent, { recursive: true })
-  const lockPath = `${destination}.lock`
-  const releaseLock = acquireLock(lockPath)
   let staging = null
   let previous = null
 
   try {
+    requireStaging(signal)
     staging = mkdtempSync(join(parent, '.cortana-connectors.staging-'))
     writeFileSync(
       resolve(staging, '.gitkeep'),
@@ -155,11 +197,16 @@ export async function prepareBundledResources(
   root = resolve(dirname(fileURLToPath(import.meta.url)), '../..'),
   options = {}
 ) {
+  requireStaging(options.signal)
   const bootstrapArchive = await ensurePythonBootstrapArchive(root, options)
-  return prepareResources(root, {
+  requireStaging(options.signal)
+  const destination = resourceDestination(root)
+  const releaseLock = await acquireInterruptibleLock(`${destination}.lock`, options.signal)
+  return materializeResources(root, destination, releaseLock, {
     bootstrapArchive,
     bootstrapPlatform: options.platform,
     bootstrapArch: options.arch,
+    signal: options.signal,
   })
 }
 
