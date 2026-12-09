@@ -29,7 +29,7 @@ Scope, status and plans live in [GitLab milestones](https://gitlab.com/adea-ai/a
 
 ## Development
 
-Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](.github/CONTRIBUTING.md) first. Each change gets one
+Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. Each change gets one
 branch from `main` and one draft merge request on
 [GitLab](https://gitlab.com/adea-ai/ade/cortana). Required merge request checks must pass before merging; full suites run in nightly qualification.
 

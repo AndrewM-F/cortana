@@ -1,6 +1,6 @@
 # Contributing
 
-Cortana is the local-first knowledge store and memory for people and their agents. Read the [README](../README.md) for what it does, [AGENTS.md](../AGENTS.md) for the layout and commands, and [adea.dev/docs](https://adea.dev/docs/reference/cortana/) for the documentation.
+Cortana is the local-first knowledge store and memory for people and their agents. Read the [README](README.md) for what it does, [AGENTS.md](AGENTS.md) for the layout and commands, and [adea.dev/docs](https://adea.dev/docs/reference/cortana/) for the documentation.
 
 Issues, merge requests, CI and releases live on GitLab at
 [gitlab.com/adea-ai/ade/cortana](https://gitlab.com/adea-ai/ade/cortana). GitHub is a read-only mirror
@@ -55,8 +55,8 @@ release-please opens a release merge request from the Conventional Commits on `m
 
 ## Security and conduct
 
-Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md),
-never in a public issue or merge request. [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+Report vulnerabilities privately as described in [SECURITY.md](.github/SECURITY.md),
+never in a public issue or merge request. [CODE_OF_CONDUCT.md](.github/CODE_OF_CONDUCT.md)
 applies to every project space.
 
 By contributing you agree that your work is licensed under the repository's
