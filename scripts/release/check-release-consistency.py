@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_MANIFEST = Path(".release-please-manifest.json")
 SHARED_NOTICE = {"@adea-ai/ui": "dist/NOTICE", "@adea-ai/themes": "NOTICE"}
+PYTHON_RUNTIME = Path("packaging/runtimes/python")
+PYTHON_RUNTIME_PROFILES = ("cpu", "cuda", "rocm")
 
 VERSIONED_PROJECT_MANIFESTS = (
     ("Rust core", Path("Cargo.toml"), "toml-package"),
@@ -137,6 +139,48 @@ def verify_shared_notice_versions(root: Path = ROOT) -> None:
             raise AssertionError(f"NOTICE must name {name} {version} published {file}")
 
 
+def verify_python_runtime_pins(root: Path = ROOT) -> None:
+    """Check the same direct pin contract as runtime installation, without resolving dependencies."""
+    runtime = root / PYTHON_RUNTIME
+    catalog = json.loads((runtime / "distributions-v1.json").read_text(encoding="utf-8"))
+    profiles = catalog.get("profiles") if isinstance(catalog, dict) else None
+    if not isinstance(profiles, dict) or set(profiles) != set(PYTHON_RUNTIME_PROFILES):
+        raise AssertionError("runtime catalog must list exactly the cpu, cuda, and rocm profiles")
+
+    differences: list[str] = []
+    for name in PYTHON_RUNTIME_PROFILES:
+        profile = profiles[name]
+        pins = profile.get("direct_dependencies") if isinstance(profile, dict) else None
+        if (
+            not isinstance(pins, dict)
+            or not pins
+            or not all(
+                key and isinstance(version, str) and version for key, version in pins.items()
+            )
+        ):
+            raise AssertionError(f"{name}: runtime catalog must declare direct dependency pins")
+        project_path = runtime / name / "pyproject.toml"
+        project = tomllib.loads(project_path.read_text(encoding="utf-8")).get("project")
+        dependencies = project.get("dependencies") if isinstance(project, dict) else None
+        if not isinstance(dependencies, list) or not all(
+            isinstance(item, str) for item in dependencies
+        ):
+            raise AssertionError(f"{name}: runtime project must declare its direct dependencies")
+
+        expected = {f"{key}=={version}" for key, version in pins.items()}
+        actual = set(dependencies)
+        if len(actual) != len(dependencies):
+            differences.append(f"{name}: runtime project has duplicate direct dependencies")
+        if actual != expected:
+            missing = ", ".join(sorted(expected - actual)) or "none"
+            unexpected = ", ".join(sorted(actual - expected)) or "none"
+            differences.append(
+                f"{name}: missing from project [{missing}]; unexpected [{unexpected}]"
+            )
+    if differences:
+        raise AssertionError("; ".join(differences))
+
+
 def release_bound_fixture_versions(root: Path = ROOT) -> dict[str, str]:
     versions: dict[str, str] = {}
     for label, relative_path, fields in RELEASE_BOUND_FIXTURES:
@@ -187,6 +231,11 @@ def main() -> int:
         verify_shared_notice_versions()
     except (AssertionError, OSError, KeyError, json.JSONDecodeError) as exc:
         errors.append(f"shared NOTICE check failed: {exc}")
+
+    try:
+        verify_python_runtime_pins()
+    except (AssertionError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"Python runtime direct pins do not match the catalog: {exc}")
 
     if errors:
         print("Release consistency check failed:", file=sys.stderr)
