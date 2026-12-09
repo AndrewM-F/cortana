@@ -86,10 +86,7 @@ fn config_value(key: &str) -> String {
 #[test]
 fn config_pins_runtime_ref() {
     assert_eq!(config_value("runtime_ref"), runtime_ref());
-    assert_eq!(
-        config_value("runtime_repository"),
-        "0xPlayerOne/code-foundry"
-    );
+    assert_eq!(config_value("runtime_repository"), "AndrewM-F/code-foundry");
 }
 
 fn assigned_version(path: &str, prefix: &str) -> String {

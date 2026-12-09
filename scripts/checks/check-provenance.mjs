@@ -68,7 +68,7 @@ for (const token of [...cited].toSorted()) {
 
 // 2. A file carrying someone else's copyright header has to be covered by
 //    NOTICE, by its own path or by a directory NOTICE already names.
-const ourHolders = /andrew|mahoney|adea|0xplayerone/i
+const ourHolders = /andrew|mahoney|adea/i
 const extensions = /\.(ts|tsx|js|mjs|cjs|py|rs|sh|ps1|css)$/
 const scanned = git('ls-files')
   .split('\n')

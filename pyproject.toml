@@ -5,7 +5,7 @@ description = "Your own knowledge stack, managed: local-first ingestion, hybrid 
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-authors = [{ name = "0xPlayerOne" }]
+authors = [{ name = "Andrew Mahoney-Fernandes" }]
 dependencies = ["httpx>=0.28,<1"]
 
 [project.scripts]
