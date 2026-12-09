@@ -203,7 +203,7 @@ def install_fixture(tmp_path: Path, monkeypatch):
                     "python": "3.11.18",
                     "packages": {
                         "sentence-transformers": "6.3.0",
-                        "transformers": "5.24.1",
+                        "transformers": "5.25.0",
                         "torch": "2.15.0",
                     },
                     "cuda_available": False,
