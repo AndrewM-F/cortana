@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.95.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.2...v0.95.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** bind Cortana hosted installer credentials ([bc4ae6e](https://gitlab.com/adea-ai/ade/cortana/commit/bc4ae6ebb0202cb4971e149dad3ae4d46766e686))
+* **deps:** update adea-ai design system ([b838e7f](https://gitlab.com/adea-ai/ade/cortana/commit/b838e7f7a0efdb670945110fd57ff4ebc94a1e11))
+* **deps:** update external non-major dependencies ([16abe9c](https://gitlab.com/adea-ai/ade/cortana/commit/16abe9c4f45b3d63ee627f93546a83821b5d2139))
+* **desktop:** cancel interrupted resource lock waits ([48e9050](https://gitlab.com/adea-ai/ade/cortana/commit/48e9050e4736d14443d94284c3537f8ddf32e4a8))
+* **notice:** keep the verbatim notice markers when regenerating ([2cbb963](https://gitlab.com/adea-ai/ade/cortana/commit/2cbb96350f448efef86d47d7c95a734fb3fbc0c1))
+* **release:** bound and cancel dependency evidence reads ([3e11958](https://gitlab.com/adea-ai/ade/cortana/commit/3e11958cbb26d3c015fbb649bb8ac082c6c28e04))
+* **updater:** open Cortana public GitHub releases ([746af10](https://gitlab.com/adea-ai/ade/cortana/commit/746af104cd00fee766141425a1ac1d0509ced9dc))
+
+
+### Documentation
+
+* add CITATION.cff ([521639b](https://gitlab.com/adea-ai/ade/cortana/commit/521639bf8ebc86130dd46cc711228ea57e363acc))
+* point the docs tree at the documentation site ([5b81e3a](https://gitlab.com/adea-ai/ade/cortana/commit/5b81e3ae7d405c3a0727aa92f4f77cc7a95933c6))
+
+
+### Maintenance
+
+* **community:** keep CONTRIBUTING where GitLab links it and retire the old handle ([4ae03fb](https://gitlab.com/adea-ai/ade/cortana/commit/4ae03fb690f88076cbfb05c004cda4437317601e))
+* **community:** keep the community files where each forge reads them ([6b6b2bf](https://gitlab.com/adea-ai/ade/cortana/commit/6b6b2bfcc914a37999066f95a155f12dbc25ae22))
+* point references at GitLab instead of the retired GitHub organisation ([11be2f6](https://gitlab.com/adea-ai/ade/cortana/commit/11be2f642168bfe7de5962f2796839d1ac48316c))
+* restore the template-managed AGENTS sections ([44d10da](https://gitlab.com/adea-ai/ade/cortana/commit/44d10dae410f95ed73e4976e36bb17561525302a))
+* retire the old handle ([d804ef7](https://gitlab.com/adea-ai/ade/cortana/commit/d804ef7575b47e82899caf5918e7ae19c6bb525b))
+* **scripts:** group scripts by domain ([b8a2804](https://gitlab.com/adea-ai/ade/cortana/commit/b8a2804f298c7d0ad101327982483d21823e86cb))
+* sync the shared agent configuration ([39e2817](https://gitlab.com/adea-ai/ade/cortana/commit/39e28178e79ad28ef8c71fed6dd00dcafe97be00))
+* sync the shared agent configuration ([ceca129](https://gitlab.com/adea-ai/ade/cortana/commit/ceca1290f938900a3903842d6db33e171d0e0a99))
+* sync the shared agent configuration from the template ([2edb116](https://gitlab.com/adea-ai/ade/cortana/commit/2edb1160250cb2f80a2d7d930c9e2bc93317ede8))
+
 ## [0.95.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.1...v0.95.2) (2026-12-08)
 
 
