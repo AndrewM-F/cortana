@@ -138,6 +138,53 @@ test('restores the marker, the NOTICE and the verified pins from published bytes
   })
 })
 
+test('keeps both verbatim notice markers around the regenerated region', async () => {
+  const { files, ui, framework, tools } = fixture()
+  files.NOTICE = [
+    'Preamble.',
+    '',
+    '--- BEGIN VERBATIM UPSTREAM NOTICES ---',
+    'Reproduced from the published packages.',
+    '',
+    `# ${UI} 0.162.22 published dist/NOTICE`,
+    '',
+    'UI notice v22',
+    '',
+    '',
+    `# ${FRAMEWORK} 0.55.4 published NOTICE`,
+    '',
+    'Framework notice',
+    '',
+    '--- END VERBATIM UPSTREAM NOTICES ---',
+    '',
+  ].join('\n')
+  const next = await syncEvidence((path) => files[path], registry([ui, framework, tools]))
+  expect(next.NOTICE.split('--- BEGIN VERBATIM UPSTREAM NOTICES ---').length - 1).toBe(1)
+  expect(next.NOTICE.split('--- END VERBATIM UPSTREAM NOTICES ---').length - 1).toBe(1)
+  expect(next.NOTICE.startsWith('Preamble.\n\n--- BEGIN VERBATIM UPSTREAM NOTICES ---\n')).toBe(
+    true
+  )
+  expect(next.NOTICE).toContain('UI notice v23')
+  expect(next.NOTICE.endsWith('\n--- END VERBATIM UPSTREAM NOTICES ---\n')).toBe(true)
+})
+
+test('refuses to regenerate a verbatim region that was never closed', async () => {
+  const { files, ui, framework, tools } = fixture()
+  files.NOTICE = [
+    'Preamble.',
+    '',
+    '--- BEGIN VERBATIM UPSTREAM NOTICES ---',
+    '',
+    `# ${UI} 0.162.22 published dist/NOTICE`,
+    '',
+    'UI notice v22',
+    '',
+  ].join('\n')
+  await expect(
+    syncEvidence((path) => files[path], registry([ui, framework, tools]))
+  ).rejects.toThrow('NOTICE opens the verbatim notice region without closing it')
+})
+
 test('is idempotent on its own output', async () => {
   const { files, ui, framework, tools } = fixture()
   const fetch = registry([ui, framework, tools])
