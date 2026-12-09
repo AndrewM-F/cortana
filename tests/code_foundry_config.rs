@@ -203,7 +203,7 @@ fn single_canonical_validation_caller() {
     let caller = read("tests/fixtures/retired-github-workflows/validation.yml");
     assert!(
         caller.contains(&format!(
-            "uses: 0xPlayerOne/code-foundry/.github/workflows/validation.yml@{}",
+            "uses: AndrewM-F/code-foundry/.github/workflows/validation.yml@{}",
             runtime_ref()
         )),
         "validation caller must reference the configured orchestrator:\n{caller}"
@@ -252,7 +252,7 @@ fn validation_caller_pins_runtime_and_has_no_push_trigger() {
     );
     assert!(
         codeql_job.contains(&format!(
-            "uses: 0xPlayerOne/code-foundry/.github/workflows/codeql.yml@{}",
+            "uses: AndrewM-F/code-foundry/.github/workflows/codeql.yml@{}",
             runtime_ref()
         )),
         "default-branch CodeQL must use the pinned shared workflow:\n{codeql_job}"
@@ -634,14 +634,14 @@ fn release_caller_targets_main_without_staging_preflight() {
     let release_job = job_block(&release, "release");
     assert!(
         release_job.contains(&format!(
-            "uses: 0xPlayerOne/code-foundry/.github/workflows/release.yml@{}",
+            "uses: AndrewM-F/code-foundry/.github/workflows/release.yml@{}",
             runtime_ref()
         )),
         "release job must keep the pinned reusable workflow"
     );
     for input in [
         "runner: ubuntu-slim",
-        "runtime-repository: 0xPlayerOne/code-foundry",
+        "runtime-repository: AndrewM-F/code-foundry",
         &format!("runtime-ref: {}", runtime_ref()),
     ] {
         assert!(
@@ -689,7 +689,7 @@ fn release_preflight_metadata_contract_stays_in_runtime() {
         "direct release caller must not duplicate the Release Please metadata contract"
     );
     assert!(
-        release.contains("uses: 0xPlayerOne/code-foundry/.github/workflows/release.yml@"),
+        release.contains("uses: AndrewM-F/code-foundry/.github/workflows/release.yml@"),
         "release caller must delegate the release contract to the pinned runtime"
     );
 }
