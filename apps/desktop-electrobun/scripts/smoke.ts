@@ -11,6 +11,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,9 +19,10 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import {
   SMOKE_ENV,
   SMOKE_RENDERER_PREFIX,
@@ -219,11 +221,64 @@ function macDefaultKeychain(env: NodeJS.ProcessEnv): 'available' | 'unavailable'
   return result.status === 0 ? 'available' : 'unavailable'
 }
 
+/**
+ * The stock macOS DMG extractor installs in place, then calls `open -n`.
+ * Launch Services does not preserve the isolated HOME, receipt path, or stdio
+ * of the GitHub smoke session. Intercept only that exact handoff and run the
+ * real executable the installer just placed in the copied bundle. Do not
+ * substitute a tarball or run a launcher outside that bundle.
+ */
+export function hostedMacInstallerHandoff(home: string, bundle: string) {
+  const bin = join(home, 'hosted-installer-bin')
+  mkdirSync(bin, { mode: 0o700 })
+  const exitFile = join(home, 'installed-launch-exit')
+  const extractor = join(home, 'original-extractor')
+  copyFileSync(join(bundle, 'Contents', 'MacOS', 'launcher'), extractor)
+  const open = join(bin, 'open')
+  writeFileSync(
+    open,
+    `#!/bin/sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = "-n" ] && [ "$2" = "$CORTANA_SMOKE_INSTALLER_BUNDLE" ] || exit 64
+cd "$2/Contents/MacOS"
+[ -f launcher ] && [ ! -L launcher ] && [ -x launcher ] || exit 65
+if /usr/bin/cmp -s "$CORTANA_SMOKE_ORIGINAL_EXTRACTOR" launcher; then exit 66; fi
+code=0
+./launcher || code=$?
+printf '%s\\n' "$code" > "$CORTANA_SMOKE_INSTALLER_EXIT"
+exit "$code"
+`,
+    { mode: 0o700, flag: 'wx' }
+  )
+  return {
+    open,
+    exitFile,
+    env: {
+      PATH: [bin, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
+      CORTANA_SMOKE_INSTALLER_BUNDLE: bundle,
+      CORTANA_SMOKE_ORIGINAL_EXTRACTOR: extractor,
+      CORTANA_SMOKE_INSTALLER_EXIT: exitFile,
+    },
+  }
+}
+
+export async function runHostedMacInstallerSmoke(
+  bundle: string,
+  timeoutMs: number,
+  version: string
+) {
+  if (process.platform !== 'darwin') throw new Error('Mac installer smoke requires macOS')
+  const physical = realpathSync(bundle)
+  const launcher = join(physical, 'Contents', 'MacOS', 'launcher')
+  await runSmoke(launcher, timeoutMs, true, version, physical)
+}
+
 export async function runSmoke(
   launcher: string,
   timeoutMs: number,
   reportToFile: boolean,
-  expectedVersion?: string
+  expectedVersion?: string,
+  hostedMacBundle?: string
 ) {
   const mac = process.platform === 'darwin'
   const home = mkdtempSync(
@@ -241,8 +296,16 @@ export async function runSmoke(
   const resultFile = reportToFile ? join(home, 'desktop-smoke-result.txt') : undefined
   for (const directory of ['local', 'roaming', 'data', 'config', 'cache'])
     mkdirSync(join(home, directory), { recursive: true })
+  let handoff: ReturnType<typeof hostedMacInstallerHandoff> | undefined
+  try {
+    if (hostedMacBundle) handoff = hostedMacInstallerHandoff(home, hostedMacBundle)
+  } catch (error) {
+    rmSync(home, { recursive: true, force: true })
+    throw error
+  }
   const env = {
     ...process.env,
+    ...handoff?.env,
     [SMOKE_ENV]: '1',
     [SMOKE_RESULT_FILE_ENV]: resultFile,
     HOME: home,
@@ -280,7 +343,8 @@ export async function runSmoke(
 
   let timedOut = false
   const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
-    child.on('exit', (code, signal) => done({ code, signal }))
+    // The extractor can exit while its installed launcher still owns the stdio pipes.
+    child.on(handoff ? 'close' : 'exit', (code, signal) => done({ code, signal }))
     child.on('error', (error) => {
       output += `\nspawn failed: ${String(error)}`
       done({ code: null, signal: null })
@@ -291,8 +355,11 @@ export async function runSmoke(
     if (child.pid) killTree(child.pid, home)
   }, timeoutMs)
   let result: { code: number | null; signal: NodeJS.Signals | null }
+  let installedExit: string | undefined
   try {
     result = await exit
+    if (handoff && existsSync(handoff.exitFile))
+      installedExit = readFileSync(handoff.exitFile, 'utf8').trim()
     if (resultFile && existsSync(resultFile)) {
       const report = readFileSync(resultFile, 'utf8')
       output += `\n${report}`
@@ -306,6 +373,8 @@ export async function runSmoke(
   }
   const verdict = smokeVerdict(output)
   if (timedOut) throw new Error(`Smoke test timed out after ${timeoutMs} ms (verdict: ${verdict})`)
+  if (handoff && installedExit !== '0')
+    throw new Error('The macOS installer did not complete the exact installed-app handoff')
   if (verdict !== 'pass')
     throw new Error(
       `The app did not report a passing smoke result (verdict: ${verdict}, exit ${result.code ?? result.signal})`

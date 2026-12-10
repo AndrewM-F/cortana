@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { findLauncher, listFiles, runSmoke } from '../../apps/desktop-electrobun/scripts/smoke'
+import { runHostedMacInstallerSmoke, runSmoke } from '../../apps/desktop-electrobun/scripts/smoke'
 import { assetNames, hostedDesktopIdentity } from './hosted-desktop-build.mjs'
 
 function command(tool: string, args: string[], overrides: { cwd?: string } = {}) {
@@ -51,12 +51,7 @@ if (mode === '--launch') {
         if (bundles.length !== 1 || !bundles[0]) throw new Error('Expected one Cortana DMG bundle')
         const installed = join(tmp, 'Cortana.app')
         command('/usr/bin/ditto', [join(mount, bundles[0].name), installed])
-        await runSmoke(
-          findLauncher(listFiles(installed + '/Contents/MacOS')),
-          180_000,
-          false,
-          version
-        )
+        await runHostedMacInstallerSmoke(installed, 180_000, version)
       } finally {
         command('/usr/bin/hdiutil', ['detach', mount])
       }
