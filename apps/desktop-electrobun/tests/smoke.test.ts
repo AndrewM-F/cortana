@@ -1,11 +1,20 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   SMOKE_RESULT_PREFIX,
   createRendererWatch,
   runDesktopSmoke,
   smokeRequested,
 } from '../src/bun/smoke'
-import { buildDirectoryName, findLauncher, parseSmokeOptions, smokeVerdict } from '../scripts/smoke'
+import {
+  buildDirectoryName,
+  findLauncher,
+  hostedMacInstallerHandoff,
+  parseSmokeOptions,
+  smokeVerdict,
+} from '../scripts/smoke'
 
 const info = {
   desktop_version: '1.2.3',
@@ -103,6 +112,34 @@ describe('launcher smoke script', () => {
     expect(smokeVerdict(`noise\r\n[bun] ${SMOKE_RESULT_PREFIX}pass {"a":1}\nmore`)).toBe('pass')
     expect(smokeVerdict(`${SMOKE_RESULT_PREFIX}timeout`)).toBe('timeout')
     expect(smokeVerdict('no marker')).toBeUndefined()
+  })
+
+  test('binds hosted Mac installer handoff to the exact copied bundle and fresh receipt', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hosted handoff-'))
+    try {
+      const home = join(root, 'home')
+      const bundle = join(root, 'Cortana.app')
+      const macos = join(bundle, 'Contents', 'MacOS')
+      mkdirSync(home)
+      mkdirSync(macos, { recursive: true })
+      const launcher = join(macos, 'launcher')
+      writeFileSync(launcher, 'original installer bytes')
+      const handoff = hostedMacInstallerHandoff(home, bundle)
+
+      expect(handoff.env.CORTANA_SMOKE_INSTALLER_BUNDLE).toBe(bundle)
+      expect(handoff.env.CORTANA_SMOKE_INSTALLER_EXIT).toBe(join(home, 'installed-launch-exit'))
+      expect(readFileSync(handoff.env.CORTANA_SMOKE_ORIGINAL_EXTRACTOR, 'utf8')).toBe(
+        'original installer bytes'
+      )
+      const script = readFileSync(handoff.open, 'utf8')
+      expect(script).toContain('[ "$2" = "$CORTANA_SMOKE_INSTALLER_BUNDLE" ]')
+      expect(script).toContain('! -L launcher')
+      expect(script).toContain('/usr/bin/cmp -s "$CORTANA_SMOKE_ORIGINAL_EXTRACTOR" launcher')
+      expect(script).toContain('./launcher || code=$?')
+      expect(script).toContain('> "$CORTANA_SMOKE_INSTALLER_EXIT"')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('bounds the timeout argument', () => {
