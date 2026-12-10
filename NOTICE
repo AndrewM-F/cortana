@@ -263,7 +263,7 @@ upstream publishes no NOTICE file.
 Miasma's design is released under CC0-1.0. Its palette is reproduced with
 attribution; CC0 places no notice requirement on the derived values.
 
-# @adea-ai/ui 0.177.51 published dist/NOTICE
+# @adea-ai/ui 0.178.0 published dist/NOTICE
 
 Adea UI
 Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
@@ -705,27 +705,65 @@ gesture with typed intent, an instance-local drag payload and cancellation/remov
 checks. Header actions keep application-level commands and keyboard policy outside
 this renderer. No additional upstream source is introduced by the drag continuation.
 
-# @adea-ai/app-framework 0.77.25 published NOTICE
+# @adea-ai/app-framework 0.78.2 published NOTICE
 
-App framework
+Adea App Framework
+Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
 
-The appearance-preferences, custom-theme-library and appearance-host modules and their tests are adapted from adea-ai/adea,
-packages/ui/src/components/appearance-codec.ts, custom-theme-library.ts,
-theme-registry.ts, appearance-host.tsx, the appearance editor modules in
-packages/dev-view/src/appearance, and their associated tests at
-revision eb11acdf14cb21a56bd90fdd9e6bdef9170e71d9. They
-contain portions substantially translated and modified from Zeron
-(https://github.com/zeronsh/zeron), source revision
-30a9a9537c5ec96226c87f4bf349b6f77c5dfb59.
+Adea App Framework is free software, distributed under the Apache License,
+Version 2.0. The terms are in LICENSE and at
+https://www.apache.org/licenses/LICENSE-2.0.
+
+This file is the notice Apache-2.0 section 4(d) asks us to carry. It records the
+works this framework contains portions of, who owns them, what licence each one
+is under, and where in this repository the portions live.
+
+--------------------------------------------------------------------------------
+THIRD-PARTY WORKS
+
+1. Zeron             MIT
+   https://github.com/zeronsh/zeron
+   Copyright (c) 2026 Wing
+   Revision 30a9a9537c5ec96226c87f4bf349b6f77c5dfb59
+   Portions: the appearance preferences, custom-theme-library, appearance-host,
+     composition, editor, theme-registry, theme-library-mutation,
+     theme-library-schema and theme-library-store modules in src/appearance/,
+     and their tests:
+       src/appearance/appearance-host.tsx
+       src/appearance/appearance-preferences.ts
+       src/appearance/composition.ts
+       src/appearance/custom-theme-library.ts
+       src/appearance/editor.ts
+       src/appearance/theme-library-mutation.ts
+       src/appearance/theme-library-schema.ts
+       src/appearance/theme-library-store.ts
+       src/appearance/theme-registry.ts
+
+   For this portion the permission notice in Appendix A applies, together with
+   the copyright line above.
+
+2. Adea              Apache-2.0, first party
+   https://github.com/adea-ai/adea
+   Revision eb11acdf14cb21a56bd90fdd9e6bdef9170e71d9
+   Portions:
+     the appearance-codec, custom-theme-library, theme-registry and
+     appearance-host modules and their tests were adapted from Adea, which
+     carries the Zeron portion above.
+
+The framework is not affiliated with, endorsed by or sponsored by Zeron. Zeron
+remains the property of its author.
+
+--------------------------------------------------------------------------------
+APPENDIX A — MIT PERMISSION NOTICE
 
 Copyright (c) 2026 Wing
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is furnished
-to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
