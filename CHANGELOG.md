@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.95.7](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.6...v0.95.7) (2026-12-10)
+
+
+### Bug Fixes
+
+* **desktop:** use the reviewed Electrobun 2.0.8 build support ([70395da](https://gitlab.com/adea-ai/ade/cortana/commit/70395da388d4b3c8c98c81fee5cf48e98d4209b6))
+
 ## [0.95.6](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.5...v0.95.6) (2026-12-10)
 
 
