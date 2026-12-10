@@ -3,6 +3,7 @@ import io
 import json
 import shutil
 import tarfile
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 
@@ -169,6 +170,29 @@ def test_install_requires_exact_approval_before_writing_or_downloading(tmp_path:
     assert not (tmp_path / "managed").exists()
 
 
+def cpu_health_fixture(plan: runtime.RuntimePlan) -> dict[str, object]:
+    profile = tomllib.loads((PROFILES / "cpu" / "pyproject.toml").read_text())
+    packages = dict(pin.split("==", 1) for pin in profile["project"]["dependencies"])
+    return {
+        "python": plan.python_version.split("+", 1)[0],
+        "packages": packages,
+        "cuda_available": False,
+        "cuda": None,
+        "hip": None,
+    }
+
+
+def test_health_refuses_a_mismatched_direct_package() -> None:
+    plan = load_plan(PROFILES, "cpu", RuntimeHost("macos-aarch64", os_version="14.0"))
+    health = cpu_health_fixture(plan)
+    runtime._validate_health(plan, health)
+    packages = health["packages"]
+    assert isinstance(packages, dict)
+    packages["transformers"] = "unapproved-version"
+    with pytest.raises(ValueError, match="do not match the approved profile"):
+        runtime._validate_health(plan, health)
+
+
 def install_fixture(tmp_path: Path, monkeypatch):
     host = RuntimeHost("macos-aarch64", os_version="14.0")
     monkeypatch.setattr(runtime, "current_host", lambda: host)
@@ -198,19 +222,7 @@ def install_fixture(tmp_path: Path, monkeypatch):
             python.parent.mkdir(parents=True)
             python.write_bytes(b"ok")
         if "-c" in arguments:
-            return json.dumps(
-                {
-                    "python": "3.11.18",
-                    "packages": {
-                        "sentence-transformers": "6.3.0",
-                        "transformers": "5.25.0",
-                        "torch": "2.15.0",
-                    },
-                    "cuda_available": False,
-                    "cuda": None,
-                    "hip": None,
-                }
-            )
+            return json.dumps(cpu_health_fixture(plan))
         return ""
 
     return plan, execute, lambda url, **kw: io.BytesIO(bodies[url]), calls

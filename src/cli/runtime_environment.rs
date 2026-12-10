@@ -1365,6 +1365,29 @@ mod tests {
         );
     }
 
+    fn cpu_health_fixture() -> Value {
+        let profile: toml::Value = toml::from_str(include_str!(
+            "../../packaging/runtimes/python/cpu/pyproject.toml"
+        ))
+        .unwrap();
+        let packages: serde_json::Map<String, Value> = profile["project"]["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dependency| {
+                let (name, version) = dependency.as_str().unwrap().split_once("==").unwrap();
+                (name.to_owned(), json!(version))
+            })
+            .collect();
+        json!({
+            "python": "3.11.18",
+            "packages": packages,
+            "cuda_available": false,
+            "cuda": null,
+            "hip": null,
+        })
+    }
+
     fn installed_fixture(data: &Path) -> NativeCommands {
         let mut plan = worker();
         plan.adapter_sha256 = cortana::util::sha256_hex(b"synthetic adapter");
@@ -1401,7 +1424,7 @@ mod tests {
             "contract_version":"cortana.python-runtime-install.v2", "installation_id":"e".repeat(32), "plan_digest":commands.worker.plan_digest,
             "backend":"cpu", "platform":"macos-aarch64", "python":path_text(commands.environment_python.strip_prefix(&commands.directory).unwrap()).unwrap(),
             "adapter":"adapter.pyz", "adapter_sha256":commands.worker.adapter_sha256, "health_sha256":commands.worker.health_sha256,
-            "health":{"python":"3.11.18", "packages":{"sentence-transformers":"6.3.0", "transformers":"5.25.0", "torch":"2.15.0"}, "cuda_available":false,"cuda":null,"hip":null}
+            "health":cpu_health_fixture()
         });
         fs::write(
             commands.directory.join(".cortana-runtime.json"),
@@ -1422,7 +1445,7 @@ mod tests {
         fs::write(&commands.adapter, b"synthetic adapter").unwrap();
         fs::write(commands.profile.join("uv.lock"), b"changed dependencies").unwrap();
         assert!(commands.existing_receipt().is_err());
-        let mut health = json!({"python":"3.11.18","packages":{"sentence-transformers":"6.3.0","transformers":"5.25.0","torch":"2.15.0"}});
+        let mut health = cpu_health_fixture();
         commands.validate_health(&health).unwrap();
         health["packages"]["torch"] = "unapproved-version".into();
         assert!(commands.validate_health(&health).is_err());
