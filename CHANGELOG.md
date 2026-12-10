@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.95.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.4...v0.95.5) (2026-12-10)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([8cf56ac](https://gitlab.com/adea-ai/ade/cortana/commit/8cf56acb439e408b06c673573cb0fd1ed7565fd6))
+* **deps:** update dependency @adea-ai/themes to v0.13.29 ([566a8c7](https://gitlab.com/adea-ai/ade/cortana/commit/566a8c774f334041a0fa43f11b2d39fbe62c260b))
+* **deps:** update dependency @adea-ai/ui to v0.177.43 ([90f6f93](https://gitlab.com/adea-ai/ade/cortana/commit/90f6f9397575ec61a61098a7ae6da3b2e17e0116))
+* **deps:** update dependency @adea-ai/ui to v0.177.46 ([aa5553f](https://gitlab.com/adea-ai/ade/cortana/commit/aa5553f4310d241c557dbd89cb2883676aba1d23))
+* **deps:** update dependency @adea-ai/ui to v0.177.50 ([c1e616a](https://gitlab.com/adea-ai/ade/cortana/commit/c1e616afcaf5bc70e9359c1a7705ab098a97867b))
+* **deps:** update external non-major dependencies and the Python runtime pins ([a18747a](https://gitlab.com/adea-ai/ade/cortana/commit/a18747a8176b59b023bf89f532ed5a482ae4d709))
+* **release:** keep the legacy desktop tag route closed ([431dc05](https://gitlab.com/adea-ai/ade/cortana/commit/431dc059312828983eec7fa243dc71f98488dbba))
+* **release:** keep the tag stage rule on the full desktop route ([ac810eb](https://gitlab.com/adea-ai/ade/cortana/commit/ac810ebdbe57a5c61f85904f6bd75fa910e50241))
+* **release:** refuse tag handoffs without a configured GitHub lane ([8d33364](https://gitlab.com/adea-ai/ade/cortana/commit/8d3336460b60f420367ac82c4e18f059558b25fd))
+* **release:** wire the approved Daily preview to the verified GitHub build ([d9aa07f](https://gitlab.com/adea-ai/ade/cortana/commit/d9aa07fdb8903966780d58898a7ec71531acd2b5))
+
+
+### Tests
+
+* **ci:** verify the GitHub-only tag admission rule ([4871763](https://gitlab.com/adea-ai/ade/cortana/commit/48717634f8532eb9624837aeb0d7030a28e45f77))
+* **doctor:** verify shutdown of the owned fixture listener ([81c31e1](https://gitlab.com/adea-ai/ade/cortana/commit/81c31e13e69ded77d01a43e90f143a6bcfd9c8bf))
+* **runtime:** match installed-health fixtures to the pinned profile ([f8c3ec1](https://gitlab.com/adea-ai/ade/cortana/commit/f8c3ec126d69037722c2171d6837e19533897687))
+
+
+### Maintenance
+
+* **renovate:** open external updates once a week ([cc62841](https://gitlab.com/adea-ai/ade/cortana/commit/cc6284145f8da3760fe907ef9325298562ded69a))
+
 ## [0.95.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.3...v0.95.4) (2026-12-09)
 
 

@@ -13,7 +13,7 @@ abstract: >-
   small, cited context to you and your agents through a desktop app, an MCP
   stdio server, a local HTTP API or the CLI.
 license: Apache-2.0
-version: 0.95.4
+version: 0.95.5
 repository-code: https://gitlab.com/adea-ai/ade/cortana
 url: https://adea.dev/docs/reference/cortana/
 keywords:
