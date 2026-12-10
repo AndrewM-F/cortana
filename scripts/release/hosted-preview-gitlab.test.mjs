@@ -26,7 +26,7 @@ test('release routing is pinned without setting any project arming flags in sour
   const release = ci.include.find(({ file }) => file.includes('templates/release.yml'))
   assert.deepEqual(release.file, ['templates/release.yml', 'templates/desktop-github-preview.yml'])
   assert.equal(release.project, 'adea-ai/misc/ci-templates')
-  const reviewedTemplateRevision = '8f3ac91d4c746d74fe51a283d5b90e025eb1797e'
+  const reviewedTemplateRevision = 'f6248df05b20f2810b843dfa0976043994d4d411'
   assert.equal(release.ref, reviewedTemplateRevision)
   assert.equal(ci.release.variables.RELEASE_TOOLING_REF, reviewedTemplateRevision)
   for (const key of ['DESKTOP_GITHUB_RELEASE_ENABLED', 'DESKTOP_GITHUB_UNSIGNED_PREVIEW']) {
@@ -38,13 +38,13 @@ test('release routing is pinned without setting any project arming flags in sour
 test('shared protected release vendor and age pins match the reviewed Suite bytes', () => {
   const directory = new URL('hosted-envelope/', import.meta.url)
   const provenance = readFileSync(new URL('PROVENANCE.md', directory), 'utf8')
-  assert.match(provenance, /f58251afb36bfb4f0a1919dbecd2f59ecd53ada8/)
+  assert.match(provenance, /3fc9ee954abb7b2c880484183ba9dee13d110ef1/)
   const lines = [
     ...provenance.matchAll(
       /^- (?:shadow|qualification\/fleet)\/([^:]+): SHA-256 ([a-f0-9]{64})$/gm
     ),
   ]
-  assert.equal(lines.length, 6)
+  assert.equal(lines.length, 7)
   for (const [, name, hash] of lines) {
     assert.equal(
       createHash('sha256')

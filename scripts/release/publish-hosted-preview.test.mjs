@@ -34,7 +34,7 @@ function fixture() {
     qualification: 'passed',
     qualificationPipelineId: 12,
     releasePolicy: 'github-unsigned-preview',
-    previewExpiresAt: '2026-12-08T22:00:00Z',
+    previewExpiresAt: '2026-12-11T22:00:00Z',
     artifactRecipient: 'age1pq1' + 'q'.repeat(1952),
   }
   const receipt = {
@@ -57,7 +57,7 @@ function fixture() {
       .flatMap((platform) => assetNames(tag, platform))
       .map((name) => ({ name, size: 1, sha256: 'b'.repeat(64) })),
   }
-  return { env, admission, receipt, now: Date.parse('2026-12-08T13:00:00Z') }
+  return { env, admission, receipt, now: Date.parse('2026-12-10T17:00:00Z') }
 }
 
 test('pins the exact protected preview job, expiry, admission and cohort', () => {
@@ -86,7 +86,7 @@ test('pins the exact protected preview job, expiry, admission and cohort', () =>
       f.now = Date.parse(f.admission.previewExpiresAt)
     },
     (f) => {
-      f.now = Date.parse('2026-12-08T01:59:59Z')
+      f.now = Date.parse('2026-12-10T14:59:59Z')
     },
     (f) => {
       f.receipt.githubRunAttempt++

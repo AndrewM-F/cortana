@@ -13,7 +13,7 @@ from hosted_desktop_release import ADMISSION_JOB, ADMISSION_SCHEMA, Candidate, R
 TAG, SHA, PROJECT, PIPELINE, JOB = "v1.2.3", "a" * 40, 88668306, 88, 99
 CANDIDATE = Candidate("cortana", TAG, SHA, PIPELINE)
 RECIPIENT = "age1pq1" + "q" * 1952
-NOW = datetime(2026, 12, 8, 13, 59, 59, tzinfo=UTC)
+NOW = datetime(2026, 12, 10, 16, 59, 59, tzinfo=UTC)
 ROOT = f"/projects/{PROJECT}"
 TAG_PATH = f"{ROOT}/repository/tags/{TAG}"
 PIPELINE_PATH = f"{ROOT}/pipelines/{PIPELINE}"
@@ -112,13 +112,15 @@ class CortanaAdmission(unittest.TestCase):
     def test_preview_is_not_admitted_before_exact_opening(self):
         with self.assertRaises(Refused):
             admitted_recipient(
-                CANDIDATE, self.responses.__getitem__, datetime(2026, 12, 8, 1, 59, 59, tzinfo=UTC)
+                CANDIDATE,
+                self.responses.__getitem__,
+                datetime(2026, 12, 10, 14, 59, 59, tzinfo=UTC),
             )
 
     def test_preview_expires_at_exact_cutoff(self):
         with self.assertRaises(Refused):
             admitted_recipient(
-                CANDIDATE, self.responses.__getitem__, datetime(2026, 12, 8, 22, tzinfo=UTC)
+                CANDIDATE, self.responses.__getitem__, datetime(2026, 12, 11, 22, tzinfo=UTC)
             )
 
     def test_process_context_requires_exact_workflow_tag(self):
