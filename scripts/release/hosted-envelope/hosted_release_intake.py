@@ -10,7 +10,7 @@ import re
 import shutil
 import stat
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
@@ -46,6 +46,7 @@ ADEA_PREFLIGHT_STEPS = ('Require an exact tag ref before checkout',)
 ARCHIVE_LIMIT = 4 * 1024 ** 3
 COHORT_LIMIT = 12 * 1024 ** 3
 CHUNK = 1024 ** 2
+WAIT_HEARTBEAT_SECONDS = 5 * 60
 
 
 def timestamp(value):
@@ -65,33 +66,91 @@ def successful(value):
             and value.get('conclusion') == 'success')
 
 
+def hosted_workflow_scope(candidate, github):
+    root = f'/repos/{candidate.repository}'
+    workflow = github(f'{root}/actions/workflows/{WORKFLOW}')
+    require(isinstance(workflow, dict), 'missing hosted workflow')
+    workflow_id = workflow.get('id')
+    require(identifier(workflow_id) and workflow.get('path') == WORKFLOW_PATH
+            and workflow.get('state') == 'active', 'unknown or disabled hosted workflow')
+    mirrored = github(f'{root}/commits/{candidate.tag}')
+    require(isinstance(mirrored, dict) and mirrored.get('sha') == candidate.source,
+            'the GitHub release tag no longer matches')
+    return root, workflow_id
+
+
+def hosted_run_repository(run):
+    require(isinstance(run, dict) and isinstance(run.get('repository'), dict),
+            'missing hosted repository')
+    repo = run['repository'].get('id')
+    require(identifier(repo), 'invalid hosted workflow repository')
+    return repo
+
+
+def require_bound_run(candidate, evidence, run_id, attempt, workflow_id, repo):
+    require(isinstance(evidence, dict) and evidence.get('id') == run_id
+            and type(evidence.get('run_attempt')) is int and evidence['run_attempt'] == attempt
+            and evidence.get('workflow_id') == workflow_id
+            and evidence.get('head_sha') == candidate.source and evidence.get('head_branch') == candidate.tag
+            and evidence.get('event') == 'workflow_dispatch'
+            and evidence.get('path') in (WORKFLOW_PATH, f'{WORKFLOW_PATH}@refs/tags/{candidate.tag}')
+            and same_repo(evidence.get('repository'), candidate, repo)
+            and same_repo(evidence.get('head_repository'), candidate, repo),
+            'hosted workflow run or attempt does not match the accepted release')
+
+
+def wait_for_initial_run(candidate, run_id, github, *, deadline, guard, clock=monotonic,
+                         pause=sleep, heartbeat=None):
+    """Wait by read-only API for the exact first attempt, not for just any green run."""
+    require(identifier(run_id), 'invalid expected hosted workflow run')
+
+    def check_window():
+        guard()
+        require(clock() < deadline, 'timed out waiting for the exact hosted workflow')
+
+    def read(path):
+        check_window()
+        result = github(path)
+        check_window()
+        return result
+
+    root, workflow_id = hosted_workflow_scope(candidate, read)
+    path = f'{root}/actions/runs/{run_id}'
+    repository = None
+    next_heartbeat = clock()
+    while True:
+        run = read(path)
+        if repository is None:
+            repository = hosted_run_repository(run)
+        require_bound_run(candidate, run, run_id, 1, workflow_id, repository)
+        if run.get('status') == 'completed':
+            require(successful(run), 'the first hosted workflow attempt did not pass')
+            return
+        require(run.get('status') in ('requested', 'queued', 'pending', 'waiting', 'in_progress')
+                and 'conclusion' in run and run['conclusion'] is None,
+                'hosted workflow returned an unexpected pending state')
+        now = clock()
+        if heartbeat is not None and now >= next_heartbeat:
+            heartbeat()
+            next_heartbeat = now + WAIT_HEARTBEAT_SECONDS
+        remaining = deadline - clock()
+        require(remaining > 0, 'timed out waiting for the exact hosted workflow')
+        pause(min(30, remaining))
+
+
 def verified_inventory(candidate, run_id, attempt, github, *, now=None):
     """Accept only a first-attempt exact tagged run; GitHub artifacts are not attempt-scoped."""
     require(identifier(run_id) and type(attempt) is int and attempt == 1,
             'only the initial exact hosted workflow attempt can be ingested')
     now = now or datetime.now(timezone.utc)
-    root = f'/repos/{candidate.repository}'
-    workflow = github(f'{root}/actions/workflows/{WORKFLOW}')
-    workflow_id = workflow.get('id')
-    require(identifier(workflow_id) and workflow.get('path') == WORKFLOW_PATH
-            and workflow.get('state') == 'active', 'unknown or disabled hosted workflow')
-    mirrored = github(f'{root}/commits/{candidate.tag}')
-    require(mirrored.get('sha') == candidate.source, 'the GitHub release tag no longer matches')
+    root, workflow_id = hosted_workflow_scope(candidate, github)
     path = f'{root}/actions/runs/{run_id}'
     run = github(path)
     exact_attempt = github(f'{path}/attempts/{attempt}')
-    require(isinstance(run.get('repository'), dict), 'missing hosted repository')
-    repo = run['repository'].get('id')
-    require(identifier(repo), 'invalid hosted workflow repository')
+    repo = hosted_run_repository(run)
     for evidence in (run, exact_attempt):
-        require(successful(evidence) and evidence.get('id') == run_id
-                and evidence.get('run_attempt') == attempt and evidence.get('workflow_id') == workflow_id
-                and evidence.get('head_sha') == candidate.source and evidence.get('head_branch') == candidate.tag
-                and evidence.get('event') == 'workflow_dispatch'
-                and evidence.get('path') in (WORKFLOW_PATH, f'{WORKFLOW_PATH}@refs/tags/{candidate.tag}')
-                and same_repo(evidence.get('repository'), candidate, repo)
-                and same_repo(evidence.get('head_repository'), candidate, repo),
-                'hosted workflow run or attempt does not match the accepted release')
+        require_bound_run(candidate, evidence, run_id, attempt, workflow_id, repo)
+        require(successful(evidence), 'hosted workflow run or attempt did not pass')
     started = timestamp(run.get('run_started_at'))
     updated = timestamp(run.get('updated_at'))
     require(started <= updated <= now, 'hosted workflow completion time is inconsistent')

@@ -1,12 +1,14 @@
-The shared control, transport, intake Python modules and native age pins are
-based on protected Test Suite merge f58251afb36bfb4f0a1919dbecd2f59ecd53ada8 (!1101).
-The hosted control differs only by the approved December 8 preview expiry extension:
+The shared control, transport, intake and wait Python modules and native age pins are
+based on protected Test Suite merge 3fc9ee954abb7b2c880484183ba9dee13d110ef1 (!1194).
+The vendor uses local imports, formats the wait wrapper with Cortana's Ruff settings,
+and preserves Cortana's Windows CLI ZIP contract:
 
-- shadow/hosted_desktop_release.py: SHA-256 3d6493f23483d4a04fcd2873328017d6b90875519cb711b4057324b9fe739037
+- shadow/hosted_desktop_release.py: SHA-256 98260c33344229618a4e740084fc3039d2bd41591d1c2b83661f20b9ea048caf
 - shadow/hosted_release_admission.py: SHA-256 9a89984da765bdf5c1f4c695d9ecb108e4f2f2f68c049c13d6f92bea3fb041eb
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
-- shadow/hosted_release_intake.py: SHA-256 99738721c73418479f1c7a065e2449aabe47a0f5214ad98593bf672ad3e489cb
+- shadow/hosted_release_intake.py: SHA-256 7002c535a6e5b9f00331220591b689c808db552c50c6529bcb8b55f2d2cea6be
 - shadow/hosted_release_intake_cli.py: SHA-256 ce0af927ec2ad34e7c100bd677d26e8c0264d03ea925bcad4ef6e722dce4e82a
+- shadow/hosted_release_wait_cli.py: SHA-256 3bac114888ba4ae3d7ec628e06b1a22a5dc63c08f684d80682bb43f3f6b04e9c
 - qualification/fleet/hosted-release-age.json: SHA-256 a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e
 
 The public runner reads the public recipient from exact GitLab job evidence. It

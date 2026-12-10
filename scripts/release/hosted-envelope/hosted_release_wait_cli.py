@@ -1,0 +1,160 @@
+"""Read-only protected gate for one dispatched GitHub desktop build; never stages or publishes."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+
+from hosted_desktop_release import (
+    REPOSITORIES,
+    Candidate,
+    Refused,
+    admission,
+    api_client,
+    env_number,
+    github_action_credential,
+    identifier,
+    require,
+    require_preview_policy,
+)
+from hosted_release_intake import wait_for_initial_run
+from hosted_release_intake_cli import CHILD_ENV, read_record
+
+WAIT_JOB = "desktop-github-dispatch"
+WAIT_SECONDS = 210 * 60
+# The dispatch job keeps its known GitHub credential, but the waiter must not receive
+# the updater signing or private intake identity inputs.
+PUBLISH_ONLY_INPUTS = (
+    "DESKTOP_GITHUB_ARTIFACT_IDENTITY_FILE",
+    "DESKTOP_UPDATE_SIGNING_KEY_B64",
+    "CORTANA_ADDON_SIGNING_KEY_B64",
+)
+
+
+def protected_candidate(environ):
+    require(
+        environ.get("GITLAB_CI") == "true"
+        and environ.get("CI_PIPELINE_SOURCE") == "api"
+        and environ.get("CI_COMMIT_REF_PROTECTED") == "true"
+        and environ.get("CI_JOB_NAME") == WAIT_JOB
+        and environ.get("DESKTOP_GITHUB_RELEASE_ENABLED") == "1"
+        and environ.get("DESKTOP_GITHUB_UNSIGNED_PREVIEW") == "1",
+        "wait is not armed on the protected preview job",
+    )
+    require(
+        not any(environ.get(name) for name in PUBLISH_ONLY_INPUTS),
+        "hosted build waiter received private publisher inputs",
+    )
+    project = env_number(environ, "CI_PROJECT_ID")
+    app = next((name for name, data in REPOSITORIES.items() if data[0] == project), "")
+    return Candidate(
+        app,
+        environ.get("CI_COMMIT_TAG"),
+        environ.get("CI_COMMIT_SHA"),
+        env_number(environ, "CI_PIPELINE_ID"),
+    )
+
+
+def wait_for_release_build(
+    candidate,
+    dispatch,
+    proof,
+    gitlab,
+    github,
+    *,
+    guard=None,
+    clock=monotonic,
+    pause=sleep,
+    heartbeat=None,
+):
+    require(
+        set(dispatch) == {"githubRunId"} and identifier(dispatch["githubRunId"]),
+        "invalid protected GitHub dispatch receipt",
+    )
+    job_id = proof.get("jobId")
+    require(identifier(job_id), "invalid protected GitLab admission job ID")
+    if guard is None:
+
+        def guard():
+            require_preview_policy(proof)
+
+    root = f"/projects/{candidate.project}"
+
+    def verify_admission():
+        guard()
+        tag = gitlab("GET", f"{root}/repository/tags/{candidate.tag}")
+        pipeline = gitlab("GET", f"{root}/pipelines/{candidate.pipeline}")
+        job = gitlab("GET", f"{root}/jobs/{job_id}")
+        current = gitlab("GET", f"{root}/jobs/{job_id}/artifacts/desktop-release-admission.json")
+        require(
+            isinstance(job, dict) and job.get("id") == job_id and current == proof,
+            "protected GitLab admission changed while waiting for the hosted build",
+        )
+        admission(candidate, tag, pipeline, job, current)
+        guard()
+
+    verify_admission()
+    wait_for_initial_run(
+        candidate,
+        dispatch["githubRunId"],
+        lambda path: github("GET", path),
+        deadline=clock() + WAIT_SECONDS,
+        guard=guard,
+        clock=clock,
+        pause=pause,
+        heartbeat=heartbeat,
+    )
+    verify_admission()
+    # An exit status is only a dependency gate. Intake independently re-verifies the candidate.
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dispatch", required=True, type=Path)
+    parser.add_argument("--admission", required=True, type=Path)
+    return parser.parse_args(argv)
+
+
+def report_waiting():
+    # GitLab drops silent jobs regardless of their configured timeout.
+    print("Still waiting for the exact hosted desktop build.", flush=True)
+
+
+def main(argv=None):
+    opts = arguments(argv)
+    try:
+        candidate = protected_candidate(os.environ)
+        gitlab_token = os.environ.get("DESKTOP_GITLAB_ADMISSION_READ_TOKEN")
+        # The existing protected dispatch environment already has this credential.
+        # The waiter only calls GitHub GET and never receives a signing key.
+        github_token = github_action_credential(os.environ, "DESKTOP_GITHUB_DISPATCH_TOKEN")
+        require(
+            bool(gitlab_token) and bool(github_token), "missing scoped desktop wait credentials"
+        )
+        os.environ.clear()
+        os.environ.update(CHILD_ENV)
+        dispatch = read_record(opts.dispatch, 4096)
+        proof = read_record(opts.admission, 32 * 1024)
+        gitlab = api_client("https://gitlab.com/api/v4", {"PRIVATE-TOKEN": gitlab_token})
+        github = api_client(
+            "https://api.github.com",
+            {
+                "Authorization": f"Bearer {github_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2026-03-10",
+            },
+        )
+        wait_for_release_build(candidate, dispatch, proof, gitlab, github, heartbeat=report_waiting)
+    except Refused as error:
+        print(f"Hosted desktop build wait refused: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError):
+        print("Hosted desktop build wait refused invalid protected input.", file=sys.stderr)
+        return 1
+    print("Exact first hosted build completed. Intake must still verify all artifacts.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
