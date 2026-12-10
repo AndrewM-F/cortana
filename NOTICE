@@ -705,7 +705,7 @@ gesture with typed intent, an instance-local drag payload and cancellation/remov
 checks. Header actions keep application-level commands and keyboard policy outside
 this renderer. No additional upstream source is introduced by the drag continuation.
 
-# @adea-ai/app-framework 0.78.2 published NOTICE
+# @adea-ai/app-framework 0.78.3 published NOTICE
 
 Adea App Framework
 Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
