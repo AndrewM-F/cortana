@@ -1,4 +1,5 @@
 import { desktopUpdateAdapter } from '@adea-ai/app-framework/update-adapter'
+import { LoadingBar } from '@adea-ai/ui/components/ui/progress'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { FileText } from '@lucide/solid'
@@ -2570,10 +2571,8 @@ function CortanaApplication() {
           {view() === 'settings' ? (
             <Loading
               fallback={
-                <div tabindex={-1} class="settings-view" aria-busy="true">
-                  <p role="status">
-                    <Spinner size="md" label={false} /> Loading settings…
-                  </p>
+                <div tabindex={-1} class="settings-view relative" aria-busy="true">
+                  <LoadingBar label="Loading settings" />
                 </div>
               }
             >
@@ -3012,7 +3011,7 @@ function ActiveSourceJobs(incoming: { jobs: DesktopSourceJob[]; onOpen: () => vo
         tooltip={`${detail()}. Open the activity inbox.`}
         onClick={props.onOpen}
       >
-        <Spinner size="xs" label={false} /> {active().length} active source job
+        <Spinner size="inline" label={false} /> {active().length} active source job
         {active().length === 1 ? '' : 's'}
       </Button>
     </Show>
