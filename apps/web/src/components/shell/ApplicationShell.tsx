@@ -316,7 +316,7 @@ function headerSlots(props: HeaderProps) {
               <Spinner size="md" label="Searching" />
             </Show>
           </PopoverTrigger>
-          <PopoverContent class="w-96 max-w-full" aria-label="Search and reflect">
+          <PopoverContent class="w-96" aria-label="Search and reflect">
             <PopoverTitle>Search</PopoverTitle>
             <form
               ref={(el) => (searchForm.current = el)}
@@ -397,7 +397,7 @@ function headerSlots(props: HeaderProps) {
               <Activity aria-hidden="true" />
             </PopoverTrigger>
             <PopoverContent
-              class="system-status-popover max-w-full"
+              class="system-status-popover"
               aria-label="System status details"
               onClick={(event: MouseEvent) => {
                 if ((event.target as HTMLElement).closest('button, a')) setSystemOpen(false)

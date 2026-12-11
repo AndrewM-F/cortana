@@ -101,7 +101,8 @@
     "adea/settings-rows-children": "error",
     "adea/shortcut-in-tooltip": "error",
     "adea/icon-button-size": "error",
-    "adea/loading-indicators": "error"
+    "adea/loading-indicators": "error",
+    "adea/overlay-bounds": "error"
   },
   "overrides": [],
   "ignorePatterns": [
