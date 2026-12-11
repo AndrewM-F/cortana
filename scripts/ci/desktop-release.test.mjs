@@ -148,7 +148,8 @@ test('verification runs on the merge train and pre-train admission performs no c
     },
     { if: '$CI_PIPELINE_SOURCE == "schedule"' },
     { if: '$CI_PIPELINE_SOURCE == "web"' },
-    { if: '$CI_PIPELINE_SOURCE == "api"' },
+    // A later push must not cancel the protected release run the fleet follow-up starts.
+    { if: '$CI_PIPELINE_SOURCE == "api"', auto_cancel: { on_new_commit: 'none' } },
     {
       if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH',
       auto_cancel: { on_new_commit: 'none', on_job_failure: 'none' },

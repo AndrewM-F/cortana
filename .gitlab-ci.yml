@@ -52,6 +52,7 @@ update-from-main:
 # a stale project variable before it can trigger an older tag workflow.
 
 release:
+  interruptible: false
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
     RELEASE_TOOLING_REF: '14d49bd42360a8630b8cc176d5c5ffed89364deb'
@@ -91,7 +92,12 @@ workflow:
         on_job_failure: none
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
+    # The protected release run (started through the API by the fleet follow-up) tags and hands
+    # off a qualified desktop release. A later push to main must not cancel it mid-way: cortana
+    # pipeline 3187375281 lost its release job to a push 4 minutes later, leaving 0.95.8 untagged.
     - if: $CI_PIPELINE_SOURCE == "api"
+      auto_cancel:
+        on_new_commit: none
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       auto_cancel:
         on_new_commit: none
