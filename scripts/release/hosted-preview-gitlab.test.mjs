@@ -25,7 +25,11 @@ test('a preview tag cannot select any legacy R2, mirror or Stable job', () => {
 test('release routing is pinned without setting any project arming flags in source', () => {
   const release = ci.include.find(({ file }) => file.includes('templates/release.yml'))
   assert.deepEqual(release.file, ['templates/release.yml', 'templates/desktop-github-preview.yml'])
-  assert.equal(release.project, 'adea-ai/misc/ci-templates')
+  assert.equal(release.project, '$ADEA_FACTORY_CI_TEMPLATES_PROJECT')
+  const route = ci.include.find(({ file }) => file === 'templates/factory-route.yml')
+  assert.ok(route, 'the shared runtime route must be present')
+  assert.equal(route.project, release.project)
+  assert.equal(route.ref, 'ef5cc9fb432a9df1bd1682b886f26ff8474364a1')
   const reviewedTemplateRevision = 'f6248df05b20f2810b843dfa0976043994d4d411'
   assert.equal(release.ref, reviewedTemplateRevision)
   assert.equal(ci.release.variables.RELEASE_TOOLING_REF, reviewedTemplateRevision)
