@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.95.9](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.8...v0.95.9) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @adea-ai/ui to v0.179.13 ([42d8b45](https://gitlab.com/adea-ai/ade/cortana/commit/42d8b454077e340a86ca93dbe0829545ff51c2db))
+* **windows:** resolve the candidate CI bootstrap path ([e50b01d](https://gitlab.com/adea-ai/ade/cortana/commit/e50b01d7bbc6a388a9ac9b78aeffd96bc59f1285))
+
+
+### Performance
+
+* **web:** load the document views on demand and restore the startup budget ([3d7673c](https://gitlab.com/adea-ai/ade/cortana/commit/3d7673ce96e755e9d9320c103953651058fb9eb8))
+
+
+### CI
+
+* **release:** keep the protected release run from being cancelled ([4efdc6a](https://gitlab.com/adea-ai/ade/cortana/commit/4efdc6a1743a3c5964427a7a1ee43619bc613b5f))
+
 ## [0.95.8](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.7...v0.95.8) (2026-12-11)
 
 
