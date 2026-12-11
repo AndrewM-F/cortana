@@ -51,7 +51,7 @@ changes, and include screenshots for anything a user can see.
 
 ## Releases
 
-release-please opens a release merge request from the Conventional Commits on `main`. When it merges, CircleCI builds, signs, and uploads the desktop packages to the daily feed. Stable is promoted from daily after the soak. There are no dev releases.
+Release Please opens a release merge request from Conventional Commits on `main`. GitLab qualifies the exact release commit before dispatching the desktop build and publication workflow on GitHub. Merging the request alone does not publish installers. Stable is promoted from Daily after the soak and the required signing checks.
 
 ## Security and conduct
 
