@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["local>adea-ai/misc/renovate-config"],
+  "extends": ["local>88688115"],
   "minimumReleaseAge": "7 days",
   "postUpgradeTasks": {
     "commands": ["node scripts/release/sync-dependency-evidence.mjs"],

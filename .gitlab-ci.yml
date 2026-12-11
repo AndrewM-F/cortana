@@ -4,10 +4,12 @@ include:
     ref: d1300d07bd2bdf339b3987e1e8692688acfc7b42
     file:
       - templates/base.yml
-      - templates/security.yml
       - templates/bun.yml
       - templates/rust.yml
       - templates/python.yml
+  - project: adea-ai/misc/ci-templates
+    ref: 2420f8a0ed2fce2865703c52f0c7e09cb575dd78
+    file: templates/security.yml
   - project: adea-ai/misc/ci-templates
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
     ref: f6248df05b20f2810b843dfa0976043994d4d411

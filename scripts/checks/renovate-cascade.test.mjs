@@ -11,7 +11,7 @@ test('first-party cascades bump supported ranges even within an existing caret r
   assert.equal(rule.minimumReleaseAge, null)
   assert.deepEqual(rule.schedule, ['at any time'])
   assert.ok(rule.matchPackageNames.includes('!@adea-ai/app-framework'))
-  assert.deepEqual(config.extends, ['local>adea-ai/misc/renovate-config'])
+  assert.deepEqual(config.extends, ['local>88688115'])
   assert.notEqual(config.automerge, true)
 })
 
