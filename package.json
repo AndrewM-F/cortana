@@ -36,7 +36,7 @@
     "typecheck": "vp run orch:typecheck"
   },
   "devDependencies": {
-    "@adea-ai/app-framework": "0.78.4",
+    "@adea-ai/app-framework": "0.78.16",
     "@adea-ai/ui": "0.179.12",
     "@axe-core/playwright": "^4.14.0",
     "@babel/core": "^8.1.0",
