@@ -1,5 +1,5 @@
 include:
-  - project: adea-ai/misc/ci-templates
+  - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
     ref: d1300d07bd2bdf339b3987e1e8692688acfc7b42
     file:
@@ -7,15 +7,18 @@ include:
       - templates/bun.yml
       - templates/rust.yml
       - templates/python.yml
-  - project: adea-ai/misc/ci-templates
+  - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     ref: 2420f8a0ed2fce2865703c52f0c7e09cb575dd78
     file: templates/security.yml
-  - project: adea-ai/misc/ci-templates
+  - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
     ref: f6248df05b20f2810b843dfa0976043994d4d411
     file:
       - templates/release.yml
       - templates/desktop-github-preview.yml
+  - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
+    ref: ef5cc9fb432a9df1bd1682b886f26ff8474364a1
+    file: templates/factory-route.yml
 
 # Hosted tag jobs are never part of source qualification. Apply the same fail-closed
 # guard as every other job before any hosted release work can touch external systems.
@@ -135,7 +138,7 @@ python-lint:
 # Queue admission performs no verification and never checks out source.
 mr-admission:
   stage: static
-  image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
+  image: registry.gitlab.com/${ADEA_FACTORY_CI_TEMPLATES_PROJECT}/ci:2026.11.5-7
   tags: [linux-x64, size-tiny]
   variables:
     GIT_STRATEGY: none
@@ -196,7 +199,7 @@ variables:
 # Every train checks the release marker and locked shared NOTICE labels without installing dependencies.
 release-consistency-guard:
   stage: static
-  image: registry.gitlab.com/adea-ai/misc/ci-templates/ci:2026.11.5-7
+  image: registry.gitlab.com/${ADEA_FACTORY_CI_TEMPLATES_PROJECT}/ci:2026.11.5-7
   tags: [linux-x64, size-tiny]
   before_script: []
   after_script: []
