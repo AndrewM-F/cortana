@@ -216,7 +216,7 @@ export async function exportWindowsSource({
   try {
     const head = (await gitRunner('git', ['rev-parse', 'HEAD'], { cwd: sourceRoot })).stdout.trim()
     if (!/^[0-9a-f]{40}$/.test(head) || head !== expectedSha) {
-      throw new Error('Source HEAD does not match the requested CircleCI revision.')
+      throw new Error('Source HEAD does not match the requested revision.')
     }
 
     const bundlePath = join(staging, 'source.bundle')

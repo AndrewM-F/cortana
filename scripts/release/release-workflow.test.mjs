@@ -35,8 +35,7 @@ for (const [name, source, entryJob] of [
 }
 
 test('release-config names no GitHub release workflows; the local release mode runs in CI', () => {
-  // GitHub Actions is off on the mirror. The CircleCI lane runs adea-desktop-release, which calls
-  // the framework CLIs with --local and never reads releaseWorkflows.
+  // The GitLab lane calls framework CLIs in local-release mode; it does not read releaseWorkflows.
   assert.equal(releaseConfig.releaseWorkflows, undefined)
   assert.match(read('.gitlab-ci.yml'), /adea-desktop-release daily/)
 })
