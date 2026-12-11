@@ -107,7 +107,10 @@ export function verifyWebBundleBudget() {
     // 672,006 → 702,864 (2026-12-05).
     // ui 0.179.1 → 0.179.11 moves @ui-sdk/core and @ui-sdk/solid beta.24 → beta.25, whose
     // shared popup, modality, keyboard and presence runtime grows: 707,734 → 721,909 (2026-12-11).
-    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 725_000],
+    // Loading the open-document and evidence-passage views on demand (they only render once a
+    // reader picks a document or a result, with the accordion, breadcrumb and metadata list they
+    // use) measured 721,909 → 702,888 and restores the 710,000 ceiling (2026-12-11, ui #35).
+    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 710_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
     // Shared-ui growth through 0.113.0 (the update-channel composite) measured
@@ -128,7 +131,9 @@ export function verifyWebBundleBudget() {
     // The same ui 0.167.1 / ui-sdk beta.24 move as above: 1,263,645 → 1,315,287 (2026-12-04).
     // ui 0.175 (Meter, Toolbar, Listbox) measured 1,327,628, and the document list on
     // ui Listbox 1,346,464 (2026-12-05).
-    // The same ui-sdk beta.25 move as above: 1,346,566 → 1,364,786 (2026-12-11).
+    // The same ui-sdk beta.25 move as above: 1,346,566 → 1,364,786 (2026-12-11). The document
+    // views' own chunk adds its import header: 1,367,312 (2026-12-11). Restoring 1,355,000 needs a
+    // real reduction, not a move between chunks (ui #35).
     ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_375_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme

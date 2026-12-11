@@ -223,7 +223,7 @@ test('graph and timeline evidence actions open the selected source', async () =>
       ).toBe('true')
     )
     expect(
-      screen.getByRole('heading', {
+      await screen.findByRole('heading', {
         level: 1,
         name: 'Deployment playbook',
       })

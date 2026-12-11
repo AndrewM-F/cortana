@@ -23,7 +23,7 @@ test('document copy feedback follows the latest request and selected document', 
   try {
     const [selected, setSelected] = createSignal<BrainDocument>(canonicalDocument)
     render(() => <Workspace {...props} document={selected()} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Copy content' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy content' }))
     fireEvent.click(screen.getByRole('button', { name: 'Copy citation' }))
     await act(() => requests[1]!.resolve())
     await waitFor(() => expect(screen.getByText('Citation copied.')).toBeTruthy())
@@ -312,7 +312,7 @@ test('shadcn workspace names revoked, loading, and malformed-content states with
   expect(screen.getByText(malformed.content)).toBeTruthy()
   expect(document.querySelector('.canonical-content script')).toBeNull()
 })
-test('unsafe retrieved-evidence links are not rendered into the web shell', () => {
+test('unsafe retrieved-evidence links are not rendered into the web shell', async () => {
   render(() => (
     <Workspace
       {...props}
@@ -335,7 +335,7 @@ test('unsafe retrieved-evidence links are not rendered into the web shell', () =
     />
   ))
   expect(
-    screen.getByRole('heading', {
+    await screen.findByRole('heading', {
       name: 'Unsafe evidence',
     })
   ).toBeTruthy()
