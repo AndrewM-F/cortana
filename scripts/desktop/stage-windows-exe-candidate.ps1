@@ -34,7 +34,7 @@ try {
   $env:RUNNER_TEMP = $work
   $env:GIT_TERMINAL_PROMPT = '0'
   $env:ADEA_APP_RENDERER = 'native'
-  . .\scripts\setup-windows-ci.ps1
+  . (Join-Path $repo 'scripts\ci\setup-windows-ci.ps1')
   & bun install --frozen-lockfile
   if ($LASTEXITCODE -ne 0) { throw 'Locked Cortana workspace install failed.' }
   $package = Join-Path $repo 'apps/desktop-electrobun/node_modules/@adea-ai/app-framework-release-tools/dist'
