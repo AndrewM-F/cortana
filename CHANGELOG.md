@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.95.8](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.7...v0.95.8) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ci:** verify Cortana’s installed macOS launcher ([ffbede1](https://gitlab.com/adea-ai/ade/cortana/commit/ffbede161b86ea035a99e8fb75edd07e545c7bbd))
+* **deps:** adopt provider-clean App Framework ([11e6793](https://gitlab.com/adea-ai/ade/cortana/commit/11e6793773346a7885d1be98329550c097ecfe55))
+* **deps:** update adea-ai design system ([3a123c8](https://gitlab.com/adea-ai/ade/cortana/commit/3a123c8413d6edb2365ef0786e4cfce3da00cdf7))
+* **deps:** update dependency @adea-ai/ui to v0.179.1 ([4d07f27](https://gitlab.com/adea-ai/ade/cortana/commit/4d07f27b725f35bc1a7c274459fcfd8224537c9c))
+* **memory:** use the inline refresh spinner ([8ced52e](https://gitlab.com/adea-ai/ade/cortana/commit/8ced52e90c202687c0db7b719e75c99fd51b67a6))
+* **release:** adopt the verified Windows runtime from App Framework 0.78.3 ([c81d426](https://gitlab.com/adea-ai/ade/cortana/commit/c81d426c47196a55d1b87aebfaccd51c9eafeee1))
+* **release:** remove the dated desktop preview window ([de29685](https://gitlab.com/adea-ai/ade/cortana/commit/de29685cad06902762abd8718c0d45d6f1c9b311))
+
+
+### Tests
+
+* **ci:** find the security template in any include ([d5c36f8](https://gitlab.com/adea-ai/ade/cortana/commit/d5c36f883cb62a08264d12f441e7cc5cfd9e0c46))
+* **ci:** verify Cortana’s pinned Factory template route ([5a02495](https://gitlab.com/adea-ai/ade/cortana/commit/5a02495391bebaa9e04eceedd0febf6a8f213adf))
+
+
+### CI
+
+* **factory:** prepare shared templates and registry routes ([03405c4](https://gitlab.com/adea-ai/ade/cortana/commit/03405c4335da6c0aec0dadb80101955fdfadc598))
+* **release:** take the undated release template from ci-templates 14d49bd4 ([aff3871](https://gitlab.com/adea-ai/ade/cortana/commit/aff38717f8328c3e7387656d98e14abd516e467e))
+* restore the Factory Release Please source route ([b9ba55f](https://gitlab.com/adea-ai/ade/cortana/commit/b9ba55fd37e8a8fe4d9bd0e3eaae280d201ec53d))
+
+
+### Maintenance
+
+* **deps:** pin the shared Renovate project by ID ([bf11bbd](https://gitlab.com/adea-ai/ade/cortana/commit/bf11bbdffc3f795dc2ad8bc7a014445bd8ded30c))
+* **release:** prune obsolete provider guidance ([dfec0c5](https://gitlab.com/adea-ai/ade/cortana/commit/dfec0c58fb51c53f4dfcffa9a0024fc55447509f))
+* remove retired Cortana CircleCI permit markers ([9f065f8](https://gitlab.com/adea-ai/ade/cortana/commit/9f065f8745dfae7dca99a8c822791041542b2a2c))
+
 ## [0.95.7](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.6...v0.95.7) (2026-12-10)
 
 
