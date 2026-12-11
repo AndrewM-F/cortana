@@ -37,7 +37,7 @@ const props = {
 // The Alert is full width, so its inset comes from a plain wrapper: margins on
 // the Alert itself would push it past the right edge of the pane.
 async function expectInsetSourceLinkAlert() {
-  fireEvent.click(screen.getByRole('link', { name: 'Open original source' }))
+  fireEvent.click(await screen.findByRole('link', { name: 'Open original source' }))
   const alert = await waitFor(() => screen.getByRole('alert'))
   expect(alert.textContent).toContain('Cortana could not open the original source.')
   expect(alert.classList.contains('source-link-error')).toBe(false)
