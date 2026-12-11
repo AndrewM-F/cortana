@@ -698,7 +698,7 @@ export function MemoryReview(props: {
             onClick={() => void refresh()}
           >
             {loading() ? (
-              <Spinner size="sm" label={false} />
+              <Spinner size="inline" label={false} />
             ) : (
               <RefreshCw size={14} aria-hidden="true" />
             )}{' '}
