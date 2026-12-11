@@ -34,8 +34,7 @@ const MAX_ENTRIES = 4096
 
 // Review a replacement lock and macro source together. The digest binds the entire
 // resolved graph, including its swift-syntax compiler-plugin dependency.
-// Reviewed toolchains: 26.6 (CircleCI's hosted macOS image) and 27.2 (the self-hosted
-// Apple silicon Mac). Adding a version here is the review decision, not a convenience.
+// Xcode 26.6 and 27.2 are reviewed and pinned. Adding a version requires review.
 const REVIEWED_MACRO_LOCK_SHA256 =
   'd9d6d784ae451cc1308707870cfb92cd7a7b59d92ad08c038b41da122e5a823c'
 const REVIEWED_MACRO = {

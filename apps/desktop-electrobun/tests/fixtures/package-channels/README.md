@@ -1,8 +1,8 @@
 # Offline Cortana package-channel planning fixture
 
 This is not product policy. The shared `@adea-ai/app-framework-release-tools` 0.10.0
-planner renders metadata locally from synthetic manifests. No CircleCI job references
-this fixture. It does not change Cortana's active Arch repository, first-activation
+planner renders metadata locally from synthetic manifests. This fixture
+does not change Cortana's active Arch repository, first-activation
 policy, update feed, or any published configuration.
 
 Run with an already available, verified 0.10.0 CLI:

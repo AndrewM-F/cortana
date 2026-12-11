@@ -9,7 +9,7 @@
 # for the daily's platform and the typed model catalog, then adds both to the staged plan ahead of
 # release.json. Stable promotion adds nothing: both immutable assets are already in the daily.
 #
-# Environment: CORTANA_ADDON_SIGNING_KEY_B64 (CircleCI context cortana-desktop-release), base64 of
+# Environment: CORTANA_ADDON_SIGNING_KEY_B64 from the protected release job, base64 of
 # the shared add-on/model-catalog key PEM. It is decoded only into each signing process's
 # environment, never to disk.
 set -euo pipefail

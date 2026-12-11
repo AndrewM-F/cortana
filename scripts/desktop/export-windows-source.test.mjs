@@ -72,7 +72,7 @@ test('exports a verified full-history bundle, restore helper, and hash receipt',
   assert.equal((await lstat(join(outputDirectory, 'restore.ps1'))).isFile(), true)
 })
 
-test('refuses a source checkout whose HEAD differs from the requested CircleCI commit', async (t) => {
+test('refuses a source checkout whose HEAD differs from the requested commit', async (t) => {
   const { sourceDirectory, outputDirectory } = await fixture(t)
   let createdBundle = false
   const calls = []
