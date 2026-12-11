@@ -30,7 +30,7 @@ test('release routing is pinned without setting any project arming flags in sour
   assert.ok(route, 'the shared runtime route must be present')
   assert.equal(route.project, release.project)
   assert.equal(route.ref, 'ef5cc9fb432a9df1bd1682b886f26ff8474364a1')
-  const reviewedTemplateRevision = 'f6248df05b20f2810b843dfa0976043994d4d411'
+  const reviewedTemplateRevision = '14d49bd42360a8630b8cc176d5c5ffed89364deb'
   assert.equal(release.ref, reviewedTemplateRevision)
   assert.equal(ci.release.variables.RELEASE_TOOLING_REF, reviewedTemplateRevision)
   for (const key of ['DESKTOP_GITHUB_RELEASE_ENABLED', 'DESKTOP_GITHUB_UNSIGNED_PREVIEW']) {
