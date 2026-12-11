@@ -18,8 +18,6 @@ import { assetNames, platforms } from './hosted-desktop-build.mjs'
 
 const project = 88668306
 const root = fileURLToPath(new URL('../../', import.meta.url))
-const opening = '2026-12-10T15:00:00Z'
-const cutoff = '2026-12-11T22:00:00Z'
 const sha = /^[0-9a-f]{40}$/
 const digestPattern = /^[0-9a-f]{64}$/
 const tagPattern = /^v(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})$/
@@ -29,7 +27,7 @@ const require = (test, message) => {
 }
 const launchPlatforms = Object.keys(platforms).toSorted()
 
-export function admitPreview({ env, receipt, admission, now = Date.now() }) {
+export function admitPreview({ env, receipt, admission }) {
   const tag = env.CI_COMMIT_TAG
   const source = env.CI_COMMIT_SHA
   const pipeline = Number(env.CI_PIPELINE_ID)
@@ -57,11 +55,10 @@ export function admitPreview({ env, receipt, admission, now = Date.now() }) {
     admission.qualification === 'passed' &&
     positive(admission.qualificationPipelineId) &&
     admission.releasePolicy === 'github-unsigned-preview' &&
-    admission.previewExpiresAt === cutoff &&
-    /^age1pq1[023456789acdefghjklmnpqrstuvwxyz]{1952}$/.test(admission.artifactRecipient ?? '') &&
-    Number.isFinite(now) &&
-    now >= Date.parse(opening) &&
-    now < Date.parse(cutoff), 'Missing or expired exact Cortana preview admission')
+    !Object.hasOwn(admission, 'previewExpiresAt') &&
+    /^age1pq1[023456789acdefghjklmnpqrstuvwxyz]{1952}$/.test(
+      admission.artifactRecipient ?? ''
+    ), 'Missing exact Cortana preview admission')
   require(receipt?.schema === 'adea/hosted-desktop-intake/v1' &&
     receipt.app === 'cortana' &&
     receipt.tag === tag &&

@@ -1,10 +1,12 @@
 The shared control, transport, intake and wait Python modules and native age pins are
 based on protected Test Suite merge 3fc9ee954abb7b2c880484183ba9dee13d110ef1 (!1194).
 The vendor uses local imports, formats the wait wrapper with Cortana's Ruff settings,
-and preserves Cortana's Windows CLI ZIP contract:
+and preserves Cortana's Windows CLI ZIP contract. The control and admission modules
+also carry the Test Suite change that removes the dated unsigned-preview window: the
+proof names the `github-unsigned-preview` route and no `previewExpiresAt`.
 
-- shadow/hosted_desktop_release.py: SHA-256 98260c33344229618a4e740084fc3039d2bd41591d1c2b83661f20b9ea048caf
-- shadow/hosted_release_admission.py: SHA-256 9a89984da765bdf5c1f4c695d9ecb108e4f2f2f68c049c13d6f92bea3fb041eb
+- shadow/hosted_desktop_release.py: SHA-256 bb1f1b27689481da4c3203c93cc1b79dc6ace3be3ff7ef32643e040687b59bef
+- shadow/hosted_release_admission.py: SHA-256 e986e2a3f9302b52a6b4b208071e0ddb8ba627c150739dfbaab0b6aedc582000
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
 - shadow/hosted_release_intake.py: SHA-256 7002c535a6e5b9f00331220591b689c808db552c50c6529bcb8b55f2d2cea6be
 - shadow/hosted_release_intake_cli.py: SHA-256 ce0af927ec2ad34e7c100bd677d26e8c0264d03ea925bcad4ef6e722dce4e82a

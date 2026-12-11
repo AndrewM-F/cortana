@@ -1,9 +1,7 @@
 import unittest
 from copy import deepcopy
-from datetime import UTC, datetime
 
 from cortana_admission import (
-    PREVIEW_CUTOFF,
     PREVIEW_POLICY,
     admitted_recipient,
     candidate_from_environment,
@@ -13,7 +11,6 @@ from hosted_desktop_release import ADMISSION_JOB, ADMISSION_SCHEMA, Candidate, R
 TAG, SHA, PROJECT, PIPELINE, JOB = "v1.2.3", "a" * 40, 88668306, 88, 99
 CANDIDATE = Candidate("cortana", TAG, SHA, PIPELINE)
 RECIPIENT = "age1pq1" + "q" * 1952
-NOW = datetime(2026, 12, 10, 16, 59, 59, tzinfo=UTC)
 ROOT = f"/projects/{PROJECT}"
 TAG_PATH = f"{ROOT}/repository/tags/{TAG}"
 PIPELINE_PATH = f"{ROOT}/pipelines/{PIPELINE}"
@@ -57,7 +54,6 @@ class CortanaAdmission(unittest.TestCase):
                 "qualificationPipelineId": 77,
                 "artifactRecipient": RECIPIENT,
                 "releasePolicy": PREVIEW_POLICY,
-                "previewExpiresAt": PREVIEW_CUTOFF,
             },
         }
 
@@ -68,7 +64,7 @@ class CortanaAdmission(unittest.TestCase):
             calls.append(path)
             return self.responses[path]
 
-        self.assertEqual(admitted_recipient(CANDIDATE, get, NOW), RECIPIENT)
+        self.assertEqual(admitted_recipient(CANDIDATE, get), RECIPIENT)
         self.assertEqual(calls, [TAG_PATH, PIPELINE_PATH, JOBS_PATH, PROOF_PATH])
 
     def test_rejects_wrong_metadata_and_nonhybrid_recipient(self):
@@ -100,28 +96,25 @@ class CortanaAdmission(unittest.TestCase):
                     )
                     responses[wrong_proof_path] = responses[PROOF_PATH]
                 with self.assertRaises(Refused):
-                    admitted_recipient(CANDIDATE, responses.__getitem__, NOW)
+                    admitted_recipient(CANDIDATE, responses.__getitem__)
 
     def test_refuses_ambiguous_admission_or_truncated_listing(self):
         for listing in ([], self.responses[JOBS_PATH] * 2, [{"name": "other"}] * 100):
             with self.subTest(size=len(listing)):
                 self.responses[JOBS_PATH] = listing
                 with self.assertRaises(Refused):
-                    admitted_recipient(CANDIDATE, self.responses.__getitem__, NOW)
+                    admitted_recipient(CANDIDATE, self.responses.__getitem__)
 
-    def test_preview_is_not_admitted_before_exact_opening(self):
-        with self.assertRaises(Refused):
-            admitted_recipient(
-                CANDIDATE,
-                self.responses.__getitem__,
-                datetime(2026, 12, 10, 14, 59, 59, tzinfo=UTC),
-            )
-
-    def test_preview_expires_at_exact_cutoff(self):
-        with self.assertRaises(Refused):
-            admitted_recipient(
-                CANDIDATE, self.responses.__getitem__, datetime(2026, 12, 11, 22, tzinfo=UTC)
-            )
+    def test_preview_admission_has_no_dated_window(self):
+        # Any daily release is admitted by its exact qualified proof; a dated expiry
+        # field is a stale policy and is refused.
+        self.assertEqual(admitted_recipient(CANDIDATE, self.responses.__getitem__), RECIPIENT)
+        for value in ("2026-12-11T22:00:00Z", "2099-01-01T00:00:00Z"):
+            with self.subTest(value=value):
+                responses = deepcopy(self.responses)
+                responses[PROOF_PATH]["previewExpiresAt"] = value
+                with self.assertRaises(Refused):
+                    admitted_recipient(CANDIDATE, responses.__getitem__)
 
     def test_process_context_requires_exact_workflow_tag(self):
         env = {
