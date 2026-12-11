@@ -25,7 +25,7 @@ import urllib.parse
 from pathlib import Path
 
 GROUP = "adea-ai"
-CI_TEMPLATES = "adea-ai/misc/ci-templates"
+CI_TEMPLATES_PROJECT_ID = "88685039"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "adea"
 POLICY_PY = CACHE / "policy.py"
 POLICY_JSON = CACHE / "policy.json"
@@ -109,9 +109,8 @@ def refresh_cache() -> None:
     CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
     # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- 0700 is the most restrictive mode a directory can have.
     os.chmod(CACHE, 0o700)
-    project = urllib.parse.quote(CI_TEMPLATES, safe="")
     file_path = urllib.parse.quote("scripts/policy.py", safe="")
-    raw = glab_api(f"projects/{project}/repository/files/{file_path}/raw?ref=main")
+    raw = glab_api(f"projects/{CI_TEMPLATES_PROJECT_ID}/repository/files/{file_path}/raw?ref=main")
     write_private(POLICY_PY, raw)
     write_private(POLICY_JSON, json.dumps(policy_values(), indent=2, sort_keys=True) + "\n")
 
@@ -126,7 +125,7 @@ def ensure_cache(refresh: bool) -> None:
         return
     try:
         refresh_cache()
-        print(f"policy cache refreshed from {CI_TEMPLATES}", file=sys.stderr)
+        print(f"policy cache refreshed from CI Templates ({CI_TEMPLATES_PROJECT_ID})", file=sys.stderr)
     except Exception as err:
         if not (POLICY_PY.is_file() and POLICY_JSON.is_file()):
             raise SystemExit(f"preflight: cannot fetch the policy and no cache exists: {err}")
