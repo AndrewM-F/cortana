@@ -269,6 +269,13 @@ async function main() {
   const staged = resolve(env.RUNNER_TEMP, 'cortana-desktop')
   await mkdir(staged, { mode: 0o700 })
   const appRoot = join(root, 'apps/desktop-electrobun')
+  // Electrobun fetches its paired Hutch once with no retry; cache it first, retrying transient
+  // failures, under Node as Electrobun's own launcher runs it.
+  run(
+    ['node', join(root, 'scripts/release/provision-electrobun-hutch.mjs'), appRoot],
+    root,
+    envBuild
+  )
   run(['bun', 'run', 'build:release'], appRoot, envBuild)
   run(['bun', 'run', 'release:stage-build', id.platform, staged], appRoot, envBuild)
   run(['bun', 'run', 'release:inspect', '--local', id.platform, staged], appRoot, envBuild)

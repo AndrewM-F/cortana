@@ -227,6 +227,12 @@ function macDefaultKeychain(env: NodeJS.ProcessEnv): 'available' | 'unavailable'
  * of the GitHub smoke session. Intercept only that exact handoff and run the
  * real executable the installer just placed in the copied bundle. Do not
  * substitute a tarball or run a launcher outside that bundle.
+ *
+ * After a successful install the extractor keeps its progress window open
+ * until the user presses Close, so on an unattended runner it never exits and
+ * the smoke times out after the app has passed. Electrobun's own installer
+ * tests set ELECTROBUN_INSTALLER_UI_AUTOCLOSE=1, which closes that window as
+ * soon as installation completes; the handoff unsets it for the installed app.
  */
 export function hostedMacInstallerHandoff(home: string, bundle: string) {
   const bin = join(home, 'hosted-installer-bin')
@@ -240,6 +246,7 @@ export function hostedMacInstallerHandoff(home: string, bundle: string) {
     `#!/bin/sh
 set -eu
 [ "$#" -eq 2 ] && [ "$1" = "-n" ] && [ "$2" = "$CORTANA_SMOKE_INSTALLER_BUNDLE" ] || exit 64
+unset ELECTROBUN_INSTALLER_UI_AUTOCLOSE
 cd "$2/Contents/MacOS"
 [ -f launcher ] && [ ! -L launcher ] && [ -x launcher ] || exit 65
 if /usr/bin/cmp -s "$CORTANA_SMOKE_ORIGINAL_EXTRACTOR" launcher; then exit 66; fi
@@ -255,6 +262,7 @@ exit "$code"
     exitFile,
     env: {
       PATH: [bin, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
+      ELECTROBUN_INSTALLER_UI_AUTOCLOSE: '1',
       CORTANA_SMOKE_INSTALLER_BUNDLE: bundle,
       CORTANA_SMOKE_ORIGINAL_EXTRACTOR: extractor,
       CORTANA_SMOKE_INSTALLER_EXIT: exitFile,
