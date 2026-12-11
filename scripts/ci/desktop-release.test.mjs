@@ -118,7 +118,8 @@ test('Cortana MR and train jobs disable test suites and retain Desktop static ch
   assert.match(desktop.script.join('\n'), /cargo fmt/)
   assert.match(desktop.script.join('\n'), /cargo clippy/)
   assert.doesNotMatch(desktop.script.join('\n'), /cargo test|bun test|pytest|smoke/)
-  assert.ok(ci.include[0].file.includes('templates/security.yml'))
+  // Includes are grouped by pinned ref, so security.yml need not be in the first entry.
+  assert.ok(ci.include.some((entry) => [entry.file].flat().includes('templates/security.yml')))
 })
 
 test('only the hosted dispatch and publisher use the scoped GitLab environment', () => {
