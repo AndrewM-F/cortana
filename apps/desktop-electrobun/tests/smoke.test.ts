@@ -127,6 +127,8 @@ describe('launcher smoke script', () => {
       const handoff = hostedMacInstallerHandoff(home, bundle)
 
       expect(handoff.env.CORTANA_SMOKE_INSTALLER_BUNDLE).toBe(bundle)
+      // The extractor otherwise waits for a Close click after installing and never exits.
+      expect(handoff.env.ELECTROBUN_INSTALLER_UI_AUTOCLOSE).toBe('1')
       expect(handoff.env.CORTANA_SMOKE_INSTALLER_EXIT).toBe(join(home, 'installed-launch-exit'))
       expect(readFileSync(handoff.env.CORTANA_SMOKE_ORIGINAL_EXTRACTOR, 'utf8')).toBe(
         'original installer bytes'
@@ -134,6 +136,10 @@ describe('launcher smoke script', () => {
       const script = readFileSync(handoff.open, 'utf8')
       expect(script).toContain('[ "$2" = "$CORTANA_SMOKE_INSTALLER_BUNDLE" ]')
       expect(script).toContain('! -L launcher')
+      expect(script.indexOf('unset ELECTROBUN_INSTALLER_UI_AUTOCLOSE')).toBeGreaterThan(0)
+      expect(script.indexOf('unset ELECTROBUN_INSTALLER_UI_AUTOCLOSE')).toBeLessThan(
+        script.indexOf('./launcher || code=$?')
+      )
       expect(script).toContain('/usr/bin/cmp -s "$CORTANA_SMOKE_ORIGINAL_EXTRACTOR" launcher')
       expect(script).toContain('./launcher || code=$?')
       expect(script).toContain('> "$CORTANA_SMOKE_INSTALLER_EXIT"')
