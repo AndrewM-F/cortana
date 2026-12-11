@@ -100,7 +100,8 @@
     "adea/single-slot-read": "error",
     "adea/settings-rows-children": "error",
     "adea/shortcut-in-tooltip": "error",
-    "adea/icon-button-size": "error"
+    "adea/icon-button-size": "error",
+    "adea/loading-indicators": "error"
   },
   "overrides": [],
   "ignorePatterns": [
