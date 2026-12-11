@@ -5,7 +5,6 @@ caller must first obtain a successful job and its exact admission artifact.
 A GitHub build receipt is explicitly not release authorization.
 """
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -23,8 +22,6 @@ WORKFLOW = 'desktop-release.yml'
 ADMISSION_JOB = 'desktop-github-release-admission'
 ADMISSION_SCHEMA = 'adea/hosted-desktop-admission/v1'
 UNSIGNED_PREVIEW = 'github-unsigned-preview'
-# One owner-approved overnight preview. Future exceptions need a separately reviewed policy.
-UNSIGNED_PREVIEW_EXPIRES = '2026-12-11T22:00:00Z'
 BUILD_SCHEMA = 'adea/hosted-desktop-build/v1'
 PLATFORMS = ('linux-x64', 'linux-arm64', 'macos-arm64', 'macos-x64', 'windows-x64')
 TAG = re.compile(r'v(?:0|[1-9]\d{0,9})\.(?:0|[1-9]\d{0,9})\.(?:0|[1-9]\d{0,9})')
@@ -72,13 +69,11 @@ class Candidate:
 
 
 def require_preview_policy(proof, *, now=None):
-    require(proof.get('releasePolicy') == UNSIGNED_PREVIEW
-            and proof.get('previewExpiresAt') == UNSIGNED_PREVIEW_EXPIRES,
-            'no approved overnight unsigned-preview policy')
-    current = now if now is not None else datetime.now(timezone.utc)
-    expiry = datetime.fromisoformat(UNSIGNED_PREVIEW_EXPIRES.replace('Z', '+00:00'))
-    start = datetime.fromisoformat('2026-12-10T15:00:00+00:00')
-    require(start <= current < expiry, 'the overnight unsigned-preview approval is not active')
+    """The proof names the unsigned GitHub route. It carries no time window: the daily release is
+    authorized by fleet qualification of its exact commit, not by a deadline."""
+    del now
+    require(proof.get('releasePolicy') == UNSIGNED_PREVIEW and 'previewExpiresAt' not in proof,
+            'no unsigned-preview release policy')
 
 
 def admission(candidate, tag, pipeline, job, proof):

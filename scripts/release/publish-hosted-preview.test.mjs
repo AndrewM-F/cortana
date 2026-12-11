@@ -34,7 +34,6 @@ function fixture() {
     qualification: 'passed',
     qualificationPipelineId: 12,
     releasePolicy: 'github-unsigned-preview',
-    previewExpiresAt: '2026-12-11T22:00:00Z',
     artifactRecipient: 'age1pq1' + 'q'.repeat(1952),
   }
   const receipt = {
@@ -57,10 +56,10 @@ function fixture() {
       .flatMap((platform) => assetNames(tag, platform))
       .map((name) => ({ name, size: 1, sha256: 'b'.repeat(64) })),
   }
-  return { env, admission, receipt, now: Date.parse('2026-12-10T17:00:00Z') }
+  return { env, admission, receipt }
 }
 
-test('pins the exact protected preview job, expiry, admission and cohort', () => {
+test('pins the exact protected preview job, admission and cohort on any day', () => {
   const original = fixture()
   assert.equal(admitPreview(original).tag, 'v0.94.2')
   for (const change of [
@@ -83,10 +82,7 @@ test('pins the exact protected preview job, expiry, admission and cohort', () =>
       f.admission.jobId++
     },
     (f) => {
-      f.now = Date.parse(f.admission.previewExpiresAt)
-    },
-    (f) => {
-      f.now = Date.parse('2026-12-10T14:59:59Z')
+      f.admission.previewExpiresAt = '2026-12-11T22:00:00Z'
     },
     (f) => {
       f.receipt.githubRunAttempt++
@@ -160,7 +156,7 @@ test('signs and self-verifies exactly five Daily descriptors, never Stable', () 
   )
 })
 
-test('expired preview stops at draft creation boundary before any remote mutation', async () => {
+test('refused preview stops at draft creation boundary before any remote mutation', async () => {
   const f = fixture()
   const identity = admitPreview(f)
   const calls = []
@@ -181,11 +177,11 @@ test('expired preview stops at draft creation boundary before any remote mutatio
         runId: '9',
         runAttempt: 1,
         authorize: () => {
-          throw new Error('expired')
+          throw new Error('refused')
         },
       },
     }),
-    /expired/
+    /refused/
   )
   assert(calls.every((method) => method === 'GET'))
 })

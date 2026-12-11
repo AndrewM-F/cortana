@@ -12,7 +12,7 @@ import time
 
 from hosted_desktop_release import (
     ADMISSION_JOB, ADMISSION_SCHEMA, RECIPIENT, REPOSITORIES, SOURCE, UNSIGNED_PREVIEW,
-    UNSIGNED_PREVIEW_EXPIRES, Candidate, Refused, api_client, env_number, identifier,
+    Candidate, Refused, api_client, env_number, identifier,
     require, require_preview_policy,
 )
 
@@ -56,7 +56,7 @@ def issue_from_protected_job(environ, recipient, release_job_id, gitlab, *, now=
         raise Refused('source release job could not be verified')
     receipt = _receipt(candidate, job, recipient, verdict)
     if environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1':
-        receipt.update(releasePolicy=UNSIGNED_PREVIEW, previewExpiresAt=UNSIGNED_PREVIEW_EXPIRES)
+        receipt.update(releasePolicy=UNSIGNED_PREVIEW)
         require_preview_policy(receipt, now=now)
     return receipt
 

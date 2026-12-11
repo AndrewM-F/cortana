@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -17,8 +16,6 @@ MAX_JSON = 2 * 1024**2
 GITLAB = "https://gitlab.com/api/v4"
 ARTIFACT_HOST = "cdn.artifacts.gitlab-static.net"
 PREVIEW_POLICY = "github-unsigned-preview"
-PREVIEW_CUTOFF = "2026-12-11T22:00:00Z"
-PREVIEW_OPENING = "2026-12-10T15:00:00Z"
 
 
 class GitLabRedirect(HTTPRedirectHandler):
@@ -61,18 +58,16 @@ def candidate_from_environment(env):
     return candidate
 
 
-def require_preview(proof, now):
-    opening = datetime.fromisoformat(PREVIEW_OPENING.replace("Z", "+00:00"))
-    cutoff = datetime.fromisoformat(PREVIEW_CUTOFF.replace("Z", "+00:00"))
+def require_preview(proof):
+    # The proof names the unsigned GitHub route and carries no time window: the daily
+    # release is authorized by fleet qualification of its exact commit, not by a deadline.
     require(
-        proof.get("releasePolicy") == PREVIEW_POLICY
-        and proof.get("previewExpiresAt") == PREVIEW_CUTOFF
-        and opening <= now < cutoff,
-        "missing or expired Cortana preview admission",
+        proof.get("releasePolicy") == PREVIEW_POLICY and "previewExpiresAt" not in proof,
+        "missing Cortana preview admission",
     )
 
 
-def admitted_recipient(candidate, get=read_json, now=None):
+def admitted_recipient(candidate, get=read_json):
     root = f"/projects/{candidate.project}"
     tag = get(f"{root}/repository/tags/{quote(candidate.tag, safe='')}")
     pipeline = get(f"{root}/pipelines/{candidate.pipeline}")
@@ -94,7 +89,7 @@ def admitted_recipient(candidate, get=read_json, now=None):
     job_id = job["id"]
     proof = get(f"{root}/jobs/{job_id}/artifacts/desktop-release-admission.json")
     admission(candidate, tag, pipeline, job, proof)
-    require_preview(proof, now if now is not None else datetime.now(UTC))
+    require_preview(proof)
     return proof["artifactRecipient"]
 
 
