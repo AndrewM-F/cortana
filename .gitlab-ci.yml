@@ -12,16 +12,13 @@ include:
     file: templates/security.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
-    ref: f6248df05b20f2810b843dfa0976043994d4d411
+    ref: 14d49bd42360a8630b8cc176d5c5ffed89364deb
     file:
       - templates/release.yml
       - templates/desktop-github-preview.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     ref: ef5cc9fb432a9df1bd1682b886f26ff8474364a1
     file: templates/factory-route.yml
-  - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
-    ref: c24836215def6beb8a9052ea4c1e63b828814cb2
-    file: templates/release.yml
 
 # Hosted tag jobs are never part of source qualification. Apply the same fail-closed
 # guard as every other job before any hosted release work can touch external systems.
@@ -57,10 +54,10 @@ update-from-main:
 release:
   variables:
     ADEA_RELEASE_TAG_PIPELINE: '1'
-    RELEASE_TOOLING_REF: 'f6248df05b20f2810b843dfa0976043994d4d411'
+    RELEASE_TOOLING_REF: '14d49bd42360a8630b8cc176d5c5ffed89364deb'
   script:
     - |
-      [ "${RELEASE_TOOLING_REF:-}" = "f6248df05b20f2810b843dfa0976043994d4d411" ] ||
+      [ "${RELEASE_TOOLING_REF:-}" = "14d49bd42360a8630b8cc176d5c5ffed89364deb" ] ||
         { echo 'Release tooling ref does not match the reviewed helper'; exit 1; }
     - !reference [.release-please, script]
 
