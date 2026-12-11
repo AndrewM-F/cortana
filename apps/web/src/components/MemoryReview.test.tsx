@@ -513,10 +513,18 @@ test('shows the refresh spinner at button size without a spoken label', async ()
   render(() => <MemoryReview refreshDelayMs={0} client={client()} />)
   const refresh = screen.getByRole('button', { name: 'Refresh' })
   const spinner = refresh.querySelector('[data-slot="spinner"]')!
-  expect(spinner.getAttribute('class')).toContain('size-3.5')
+  // The inline spinner supplies its fallback size; the small button sizes both SVGs to 14px.
+  expect(spinner.classList.contains('size-4')).toBe(true)
+  expect(refresh.classList.contains('[&_svg]:size-3.5')).toBe(true)
   expect(spinner.getAttribute('aria-hidden')).toBe('true')
+  expect(spinner.getAttribute('aria-label')).toBeNull()
   expect(refresh.textContent).not.toContain('Loading')
+  expect(isActionDisabled(refresh)).toBe(true)
+
   await screen.findByRole('checkbox', { name: /Select Release preference/ })
+  expect(isActionDisabled(refresh)).toBe(false)
+  expect(refresh.querySelector('[data-slot="spinner"]')).toBeNull()
+  expect(refresh.querySelector('svg.lucide-refresh-cw')).toBeTruthy()
 })
 test('groups the bulk actions bar for assistive technology', async () => {
   render(() => <MemoryReview refreshDelayMs={0} client={client()} />)
