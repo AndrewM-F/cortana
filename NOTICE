@@ -102,7 +102,7 @@ Everything between these two markers is reproduced from the published packages.
 The file paths inside it belong to those packages, not to this repository.
 
 
-# @adea-ai/themes 0.13.33 published NOTICE
+# @adea-ai/themes 0.13.34 published NOTICE
 
 Adea Themes
 Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
@@ -263,7 +263,7 @@ upstream publishes no NOTICE file.
 Miasma's design is released under CC0-1.0. Its palette is reproduced with
 attribution; CC0 places no notice requirement on the derived values.
 
-# @adea-ai/ui 0.179.13 published dist/NOTICE
+# @adea-ai/ui 0.180.2 published dist/NOTICE
 
 Adea UI
 Copyright (c) 2026 Andrew Mahoney-Fernandes (AndrewM-F)
