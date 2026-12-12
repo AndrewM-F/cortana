@@ -1,9 +1,4 @@
-import { availableParallelism } from 'node:os'
-
-// Four child processes are a safe default for Happy DOM and packaging tests;
-// resource-heavy suites are scheduled exclusively regardless. Callers can
-// raise or lower this explicitly for different runner characteristics.
-const DEFAULT_MAX_PARALLEL = 4
+export { resolveMaxParallel } from '../../tools/host/test-process-options-runner.mjs'
 
 const WEB_SOURCE = /^apps[\\/]web[\\/]src[\\/]/
 
@@ -57,36 +52,4 @@ export async function runScheduledGroups(groups, maxParallel, exclusiveNames, ru
   for (const index of indexes.filter(isExclusive))
     results[index] = await runGroup(groups[index], index)
   return results
-}
-
-/**
- * Resolve the process-level concurrency cap. An explicit
- * CORTANA_TEST_MAX_PARALLEL is useful for local debugging and wins outright.
- * Otherwise cap at DEFAULT_MAX_PARALLEL and the visible cores, and, when CI
- * publishes its CPU quota in ADEA_CI_CPUS, at that quota too:
- * availableParallelism() reports the host's cores, not the container quota,
- * so a 2-CPU job on a large host would otherwise start four Bun groups.
- */
-export function resolveMaxParallel(groupCount, env = process.env, cpus = availableParallelism()) {
-  if (groupCount < 1) return 0
-  const value = env.CORTANA_TEST_MAX_PARALLEL
-  if (value !== undefined) {
-    const parsed = Number(value)
-    if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new Error('CORTANA_TEST_MAX_PARALLEL must be a positive integer')
-    }
-    return Math.min(groupCount, parsed)
-  }
-  let cap = Math.min(DEFAULT_MAX_PARALLEL, cpus)
-  const quota = env.ADEA_CI_CPUS
-  if (quota !== undefined && quota !== '') {
-    // A quota may be fractional (cgroup cpu.max style); a fraction of a core
-    // still runs one group.
-    const parsed = Number(quota)
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      throw new Error('ADEA_CI_CPUS must be a positive number')
-    }
-    cap = Math.min(cap, Math.floor(parsed))
-  }
-  return Math.min(groupCount, Math.max(1, cap))
 }
