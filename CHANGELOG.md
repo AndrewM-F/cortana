@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.95.10](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.9...v0.95.10) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ci:** let hosted macOS desktop builds finish (installer autoclose, Hutch retries) ([7e66f61](https://gitlab.com/adea-ai/ade/cortana/commit/7e66f611b9d76828fb93fed5f749bd695ebbbad1))
+* **deps:** adopt verified Windows helper fix ([c30584d](https://gitlab.com/adea-ai/ade/cortana/commit/c30584d92a0ecf8ebfccb3cdf1150d5171ee6ef9))
+* **deps:** update adea-ai design system ([7353119](https://gitlab.com/adea-ai/ade/cortana/commit/7353119919b659df5de0ab84d52cf73323ee1d27))
+* **deps:** update adea-ai design system ([024af7f](https://gitlab.com/adea-ai/ade/cortana/commit/024af7fab135e93eaf7149861fba26726af9af6d))
+* **deps:** update dependency @adea-ai/ui to v0.180.6 ([5ae9dbf](https://gitlab.com/adea-ai/ade/cortana/commit/5ae9dbf2648a65378039943ec50d3527a130bb8d))
+
+
+### Maintenance
+
+* **cortana:** batch test process options ([a0ae7cc](https://gitlab.com/adea-ai/ade/cortana/commit/a0ae7cc7fb04652cbcbd04311cabdac4db035388))
+* **cortana:** supervise dependency evidence reads ([0d39096](https://gitlab.com/adea-ai/ade/cortana/commit/0d390967990e651ec8537acedbd2a301426cd9c4))
+* **cortana:** supervise detached child shutdown ([a42bf8d](https://gitlab.com/adea-ai/ade/cortana/commit/a42bf8d9256bd5e37842d294f9f45114499f6932))
+* **cortana:** supervise JUnit report checks ([4da7e86](https://gitlab.com/adea-ai/ade/cortana/commit/4da7e8684909eb2ca38749986a10dfff1fc7335c))
+* **cortana:** supervise process tree termination ([5eb43ab](https://gitlab.com/adea-ai/ade/cortana/commit/5eb43abe264eb78a96e4d8c53554a85db2b8f59c))
+
 ## [0.95.9](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.8...v0.95.9) (2026-12-11)
 
 
