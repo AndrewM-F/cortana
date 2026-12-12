@@ -10,7 +10,7 @@
     "typecheck": "bun check --no-pretty && bun check --no-pretty -p tsconfig.node.json"
   },
   "dependencies": {
-    "@adea-ai/app-framework": "0.78.16",
+    "@adea-ai/app-framework": "0.78.22",
     "@adea-ai/themes": "0.13.34",
     "@adea-ai/ui": "0.180.2",
     "@lucide/solid": "1.86.0",
