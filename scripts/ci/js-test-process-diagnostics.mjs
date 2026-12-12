@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process'
+export { parseProcessGroupMembers } from '../../tools/host/process-snapshot.mjs'
+export { snapshotProcessGroup } from '../../tools/host/test-process-options-runner.mjs'
 
 const MAX_DIAGNOSTIC_CHARS = 1_800
-const MAX_PROCESS_ROWS = 8
 const MAX_TEST_NAME_CHARS = 180
 
 function safeTestName(value) {
@@ -18,11 +18,6 @@ function safeTestName(value) {
       .trim()
       .slice(0, MAX_TEST_NAME_CHARS)
   )
-}
-
-function safeProcessName(value) {
-  const name = String(value).trim()
-  return /^[A-Za-z0-9_.+-]{1,32}$/.test(name) ? name : 'other'
 }
 
 export function createTestProgressTracker(groupFiles) {
@@ -61,49 +56,6 @@ export function createTestProgressTracker(groupFiles) {
     snapshot() {
       return lastReportedTest ? { ...lastReportedTest } : null
     },
-  }
-}
-
-export function parseProcessGroupMembers(processTable, processGroupId, limit = MAX_PROCESS_ROWS) {
-  const members = []
-  for (const line of String(processTable).split(/\r?\n/)) {
-    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/)
-    if (!match || Number(match[3]) !== Number(processGroupId)) continue
-    members.push({
-      pid: Number(match[1]),
-      ppid: Number(match[2]),
-      name: safeProcessName(match[4]),
-    })
-  }
-  members.sort((left, right) => left.pid - right.pid)
-  return {
-    members: members.slice(0, limit),
-    total: members.length,
-  }
-}
-
-export function snapshotProcessGroup(processGroupId) {
-  if (!Number.isSafeInteger(processGroupId) || processGroupId < 1) {
-    return { available: false, reason: 'process group id unavailable', members: [], total: 0 }
-  }
-
-  try {
-    const result = spawnSync('ps', ['-eo', 'pid=,ppid=,pgid=,comm='], {
-      encoding: 'utf8',
-      timeout: 250,
-      maxBuffer: 64 * 1_024,
-      windowsHide: true,
-    })
-    if (result.error || result.status !== 0) {
-      const reason =
-        result.error?.code === 'ETIMEDOUT'
-          ? 'process snapshot timed out'
-          : 'process list unavailable'
-      return { available: false, reason, members: [], total: 0 }
-    }
-    return { available: true, ...parseProcessGroupMembers(result.stdout, processGroupId) }
-  } catch {
-    return { available: false, reason: 'process list unavailable', members: [], total: 0 }
   }
 }
 
