@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'bun:test'
 import config from '../../apps/desktop-electrobun/release-config.json'
 import { assetNames, platforms } from './hosted-desktop-build.mjs'
-import { admitPreview, previewDescriptors, verifyIntake } from './publish-hosted-preview.mjs'
+import {
+  admitPreview,
+  previewDescriptors,
+  stageRuntimeArchiveTool,
+  verifyIntake,
+} from './publish-hosted-preview.mjs'
 import { mirrorPublish } from './github-installer-publish.mjs'
 
 function fixture() {
@@ -123,6 +128,32 @@ test('insists on exact hashed private bytes and rejects extra files and symlinks
     await assert.rejects(verifyIntake(path, assets))
   } finally {
     await rm(path, { force: true, recursive: true })
+  }
+})
+
+const fakeArchiveDownload =
+  (body, status = 200) =>
+  async (url, options) => {
+    assert.equal(new URL(url).origin, 'https://security.debian.org')
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.headers, undefined)
+    return new Response(body, { status })
+  }
+
+test('fails before writing any archive tool bytes unless the public package matches its size and digest', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cortana-test-archive-tool-'))
+  try {
+    for (const [result, pattern] of [
+      [fakeArchiveDownload('not a package', 503), /download failed/],
+      [fakeArchiveDownload(new Uint8Array(756597)), /exceeded its size/],
+      [fakeArchiveDownload(new Uint8Array(756596)), /integrity verification/],
+      [fakeArchiveDownload(new Uint8Array(16)), /integrity verification/],
+    ]) {
+      await assert.rejects(stageRuntimeArchiveTool(dir, {}, result), pattern)
+      assert.deepEqual(await readdir(dir), [])
+    }
+  } finally {
+    await rm(dir, { force: true, recursive: true })
   }
 })
 
