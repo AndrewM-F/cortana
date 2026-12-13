@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.95.14](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.13...v0.95.14) (2026-12-13)
+
+
+### Bug Fixes
+
+* **release:** pin the Cortana publisher archive tool ([ff496dc](https://gitlab.com/adea-ai/ade/cortana/commit/ff496dca8444a20d0eabfc03dc4ddb161adaca5d))
+
 ## [0.95.13](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.12...v0.95.13) (2026-12-13)
 
 
