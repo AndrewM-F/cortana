@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.95.13](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.12...v0.95.13) (2026-12-13)
+
+
+### Bug Fixes
+
+* **release:** pin private desktop publisher staging ([ab7eeec](https://gitlab.com/adea-ai/ade/cortana/commit/ab7eeec719023bbb91728288dfb273d45923a053))
+
 ## [0.95.12](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.11...v0.95.12) (2026-12-13)
 
 
