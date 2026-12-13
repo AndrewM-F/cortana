@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.95.15](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.14...v0.95.15) (2026-12-13)
+
+
+### Bug Fixes
+
+* **release:** adopt resilient protected artifact intake ([1527203](https://gitlab.com/adea-ai/ade/cortana/commit/15272037904b089600ef65deb51ce25e99aeb11e))
+
 ## [0.95.14](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.13...v0.95.14) (2026-12-13)
 
 
