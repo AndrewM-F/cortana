@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, createPrivateKey } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -173,10 +173,69 @@ export function previewDescriptors({ config, assets, identity, privateKey }) {
   })
 }
 
-const command = (tool, args, env, maxBuffer) => {
-  const run = spawnSync(tool, args, { cwd: root, env, maxBuffer, timeout: 900_000 })
-  require(!run.error && run.status === 0 && run.stdout, 'Protected Cortana metadata command failed')
+const command = (label, tool, args, env, maxBuffer, input) => {
+  const run = spawnSync(tool, args, { cwd: root, env, maxBuffer, input, timeout: 900_000 })
+  // The signer can see key material; only report fixed stage names and bounded status codes.
+  const outcome = Number.isInteger(run.status)
+    ? `exit ${run.status}`
+    : run.error?.code === 'ETIMEDOUT'
+      ? 'timed out'
+      : run.error?.code === 'ENOBUFS'
+        ? 'output limit exceeded'
+        : 'could not run'
+  require(!run.error &&
+    run.status === 0 &&
+    run.stdout, `Cortana preview ${label} failed (${outcome})`)
   return run.stdout
+}
+
+const runtimeZstd = {
+  // Debian Trixie's protected publisher image has GNU tar but not its zstd executable.
+  url: 'https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/zstd_1.5.7%2Bdfsg-1%2Bdeb13u1_amd64.deb',
+  size: 756596,
+  digest: 'eec2690bbe69b317ae9adda028e87e44b60e11b39aeca44b83e325a765cc4a0a',
+}
+
+export async function stageRuntimeArchiveTool(staged, env, download = fetch) {
+  const response = await download(runtimeZstd.url, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(45_000),
+  })
+  require(response.status === 200 && response.body, 'Pinned Cortana archive tool download failed')
+  const chunks = []
+  let total = 0
+  for await (const bytes of response.body) {
+    total += bytes.length
+    require(total <= runtimeZstd.size, 'Pinned Cortana archive tool exceeded its size')
+    chunks.push(bytes)
+  }
+  const payload = Buffer.concat(chunks, total)
+  require(total === runtimeZstd.size &&
+    createHash('sha256').update(payload).digest('hex') ===
+      runtimeZstd.digest, 'Pinned Cortana archive tool failed integrity verification')
+  const tools = join(staged, 'runtime-archive-tools')
+  await mkdir(tools, { mode: 0o700 })
+  const archive = join(tools, 'zstd.deb')
+  await writeFile(archive, payload, { mode: 0o600, flag: 'wx' })
+  // No package install, maintainer scripts, symlinks or other package entries.
+  const files = command(
+    'archive tool package read',
+    '/usr/bin/dpkg-deb',
+    ['--fsys-tarfile', archive],
+    env,
+    4 * 1024 * 1024
+  )
+  const executable = command(
+    'archive tool extraction',
+    '/usr/bin/tar',
+    ['-xOf', '-', '--', './usr/bin/zstd'],
+    env,
+    4 * 1024 * 1024,
+    files
+  )
+  require(executable.length > 0, 'Pinned Cortana archive tool is empty')
+  await writeFile(join(tools, 'zstd'), executable, { mode: 0o700, flag: 'wx' })
+  return { ...env, PATH: tools + ':' + (env.PATH ?? '/usr/bin:/bin') }
 }
 
 async function stageRuntimeMetadata(staged, directory, identity, env) {
@@ -193,9 +252,11 @@ async function stageRuntimeMetadata(staged, directory, identity, env) {
       'utf8'
     ),
   }
+  const archiveEnv = await stageRuntimeArchiveTool(staged, protectedEnv)
   const keyConfig = join(root, 'packaging/app-library/signing-key.json')
   const target = join(staged, 'verified-signer-target')
   command(
+    'Runtime signer build',
     'cargo',
     [
       'build',
@@ -214,16 +275,17 @@ async function stageRuntimeMetadata(staged, directory, identity, env) {
     1024 * 1024
   )
   const cargo = (binary, args) =>
-    command(join(target, 'debug', binary), [keyConfig, ...args], signerEnv, 1024 * 1024)
+    command(binary, join(target, 'debug', binary), [keyConfig, ...args], signerEnv, 1024 * 1024)
   const names = []
   for (const platform of launchPlatforms) {
     const windows = platform === 'windows-x64'
     const archiveName = assetNames(identity.tag, platform)[1]
     const archive = join(directory, archiveName)
     const entries = command(
+      `Runtime archive listing (${platform})`,
       '/usr/bin/tar',
       ['--zstd', '-tf', archive],
-      protectedEnv,
+      archiveEnv,
       4 * 1024 * 1024
     )
       .toString('utf8')
@@ -238,9 +300,10 @@ async function stageRuntimeMetadata(staged, directory, identity, env) {
     const name = `cortana-addon-${identity.tag}-${platform}${windows ? '.exe' : ''}`
     const artifact = join(staged, name)
     const runtime = command(
+      `Runtime archive extraction (${platform})`,
       '/usr/bin/tar',
       ['--zstd', '-xOf', archive, '--', entries[0]],
-      protectedEnv,
+      archiveEnv,
       256 * 1024 * 1024
     )
     require(runtime.length > 0, 'Empty Cortana Runtime payload')
@@ -266,12 +329,14 @@ async function main(args, env) {
   const identity = authorize()
   // The controller's protected job must validate the ordinary fleet before delivering
   // the receipt; bind that exact admission independently to this protected checkout.
-  require(command('git', ['rev-parse', 'HEAD'], { PATH: env.PATH }, 4096).toString().trim() ===
-    identity.sourceSha, 'Preview publication checkout does not match admission')
+  require(command('checkout revision check', 'git', ['rev-parse', 'HEAD'], { PATH: env.PATH }, 4096)
+    .toString()
+    .trim() === identity.sourceSha, 'Preview publication checkout does not match admission')
   // Independently follow the exact protected tag, pipeline and required job
   // in GitLab before any signing. No credential is needed for this metadata.
   const publicAdmission = JSON.parse(
     command(
+      'anonymous GitLab admission check',
       'python3',
       [
         '-c',
