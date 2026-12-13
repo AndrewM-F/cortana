@@ -5,11 +5,15 @@ and preserves Cortana's Windows CLI ZIP contract. The control and admission modu
 also carry the Test Suite change that removes the dated unsigned-preview window: the
 proof names the `github-unsigned-preview` route and no `previewExpiresAt`.
 
+The protected intake and CLI also include the shared transport update from
+Test Suite !1522, protected merge `b6e51d64e30399a1b67b1b73d541e0ad559e59a0`, under `shadow/hosted/`.
+The only vendor adaptation is the local import namespace.
+
 - shadow/hosted_desktop_release.py: SHA-256 bb1f1b27689481da4c3203c93cc1b79dc6ace3be3ff7ef32643e040687b59bef
 - shadow/hosted_release_admission.py: SHA-256 e986e2a3f9302b52a6b4b208071e0ddb8ba627c150739dfbaab0b6aedc582000
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
-- shadow/hosted_release_intake.py: SHA-256 7002c535a6e5b9f00331220591b689c808db552c50c6529bcb8b55f2d2cea6be
-- shadow/hosted_release_intake_cli.py: SHA-256 ce0af927ec2ad34e7c100bd677d26e8c0264d03ea925bcad4ef6e722dce4e82a
+- shadow/hosted_release_intake.py: SHA-256 b7971332f8f83572c6e8a67a692a624037a890e69179a889163d9691331751ac
+- shadow/hosted_release_intake_cli.py: SHA-256 2f6044f43d7d8e5516979576326e7404d6f8674c6f21e29c7f22b78cd1d50da1
 - shadow/hosted_release_wait_cli.py: SHA-256 3bac114888ba4ae3d7ec628e06b1a22a5dc63c08f684d80682bb43f3f6b04e9c
 - qualification/fleet/hosted-release-age.json: SHA-256 a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e
 

@@ -10,16 +10,27 @@ import sys
 import tempfile
 
 from hosted_desktop_release import (
-    REPOSITORIES, RECIPIENT, Candidate, Refused, admission, api_client, env_number,
+    PLATFORMS, REPOSITORIES, RECIPIENT, Candidate, Refused, admission, api_client, env_number,
     github_action_credential, identifier, require, require_preview_policy,
 )
 from hosted_release_envelope import bounded_read, install_age, source_file
-from hosted_release_intake import artifact_download, intake
+from hosted_release_intake import ArtifactReadInterrupted, artifact_download, intake
 
 
 AGE_PINS = Path(__file__).resolve().with_name('hosted-release-age.json')
 AGE_PINS_SHA256 = 'a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e'
 CHILD_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+INTAKE_STAGES = frozenset(('protected-input', 'initial-admission', 'setup-crypto', 'admission',
+                           'recipient', 'inventory', 'cohort-validation', 'final-readback')) | {
+    f'{phase}-{platform}'
+    for phase in ('download', 'ciphertext', 'decrypt') for platform in PLATFORMS
+}
+
+
+def refusal_message(stage, error):
+    category = 'read-interrupted' if isinstance(error, ArtifactReadInterrupted) else 'validation-or-io'
+    safe_stage = stage if stage in INTAKE_STAGES else 'unknown'
+    return f'Hosted desktop intake refused at stage={safe_stage} ({category}).'
 
 
 def strict_object(pairs):
@@ -101,6 +112,12 @@ def arguments(argv):
 
 def main(argv=None):
     opts = arguments(argv)
+    phase = 'protected-input'
+
+    def stage(value):
+        nonlocal phase
+        phase = value
+
     try:
         environ = os.environ
         candidate = protected_context(environ)
@@ -147,8 +164,10 @@ def main(argv=None):
                     'protected GitLab admission receipt changed')
             return tag, pipe, job, current
 
+        stage('initial-admission')
         protected_evidence = read_admission()
         admission(candidate, *protected_evidence)
+        stage('setup-crypto')
         pinned_age(opts.pins, expected_age.parent)
         keygen = expected_age.with_name('age-keygen')
         require(expected_age.is_file() and not expected_age.is_symlink()
@@ -158,10 +177,9 @@ def main(argv=None):
                download=lambda artifact_id: artifact_download(candidate.repository, gh_read, artifact_id),
                age=expected_age, identity=identity,
                recipient_of_identity=lambda path: recover_recipient(keygen, path),
-               destination=output, refresh_admission=read_admission)
-    except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        print('Hosted desktop intake refused; check the exact admission, upload, and protected staging.',
-              file=sys.stderr)
+               destination=output, refresh_admission=read_admission, on_stage=stage)
+    except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(refusal_message(phase, error), file=sys.stderr)
         return 1
     print('Protected hosted staging validated; no release authorization issued.')
     return 0
