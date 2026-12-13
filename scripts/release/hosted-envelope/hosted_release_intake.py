@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+from http.client import IncompleteRead
 import os
 from pathlib import Path
 import re
@@ -47,6 +48,16 @@ ARCHIVE_LIMIT = 4 * 1024 ** 3
 COHORT_LIMIT = 12 * 1024 ** 3
 CHUNK = 1024 ** 2
 WAIT_HEARTBEAT_SECONDS = 5 * 60
+ARTIFACT_READ_SECONDS = 600
+TRANSIENT_READ_HTTP = frozenset((408, 502, 503, 504))
+
+
+class ArtifactReadInterrupted(Refused):
+    """A transient transport interruption, never an artifact validation failure."""
+
+
+def transient_http(error):
+    return error.code in TRANSIENT_READ_HTTP and not (error.headers or {}).get('Retry-After')
 
 
 def timestamp(value):
@@ -230,10 +241,10 @@ def verified_inventory(candidate, run_id, attempt, github, *, now=None):
     return verified
 
 
-def save_zip(stream, destination, size, digest):
+def save_zip(stream, destination, size, digest, *, deadline=None):
     h = hashlib.sha256()
     n = 0
-    deadline = monotonic() + 600
+    deadline = monotonic() + ARTIFACT_READ_SECONDS if deadline is None else deadline
     with destination.open('xb') as output:
         while chunk := stream.read(CHUNK):
             n += len(chunk)
@@ -307,6 +318,8 @@ def artifact_download(repository, token, artifact_id, *, opener=None):
             response = opener.open(request, timeout=30)
         except HTTPError as redirect:
             try:
+                if transient_http(redirect):
+                    raise ArtifactReadInterrupted('temporary GitHub artifact API failure') from None
                 require(redirect.code == 302, 'hosted artifact download refused by GitHub')
                 signed = checked_blob(redirect.headers.get('Location'))
             finally:
@@ -318,14 +331,44 @@ def artifact_download(repository, token, artifact_id, *, opener=None):
             require(blob.status == 200 and blob.headers.get('Content-Encoding') in (None, 'identity'),
                     'hosted artifact storage did not serve its original bytes')
             yield blob
-    except (OSError, ValueError, URLError) as e:
-        if isinstance(e, Refused):
+    except HTTPError as error:
+        try:
+            if transient_http(error):
+                raise ArtifactReadInterrupted('temporary hosted artifact storage failure') from None
+            raise Refused('hosted artifact storage rejected the request') from None
+        finally:
+            error.close()
+    except (ConnectionError, TimeoutError, IncompleteRead):
+        raise ArtifactReadInterrupted('interrupted hosted artifact read') from None
+    except URLError as error:
+        if isinstance(error.reason, (ConnectionError, TimeoutError)):
+            raise ArtifactReadInterrupted('interrupted hosted artifact request') from None
+        raise Refused('could not finish the exact hosted artifact download') from None
+    except (OSError, ValueError) as error:
+        if isinstance(error, Refused):
             raise
         raise Refused('could not finish the exact hosted artifact download') from None
 
 
+def receive_zip(active, download, artifact_id, archive, size, digest):
+    """Retry one explicitly interrupted read; never retry validation or change the artifact."""
+    deadline = monotonic() + ARTIFACT_READ_SECONDS
+    for attempt in range(2):
+        active()
+        require(monotonic() < deadline, 'hosted artifact read exceeded its time limit')
+        try:
+            with download(artifact_id) as stream:
+                save_zip(stream, archive, size, digest, deadline=deadline)
+            return
+        except ArtifactReadInterrupted:
+            if attempt or monotonic() >= deadline:
+                raise
+            archive.unlink(missing_ok=True)
+
+
 def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, download,
-           age, identity, recipient_of_identity, destination, now=None, refresh_admission=None):
+           age, identity, recipient_of_identity, destination, now=None, refresh_admission=None,
+           on_stage=lambda stage: None):
     """Stage verified plaintext in fresh private scratch for the protected signer.
 
     `recipient_of_identity` is the locally trusted age-keygen recovery of the public recipient
@@ -343,9 +386,12 @@ def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, dow
             require_preview_policy(current[3], now=now)
             require(current[3] == proof, 'the exact protected GitLab admission receipt changed')
 
+    on_stage('admission')
     active()
+    on_stage('recipient')
     require(recipient_of_identity(identity) == proof['artifactRecipient'],
             'the protected decryption key is not the admitted public recipient')
+    on_stage('inventory')
     records = verified_inventory(candidate, run_id, attempt, github, now=now)
     target = Path(destination)
     parent = target.parent
@@ -359,20 +405,22 @@ def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, dow
         aggregate.mkdir(mode=0o700)
         manifests = []
         for platform in PLATFORMS:
-            active()
             artifact_id, _, size, digest = records[platform]
             archive, encrypted, result = scratch / 'artifact.zip', scratch / 'encrypted', scratch / platform
-            with download(artifact_id) as stream:
-                save_zip(stream, archive, size, digest)
+            on_stage(f'download-{platform}')
+            receive_zip(active, download, artifact_id, archive, size, digest)
+            on_stage(f'ciphertext-{platform}')
             try:
                 unpack_ciphertext(candidate, platform, archive, encrypted)
             except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
                 raise Refused('invalid hosted ciphertext archive') from None
+            on_stage(f'decrypt-{platform}')
             doc = unseal(age, identity, encrypted, result)
             require(doc.get('platform') == platform, 'encrypted receipt is bound to the wrong hosted job')
             manifests.append(doc)
             archive.unlink()
             shutil.rmtree(encrypted)
+        on_stage('cohort-validation')
         assets = build_cohort(candidate, run_id, attempt, manifests)
         for doc in manifests:
             platform = doc['platform']
@@ -385,6 +433,7 @@ def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, dow
                 origin = scratch / doc['platform']
                 verify_asset(origin, asset)
                 (origin / asset['name']).rename(aggregate / asset['name'])
+        on_stage('final-readback')
         active()
         require(verified_inventory(candidate, run_id, attempt, github, now=now) == records,
                 'the hosted run, attempt, or artifact inventory changed during intake')
