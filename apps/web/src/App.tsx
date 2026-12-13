@@ -238,20 +238,11 @@ const prefetchDeferredSurfaces = () => {
 const STATUS_REFRESH_MS = 15_000
 const MAX_DOCUMENT_QUERY_BYTES = 256
 const textEncoder = new TextEncoder()
+const documentQueryBuffer = new Uint8Array(MAX_DOCUMENT_QUERY_BYTES)
 
 function boundDocumentQuery(boundedQuery: string) {
-  if (textEncoder.encode(boundedQuery).length <= MAX_DOCUMENT_QUERY_BYTES) {
-    return boundedQuery
-  }
-  const parts: string[] = []
-  let bytes = 0
-  for (const token of boundedQuery) {
-    const nextBytes = textEncoder.encode(token).length
-    if (bytes + nextBytes > MAX_DOCUMENT_QUERY_BYTES) break
-    bytes += nextBytes
-    parts.push(token)
-  }
-  return parts.join('')
+  const { read } = textEncoder.encodeInto(boundedQuery, documentQueryBuffer)
+  return read === boundedQuery.length ? boundedQuery : boundedQuery.slice(0, read)
 }
 function sameSummary(current: BrainDocumentSummary, next: BrainDocumentSummary) {
   if (current === next) return true
