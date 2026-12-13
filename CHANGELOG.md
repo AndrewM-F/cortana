@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.95.12](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.11...v0.95.12) (2026-12-13)
+
+
+### Bug Fixes
+
+* **ci:** verify separate Cortana release pins ([b6de10f](https://gitlab.com/adea-ai/ade/cortana/commit/b6de10f0a68cdabaf619f5a49173cc486dd08211))
+* **deps:** update dependency @adea-ai/ui to v0.180.15 ([b967c5f](https://gitlab.com/adea-ai/ade/cortana/commit/b967c5f2220395e5daee8d170c61ccef938aa355))
+* **release:** pin the protected desktop identity repair ([7b03546](https://gitlab.com/adea-ai/ade/cortana/commit/7b03546d9ad94b33caa70eb8c38475098d3faf61))
+
 ## [0.95.11](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.10...v0.95.11) (2026-12-13)
 
 
