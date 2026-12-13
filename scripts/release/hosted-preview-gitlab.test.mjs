@@ -30,7 +30,7 @@ test('release routing is pinned without setting any project arming flags in sour
   assert.ok(route, 'the shared runtime route must be present')
   assert.equal(route.project, release.project)
   assert.equal(route.ref, 'ef5cc9fb432a9df1bd1682b886f26ff8474364a1')
-  const reviewedPublishTemplate = 'f12347bdf89e856d3551677ef7fbe4b7498ccb2e'
+  const reviewedPublishTemplate = '19c146aae7824b16e5cbf8c41b7f1d118c8c3463'
   const reviewedRuntimeHelper = '14d49bd42360a8630b8cc176d5c5ffed89364deb'
   assert.equal(release.ref, reviewedPublishTemplate)
   assert.equal(ci.release.variables.RELEASE_TOOLING_REF, reviewedRuntimeHelper)
