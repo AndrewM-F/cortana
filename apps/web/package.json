@@ -1,6 +1,6 @@
 {
   "name": "@cortana/web",
-  "version": "0.95.12",
+  "version": "0.95.13",
   "private": true,
   "type": "module",
   "scripts": {
