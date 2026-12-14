@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.95.16](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.15...v0.95.16) (2026-12-14)
+
+
+### Maintenance
+
+* **release:** stage verified Cortana Stable descriptors ([d12fc8d](https://gitlab.com/adea-ai/ade/cortana/commit/d12fc8d00e4656bbd8f05c4c631c0996bfec2c0c))
+
 ## [0.95.15](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.14...v0.95.15) (2026-12-13)
 
 
