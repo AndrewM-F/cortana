@@ -38,6 +38,36 @@ desktop-github-publish:
     action: prepare
   before_script: *desktop-qualification-guard
 
+# Stage the owner-approved Stable metadata only; publishing and channel pointers are separate.
+desktop-github-stable-stage:
+  extends: .adea-linux
+  stage: static
+  interruptible: false
+  tags: [linux-x64, size-small]
+  timeout: 15m
+  resource_group: cortana-github-stable-stage
+  environment:
+    name: github-public-installers
+    action: prepare
+  variables:
+    MISE_DISABLE_TOOLS: java
+    ADEA_RUNNER_SIZE: size-small
+  rules:
+    - if: $SHADOW_EXPECTED_SHA || $ADEA_QUALIFICATION == "1" || $STABLE_PROMOTION_HELD == "true"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null
+      when: manual
+      allow_failure: true
+    - when: never
+  script:
+    - !reference [.adea-qualification-guard, script]
+    - mise install --yes bun
+    - mise exec -- bun install --frozen-lockfile --ignore-scripts
+    - mise exec -- bun scripts/release/stage-github-stable.mjs
+  artifacts:
+    expire_in: 7 days
+    paths: [stable-descriptor-stage/]
+
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
 # Ready merge requests run verification without merge trains.
 draft-guard:
