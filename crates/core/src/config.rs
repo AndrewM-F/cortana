@@ -462,6 +462,14 @@ pub struct ManagedAuthPrincipal {
     pub acl: Vec<String>,
 }
 
+/// Loopback endpoint of the Cortana-managed reranker runtime. It sits next to
+/// the managed embedding runtime on 6999.
+pub const MANAGED_RERANKER_ENDPOINT: &str = "http://127.0.0.1:6998/v1/rerank";
+/// Endpoint written by earlier activations. Port 7000 is taken by the
+/// macOS AirPlay Receiver (ControlCenter), so the managed reranker could not
+/// bind there on a default Mac.
+pub const LEGACY_MANAGED_RERANKER_ENDPOINT: &str = "http://127.0.0.1:7000/v1/rerank";
+
 /// The upstream identity supported by the built-in GitLab connector.
 pub const GITLAB_ISSUER: &str = "https://gitlab.com";
 pub const GITLAB_ACL_PREFIX: &str = "gitlab-project:";
@@ -989,12 +997,27 @@ impl Config {
             };
             *env_file = config_dir.join(&*env_file);
         }
+        config.migrate_managed_reranker_endpoint();
         validate_source_definitions(&config)?;
         config.validate_gitlab_projects()?;
         if let Some(backend) = &config.query.vector_backend {
             backend.validate()?;
         }
         Ok(config)
+    }
+
+    /// Move a Cortana-managed reranker off the legacy port 7000. Only the
+    /// exact endpoint that activation wrote is changed, and only while the
+    /// runtime is managed, so a reranker the user runs on 7000 is left alone.
+    fn migrate_managed_reranker_endpoint(&mut self) {
+        if self.runtime.supervision.reranker.managed.is_none() {
+            return;
+        }
+        if let Some(profile) = self.query.local_reranker.as_mut()
+            && profile.endpoint == LEGACY_MANAGED_RERANKER_ENDPOINT
+        {
+            profile.endpoint = MANAGED_RERANKER_ENDPOINT.into();
+        }
     }
 
     pub fn validate_gitlab_projects(&self) -> Result<()> {
@@ -1813,6 +1836,51 @@ fn default_project() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reranker_config(endpoint: &str, managed: bool) -> String {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        value["query"]["local_reranker"] = serde_json::json!({"endpoint":endpoint,"model":"cortana-managed/synthetic","revision":"r1","api_key_env":"CORTANA_MANAGED_RERANKER_TOKEN"});
+        if managed {
+            value["runtime"]["supervision"]["reranker"]["managed"] = serde_json::json!({"selection":{"catalog_digest":"a".repeat(64),"model_id":"synthetic/reranker","quantization":"fp32","runtime":"sentence-transformers","backend":"cpu","task":"rerank","context_tokens":512},"environment":"b".repeat(64),"adapter_sha256":"c".repeat(64)});
+        }
+        let config: Config = serde_json::from_value(value).unwrap();
+        toml::to_string(&config).unwrap()
+    }
+
+    #[test]
+    fn managed_reranker_moves_off_the_airplay_port() {
+        let path = Path::new("/synthetic/cortana/config.toml");
+        let migrated = Config::from_toml(
+            &reranker_config(LEGACY_MANAGED_RERANKER_ENDPOINT, true),
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            migrated.query.local_reranker.unwrap().endpoint,
+            MANAGED_RERANKER_ENDPOINT
+        );
+        assert!(!MANAGED_RERANKER_ENDPOINT.contains(":7000/"));
+
+        // A reranker the user runs on 7000 themselves is not rewritten.
+        let unmanaged = Config::from_toml(
+            &reranker_config(LEGACY_MANAGED_RERANKER_ENDPOINT, false),
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            unmanaged.query.local_reranker.unwrap().endpoint,
+            LEGACY_MANAGED_RERANKER_ENDPOINT
+        );
+        let custom = Config::from_toml(
+            &reranker_config("http://127.0.0.1:7001/v1/rerank", true),
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.query.local_reranker.unwrap().endpoint,
+            "http://127.0.0.1:7001/v1/rerank"
+        );
+    }
 
     #[test]
     fn managed_runtime_selection_round_trips_without_replacing_legacy_commands() {

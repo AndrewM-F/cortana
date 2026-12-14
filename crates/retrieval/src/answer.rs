@@ -542,7 +542,7 @@ impl AnswerEngine {
                 warnings.push("synthesis fallback: answer deadline reached".into());
                 (
                     if reranked {
-                        extractive_answer_in_order(&evidence)
+                        extractive_answer_in_order(&request.query, &evidence)
                     } else {
                         extractive_answer(&request.query, &evidence)
                     },
@@ -681,7 +681,7 @@ impl AnswerEngine {
         }
         let extractive = || {
             if reranked {
-                extractive_answer_in_order(evidence)
+                extractive_answer_in_order(query, evidence)
             } else {
                 extractive_answer(query, evidence)
             }
@@ -992,12 +992,31 @@ fn focus_evidence(query: &str, evidence: Vec<Evidence>) -> (Vec<Evidence>, usize
     (focused, dropped)
 }
 
-fn extractive_answer_in_order(evidence: &[Evidence]) -> String {
-    evidence
+/// Extractive answer over reranked evidence. The reranker's top row is always
+/// quoted; any other row is quoted only when it covers as many of the query's
+/// meaningful terms as the best-covered row. Without that cutoff a sibling
+/// passage that shares a phrase ("handoff code") but not the subject
+/// ("Ridgeway") was cited next to the real answer. Citation numbers keep the
+/// reranked positions, so they still index the returned evidence.
+fn extractive_answer_in_order(query: &str, evidence: &[Evidence]) -> String {
+    let query_terms = meaningful_terms(query);
+    let candidates = evidence.iter().take(4).collect::<Vec<_>>();
+    let overlaps = candidates
         .iter()
-        .take(4)
+        .map(|item| {
+            let terms = meaningful_terms(&format!("{} {}", item.title, item.content));
+            query_terms.intersection(&terms).count()
+        })
+        .collect::<Vec<_>>();
+    let maximum_overlap = overlaps.iter().copied().max().unwrap_or_default();
+    candidates
+        .into_iter()
+        .zip(overlaps)
         .enumerate()
-        .map(|(index, item)| {
+        .filter(|(index, (_, overlap))| {
+            *index == 0 || maximum_overlap < 2 || *overlap == maximum_overlap
+        })
+        .map(|(index, (item, _))| {
             let excerpt = item.content.chars().take(700).collect::<String>();
             format!("{} [{}]", excerpt.trim(), index + 1)
         })
@@ -1794,6 +1813,65 @@ mod tests {
         assert!(answer.contains("[1]"));
         assert!(!answer.contains("thoughtful"));
         assert!(!answer.contains("initial development"));
+    }
+
+    #[test]
+    fn reranked_extractive_answer_cites_only_rows_that_cover_the_question() {
+        let evidence = vec![
+            row(
+                "ridgeway",
+                "ridgeway.md",
+                "Ridgeway's handoff code is LANTERN-47.",
+                0.9,
+            ),
+            row(
+                "harbor",
+                "harbor.md",
+                "Harbor's handoff code is ORCHID-18.",
+                0.4,
+            ),
+        ];
+        let answer = extractive_answer_in_order("What is Ridgeway's handoff code?", &evidence);
+        assert_eq!(answer, "Ridgeway's handoff code is LANTERN-47. [1]");
+        assert!(valid_citations(&answer, evidence.len()));
+    }
+
+    #[test]
+    fn reranked_extractive_answer_keeps_the_top_row_and_equal_coverage_rows() {
+        // The reranker's first choice is always quoted, even when a lower row
+        // has more lexical overlap; equally covering rows keep their ranks.
+        let evidence = vec![
+            row(
+                "semantic",
+                "notes.md",
+                "The relay rotates keys nightly.",
+                0.9,
+            ),
+            row(
+                "lexical-a",
+                "a.md",
+                "Ridgeway handoff code rotation happens weekly.",
+                0.6,
+            ),
+            row("other", "b.md", "Unrelated grocery list.", 0.5),
+            row(
+                "lexical-b",
+                "c.md",
+                "The Ridgeway handoff code is printed on the badge.",
+                0.4,
+            ),
+        ];
+        let answer = extractive_answer_in_order("What is Ridgeway's handoff code?", &evidence);
+        assert!(answer.contains("[1]"));
+        assert!(answer.contains("[2]"));
+        assert!(!answer.contains("[3]"));
+        assert!(answer.contains("[4]"));
+
+        // Without a strong lexical signal every reranked row up to four stays.
+        let answer = extractive_answer_in_order("relay", &evidence);
+        for citation in ["[1]", "[2]", "[3]", "[4]"] {
+            assert!(answer.contains(citation));
+        }
     }
 
     #[test]
