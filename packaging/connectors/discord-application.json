@@ -1,0 +1,11 @@
+{
+  "$comment": "Settings for Cortana's Discord application. Discord has no app manifest import: enter these by hand at https://discord.com/developers/applications (see packaging/connectors/README.md).",
+  "name": "Cortana",
+  "oauth2": {
+    "redirects": ["http://127.0.0.1/callback"],
+    "public_client": false
+  },
+  "rpc_scopes": ["rpc", "identify", "messages.read"],
+  "bot": "not used: Cortana reads through the signed-in Discord Desktop client over local RPC",
+  "app_testers": "add the Discord account that will authorize Cortana unless it owns the application; RPC scopes are limited to the owner and App Testers until Discord approves the app"
+}

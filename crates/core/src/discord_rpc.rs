@@ -5,6 +5,10 @@
 //! operator authorizes Cortana in the running Discord desktop client with the
 //! `rpc`, `identify`, and `messages.read` scopes. RPC exposes only the guilds,
 //! channels, and messages the signed-in client can access.
+//!
+//! The transport is a Unix socket (`discord-ipc-N`) on macOS and Linux and a
+//! named pipe (`\\.\pipe\discord-ipc-N`) on Windows. Both carry the same
+//! frames: a little-endian opcode and length, then a JSON body.
 
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -16,21 +20,21 @@ use std::{
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(any(unix, windows))]
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
     config::{Config, SourceConfig},
     oauth_common::{self, ClientCredentials as ClientFile, MAX_CREDENTIAL_BYTES},
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const RPC_VERSION: u32 = 1;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_HANDSHAKE: u32 = 0;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OP_FRAME: u32 = 1;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_SNOWFLAKE_CHARS: usize = 20;
@@ -121,13 +125,13 @@ struct StoredToken {
 
 #[derive(Debug, Deserialize)]
 struct RpcResponse {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[serde(default)]
     cmd: Option<String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[serde(default)]
     evt: Option<String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[serde(default)]
     nonce: Option<String>,
     #[serde(default)]
@@ -494,26 +498,48 @@ fn default_token_type() -> String {
     "Bearer".into()
 }
 
-#[cfg(unix)]
+/// The byte stream to the Discord client: a Unix socket or a Windows named pipe.
+#[cfg(any(unix, windows))]
+trait RpcStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+#[cfg(any(unix, windows))]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RpcStream for T {}
+
+#[cfg(any(unix, windows))]
 struct RpcClient {
-    stream: tokio::net::UnixStream,
+    stream: Box<dyn RpcStream>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RpcClient {
+    #[cfg(unix)]
     async fn connect(client_id: &str) -> Result<Self> {
         for path in socket_paths() {
             if let Ok(Ok(stream)) =
                 tokio::time::timeout(RPC_TIMEOUT, tokio::net::UnixStream::connect(&path)).await
             {
-                return Self::handshake(stream, client_id, RPC_TIMEOUT).await;
+                return Self::handshake(Box::new(stream), client_id, RPC_TIMEOUT).await;
+            }
+        }
+        bail!("Discord Desktop RPC is unavailable; start Discord and authorize Cortana");
+    }
+
+    /// Discord Desktop on Windows serves RPC on `\\.\pipe\discord-ipc-0`
+    /// through `-9`, one per running client. Opening a client end does not
+    /// block, so no connect deadline is needed; a busy or missing pipe is
+    /// skipped like a missing socket.
+    #[cfg(windows)]
+    async fn connect(client_id: &str) -> Result<Self> {
+        for name in pipe_names() {
+            if let Ok(pipe) = tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+                return Self::handshake(Box::new(pipe), client_id, RPC_TIMEOUT).await;
             }
         }
         bail!("Discord Desktop RPC is unavailable; start Discord and authorize Cortana");
     }
 
     async fn handshake(
-        stream: tokio::net::UnixStream,
+        stream: Box<dyn RpcStream>,
         client_id: &str,
         timeout: Duration,
     ) -> Result<Self> {
@@ -624,21 +650,21 @@ impl RpcClient {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 struct RpcClient;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl RpcClient {
     async fn connect(_client_id: &str) -> Result<Self> {
-        bail!("Discord Desktop RPC is supported only on Unix desktop builds")
+        bail!("Discord Desktop RPC is supported only on macOS, Linux and Windows desktop builds")
     }
 
     async fn authenticate(&mut self, _access_token: &str) -> Result<()> {
-        bail!("Discord Desktop RPC is supported only on Unix desktop builds")
+        bail!("Discord Desktop RPC is supported only on macOS, Linux and Windows desktop builds")
     }
 
     async fn command(&mut self, _cmd: &str, _args: serde_json::Value) -> Result<RpcResponse> {
-        bail!("Discord Desktop RPC is supported only on Unix desktop builds")
+        bail!("Discord Desktop RPC is supported only on macOS, Linux and Windows desktop builds")
     }
 }
 
@@ -677,14 +703,31 @@ fn socket_paths_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<Pa
         .collect()
 }
 
+/// The named pipes Discord Desktop listens on under Windows, in the order a
+/// client tries them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pipe_names() -> Vec<String> {
+    (0..10)
+        .map(|index| format!(r"\\.\pipe\discord-ipc-{index}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::{
-        AUTHORIZE_TIMEOUT, RPC_TIMEOUT, StoredToken, command_timeout, parse_guilds, sanitize_name,
-        token_expired, validate_snowflake,
+        AUTHORIZE_TIMEOUT, RPC_TIMEOUT, StoredToken, command_timeout, parse_guilds, pipe_names,
+        sanitize_name, token_expired, validate_snowflake,
     };
+
+    #[test]
+    fn windows_pipe_names_follow_discord_ipc_numbering() {
+        let names = pipe_names();
+        assert_eq!(names.len(), 10);
+        assert_eq!(names[0], r"\\.\pipe\discord-ipc-0");
+        assert_eq!(names[9], r"\\.\pipe\discord-ipc-9");
+    }
 
     #[test]
     fn interactive_authorize_waits_for_consent_but_other_commands_stay_short() {
@@ -744,7 +787,9 @@ mod tests {
     #[tokio::test]
     async fn silent_rpc_commands_fail_closed_at_the_response_deadline() {
         let (client, _server) = tokio::net::UnixStream::pair().expect("Unix stream pair");
-        let mut rpc = super::RpcClient { stream: client };
+        let mut rpc = super::RpcClient {
+            stream: Box::new(client),
+        };
         let error = rpc
             .command_with_timeout(
                 "GET_GUILDS",
@@ -796,8 +841,12 @@ mod tests {
     #[tokio::test]
     async fn silent_rpc_handshakes_fail_closed_at_the_handshake_deadline() {
         let (client, _server) = tokio::net::UnixStream::pair().expect("Unix stream pair");
-        let error = match super::RpcClient::handshake(client, "client-id", Duration::from_millis(1))
-            .await
+        let error = match super::RpcClient::handshake(
+            Box::new(client),
+            "client-id",
+            Duration::from_millis(1),
+        )
+        .await
         {
             Ok(_) => panic!("silent Discord RPC peer must time out during the handshake"),
             Err(error) => error,
@@ -809,7 +858,9 @@ mod tests {
     #[tokio::test]
     async fn blocked_rpc_writes_fail_closed_at_the_response_deadline() {
         let (client, _server) = tokio::net::UnixStream::pair().expect("Unix stream pair");
-        let mut rpc = super::RpcClient { stream: client };
+        let mut rpc = super::RpcClient {
+            stream: Box::new(client),
+        };
         let payload = "x".repeat(super::MAX_FRAME_BYTES - 1024);
         let error = rpc
             .command_with_timeout(

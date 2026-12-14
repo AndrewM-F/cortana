@@ -8,12 +8,13 @@ import socket
 import sqlite3
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, Protocol, cast
 
 import httpx
 
@@ -656,27 +657,98 @@ def _discord_cache(cache_dir: Path) -> sqlite3.Connection:
     return connection
 
 
+class _RpcConnection(Protocol):
+    def sendall(self, data: bytes, /) -> None: ...
+
+    def recv(self, size: int, /) -> bytes: ...
+
+    def close(self) -> None: ...
+
+
+_DISCORD_RPC_TIMEOUT_SECONDS = 30.0
+
+
+class _DiscordPipe:
+    """A Windows named pipe with the socket calls ``_DiscordRpc`` uses.
+
+    A pipe opened as a file has no read deadline, so each read runs on a helper thread and the
+    pipe is closed when Discord does not answer within the same 30 seconds a socket gets.
+    """
+
+    def __init__(self, handle: BinaryIO, timeout: float = _DISCORD_RPC_TIMEOUT_SECONDS):
+        self._handle = handle
+        self._timeout = timeout
+
+    def sendall(self, data: bytes, /) -> None:
+        self._handle.write(data)
+        self._handle.flush()
+
+    def recv(self, size: int, /) -> bytes:
+        result: list[bytes] = []
+        failure: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                result.append(self._handle.read(size) or b"")
+            except BaseException as error:
+                failure.append(error)
+
+        reader = threading.Thread(target=read, name="discord-rpc-read", daemon=True)
+        reader.start()
+        reader.join(self._timeout)
+        if reader.is_alive():
+            self.close()
+            raise TimeoutError("Discord RPC did not answer in time")
+        if failure:
+            raise failure[0]
+        return result[0]
+
+    def close(self) -> None:
+        self._handle.close()
+
+
+def _discord_uses_named_pipes() -> bool:
+    """Discord Desktop serves RPC on named pipes on Windows and on Unix sockets elsewhere."""
+    return os.name == "nt"
+
+
+def _open_discord_ipc(path: str) -> _RpcConnection:
+    if _discord_uses_named_pipes():
+        return _DiscordPipe(open(path, "r+b", buffering=0))
+    family = getattr(socket, "AF_UNIX", None)
+    if family is None:
+        raise RuntimeError(
+            "Discord Desktop RPC is unavailable; this Python build lacks Unix sockets"
+        )
+    connection = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        connection.settimeout(_DISCORD_RPC_TIMEOUT_SECONDS)
+        connection.connect(path)
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
 class _DiscordRpc:
     _OP_FRAME = 1
     _MAX_FRAME_BYTES = 4 * 1024 * 1024
 
-    def __init__(self, connection: socket.socket):
+    def __init__(self, connection: _RpcConnection):
         self._socket = connection
 
     @classmethod
     def connect(cls, client_id: str, access_token: str) -> _DiscordRpc:
         last_error: str | None = None
-        for path in _discord_socket_paths():
-            family = getattr(socket, "AF_UNIX", None)
-            if family is None:
+        paths = _discord_pipe_names() if _discord_uses_named_pipes() else _discord_socket_paths()
+        for path in paths:
+            if not _discord_uses_named_pipes() and getattr(socket, "AF_UNIX", None) is None:
                 raise RuntimeError(
                     "Discord Desktop RPC is unavailable; this Python build lacks Unix sockets"
                 )
-            connection: socket.socket | None = None
+            connection: _RpcConnection | None = None
             try:
-                connection = socket.socket(family, socket.SOCK_STREAM)
-                connection.settimeout(30)
-                connection.connect(path)
+                connection = _open_discord_ipc(path)
                 rpc = cls(connection)
                 rpc._send(0, {"v": 1, "client_id": client_id})
                 ready = rpc._read()
@@ -736,7 +808,7 @@ class _DiscordRpc:
         return value
 
 
-def _read_exact(connection: socket.socket, length: int) -> bytearray:
+def _read_exact(connection: _RpcConnection, length: int) -> bytearray:
     body = bytearray()
     while len(body) < length:
         chunk = connection.recv(length - len(body))
@@ -767,6 +839,14 @@ def _discord_socket_paths() -> list[str]:
     if runtime:
         roots.extend(os.path.join(runtime, sub) for sub in _DISCORD_SANDBOXED_SOCKET_DIRS)
     return [os.path.join(root, f"discord-ipc-{index}") for root in roots for index in range(10)]
+
+
+def _discord_pipe_names() -> list[str]:
+    """The named pipes Discord Desktop listens on under Windows, in the order a client tries them.
+
+    Same list as ``pipe_names`` in ``crates/core/src/discord_rpc.rs``.
+    """
+    return [rf"\\.\pipe\discord-ipc-{index}" for index in range(10)]
 
 
 def _read_discord_oauth_client(path: Path) -> tuple[str, str]:
