@@ -2,8 +2,8 @@ use super::{ModelActivationArgs, NativeRuntimeBackend, RuntimeEnvironmentBackend
 use anyhow::{Context, Result, ensure};
 use cortana::{
     config::{
-        EmbeddingConfig, EmbeddingServiceConfig, LocalRerankerConfig, ManagedNativeRuntime,
-        ManagedRuntimeConfig, RerankerServiceConfig,
+        EmbeddingConfig, EmbeddingServiceConfig, LocalRerankerConfig, MANAGED_RERANKER_ENDPOINT,
+        ManagedNativeRuntime, ManagedRuntimeConfig, RerankerServiceConfig,
     },
     embed::OpenAiEmbedder,
     hardware,
@@ -142,7 +142,7 @@ pub(super) async fn prepare(
         data_directory: data.clone(),
         embedding: embedding_config,
         local_reranker: LocalRerankerConfig {
-            endpoint: "http://127.0.0.1:7000/v1/rerank".into(),
+            endpoint: MANAGED_RERANKER_ENDPOINT.into(),
             model: reranker.model_alias().into(),
             revision: reranker.identity().source_revision.clone(),
             api_key_env: "CORTANA_MANAGED_RERANKER_TOKEN".into(),

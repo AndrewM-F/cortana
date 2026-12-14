@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -30,6 +30,11 @@ pub const MEMORY_SCOPE: &str = "memory";
 pub const OWNER_PRINCIPAL: &str = "owner";
 pub const OWNER_TOKEN_ENV: &str = "CORTANA_OWNER_TOKEN";
 const KEYRING_SERVICE_NAME: &str = "ai.cortana.desktop";
+/// Seconds to wait for one OS keychain call. On macOS a read can block on an
+/// access prompt that a background `cortana serve` cannot answer.
+pub const KEYCHAIN_TIMEOUT_ENV: &str = "CORTANA_KEYCHAIN_TIMEOUT_SECONDS";
+const DEFAULT_KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_AUTH_PRINCIPALS: usize = 64;
 const MAX_ALLOWED_HOSTS: usize = 128;
 const MAX_RATE_LIMIT_PER_MINUTE: u32 = 60_000;
@@ -157,6 +162,17 @@ impl AuthPolicy {
         prefer_file: bool,
         read_native_secret: impl Fn(&str) -> Result<Option<String>>,
     ) -> Result<Self> {
+        Self::from_config_with_secret_sources(config, prefer_file, read_native_secret, |name| {
+            std::env::var(name).ok()
+        })
+    }
+
+    fn from_config_with_secret_sources(
+        config: &Config,
+        prefer_file: bool,
+        read_native_secret: impl Fn(&str) -> Result<Option<String>>,
+        process_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         anyhow::ensure!(
             matches!(config.desktop.secret_storage.as_str(), "file" | "native"),
             "desktop secret_storage must be `file` or `native`"
@@ -251,9 +267,13 @@ impl AuthPolicy {
             let value = if let Some(keychain_name) = owner_native {
                 // Per-install owner credentials never share the general
                 // token_env keychain entry used by connector/provider secrets.
-                read_native_secret(keychain_name).with_context(|| {
-                    format!("read native auth credential for {}", token.principal)
-                })?
+                match read_native_secret(keychain_name) {
+                    Ok(value) => value,
+                    Err(error) => Some(owner_token_after_keychain_failure(
+                        error,
+                        process_env(OWNER_TOKEN_ENV),
+                    )?),
+                }
             } else if config.desktop.secret_storage == "native" {
                 // Native mode is deliberately keychain-only. A missing or
                 // unreadable keychain item must never fall back to an older
@@ -1140,30 +1160,106 @@ fn provider_secret_with_reader(
     }
 }
 
-fn keyring_token(name: &str) -> Result<Option<String>> {
-    let entry = Entry::new(KEYRING_SERVICE_NAME, name)
-        .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?;
-    match entry.get_password() {
-        Ok(value) if !value.is_empty() => Ok(Some(value)),
-        Ok(_) | Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(anyhow!("read Desktop keychain credential: {error}")),
+/// A native owner credential could not be read (timeout, denied prompt or a
+/// locked keychain). An owner token passed explicitly in this process's
+/// environment is used instead, with a warning; the private env file is still
+/// never consulted. Otherwise the error says how to recover.
+fn owner_token_after_keychain_failure(
+    error: anyhow::Error,
+    process_value: Option<String>,
+) -> Result<String> {
+    if let Some(value) = process_value.filter(|value| !value.is_empty()) {
+        tracing::warn!(
+            error = %error,
+            "owner token unavailable from the OS keychain; using {OWNER_TOKEN_ENV} from the process environment"
+        );
+        return Ok(value);
     }
+    Err(error.context(format!(
+        "could not read the owner token from the OS keychain. Allow the keychain \
+         prompt and start again, or pass the owner token in {OWNER_TOKEN_ENV} for \
+         this process. Headless installs can keep it in the private env file \
+         instead: set auth.owner_token_native = false and put {OWNER_TOKEN_ENV} \
+         in runtime.env_file"
+    )))
+}
+
+fn keychain_timeout() -> Duration {
+    keychain_timeout_from(std::env::var(KEYCHAIN_TIMEOUT_ENV).ok().as_deref())
+}
+
+fn keychain_timeout_from(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .map_or(DEFAULT_KEYCHAIN_TIMEOUT, |timeout| {
+            timeout.min(MAX_KEYCHAIN_TIMEOUT)
+        })
+}
+
+/// Run one keychain call on its own thread and stop waiting after `timeout`.
+/// The OS call cannot be cancelled, so a call stuck on a prompt is left to
+/// finish (or not) in the background while the caller gets an error.
+fn bounded_keychain_call<T: Send + 'static>(
+    action: &'static str,
+    timeout: Duration,
+    call: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("cortana-keychain".into())
+        .spawn(move || {
+            let _ = sender.send(call());
+        })
+        .context("start the keychain call")?;
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
+            "{action} Desktop keychain credential: no answer within {}s (an OS \
+             access prompt may be waiting; set {KEYCHAIN_TIMEOUT_ENV} to wait longer)",
+            timeout.as_secs()
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
+            "{action} Desktop keychain credential: the call stopped"
+        )),
+    }
+}
+
+fn keyring_token(name: &str) -> Result<Option<String>> {
+    let name = name.to_owned();
+    bounded_keychain_call("read", keychain_timeout(), move || {
+        let entry = Entry::new(KEYRING_SERVICE_NAME, &name)
+            .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?;
+        match entry.get_password() {
+            Ok(value) if !value.is_empty() => Ok(Some(value)),
+            Ok(_) | Err(KeyringError::NoEntry) => Ok(None),
+            Err(error) => Err(anyhow!("read Desktop keychain credential: {error}")),
+        }
+    })
 }
 
 fn set_keyring_token(name: &str, value: &str) -> Result<()> {
-    Entry::new(KEYRING_SERVICE_NAME, name)
-        .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?
-        .set_password(value)
-        .map_err(|error| anyhow!("write Desktop keychain credential: {error}"))
+    let name = name.to_owned();
+    let value = zeroize::Zeroizing::new(value.to_owned());
+    bounded_keychain_call("write", keychain_timeout(), move || {
+        Entry::new(KEYRING_SERVICE_NAME, &name)
+            .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?
+            .set_password(&value)
+            .map_err(|error| anyhow!("write Desktop keychain credential: {error}"))
+    })
 }
 
 fn clear_keyring_token(name: &str) -> Result<()> {
-    let entry = Entry::new(KEYRING_SERVICE_NAME, name)
-        .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(anyhow!("remove Desktop keychain credential: {error}")),
-    }
+    let name = name.to_owned();
+    bounded_keychain_call("remove", keychain_timeout(), move || {
+        let entry = Entry::new(KEYRING_SERVICE_NAME, &name)
+            .map_err(|error| anyhow!("open Desktop keychain credential: {error}"))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(error) => Err(anyhow!("remove Desktop keychain credential: {error}")),
+        }
+    })
 }
 
 pub fn acl_allows(document_acl: &[String], principal_acl: &[String]) -> bool {
@@ -1426,6 +1522,83 @@ mod tests {
         .expect("injected native credential");
         assert!(policy.authenticate("keychain-token").is_some());
         assert!(policy.authenticate("must-not-be-used").is_none());
+    }
+
+    #[test]
+    fn keychain_calls_stop_waiting_after_the_timeout() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let error = bounded_keychain_call("read", Duration::from_millis(50), move || {
+            // Stands in for a macOS access prompt nobody answers.
+            let _ = blocked.recv();
+            Ok(Some("late".to_string()))
+        })
+        .expect_err("a blocked keychain call must time out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let message = format!("{error:#}");
+        assert!(message.contains("no answer within"), "{message}");
+        assert!(message.contains(KEYCHAIN_TIMEOUT_ENV), "{message}");
+        drop(release);
+
+        let value = bounded_keychain_call("read", Duration::from_secs(5), || {
+            Ok(Some("ready".to_string()))
+        })
+        .expect("a prompt-free call answers");
+        assert_eq!(value.as_deref(), Some("ready"));
+    }
+
+    #[test]
+    fn keychain_timeout_is_configurable_and_bounded() {
+        assert_eq!(keychain_timeout_from(None), DEFAULT_KEYCHAIN_TIMEOUT);
+        assert_eq!(keychain_timeout_from(Some("3")), Duration::from_secs(3));
+        assert_eq!(keychain_timeout_from(Some("0")), DEFAULT_KEYCHAIN_TIMEOUT);
+        assert_eq!(
+            keychain_timeout_from(Some("soon")),
+            DEFAULT_KEYCHAIN_TIMEOUT
+        );
+        assert_eq!(keychain_timeout_from(Some("86400")), MAX_KEYCHAIN_TIMEOUT);
+    }
+
+    #[test]
+    fn unreadable_native_owner_uses_only_an_explicit_process_token() {
+        let mut config = Config::default();
+        config.auth.owner_token_native = true;
+        config.auth.owner_keychain_id = Some("33333333-3333-4333-8333-333333333333".into());
+        config
+            .environment
+            .insert(OWNER_TOKEN_ENV.into(), "env-file-token".into());
+        config.auth.tokens.push(AuthTokenConfig {
+            principal: OWNER_PRINCIPAL.into(),
+            token_env: OWNER_TOKEN_ENV.into(),
+            scopes: vec![ADMIN_SCOPE.into()],
+            acl: Vec::new(),
+        });
+        let timed_out = |_: &str| Err(anyhow!("read Desktop keychain credential: no answer"));
+
+        let error = AuthPolicy::from_config_with_secret_sources(&config, true, timed_out, |_| None)
+            .err()
+            .expect("no keychain and no process token must fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("Allow the keychain prompt"), "{message}");
+        assert!(message.contains(OWNER_TOKEN_ENV), "{message}");
+        assert!(message.contains("owner_token_native = false"), "{message}");
+
+        let policy =
+            AuthPolicy::from_config_with_secret_sources(&config, true, timed_out, |name| {
+                assert_eq!(name, OWNER_TOKEN_ENV);
+                Some("process-token".into())
+            })
+            .expect("explicit process token");
+        assert!(policy.authenticate("process-token").is_some());
+        assert!(policy.authenticate("env-file-token").is_none());
+
+        // An empty process value is not a credential.
+        assert!(
+            AuthPolicy::from_config_with_secret_sources(&config, true, timed_out, |_| Some(
+                String::new()
+            ))
+            .is_err()
+        );
     }
 
     #[test]

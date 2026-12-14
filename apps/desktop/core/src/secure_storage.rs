@@ -1,12 +1,20 @@
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
 use keyring::{Entry, Error as KeyringError};
+use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "ai.cortana.desktop";
+/// Same variable and bounds as the runtime (`cortana_core::auth`): seconds to
+/// wait for one keychain call before giving up on an unanswered OS prompt.
+const TIMEOUT_ENV: &str = "CORTANA_KEYCHAIN_TIMEOUT_SECONDS";
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+/// `native` or `file` overrides where Desktop keeps its generated owner token.
+const OWNER_STORAGE_ENV: &str = "CORTANA_DESKTOP_OWNER_TOKEN_STORAGE";
 /// How long [`get_cached`] reuses a credential-store read.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -46,28 +54,129 @@ fn forget_cached(name: &str) {
 /// migration. Headless/runtime configurations continue to use their
 /// environment or owner-only secret file paths.
 pub fn get(name: &str) -> Result<Option<String>, String> {
-    let entry = entry(name)?;
-    match entry.get_password() {
-        Ok(value) if !value.is_empty() => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!("read secure storage entry: {error}")),
-    }
+    let name = name.to_owned();
+    bounded("read", timeout(), move || {
+        let entry = entry(&name)?;
+        match entry.get_password() {
+            Ok(value) if !value.is_empty() => Ok(Some(value)),
+            Ok(_) => Ok(None),
+            Err(KeyringError::NoEntry) => Ok(None),
+            Err(error) => Err(format!("read secure storage entry: {error}")),
+        }
+    })
 }
 
 pub fn set(name: &str, value: &str) -> Result<(), String> {
     forget_cached(name);
-    entry(name)?
-        .set_password(value)
-        .map_err(|error| format!("write secure storage entry: {error}"))
+    let name = name.to_owned();
+    let value = Zeroizing::new(value.to_owned());
+    bounded("write", timeout(), move || {
+        entry(&name)?
+            .set_password(&value)
+            .map_err(|error| format!("write secure storage entry: {error}"))
+    })
 }
 
 pub fn clear(name: &str) -> Result<(), String> {
     forget_cached(name);
-    match entry(name)?.delete_credential() {
-        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(format!("remove secure storage entry: {error}")),
+    let name = name.to_owned();
+    bounded("remove", timeout(), move || {
+        match entry(&name)?.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(error) => Err(format!("remove secure storage entry: {error}")),
+        }
+    })
+}
+
+fn timeout() -> Duration {
+    timeout_from(std::env::var(TIMEOUT_ENV).ok().as_deref())
+}
+
+fn timeout_from(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(DEFAULT_TIMEOUT, |seconds| {
+            Duration::from_secs(seconds).min(MAX_TIMEOUT)
+        })
+}
+
+/// Run one credential-store call on its own thread and stop waiting after
+/// `timeout`. On macOS a call can block on an access prompt; the OS call
+/// cannot be cancelled, so it is left to finish in the background.
+fn bounded<T: Send + 'static>(
+    action: &'static str,
+    timeout: Duration,
+    call: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("cortana-keychain".into())
+        .spawn(move || {
+            let _ = sender.send(call());
+        })
+        .map_err(|error| format!("start the secure storage call: {error}"))?;
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "{action} secure storage entry: no answer within {}s (an OS access prompt may be waiting; set {TIMEOUT_ENV} to wait longer)",
+            timeout.as_secs()
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{action} secure storage entry: the call stopped"))
+        }
     }
+}
+
+/// Whether Desktop should keep its generated owner token in the OS keychain.
+///
+/// A macOS keychain item trusts the code signature that created it. An
+/// ad-hoc signature (no Team ID) changes with every build, so after each
+/// update, and for the separately built `cortana` runtime, macOS asks again
+/// for access; a background `cortana serve` cannot answer that prompt. Such
+/// builds keep the owner token in the owner-only (0600) secret file, as CLI
+/// installs do. Other platforms are unaffected.
+pub fn owner_token_uses_native_storage() -> bool {
+    match std::env::var(OWNER_STORAGE_ENV).ok().as_deref() {
+        Some("native") => return true,
+        Some("file") => return false,
+        _ => {}
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(executable) = std::env::current_exe() else {
+            return false;
+        };
+        std::process::Command::new("/usr/bin/codesign")
+            .args(["--display", "--verbose=2"])
+            .arg(executable)
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && signature_has_team_identity(&String::from_utf8_lossy(&output.stderr))
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Read `codesign --display --verbose=2` output: an ad-hoc or unsigned binary
+/// has no Team ID.
+#[cfg(any(target_os = "macos", test))]
+fn signature_has_team_identity(details: &str) -> bool {
+    let mut team = None;
+    for line in details.lines() {
+        let line = line.trim();
+        if line == "Signature=adhoc" {
+            return false;
+        }
+        if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            team = Some(value.trim());
+        }
+    }
+    team.is_some_and(|team| !team.is_empty() && team != "not set")
 }
 
 #[cfg(test)]
@@ -98,6 +207,45 @@ mod tests {
         );
         assert_ne!(get_cached(name), Ok(Some("expired".into())));
         forget_cached(name);
+    }
+
+    #[test]
+    fn credential_store_calls_stop_waiting_after_the_timeout() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let error = bounded("read", Duration::from_millis(50), move || {
+            let _ = blocked.recv();
+            Ok(Some("late".to_string()))
+        })
+        .expect_err("an unanswered prompt must time out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(error.contains("no answer within"), "{error}");
+        assert!(error.contains(TIMEOUT_ENV), "{error}");
+        drop(release);
+        assert_eq!(
+            bounded("read", Duration::from_secs(5), || Ok(7)),
+            Ok(7),
+            "an answered call returns its value"
+        );
+    }
+
+    #[test]
+    fn credential_store_timeout_is_configurable_and_bounded() {
+        assert_eq!(timeout_from(None), DEFAULT_TIMEOUT);
+        assert_eq!(timeout_from(Some("4")), Duration::from_secs(4));
+        assert_eq!(timeout_from(Some("0")), DEFAULT_TIMEOUT);
+        assert_eq!(timeout_from(Some("later")), DEFAULT_TIMEOUT);
+        assert_eq!(timeout_from(Some("99999")), MAX_TIMEOUT);
+    }
+
+    #[test]
+    fn only_team_signed_builds_count_as_a_stable_keychain_identity() {
+        let developer_id = "Executable=/Applications/Cortana.app/Contents/MacOS/bun\nIdentifier=ai.cortana.desktop\nAuthority=Developer ID Application: Example (ABCDE12345)\nTeamIdentifier=ABCDE12345\n";
+        assert!(signature_has_team_identity(developer_id));
+        let ad_hoc = "Executable=/Applications/Cortana.app/Contents/MacOS/bun\nIdentifier=bun\nSignature=adhoc\nTeamIdentifier=not set\n";
+        assert!(!signature_has_team_identity(ad_hoc));
+        assert!(!signature_has_team_identity("TeamIdentifier=not set\n"));
+        assert!(!signature_has_team_identity(""));
     }
 
     #[test]

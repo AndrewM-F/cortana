@@ -10,6 +10,9 @@ use std::{
 
 const CONTRACT: &str = "cortana.model-activation.v1";
 const MAX_RESPONSE: usize = 64 * 1024;
+/// Must match `cortana::config::MANAGED_RERANKER_ENDPOINT` in the bundled CLI.
+/// Port 7000 was dropped because the macOS AirPlay Receiver listens there.
+const MANAGED_RERANKER_ENDPOINT: &str = "http://127.0.0.1:6998/v1/rerank";
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,7 +95,7 @@ impl Plan {
             || self.data_directory != data
             || !model_setup::valid_digest(&self.plan_digest)
             || self.embedding["base_url"] != "http://127.0.0.1:6999/v1"
-            || self.local_reranker["endpoint"] != "http://127.0.0.1:7000/v1/rerank"
+            || self.local_reranker["endpoint"] != MANAGED_RERANKER_ENDPOINT
             || !self.embedding["service"]["command"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
