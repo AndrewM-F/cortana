@@ -1,0 +1,33 @@
+# Slack app manifest for Cortana's Slack source.
+# Create the app at https://api.slack.com/apps > Create New App > From an app manifest,
+# pick the test workspace, and paste this file. Then follow packaging/connectors/README.md.
+#
+# Scopes are the minimum the connector uses:
+# - bot channels:history: conversations.history and conversations.replies in public channels
+#   (src/cortana/connectors/chat.py). groups:history does the same for private channels;
+#   remove it if no private channel will be synced.
+# - user team:read: team.info for the workspace picker, the only scope the browser
+#   authorization requests (crates/core/src/slack_oauth.rs, user_scope).
+# The redirect URL is fixed: the loopback flow binds port 47521 and fails closed if it is busy.
+# Token rotation stays off: the connector reads a static xoxb- bot token from SLACK_BOT_TOKEN.
+display_information:
+  name: Cortana
+  description: Read-only sync of chosen channels into Cortana's local knowledge base.
+  background_color: '#1f2328'
+features:
+  bot_user:
+    display_name: Cortana
+    always_online: false
+oauth_config:
+  redirect_urls:
+    - http://127.0.0.1:47521/callback
+  scopes:
+    user:
+      - team:read
+    bot:
+      - channels:history
+      - groups:history
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

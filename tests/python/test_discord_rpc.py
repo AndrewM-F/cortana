@@ -240,3 +240,82 @@ def test_discord_rpc_rejects_incomplete_frames_and_oversized_requests(
     monkeypatch.setattr(chat._DiscordRpc, "_MAX_FRAME_BYTES", 3)
     with pytest.raises(RuntimeError, match="request exceeded the safety limit"):
         chat._DiscordRpc(BufferedSocket(b""))._send(1, {"payload": "large"})  # type: ignore[arg-type]
+
+
+class PipeFile:
+    """A Windows named pipe opened as a file, driven by the same Discord fixture as the socket."""
+
+    def __init__(self, rpc: RpcSocket, *, hang: bool = False) -> None:
+        self.rpc = rpc
+        self.hang = hang
+        self.closed = False
+        self.flushed = 0
+
+    def write(self, wire: bytes) -> int:
+        self.rpc.sendall(wire)
+        return len(wire)
+
+    def flush(self) -> None:
+        self.flushed += 1
+
+    def read(self, size: int) -> bytes:
+        if self.hang:
+            import threading
+
+            threading.Event().wait(5)
+            return b""
+        return self.rpc.recv(size)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_discord_pipe_names_follow_discord_ipc_numbering() -> None:
+    names = chat._discord_pipe_names()
+
+    assert len(names) == 10
+    assert names[0] == r"\\.\pipe\discord-ipc-0"
+    assert names[9] == r"\\.\pipe\discord-ipc-9"
+
+
+def test_discord_rpc_connects_over_windows_named_pipes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = RpcSocket()
+    pipe = PipeFile(fixture)
+    opened: list[str] = []
+
+    def open_pipe(path: str, mode: str, buffering: int) -> PipeFile:
+        assert (mode, buffering) == ("r+b", 0)
+        opened.append(path)
+        if path.endswith("discord-ipc-0"):
+            raise FileNotFoundError(path)
+        return pipe
+
+    monkeypatch.setattr(chat, "_discord_uses_named_pipes", lambda: True)
+    monkeypatch.setattr(chat, "open", open_pipe, raising=False)
+
+    def socket_must_not_open(*_args: object) -> None:
+        pytest.fail("Windows RPC must not open a Unix socket")
+
+    monkeypatch.setattr(chat.socket, "socket", socket_must_not_open)
+
+    rpc = chat._DiscordRpc.connect("fixture-client", "fixture-token")
+    assert rpc.get_channel("channel-1") == {"messages": []}
+    rpc.close()
+
+    assert opened == [r"\\.\pipe\discord-ipc-0", r"\\.\pipe\discord-ipc-1"]
+    assert [opcode for opcode, _payload in fixture.sent] == [0, 1, 1]
+    assert fixture.sent[1][1]["args"] == {"access_token": "fixture-token"}
+    assert pipe.flushed == 3
+    assert pipe.closed
+
+
+def test_discord_pipe_read_times_out_and_closes_the_pipe() -> None:
+    handle = PipeFile(RpcSocket(), hang=True)
+    pipe = chat._DiscordPipe(handle, timeout=0.05)  # type: ignore[arg-type]
+
+    with pytest.raises(TimeoutError, match="did not answer"):
+        pipe.recv(8)
+
+    assert handle.closed
