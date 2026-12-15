@@ -1,4 +1,5 @@
 // Run only after protected GitLab intake. This command never builds installers or promotes Stable.
+// After the GitHub publication it moves the adea.dev Daily feed (github-daily-feed.mjs).
 import { spawnSync } from 'node:child_process'
 import { createHash, createPrivateKey } from 'node:crypto'
 import { constants } from 'node:fs'
@@ -12,6 +13,7 @@ import {
   signDiscoveryDescriptors,
 } from '@adea-ai/app-framework/release-descriptor-staging'
 import { verifySignedModelCatalogFile } from '../../tools/host/check-model-catalog.mjs'
+import { advanceGithubDaily, publicFeed, r2Store } from './github-daily-feed.mjs'
 import { mirrorPublish } from './github-installer-publish.mjs'
 import { feed, repository } from './github-installer-plan.mjs'
 import { assetNames, platforms } from './hosted-desktop-build.mjs'
@@ -397,6 +399,16 @@ async function main(args, env) {
       authorize,
       token: env.ADEA_GITHUB_RELEASE_TOKEN,
     })
+    // The protected publication is the qualified Daily: point adea.dev at it.
+    await advanceGithubDaily({
+      app: 'cortana',
+      tag: identity.tag,
+      sourceSha: identity.sourceSha,
+      publishedAt: new Date().toISOString(),
+      assets,
+      store: r2Store(env),
+      readPublic: publicFeed(),
+    })
   } finally {
     await rm(staging, { recursive: true, force: true })
   }
@@ -468,7 +480,9 @@ async function publishToGitHub({ identity, assets, source, staging, authorize, t
 if (import.meta.main) {
   try {
     await main(process.argv.slice(2), process.env)
-    console.log('Verified Cortana GitHub unsigned prerelease; no Stable channel change')
+    console.log(
+      'Verified Cortana GitHub unsigned prerelease and Daily feed; no Stable channel change'
+    )
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Cortana preview publication refused')
     process.exitCode = 1
