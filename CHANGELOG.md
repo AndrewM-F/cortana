@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.96.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.16...v0.96.0) (2026-12-15)
+
+
+### Features
+
+* **connectors:** Discord RPC on Windows named pipes, chat app manifests ([b23c7d7](https://gitlab.com/adea-ai/ade/cortana/commit/b23c7d7d360c2ee53e3c7a76c1a6d6b2df0194e2))
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([40b58c8](https://gitlab.com/adea-ai/ade/cortana/commit/40b58c85480c3b0c149592c86155ae437d5f2201))
+* **deps:** update adea-ai design system ([faab630](https://gitlab.com/adea-ai/ade/cortana/commit/faab630d4be147e865e1b50dc71dbbb19a61b634))
+* **deps:** update adea-ai design system ([1010114](https://gitlab.com/adea-ai/ade/cortana/commit/10101141e098dd6c38975e9af627deaa50617072))
+* **deps:** update external non-major dependencies ([bd98528](https://gitlab.com/adea-ai/ade/cortana/commit/bd98528a0d379d00433b495461de514bcd1447ef))
+* **desktop:** keep serve off unanswered keychain prompts, move reranker off port 7000 ([c0e149c](https://gitlab.com/adea-ai/ade/cortana/commit/c0e149c9eb22ca5e247430b3f0d9456938d1b15f))
+* **release:** move the adea.dev Daily channel after the GitHub publication ([5762226](https://gitlab.com/adea-ai/ade/cortana/commit/5762226e6e1de2a1a8c102029bfe2f8244712b2b))
+
+
+### Maintenance
+
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.2 ([a193cb8](https://gitlab.com/adea-ai/ade/cortana/commit/a193cb86c9be6e0fabc8677e13437b7b40b2dcc9))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.3 ([0757bc4](https://gitlab.com/adea-ai/ade/cortana/commit/0757bc47315eb2585d6e9b60599c66f233819fec))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.5 ([eb59c57](https://gitlab.com/adea-ai/ade/cortana/commit/eb59c574b99d37fc3d61fc04c5db2616543d162a))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.7 ([615a7a0](https://gitlab.com/adea-ai/ade/cortana/commit/615a7a0a4a71797756de760dc0ab75be1db4e7c7))
+* **effect:** reconcile host migration with main ([52e9f7f](https://gitlab.com/adea-ai/ade/cortana/commit/52e9f7f60f7bc95f9cbec26848ef66da3541c464))
+
 ## [0.95.16](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.15...v0.95.16) (2026-12-14)
 
 
