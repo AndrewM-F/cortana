@@ -10,6 +10,7 @@ import {
   rmSync,
   symlinkSync,
   statSync,
+  watch,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -38,6 +39,81 @@ test('the Desktop bundle path obtains and stages the pinned interpreter', async 
       'cpu'
     )
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('canceling Desktop preparation interrupts the download and preserves the installed resources', async () => {
+  const root = makeFixture()
+  try {
+    bootstrapFixture(root)
+    const destination = prepareResources(root)
+    const original = readFileSync(join(destination, 'src/cortana/connector.py'))
+    const controller = new AbortController()
+    const reading = Promise.withResolvers()
+    const canceled = Promise.withResolvers()
+    const preparation = prepareBundledResources(root, {
+      platform: 'darwin',
+      arch: 'arm64',
+      signal: controller.signal,
+      fetchArchive: async () =>
+        new Response(
+          new ReadableStream({
+            pull: () => {
+              reading.resolve()
+              return new Promise(() => {})
+            },
+            cancel: () => canceled.resolve(),
+          })
+        ),
+    })
+    await reading.promise
+    controller.abort()
+    await expect(preparation).rejects.toThrow('staging interrupted')
+    await canceled.promise
+    expect(readFileSync(join(destination, 'src/cortana/connector.py'))).toEqual(original)
+    const build = join(root, 'apps/desktop-electrobun/build')
+    expect(readdirSync(join(build, 'runtime-bootstrap-cache'))).toEqual([])
+    expect(readdirSync(build).toSorted()).toEqual(['cortana-connectors', 'runtime-bootstrap-cache'])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('canceling Desktop preparation while another writer holds the lock leaves that writer intact', async () => {
+  const root = makeFixture()
+  let watcher
+  try {
+    const fixture = bootstrapFixture(root)
+    const destination = prepareResources(root)
+    const lock = `${destination}.lock`
+    mkdirSync(lock)
+    writeFileSync(join(lock, 'owner'), 'other writer\n')
+    const cache = join(root, 'apps/desktop-electrobun/build/runtime-bootstrap-cache')
+    mkdirSync(cache)
+    const cached = Promise.withResolvers()
+    watcher = watch(cache, (_event, name) => {
+      if (name?.endsWith('.tar.gz')) cached.resolve()
+    })
+    const controller = new AbortController()
+    const preparation = prepareBundledResources(root, {
+      platform: 'darwin',
+      arch: 'arm64',
+      signal: controller.signal,
+      fetchArchive: async () => new Response(fixture.bytes),
+    })
+    await cached.promise
+    controller.abort()
+    await expect(preparation).rejects.toThrow('staging interrupted')
+    expect(readFileSync(join(lock, 'owner'), 'utf8')).toBe('other writer\n')
+    expect(readFileSync(join(destination, 'src/cortana/connector.py'), 'utf8')).toContain('ok')
+    expect(readdirSync(join(root, 'apps/desktop-electrobun/build')).toSorted()).toEqual([
+      'cortana-connectors',
+      'cortana-connectors.lock',
+      'runtime-bootstrap-cache',
+    ])
+  } finally {
+    watcher?.close()
     rmSync(root, { recursive: true, force: true })
   }
 })

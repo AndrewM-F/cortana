@@ -138,7 +138,10 @@ test('fails unless the resolved Hutch is the cached paired release', async () =>
 })
 
 test('the hosted build caches the paired Hutch before the Electrobun build', () => {
-  const source = readFileSync(new URL('./hosted-desktop-build.mjs', import.meta.url), 'utf8')
+  const source = readFileSync(
+    new URL('../../tools/host/hosted-desktop-build.mjs', import.meta.url),
+    'utf8'
+  )
   const provision = source.indexOf("'scripts/release/provision-electrobun-hutch.mjs'")
   const build = source.indexOf("run(['bun', 'run', 'build:release']")
   assert.ok(provision > 0 && provision < build)

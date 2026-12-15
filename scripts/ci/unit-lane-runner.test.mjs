@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { spawn } from 'node:child_process'
 
 import { expect, test } from 'bun:test'
 
 import { replayBufferedOutput, runUnitLane } from './unit-lane-runner.mjs'
+import { runUnitLanes } from '../../tools/host/run-unit-lanes.mjs'
 
 class FakeChild extends EventEmitter {
   stdout = new PassThrough()
@@ -180,4 +182,36 @@ test('local mode buffers child output and leaves replay to the lane summary', as
   const replay = createSink()
   replayBufferedOutput(result, replay)
   expect(replay.chunks).toEqual(['buffered stdout\nbuffered stderr\n'])
+})
+
+test('the actual unit caller interrupts and reaps every running native lane', async () => {
+  const controller = new AbortController()
+  const ready = Promise.withResolvers()
+  const children = []
+  let started = 0
+  const pending = runUnitLanes({
+    env: { ...process.env, CI: 'false', UNIT_LANE_SKIP: 'lockfile,pytest,release,eval' },
+    signal: controller.signal,
+    spawnProcess: (_command, _args, options) => {
+      const child = spawn(
+        process.execPath,
+        ['-e', 'process.stdout.write("ready\\n"); setInterval(() => {}, 1000)'],
+        options
+      )
+      children.push(child)
+      child.stdout.once('data', () => {
+        if (++started === 2) ready.resolve()
+      })
+      return child
+    },
+  })
+  const failed = pending.then(
+    () => undefined,
+    (error) => error
+  )
+  await ready.promise
+  controller.abort()
+  expect((await failed)?.message).toContain('interrupted')
+  expect(children).toHaveLength(2)
+  for (const child of children) expect(() => process.kill(child.pid, 0)).toThrow()
 })

@@ -168,6 +168,7 @@ test('group error clears a pending escalation timer', async () => {
   expect(escalation).toBeDefined()
 
   child.emit('error', new Error('fake child error'))
+  child.emit('close', null)
   const result = await promise
 
   expect(result).toMatchObject({ code: 1, timedOut: false })

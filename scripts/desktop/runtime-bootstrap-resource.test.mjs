@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -99,6 +100,97 @@ test('failed, truncated, oversized and looping downloads leave no cache entry or
     ).toEqual([])
   }
 })
+
+test('an already canceled download never requests an archive or creates a cache', async () => {
+  const { root } = fixture()
+  const controller = new AbortController()
+  controller.abort()
+  let requests = 0
+  await expect(
+    ensurePythonBootstrapArchive(root, {
+      platform: 'darwin',
+      arch: 'arm64',
+      signal: controller.signal,
+      fetchArchive: async () => {
+        requests++
+        return new Response(bytes)
+      },
+    })
+  ).rejects.toThrow('interrupted')
+  expect(requests).toBe(0)
+  expect(existsSync(join(root, 'apps/desktop-electrobun/build/runtime-bootstrap-cache'))).toBe(
+    false
+  )
+})
+
+test('canceling a pending fetch removes its temporary file and closes a late response', async () => {
+  const { root } = fixture()
+  const controller = new AbortController()
+  const started = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  const canceled = Promise.withResolvers()
+  let requestSignal
+  const download = ensurePythonBootstrapArchive(root, {
+    platform: 'darwin',
+    arch: 'arm64',
+    signal: controller.signal,
+    fetchArchive: (_url, options) => {
+      requestSignal = options.signal
+      started.resolve()
+      return response.promise
+    },
+  })
+  await started.promise
+  controller.abort()
+  await expect(download).rejects.toThrow('interrupted')
+  expect(requestSignal.aborted).toBe(true)
+  expect(readdirSync(join(root, 'apps/desktop-electrobun/build/runtime-bootstrap-cache'))).toEqual(
+    []
+  )
+  response.resolve(new Response(new ReadableStream({ cancel: () => canceled.resolve() })))
+  await canceled.promise
+  expect(readdirSync(join(root, 'apps/desktop-electrobun/build/runtime-bootstrap-cache'))).toEqual(
+    []
+  )
+})
+
+test('canceling a stalled archive read releases local ownership even when stream cancellation stalls', async () => {
+  const { root } = fixture()
+  const controller = new AbortController()
+  const reading = Promise.withResolvers()
+  const canceled = Promise.withResolvers()
+  let requestSignal
+  const download = ensurePythonBootstrapArchive(root, {
+    platform: 'darwin',
+    arch: 'arm64',
+    signal: controller.signal,
+    fetchArchive: async (_url, options) => {
+      requestSignal = options.signal
+      return new Response(
+        new ReadableStream({
+          start: (stream) => stream.enqueue(bytes.subarray(0, 4)),
+          pull: () => {
+            reading.resolve()
+            return new Promise(() => {})
+          },
+          cancel: () => {
+            canceled.resolve()
+            return new Promise(() => {})
+          },
+        })
+      )
+    },
+  })
+  await reading.promise
+  controller.abort()
+  await expect(download).rejects.toThrow('interrupted')
+  await canceled.promise
+  expect(requestSignal.aborted).toBe(true)
+  expect(readdirSync(join(root, 'apps/desktop-electrobun/build/runtime-bootstrap-cache'))).toEqual(
+    []
+  )
+})
+
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'cortana-bootstrap-resource-'))
   roots.push(root)
