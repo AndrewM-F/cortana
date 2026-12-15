@@ -98,3 +98,43 @@ test('runScheduledGroups pools light suites, then runs resource-heavy suites alo
   // Heavy suites start only after every light suite ended, one at a time.
   expect(events.slice(-4)).toEqual(['start 1', 'end 1', 'start 4', 'end 4'])
 })
+
+test('a failed group cancels its peers and waits for their cleanup before rejecting', async () => {
+  const bothStarted = Promise.withResolvers()
+  const failFirst = Promise.withResolvers()
+  const peerInterrupted = Promise.withResolvers()
+  const peerFinished = Promise.withResolvers()
+  const calls = []
+  let peerCleaned = false
+  let settled = false
+  const pending = runScheduledGroups(
+    [['first.test.ts'], ['peer.test.ts'], ['exclusive.test.ts']],
+    2,
+    new Set(['exclusive.test.ts']),
+    (_group, index, signal) => {
+      calls.push(index)
+      if (calls.length === 2) bothStarted.resolve()
+      if (index === 0) return failFirst.promise
+      signal.addEventListener('abort', () => peerInterrupted.resolve(), { once: true })
+      return peerFinished.promise.then(() => {
+        peerCleaned = true
+        return index
+      })
+    }
+  ).finally(() => {
+    settled = true
+  })
+  const failed = pending.then(
+    () => undefined,
+    (error) => error
+  )
+  await bothStarted.promise
+  failFirst.reject(new Error('group failed'))
+  await peerInterrupted.promise
+  expect(settled).toBe(false)
+  expect(peerCleaned).toBe(false)
+  peerFinished.resolve()
+  expect((await failed)?.message).toBe('group failed')
+  expect(peerCleaned).toBe(true)
+  expect(calls).toEqual([0, 1])
+})

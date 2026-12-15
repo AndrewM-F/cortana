@@ -233,6 +233,7 @@ test('installs locked JavaScript and Python dependencies before compiling', asyn
 test('a timed-out command settles when an exited launcher leaves inherited output pipes open', async () => {
   const child = new EventEmitter()
   child.pid = 123456
+  child.exitCode = 0
   child.stdout = new PassThrough()
   child.stderr = new PassThrough()
   child.kill = () => false
@@ -256,12 +257,88 @@ test('a timed-out command settles when an exited launcher leaves inherited outpu
     onOutput: () => {},
   })
   expire()
-  const result = await Promise.race([pending, Promise.resolve('unsettled')])
-  child.emit('close', 1)
-  assert.notEqual(result, 'unsettled')
+  // The command must settle without a close event from inherited pipe holders.
+  const result = await pending
   assert.equal(result.status, 124)
   assert.equal(result.timedOut, true)
   assert.deepEqual(taskkill, [['taskkill.exe', ['/PID', '123456', '/T', '/F']]])
   assert.equal(child.stdout.destroyed, true)
   assert.equal(child.stderr.destroyed, true)
+})
+
+test('interrupting qualification waits for the current command and records failed evidence', async (t) => {
+  const root = await fixture(t)
+  const controller = new AbortController()
+  const started = Promise.withResolvers()
+  const interrupted = Promise.withResolvers()
+  const finished = Promise.withResolvers()
+  const calls = []
+  let nativeSettled = false
+  const pending = runWindowsCi({
+    root,
+    platform: 'win32',
+    arch: 'x64',
+    env: { CI: 'true' },
+    signal: controller.signal,
+    onProgress: () => {},
+    runCommand: (request) => {
+      calls.push(request.name)
+      request.signal.addEventListener('abort', () => interrupted.resolve(), { once: true })
+      started.resolve()
+      return finished.promise.then(() => {
+        nativeSettled = true
+        return { status: 0 }
+      })
+    },
+  })
+  const failed = assert.rejects(pending, /interrupted/)
+  await started.promise
+  controller.abort()
+  await interrupted.promise
+  assert.equal(nativeSettled, false)
+  finished.resolve()
+  await failed
+  assert.equal(nativeSettled, true)
+  assert.deepEqual(calls, ['javascript-dependencies'])
+  const evidence = JSON.parse(
+    await readFile(join(root, 'artifacts/windows-ci/windows-ci-evidence.json'), 'utf8')
+  )
+  assert.equal(evidence.passed, false)
+  assert.deepEqual(evidence.failure, {
+    stage: 'javascript-dependencies',
+    reason: 'stage interrupted',
+  })
+  assert.equal(evidence.stages.at(-1).status, 'failed')
+})
+
+test('interrupting a native Windows command reaps its process before rejecting', async () => {
+  const controller = new AbortController()
+  const ready = Promise.withResolvers()
+  let pid
+  const kills = []
+  const pending = runWindowsCommand({
+    command: process.execPath,
+    args: ['-e', 'process.stdout.write(String(process.pid) + "\\n"); setInterval(() => {}, 1000)'],
+    cwd: '.',
+    env: process.env,
+    signal: controller.signal,
+    timeout: 10_000,
+    onOutput: (stream, chunk) => {
+      if (stream === 'stdout') {
+        pid = Number(chunk.toString().trim())
+        ready.resolve()
+      }
+    },
+    spawnSyncProcess: (_command, args) => {
+      kills.push(args)
+      process.kill(Number(args[1]), 'SIGKILL')
+      return { status: 0 }
+    },
+  })
+  const failed = assert.rejects(pending, /interrupted/)
+  await ready.promise
+  controller.abort()
+  await failed
+  assert.deepEqual(kills, [['/PID', String(pid), '/T', '/F']])
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
 })
