@@ -463,7 +463,13 @@ test('a failed new-channel check keeps the channel that persisted successfully',
   await waitFor(() => expect(state.checkedUpdateChannels).toEqual(['stable', 'pre-release']))
   await waitFor(() => expect(channel.value).toBe('pre-release'))
   await waitFor(() => expect(state.updateChannel).toBe('pre-release'))
-  expect(within(dialog).getByText('pre-release feed unavailable')).toBeTruthy()
+  await waitFor(() =>
+    expect(
+      [...document.querySelectorAll('[data-slot="toast"]')].some((card) =>
+        card.textContent?.includes('pre-release feed unavailable')
+      )
+    ).toBe(true)
+  )
 })
 test('closing the shared updater restores focus to the utilities trigger', async () => {
   render(() => <App />)

@@ -1,6 +1,7 @@
 import { act } from '../test/act'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
+import { cleanup, fireEvent, screen, waitFor } from '../test/render'
+import { renderWithToaster as render, toastCards } from '../test/toast'
 import userEvent from '@testing-library/user-event'
 import { desktopSettings } from '../test/fixtures'
 import type {
@@ -185,7 +186,11 @@ test('failed discovery keeps the explicit model and reports the error', async ()
     })
   )
   await waitFor(() => {
-    expect(screen.getByText(/provider \/models request failed with status 404/)).toBeTruthy()
+    expect(
+      toastCards().some((card) =>
+        card.textContent?.includes('provider /models request failed with status 404')
+      )
+    ).toBe(true)
   })
   expect(modelCatalog().textContent).toContain('provider-custom-embedding')
 })

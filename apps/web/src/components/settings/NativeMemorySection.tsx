@@ -1,4 +1,4 @@
-import { AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
+import { Text } from '@adea-ai/ui/components/ui/typography'
 import type { DesktopSettings } from '../../types'
 import { MemoryReview } from '../MemoryReview'
 import { type SettingsSectionProps } from './settingsSectionProps'
@@ -26,12 +26,10 @@ export function NativeMemorySection(
       description="Private, local, scoped memory."
       help="Memory is explicit, scoped and auditable, and protected by the data directory’s permissions."
     >
-      <Alert role="status">
-        <AlertDescription>
-          Knowledge documents remain source-backed. Agents may explicitly remember, recall, and
-          redact bounded records through the native MCP, HTTP, or CLI interfaces.
-        </AlertDescription>
-      </Alert>
+      <Text variant="caption" tone="muted" as="p">
+        Knowledge documents remain source-backed. Agents may explicitly remember, recall, and redact
+        bounded records through the native MCP, HTTP, or CLI interfaces.
+      </Text>
       <FieldGroup columns={3}>
         <NumberField
           label="Maximum active memories"

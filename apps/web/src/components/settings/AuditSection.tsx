@@ -1,6 +1,6 @@
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { downloadBlob } from '@adea-ai/ui/lib/download'
-import { AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { Card, CardContent, CardHeader } from '@adea-ai/ui/components/ui/card'
 import { CodeBlock } from '@adea-ai/ui/components/ui/code-block'
 import { EmptyState } from '@adea-ai/ui/components/ui/empty'
@@ -21,6 +21,7 @@ export function AuditSection() {
   const [desktop, setDesktop] = createSignal<AuditEvent[]>([])
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal('')
+  createToastNotice(error, { persistent: true })
   let refreshRequestId = 0
   const refresh = async () => {
     const requestId = ++refreshRequestId
@@ -111,11 +112,6 @@ export function AuditSection() {
           </ActionButton>
         </div>
       </div>
-      {error() && (
-        <Alert class="safety-note" variant="destructive" role="alert">
-          <AlertDescription>{error()}</AlertDescription>
-        </Alert>
-      )}
       <AuditList
         title="Runtime retrieval"
         detail="Retrieval requests handled by the runtime."

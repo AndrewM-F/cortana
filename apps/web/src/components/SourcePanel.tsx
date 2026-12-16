@@ -1,8 +1,4 @@
-import {
-  Alert as SharedFeedbackAlert,
-  AlertAction as SharedFeedbackAction,
-  AlertDescription as SharedFeedbackDescription,
-} from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
 import { CircleStop, Database, ExternalLink, KeyRound, Search, Settings, X } from '@lucide/solid'
 import {
@@ -108,6 +104,7 @@ export function SourcePanel(props: {
   const sourceToggleBusy = () => props.sourceToggleBusy ?? null
   const sourceToggleDisabled = () => props.sourceToggleDisabled ?? false
   const sourceToggleError = () => props.sourceToggleError ?? ''
+  createToastNotice(sourceToggleError, { persistent: true })
   const sourceToggleNotice = () => props.sourceToggleNotice ?? ''
   const jobs = () => props.jobs ?? EMPTY_JOBS
   const [activeSourceRow, setActiveSourceRow] = createSignal<string | null>(null)
@@ -178,10 +175,12 @@ export function SourcePanel(props: {
   // The status warning with its Retry action, shown over a stale index or in
   // place of a missing one.
   const statusAlert = (message: () => string) => (
-    <SharedFeedbackAlert variant="warning" role="status" class="my-2">
-      <SharedFeedbackDescription>{message()}</SharedFeedbackDescription>
+    <div class="my-2 flex flex-col gap-2" role="group" aria-label="Source index status">
+      <Text as="p" role="status">
+        {message()}
+      </Text>
       <Show when={props.onRetryStatus}>
-        <SharedFeedbackAction>
+        <div>
           <ActionButton
             tooltip="Retry status"
             variant="outline"
@@ -191,9 +190,9 @@ export function SourcePanel(props: {
           >
             Retry status
           </ActionButton>
-        </SharedFeedbackAction>
+        </div>
       </Show>
-    </SharedFeedbackAlert>
+    </div>
   )
 
   return (
@@ -261,10 +260,12 @@ export function SourcePanel(props: {
         </div>
       </Show>
       <Show when={sourceJobError()}>
-        <SharedFeedbackAlert variant="destructive" role="alert" class="my-2">
-          <SharedFeedbackDescription>{sourceJobError()}</SharedFeedbackDescription>
+        <div class="my-2 flex flex-col gap-2" role="group" aria-label="Recover source request">
+          <Text as="p" role="status">
+            {sourceJobError()}
+          </Text>
           <Show when={props.onRetrySourceJobs}>
-            <SharedFeedbackAction>
+            <div>
               <ActionButton
                 tooltip="Retry source jobs"
                 variant="outline"
@@ -274,14 +275,9 @@ export function SourcePanel(props: {
               >
                 Retry source jobs
               </ActionButton>
-            </SharedFeedbackAction>
+            </div>
           </Show>
-        </SharedFeedbackAlert>
-      </Show>
-      <Show when={sourceToggleError()}>
-        <SharedFeedbackAlert variant="destructive" role="alert" class="my-2">
-          <SharedFeedbackDescription>{sourceToggleError()}</SharedFeedbackDescription>
-        </SharedFeedbackAlert>
+        </div>
       </Show>
       <Show when={sourceToggleNotice()}>
         <div class="px-2.5 py-2">
@@ -563,10 +559,12 @@ export function SourcePanel(props: {
         <Show
           when={!props.documentsError}
           fallback={
-            <SharedFeedbackAlert variant="destructive" role="alert" class="my-2">
-              <SharedFeedbackDescription>{props.documentsError}</SharedFeedbackDescription>
+            <div class="my-2 flex flex-col gap-2" role="group" aria-label="Recover source request">
+              <Text as="p" role="status">
+                {props.documentsError}
+              </Text>
               <Show when={props.onRetryDocuments}>
-                <SharedFeedbackAction>
+                <div>
                   <ActionButton
                     tooltip="Retry documents"
                     variant="outline"
@@ -576,9 +574,9 @@ export function SourcePanel(props: {
                   >
                     Retry documents
                   </ActionButton>
-                </SharedFeedbackAction>
+                </div>
               </Show>
-            </SharedFeedbackAlert>
+            </div>
           }
         >
           <Show when={!props.documents.length}>

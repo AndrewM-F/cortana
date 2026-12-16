@@ -1,9 +1,18 @@
 import { act } from '../test/act'
 import { afterEach, expect, test } from 'bun:test'
-import { createSignal, flush } from 'solid-js'
+import { createSignal, flush, type ComponentProps } from 'solid-js'
+import { Toaster } from '@adea-ai/ui/components/ui/toast'
 import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import type { AnswerResponse, ContextBundle, Evidence } from '../types'
 import { ContextPanel } from './ContextPanel'
+function ContextPanelWithFeedback(props: ComponentProps<typeof ContextPanel>) {
+  return (
+    <>
+      <ContextPanel {...props} />
+      <Toaster />
+    </>
+  )
+}
 afterEach(() => {
   cleanup()
   window.innerWidth = 1024
@@ -53,7 +62,7 @@ function renderPanel(overrides: Partial<ContextBundle | null> = {}) {
           ...overrides,
         }
   return render(() => (
-    <ContextPanel
+    <ContextPanelWithFeedback
       query="How do releases work?"
       evidence={baseEvidence}
       answer={baseAnswer}
@@ -97,7 +106,12 @@ test('Context panel copy action surfaces failures instead of failing silently', 
     })
   )
   await waitFor(() => expect(screen.getByText('clipboard blocked')).toBeTruthy())
-  expect(screen.getByRole('alert').textContent).toBe('clipboard blocked')
+  expect(document.querySelector('[data-slot="toast"]')?.textContent).toContain('clipboard blocked')
+  await waitFor(() =>
+    expect(document.querySelector('[aria-live="assertive"]')?.textContent).toContain(
+      'clipboard blocked'
+    )
+  )
   Object.defineProperty(navigator, 'clipboard', {
     value: originalClipboard,
     configurable: true,
@@ -173,7 +187,7 @@ test('Context copy feedback is cleared when the context changes', async () => {
   try {
     const [context, setContext] = createSignal('first context')
     render(() => (
-      <ContextPanel
+      <ContextPanelWithFeedback
         query="query"
         evidence={baseEvidence}
         answer={baseAnswer}

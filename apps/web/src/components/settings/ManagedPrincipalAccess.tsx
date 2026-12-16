@@ -1,6 +1,6 @@
 import { For, Show, createSignal, onSettled } from 'solid-js'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { Card, CardContent, CardHeader, CardTitle } from '@adea-ai/ui/components/ui/card'
 import { FieldGroup, FieldLegend, FieldSet, FormField } from '@adea-ai/ui/components/ui/field'
 import { Checkbox } from '@adea-ai/ui/components/ui/checkbox'
@@ -22,6 +22,7 @@ export function ManagedPrincipalAccess() {
   const [token, setToken] = createSignal('')
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal('')
+  createToastNotice(error, { persistent: true })
 
   async function refresh() {
     setError('')
@@ -126,11 +127,6 @@ export function ManagedPrincipalAccess() {
             Refresh managed tokens
           </ActionButton>
         </div>
-        <Show when={error()}>
-          <Alert variant="destructive" role="alert">
-            <AlertDescription>{error()}</AlertDescription>
-          </Alert>
-        </Show>
         <Show when={token()}>
           <FormField label="New managed token" hint="Copy this token before dismissing it.">
             <Input value={token()} readonly autocomplete="off" spellcheck={false} />

@@ -11,7 +11,7 @@ import { createMediaQuery } from '@adea-ai/app-framework/app-utilities'
 import type { AnswerResponse, BrainStatus, ContextBundle, Evidence } from '../types'
 import { codeRevisionLabel } from '../codeEvidence'
 import { useClipboardCopy } from '../useClipboardCopy'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { Badge } from '@adea-ai/ui/components/ui/badge'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { Card, CardContent } from '@adea-ai/ui/components/ui/card'
@@ -47,6 +47,9 @@ export function ContextPanel(props: {
   const { copied, copyError, copy } = useClipboardCopy(
     () => props.serverContext?.context ?? props.context
   )
+
+  createToastNotice(() => props.contextError, { persistent: true })
+  createToastNotice(copyError)
 
   return (
     <Panel data-m7-context-panel="">
@@ -201,13 +204,6 @@ export function ContextPanel(props: {
                 ? 'Refresh MCP-equivalent context'
                 : 'Build MCP-equivalent context'}
             </ActionButton>
-            <Show when={props.contextError}>
-              {(contextError) => (
-                <Alert variant="destructive">
-                  <AlertDescription>{contextError()}</AlertDescription>
-                </Alert>
-              )}
-            </Show>
             <Show when={props.serverContext}>
               {(serverContext) => (
                 <PropertyList>
@@ -242,11 +238,6 @@ export function ContextPanel(props: {
               ? 'Copy MCP-equivalent context'
               : 'Copy preview context'}
         </ActionButton>
-        <Show when={copyError()}>
-          <Alert variant="destructive">
-            <AlertDescription>{copyError()}</AlertDescription>
-          </Alert>
-        </Show>
       </PanelFooter>
     </Panel>
   )

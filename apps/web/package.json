@@ -12,7 +12,7 @@
   "dependencies": {
     "@adea-ai/app-framework": "0.78.22",
     "@adea-ai/themes": "0.13.39",
-    "@adea-ai/ui": "0.180.18",
+    "@adea-ai/ui": "0.181.2",
     "@lucide/solid": "1.86.0",
     "@solidjs/web": "2.0.5",
     "@ui-sdk/core": "0.1.0-beta.24",
@@ -23,6 +23,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/user-event": "^14.6.9",
+    "magic-string": "0.30.21",
     "tailwindcss": "^4.3.5",
     "terser": "5.51.4"
   }

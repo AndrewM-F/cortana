@@ -1,5 +1,6 @@
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import { AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
+import { Text } from '@adea-ai/ui/components/ui/typography'
 import { CircleStop, Download, FolderOpen, KeyRound, Upload } from '@lucide/solid'
 import { createEffect, createSignal, For, Show, untrack } from 'solid-js'
 
@@ -61,6 +62,16 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
   )
   const [vaultJob, setVaultJob] = createSignal<DesktopVaultExport | null>(null)
   const [vaultError, setVaultError] = createSignal('')
+  createToastNotice(portableError, { persistent: true })
+  createToastNotice(portableNotice, { tone: 'success' })
+  createToastNotice(vaultError, { persistent: true })
+  createToastNotice(
+    () =>
+      vaultJob()?.status === 'failed'
+        ? 'Vault export failed. Check the export status for details.'
+        : null,
+    { persistent: true }
+  )
   const setRuntime = (patch: Partial<DesktopSettings['runtime']>) =>
     props.update((current) => ({ ...current, runtime: { ...current.runtime, ...patch } }))
 
@@ -328,16 +339,6 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
           </div>
         </CardFooter>
       </Card>
-      <Show when={portableNotice() || portableError()}>
-        <Alert
-          variant={portableError() ? 'destructive' : 'default'}
-          role={portableError() ? 'alert' : 'status'}
-        >
-          <AlertDescription>
-            <span class="wrap-anywhere">{portableError() || portableNotice()}</span>
-          </AlertDescription>
-        </Alert>
-      </Show>
       <Card size="sm">
         <CardHeader>
           <CardTitle>Derived Obsidian vault</CardTitle>
@@ -417,30 +418,17 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
       </Card>
       <Show when={vaultJob()}>
         {(job) => (
-          <Alert
-            variant={job().status === 'failed' ? 'destructive' : 'default'}
-            role={job().status === 'failed' ? 'alert' : 'status'}
-            aria-live="polite"
-          >
-            <AlertDescription>
-              <span class="wrap-anywhere">
-                {job().status === 'succeeded' && job().report
-                  ? `${job().dry_run ? 'Previewed' : 'Exported'} ${countOf(job().report!.documents, 'document')}; ${countOf(job().report!.content_rewrites, 'content rewrite')} and ${job().report!.unchanged_documents} unchanged.`
-                  : `Vault export ${job().phase}: ${countOf(job().documents_completed, 'document')} scanned, ${countOf(job().files_written, 'file')} staged.`}
-                {job().status === 'failed' && vaultFailure(job().error)
-                  ? ` Error: ${vaultFailure(job().error)}`
-                  : ''}
-              </span>
-            </AlertDescription>
-          </Alert>
+          <Text as="p" role="status" data-vault-export-progress="" aria-live="polite">
+            <span class="wrap-anywhere">
+              {job().status === 'succeeded' && job().report
+                ? `${job().dry_run ? 'Previewed' : 'Exported'} ${countOf(job().report!.documents, 'document')}; ${countOf(job().report!.content_rewrites, 'content rewrite')} and ${job().report!.unchanged_documents} unchanged.`
+                : `Vault export ${job().phase}: ${countOf(job().documents_completed, 'document')} scanned, ${countOf(job().files_written, 'file')} staged.`}
+              {job().status === 'failed' && vaultFailure(job().error)
+                ? ` Error: ${vaultFailure(job().error)}`
+                : ''}
+            </span>
+          </Text>
         )}
-      </Show>
-      <Show when={vaultError()}>
-        <Alert variant="destructive" role="alert">
-          <AlertDescription>
-            <span class="wrap-anywhere">{vaultError()}</span>
-          </AlertDescription>
-        </Alert>
       </Show>
     </SettingsSection>
   )

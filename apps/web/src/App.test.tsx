@@ -1522,7 +1522,7 @@ test('shows a failed search without replacing the document the user chose', asyn
     await pending.promise.catch(() => {})
   })
   expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
-  expect(screen.getByRole('alert').textContent).toContain('Search service unavailable')
+  expect(screen.getByText('Search service unavailable').getAttribute('role')).toBe('status')
   state.answer = () => Promise.resolve(answerResponse)
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
   await waitFor(() =>

@@ -25,6 +25,7 @@ import {
 } from '../../tools/host/vite-build.mjs'
 
 import { themeBootSource } from './src/themeBoot.ts'
+import { poolStaticStrings } from './tooling/pool-static-strings.ts'
 
 // The shared library owns font choices. Bun resolves its assets outside the
 // checkout, so development serves only those dependency directories.
@@ -286,6 +287,7 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
       solid(),
       tailwindcss(),
       compressWebChunks(),
+      poolStaticStrings(),
       clientAssetManifest,
     ]),
     resolve: {

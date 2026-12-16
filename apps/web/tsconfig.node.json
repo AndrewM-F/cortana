@@ -13,6 +13,8 @@
     "src/themeBoot.ts",
     "src/theme.ts",
     "tooling/generate-ui-tailwind-sources.ts",
+    "tooling/pool-static-strings.ts",
+    "tooling/pool-static-strings.test.ts",
     "tooling/ui-tailwind-sources.test.ts"
   ]
 }

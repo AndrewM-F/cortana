@@ -16,7 +16,6 @@ import {
   sourceJobOperationLabel,
 } from '@/sourceJobs'
 import type { BrainStatus, DesktopSourceJob, SourceSyncSummary } from '@/types'
-import { Alert, AlertAction, AlertDescription, AlertTitle } from '@adea-ai/ui/components/ui/alert'
 import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
 import { ActionButton as Button } from '@adea-ai/ui/components/composites/action-button'
 import {
@@ -294,11 +293,15 @@ export function ActivityInbox(props: ActivityInboxProps) {
         class="grid min-h-0 flex-1 grid-cols-1 content-start gap-7 overflow-y-auto px-5 pt-5 pb-14"
       >
         <Show when={sourceJobError()}>
-          <Alert variant="destructive" icon={<AlertTriangle aria-hidden="true" />}>
-            <AlertTitle>Source jobs unavailable</AlertTitle>
-            <AlertDescription>{sourceJobError()}</AlertDescription>
+          <section class="flex flex-col gap-2" aria-label="Source job recovery">
+            <Text as="p" variant="label">
+              Source jobs unavailable
+            </Text>
+            <Text as="p" role="status">
+              {sourceJobError()}
+            </Text>
             <Show when={props.onRetrySourceJobs}>
-              <AlertAction>
+              <div>
                 <Button
                   tooltip="Retry the last failed request."
                   variant="outline"
@@ -307,16 +310,20 @@ export function ActivityInbox(props: ActivityInboxProps) {
                 >
                   Retry
                 </Button>
-              </AlertAction>
+              </div>
             </Show>
-          </Alert>
+          </section>
         </Show>
         <Show when={statusError() && props.status}>
-          <Alert icon={<AlertTriangle aria-hidden="true" />}>
-            <AlertTitle>Showing the last known sync snapshot</AlertTitle>
-            <AlertDescription>{statusError()}</AlertDescription>
+          <section class="flex flex-col gap-2" aria-label="Sync snapshot recovery">
+            <Text as="p" variant="label">
+              Showing the last known sync snapshot
+            </Text>
+            <Text as="p" role="status">
+              {statusError()}
+            </Text>
             <Show when={props.onRetryStatus}>
-              <AlertAction>
+              <div>
                 <Button
                   tooltip="Retry the last failed request."
                   variant="outline"
@@ -325,9 +332,9 @@ export function ActivityInbox(props: ActivityInboxProps) {
                 >
                   Retry
                 </Button>
-              </AlertAction>
+              </div>
             </Show>
-          </Alert>
+          </section>
         </Show>
         <Show
           when={!empty()}

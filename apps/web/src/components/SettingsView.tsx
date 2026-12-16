@@ -12,7 +12,6 @@ import {
 import { CodeBlock, InlineCode } from '@adea-ai/ui/components/ui/code-block'
 import { ScrollArea } from '@adea-ai/ui/components/ui/scroll-area'
 import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
-import { AlertAction, AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
 import {
   Check,
   CircleStop,
@@ -1046,50 +1045,51 @@ function SettingsViewContent(incoming: {
               )}
             />
             {(error() || saved() || settings()!.restart_required) && (
-              <Alert
-                class="absolute right-6 bottom-4 left-6 md:left-auto md:max-w-xl"
-                variant={error() || restartFailed() ? 'destructive' : 'default'}
-                role={error() || restartFailed() ? 'alert' : 'status'}
-              >
-                <AlertDescription>
-                  {error() ||
-                    (restartFailed()
-                      ? `Settings saved, but the service restart failed${props.serviceActivity?.detail ? `: ${props.serviceActivity.detail}` : '.'}`
-                      : settings()!.restart_required && props.serviceActivity?.status === 'running'
-                        ? 'Settings saved. Restarting affected services in the background…'
-                        : saved() && settings()!.restart_required
-                          ? 'Settings saved. A service restart is still required.'
-                          : saved()
-                            ? 'Settings saved.'
-                            : 'A service restart is still required.')}
-                </AlertDescription>
-                {!error() &&
-                  settings()!.restart_required &&
-                  props.serviceActivity?.status !== 'running' && (
-                    <AlertAction>
-                      {restartFailed() && (
-                        <ActionButton
-                          tooltip="Retry restart"
-                          variant="outline"
-                          size="xs"
-                          type="button"
-                          onClick={() => restartServices(settings()!)}
-                        >
-                          <RefreshCw size={14} aria-hidden="true" /> Retry restart
-                        </ActionButton>
+              <Card size="sm" class="absolute right-6 bottom-4 left-6 md:left-auto md:max-w-xl">
+                <CardContent>
+                  <div class="flex flex-col gap-2">
+                    <Text as="p" role="status">
+                      {error() ||
+                        (restartFailed()
+                          ? `Settings saved, but the service restart failed${props.serviceActivity?.detail ? `: ${props.serviceActivity.detail}` : '.'}`
+                          : settings()!.restart_required &&
+                              props.serviceActivity?.status === 'running'
+                            ? 'Settings saved. Restarting affected services in the background…'
+                            : saved() && settings()!.restart_required
+                              ? 'Settings saved. A service restart is still required.'
+                              : saved()
+                                ? 'Settings saved.'
+                                : 'A service restart is still required.')}
+                    </Text>
+                    {!error() &&
+                      settings()!.restart_required &&
+                      props.serviceActivity?.status !== 'running' && (
+                        <div class="flex flex-wrap items-center gap-2">
+                          {restartFailed() && (
+                            <ActionButton
+                              tooltip="Retry restart"
+                              variant="outline"
+                              size="xs"
+                              type="button"
+                              onClick={() => restartServices(settings()!)}
+                            >
+                              <RefreshCw size={14} aria-hidden="true" /> Retry restart
+                            </ActionButton>
+                          )}
+                          <ActionButton
+                            tooltip="Review service health and restart requirements."
+                            variant="outline"
+                            size="xs"
+                            type="button"
+                            onClick={() => setSection('services')}
+                          >
+                            Open services
+                          </ActionButton>
+                        </div>
                       )}
-                      <ActionButton
-                        tooltip="Review service health and restart requirements."
-                        variant="outline"
-                        size="xs"
-                        type="button"
-                        onClick={() => setSection('services')}
-                      >
-                        Open services
-                      </ActionButton>
-                    </AlertAction>
-                  )}
-              </Alert>
+                  </div>
+                </CardContent>
+              </Card>
             )}
           </div>
         </>
@@ -1707,21 +1707,9 @@ function ServicesSection(incoming: {
         </div>
       </div>
       {(error() || scheduleError() || actionMessage()) && (
-        <Alert
-          class="safety-note"
-          variant={
-            error() || scheduleError() || props.serviceActivity?.status === 'failed'
-              ? 'destructive'
-              : 'default'
-          }
-          role={
-            error() || scheduleError() || props.serviceActivity?.status === 'failed'
-              ? 'alert'
-              : 'status'
-          }
-        >
-          <AlertDescription>{error() || scheduleError() || actionMessage()}</AlertDescription>
-        </Alert>
+        <Text as="p" role="status">
+          {error() || scheduleError() || actionMessage()}
+        </Text>
       )}
       {scheduleDraft() && (
         <Card size="sm">
@@ -1851,23 +1839,17 @@ function ServicesSection(incoming: {
         </CardFooter>
       </Card>
       {(databaseResult() || databaseError()) && (
-        <Alert
-          class="safety-note"
-          variant={databaseError() ? 'destructive' : 'default'}
-          role={databaseError() ? 'alert' : 'status'}
-        >
-          <AlertDescription>
-            <span>
-              {databaseError() ||
-                [
-                  `${databaseResult()?.action === 'backup' ? 'Verified backup exported' : 'Database restored'} to ${databaseResult()?.path} (${databaseResult()?.bytes} bytes).`,
-                  databaseResult()?.detail ?? '',
-                ]
-                  .filter((part) => part.length > 0)
-                  .join(' ')}
-            </span>
-          </AlertDescription>
-        </Alert>
+        <Text as="p" role="status">
+          <span>
+            {databaseError() ||
+              [
+                `${databaseResult()?.action === 'backup' ? 'Verified backup exported' : 'Database restored'} to ${databaseResult()?.path} (${databaseResult()?.bytes} bytes).`,
+                databaseResult()?.detail ?? '',
+              ]
+                .filter((part) => part.length > 0)
+                .join(' ')}
+          </span>
+        </Text>
       )}
       <div class="service-grid">
         <For each={serviceRows}>
@@ -2186,18 +2168,14 @@ function ReadinessSection(incoming: {
         )}
       </div>
       {(error() || readinessActivityError()) && (
-        <Alert class="safety-note" variant="destructive" role="alert">
-          <AlertDescription>
-            <span>{error() || readinessActivityError()}</span>
-          </AlertDescription>
-        </Alert>
+        <Text as="p" role="status">
+          {error() || readinessActivityError()}
+        </Text>
       )}
       {migrationNotice() && (
-        <Alert class="safety-note" role="status">
-          <AlertDescription>
-            <span>{migrationNotice()}</span>
-          </AlertDescription>
-        </Alert>
+        <Text as="p" role="status">
+          {migrationNotice()}
+        </Text>
       )}
       {props.readiness && (
         <>
@@ -2262,9 +2240,9 @@ function ReadinessSection(incoming: {
           <div class="core-readiness">
             <h3>Production gates</h3>
             {props.readiness.core_error && (
-              <Alert variant="warning" role="status">
-                <AlertDescription>{props.readiness.core_error}</AlertDescription>
-              </Alert>
+              <Text as="p" role="status">
+                {props.readiness.core_error}
+              </Text>
             )}
             {props.readiness.core?.checks.map((check) => (
               <Card size="sm" role="article">
@@ -2280,15 +2258,15 @@ function ReadinessSection(incoming: {
               </Card>
             ))}
             {embeddingGenerationMismatch() && (
-              <Alert class="safety-note" variant="warning" role="status">
-                <AlertDescription>
+              <section class="flex flex-col gap-2" aria-label="Embedding generation guidance">
+                <Text as="p">
                   <span>
                     The index uses a different embedding generation. Adopt it only after confirming
                     that the vectors are interchangeable; otherwise rebuild or import a new
                     generation.
                   </span>
-                </AlertDescription>
-                <AlertAction>
+                </Text>
+                <div>
                   <ActionButton
                     tooltip="Adopt the stored embedding generation"
                     variant="outline"
@@ -2299,13 +2277,13 @@ function ReadinessSection(incoming: {
                   >
                     {migratingGeneration() ? 'Adopting generation…' : 'Adopt stored generation'}
                   </ActionButton>
-                </AlertAction>
-              </Alert>
+                </div>
+              </section>
             )}
           </div>
           {props.readiness.core && !props.readiness.core.passed && (
-            <Alert class="safety-note" role="status">
-              <AlertDescription>
+            <section class="flex flex-col gap-2" aria-label="Readiness blockers">
+              <Text as="p">
                 <span>
                   {failedReadinessCheckLabels(props.readiness.core.checks).length > 0 ? (
                     <>
@@ -2319,14 +2297,14 @@ function ReadinessSection(incoming: {
                     'Readiness blocked with no failed check. Rescan.'
                   )}
                 </span>
-              </AlertDescription>
+              </Text>
               {props.onOpenServices &&
                 props.readiness.core.checks.some(
                   (check) =>
                     !check.passed &&
                     /api|service|server|embedding|backup/i.test(`${check.name} ${check.detail}`)
                 ) && (
-                  <AlertAction>
+                  <div>
                     <ActionButton
                       tooltip="Check Services"
                       variant="outline"
@@ -2335,9 +2313,9 @@ function ReadinessSection(incoming: {
                     >
                       Check Services
                     </ActionButton>
-                  </AlertAction>
+                  </div>
                 )}
-            </Alert>
+            </section>
           )}
         </>
       )}

@@ -1,5 +1,5 @@
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { BookOpen, FileText, Link2, Network, Star } from '@lucide/solid'
 import { createEffect, createSignal, For, Loading, Show, lazy } from 'solid-js'
 import type { JSX } from '@solidjs/web'
@@ -53,16 +53,12 @@ function createSourceLinkOpener() {
 }
 
 function SourceLinkError() {
-  return (
-    <div class="mx-7 mt-3.5">
-      <Alert variant="warning" role="alert">
-        <AlertDescription>
-          Cortana could not open the original source. Check that the source app is installed and try
-          again.
-        </AlertDescription>
-      </Alert>
-    </div>
+  createToastNotice(
+    () =>
+      'Cortana could not open the original source. Check that the source app is installed and try again.',
+    { persistent: true }
   )
+  return null
 }
 
 /** The favorite toggle and the original-source link both document views carry. */
@@ -206,12 +202,10 @@ export function BrainDocumentView(props: {
             </For>
           </div>
           <Show when={props.document.truncated}>
-            <Alert variant="warning">
-              <AlertDescription>
-                This unusually large document was safely truncated at the desktop display limit.
-                Open the original source for the complete content.
-              </AlertDescription>
-            </Alert>
+            <Text as="p" tone="muted">
+              This unusually large document was safely truncated at the desktop display limit. Open
+              the original source for the complete content.
+            </Text>
           </Show>
           <Show when={props.document.chunk_count > 0}>
             <Loading fallback={<p role="status">Loading chunk explorer…</p>}>

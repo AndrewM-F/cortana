@@ -41,7 +41,6 @@ import type {
 } from '../types'
 import { virtualRange } from '../virtualization'
 import { createMeasuredRows } from '../lib/measuredRows'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { StatusChip, type StatusTone } from '@adea-ai/ui/components/ui/status-chip'
 import { ActionButton as MemoryButton } from '@adea-ai/ui/components/composites/action-button'
 import { Card, CardContent, CardHeader } from '@adea-ai/ui/components/ui/card'
@@ -749,15 +748,15 @@ export function MemoryReview(props: {
       <Show
         when={!error()}
         fallback={
-          <Alert variant="destructive">
-            <AlertDescription>{error()}</AlertDescription>
-          </Alert>
+          <Text as="p" role="status">
+            {error()}
+          </Text>
         }
       >
         <Show when={notice()}>
-          <Alert role="status">
-            <AlertDescription>{notice()}</AlertDescription>
-          </Alert>
+          <Text as="p" role="status">
+            {notice()}
+          </Text>
         </Show>
       </Show>
 

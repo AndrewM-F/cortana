@@ -281,14 +281,14 @@ test('web support links treat noopener popups returning null as successful opens
     await openSidebarDestination('Send Feedback')
     await waitFor(() => expect(openedUrls).toHaveLength(1))
     expect(openedUrls[0]).toContain('https://gitlab.com/adea-ai/ade/cortana/-/issues/new?')
-    expect(screen.queryByRole('alert') === null).toBe(true)
+    expect(document.querySelector('[data-slot="toast"][data-opened]')).toBeNull()
 
     await openSidebarDestination('About')
     const about = await screen.findByRole('dialog', { name: 'About Cortana' })
     fireEvent.click(within(about).getByRole('link', { name: 'View source' }))
     await waitFor(() => expect(openedUrls).toHaveLength(2))
     expect(openedUrls[1]).toBe('https://gitlab.com/adea-ai/ade/cortana')
-    expect(screen.queryByRole('alert') === null).toBe(true)
+    expect(document.querySelector('[data-slot="toast"][data-opened]')).toBeNull()
   } finally {
     if (originalOpen) Object.defineProperty(window, 'open', originalOpen)
     else Reflect.deleteProperty(window, 'open')

@@ -283,7 +283,7 @@ test('SourcePanel exposes a retry action for document list failures', () => {
 })
 test('SourcePanel keeps cancellation failures separate from runtime health', () => {
   renderPanel(demoStatus, '', 'Source job cancellation failed')
-  expect(screen.getByRole('alert').textContent).toBe('Source job cancellation failed')
+  expect(screen.getByText('Source job cancellation failed').getAttribute('role')).toBe('status')
   expect(screen.queryByText('Status unavailable')).toBeNull()
 })
 test('document filter exposes a clear action only when text is present', () => {

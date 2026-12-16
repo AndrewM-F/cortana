@@ -6,7 +6,6 @@ import {
   AccordionTrigger,
   AccordionContent,
 } from '@adea-ai/ui/components/ui/accordion'
-import { AlertAction, AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
 import { Label } from '@adea-ai/ui/components/ui/label'
 import { EntityIcon } from '@adea-ai/ui/components/ui/entity-icon'
 import { Badge } from '@adea-ai/ui/components/ui/badge'
@@ -1242,11 +1241,9 @@ export function SourcesSection(
 
             {activeJob() && (
               <div class="mb-3.5">
-                <Alert class="safety-note" role="status">
-                  <AlertDescription>
-                    {activeJob()!.source} is locked while its operation runs.
-                  </AlertDescription>
-                </Alert>
+                <Text as="p" role="status">
+                  {activeJob()!.source} is locked while its operation runs.
+                </Text>
               </div>
             )}
 
@@ -1507,23 +1504,19 @@ export function SourcesSection(
                           <Show when={!source().editable || !workspaceAssigned()}>
                             <div class="flex flex-col gap-3">
                               {!source().editable && (
-                                <Alert role="note">
-                                  <AlertDescription>
-                                    This external command is managed in the TOML file. Desktop can
-                                    retain, disable, or remove it, but cannot edit or create shell
-                                    commands.
-                                  </AlertDescription>
-                                </Alert>
+                                <Text as="p" role="note">
+                                  This external command is managed in the TOML file. Desktop can
+                                  retain, disable, or remove it, but cannot edit or create shell
+                                  commands.
+                                </Text>
                               )}
 
                               {!workspaceAssigned() && (
-                                <Alert variant="warning" role="alert">
-                                  <AlertDescription>
-                                    This source uses the legacy{' '}
-                                    <code>{source().project || 'unassigned'}</code> scope. Assign it
-                                    to a workspace above before enabling, validating, or syncing it.
-                                  </AlertDescription>
-                                </Alert>
+                                <Text as="p" role="note">
+                                  This source uses the legacy{' '}
+                                  <code>{source().project || 'unassigned'}</code> scope. Assign it
+                                  to a workspace above before enabling, validating, or syncing it.
+                                </Text>
                               )}
                             </div>
                           </Show>
@@ -2586,9 +2579,9 @@ export function SourcesSection(
             )}
 
             {error() && (
-              <Alert class="safety-note" variant="destructive" role="alert">
-                <AlertDescription>{error()}</AlertDescription>
-              </Alert>
+              <Text as="p" role="status">
+                {error()}
+              </Text>
             )}
             <Accordion collapsible>
               <AccordionItem value="details">
@@ -2688,9 +2681,9 @@ function InitialSyncFlow(incoming: {
         </Text>
       )}
       {props.flow.flowError && (
-        <Alert class="safety-note" variant="destructive" role="alert">
-          <AlertDescription>{props.flow.flowError}</AlertDescription>
-        </Alert>
+        <Text as="p" role="status">
+          {props.flow.flowError}
+        </Text>
       )}
       <Show when={plan()} keyed>
         {(currentPlan) => (
@@ -2718,23 +2711,21 @@ function InitialSyncFlow(incoming: {
               </PropertyValue>
             </PropertyList>
             {!currentPlan.enabled && (
-              <Alert class="safety-note" variant="warning">
-                <AlertDescription>
-                  <span>Enable this source and save before an initial sync.</span>
-                </AlertDescription>
-              </Alert>
+              <Text as="p" role="note">
+                Enable this source and save before an initial sync.
+              </Text>
             )}
             {currentPlan.validation_covers_budget !== true && (
-              <Alert class="safety-note" variant="warning">
-                <AlertDescription>
+              <section class="flex flex-col gap-2" aria-label="Initial sync validation">
+                <Text as="p">
                   <span>
                     {currentPlan.validation_covers_budget === false
                       ? 'Last validation used smaller limits. Validate again before syncing.'
                       : 'Not validated yet. Validate before syncing.'}
                   </span>
-                </AlertDescription>
+                </Text>
                 {!props.busy && (
-                  <AlertAction>
+                  <div>
                     <ActionButton
                       tooltip="Validate for this budget"
                       variant="outline"
@@ -2743,9 +2734,9 @@ function InitialSyncFlow(incoming: {
                     >
                       Validate for this budget
                     </ActionButton>
-                  </AlertAction>
+                  </div>
                 )}
-              </Alert>
+              </section>
             )}
             <div class="initial-sync-actions">
               <ActionButton
