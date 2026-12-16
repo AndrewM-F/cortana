@@ -179,7 +179,7 @@ test('slack workspace chooser refuses to discover unsaved changes and surfaces f
   await waitFor(() =>
     expect(
       screen
-        .getAllByRole('alert')
+        .getAllByRole('status')
         .some((alert) => alert.textContent?.includes('requires browser authorization'))
     ).toBe(true)
   )
@@ -198,7 +198,7 @@ test('slack workspace chooser warns when discovery is truncated at 100 teams', a
   await waitFor(() =>
     expect(
       screen
-        .getAllByRole('alert')
+        .getAllByRole('status')
         .some((alert) => alert.textContent?.includes('Showing the first 100 teams.'))
     ).toBe(true)
   )

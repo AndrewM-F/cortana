@@ -1,3 +1,4 @@
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js'
@@ -69,6 +70,7 @@ export default function DocumentChunks(props: {
 }) {
   const [page, setPage] = createSignal<ChunkPage | null>(null)
   const [error, setError] = createSignal('')
+  createToastNotice(error, { persistent: true })
   const [loading, setLoading] = createSignal(false)
   let request: AbortController | undefined
   onCleanup(() => request?.abort())
@@ -125,7 +127,6 @@ export default function DocumentChunks(props: {
       <Show when={loading()}>
         <p role="status">Loading indexed chunks…</p>
       </Show>
-      <Show when={error()}>{(message) => <p role="alert">{message()}</p>}</Show>
       <Show when={!page() && !loading()}>
         <ActionButton
           size="sm"

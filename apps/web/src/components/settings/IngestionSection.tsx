@@ -1,4 +1,4 @@
-import { AlertDescription, Alert } from '@adea-ai/ui/components/ui/alert'
+import { Text } from '@adea-ai/ui/components/ui/typography'
 
 import type { DesktopSettings } from '../../types'
 import { type SettingsSectionProps } from './settingsSectionProps'
@@ -91,14 +91,10 @@ export function IngestionSection(incoming: SettingsSectionProps) {
           }
         />
       </FieldGroup>
-      <Alert class="safety-note">
-        <AlertDescription>
-          <span>
-            Saving these values does not start a sync. Source authorization and bounded sync
-            controls are managed separately.
-          </span>
-        </AlertDescription>
-      </Alert>
+      <Text variant="caption" tone="muted" as="p">
+        Saving these values does not start a sync. Source authorization and bounded sync controls
+        are managed separately.
+      </Text>
     </SettingsSection>
   )
 }

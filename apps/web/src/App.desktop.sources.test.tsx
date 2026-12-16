@@ -794,13 +794,9 @@ test('source settings quarantine legacy scopes and offer workspace assignment', 
         name: /Needs assignment/,
       })
     )
-    const assignmentAlert = screen
-      .getAllByRole('alert')
-      .find((alert) => alert.textContent?.includes('uses the legacy'))!
-    expect(assignmentAlert.textContent).toContain('uses the legacy community scope')
-    expect(assignmentAlert.getAttribute('data-slot')).toBe('alert')
-    // The warning variant draws its own icon; a second hand-added one doubled it.
-    expect(assignmentAlert.querySelectorAll('svg').length).toBe(1)
+    const assignmentNote = screen.getByText(/uses the legacy/)
+    expect(assignmentNote.textContent).toContain('uses the legacy community scope')
+    expect(assignmentNote.getAttribute('role')).toBe('note')
     expect(screen.getByRole('switch').getAttribute('aria-disabled')).toBe('true')
     expect(
       screen.queryByRole('button', {

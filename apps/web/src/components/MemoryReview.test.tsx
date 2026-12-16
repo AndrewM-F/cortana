@@ -487,7 +487,7 @@ test('surfaces bounded-response truncation instead of presenting a partial queue
   api.listCandidates = () =>
     Promise.reject(new Error('List truncated. Narrow the search or filter.'))
   render(() => <MemoryReview refreshDelayMs={0} client={api} />)
-  expect((await screen.findByRole('alert')).textContent).toMatch(/truncated.*narrow/i)
+  expect((await screen.findByText(/truncated.*narrow/i)).closest('[role="status"]')).toBeTruthy()
   // The failed queue is not an empty queue: the Empty state stays hidden.
   expect(screen.queryByText('No candidates match this view')).toBeNull()
 })
@@ -648,9 +648,9 @@ test('reports review-only supersession without claiming a canonical write', asyn
     })
   )
   const notice = await screen.findByText(/remain in review; no canonical memory changed/)
-  // Review-only outcomes are not a success: the notice uses the default Alert tone,
-  // like the Advanced settings notices.
-  expect(notice.closest('[data-slot="alert"]')!.className).not.toContain('success')
+  // Review-only outcomes are announced without suggesting a successful canonical write.
+  expect(notice.getAttribute('role')).toBe('status')
+  expect(notice.className).not.toContain('success')
   window.confirm = originalConfirm
 })
 test('terminal candidates show stored outcome without reclassification or actions', async () => {

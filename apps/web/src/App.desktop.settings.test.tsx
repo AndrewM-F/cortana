@@ -598,7 +598,7 @@ test('advanced settings exports an explicit workspace set as a derived vault', a
       })
     )
     await waitFor(() =>
-      expect(screen.getByRole('status').textContent).toContain(
+      expect(document.querySelector('[data-vault-export-progress]')?.textContent).toContain(
         'Exported 2 documents; 2 content rewrites and 0 unchanged.'
       )
     )
@@ -652,7 +652,9 @@ test('advanced settings singularises vault counts and shows a failed export erro
     const succeeded = await screen.findByText(/Exported 1 document;/)
     expect(succeeded.textContent).toBe('Exported 1 document; 1 content rewrite and 0 unchanged.')
     // The shared section body owns the spacing; the notice carries no margin class.
-    expect(screen.getByRole('status').className).not.toContain('safety-note')
+    expect(succeeded.closest('[data-vault-export-progress]')?.className).not.toContain(
+      'safety-note'
+    )
 
     state.vaultExportResult = {
       ...originalResult,
@@ -668,7 +670,7 @@ test('advanced settings singularises vault counts and shows a failed export erro
     expect(failed.textContent).toBe(
       'Vault export failed: 1 document scanned, 1 file staged. Error: output directory is not writable'
     )
-    expect(failed.closest('[role="alert"]')).toBeTruthy()
+    expect(failed.closest('[data-vault-export-progress]')?.getAttribute('role')).toBe('status')
   } finally {
     state.vaultExportResult = originalResult
     window.confirm = originalConfirm
@@ -723,7 +725,7 @@ test('advanced settings shows the real vault failure shapes as one clean line', 
       state.vaultExportResult = { ...failedJob, error: raw }
       await user.click(await screen.findByRole('button', { name: 'Export vault' }))
       await waitFor(() =>
-        expect(screen.getByRole('alert').textContent, shape).toBe(
+        expect(document.querySelector('[data-vault-export-progress]')?.textContent, shape).toBe(
           `Vault export failed: 3 documents scanned, 0 files staged. Error: ${shown}`
         )
       )
@@ -734,7 +736,7 @@ test('advanced settings shows the real vault failure shapes as one clean line', 
       state.vaultExportResult = { ...failedJob, error: blank }
       await user.click(screen.getByRole('button', { name: 'Export vault' }))
       await waitFor(() =>
-        expect(screen.getByRole('alert').textContent).toBe(
+        expect(document.querySelector('[data-vault-export-progress]')?.textContent).toBe(
           'Vault export failed: 3 documents scanned, 0 files staged.'
         )
       )
@@ -762,14 +764,14 @@ test('advanced settings shows the real vault failure shapes as one clean line', 
     }
     await user.click(screen.getByRole('button', { name: 'Export vault' }))
     await waitFor(() =>
-      expect(screen.getByRole('status').textContent).toBe(
+      expect(document.querySelector('[data-vault-export-progress]')?.textContent).toBe(
         'Vault export cancelled: 2 documents scanned, 2 files staged.'
       )
     )
     state.vaultExportResult = { ...originalResult, error: 'slow query' }
     await user.click(screen.getByRole('button', { name: 'Export vault' }))
     await waitFor(() =>
-      expect(screen.getByRole('status').textContent).toBe(
+      expect(document.querySelector('[data-vault-export-progress]')?.textContent).toBe(
         'Exported 2 documents; 2 content rewrites and 0 unchanged.'
       )
     )
@@ -927,21 +929,17 @@ test('query number fields expose deterministic errors and recover to the saved b
   })
   expect(retrieval.value).toBe('999')
   expect(retrieval.getAttribute('aria-invalid')).toBe('true')
-  expect(screen.getByRole('alert').textContent).toContain(
-    'Retrieval candidates must be between 1 and 100.'
-  )
+  expect(screen.getByText('Retrieval candidates must be between 1 and 100.')).toBeTruthy()
   fireEvent.input(retrieval, {
     target: {
       value: '1.5',
     },
   })
   expect(retrieval.value).toBe('1.5')
-  expect(screen.getByRole('alert').textContent).toContain(
-    'Retrieval candidates must be a whole number.'
-  )
+  expect(screen.getByText('Retrieval candidates must be a whole number.')).toBeTruthy()
   fireEvent.blur(retrieval)
   expect(retrieval.value).toBe('10')
-  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.queryByText('Retrieval candidates must be a whole number.')).toBeNull()
   const cacheEntries = screen.getByLabelText(/Cache entries/) as HTMLInputElement
   fireEvent.input(cacheEntries, {
     target: {

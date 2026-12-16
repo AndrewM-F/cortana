@@ -1,4 +1,4 @@
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import {
   AlertTriangle,
   Check,
@@ -211,16 +211,16 @@ function ConversationsView(props: {
                       <Text class="whitespace-pre-wrap">{answer().answer}</Text>
                       <For each={retrievalStatus().warnings}>
                         {(warning) => (
-                          <Alert variant="warning">
-                            <AlertDescription>{warning}</AlertDescription>
-                          </Alert>
+                          <Text as="p">
+                            <Badge variant="warning">Warning</Badge> {warning}
+                          </Text>
                         )}
                       </For>
                       <For each={retrievalStatus().statuses}>
                         {(status) => (
-                          <Alert variant="warning" role="status">
-                            <AlertDescription>{status}</AlertDescription>
-                          </Alert>
+                          <Text as="p" tone="muted">
+                            {status}
+                          </Text>
                         )}
                       </For>
                     </div>
@@ -272,6 +272,8 @@ function AgentToolsView(props: {
   onRetrieveContext: () => void
 }) {
   const { copied, copyError, copy } = useClipboardCopy(() => props.contextBundle?.context ?? null)
+  createToastNotice(copyError)
+  createToastNotice(() => props.contextError, { persistent: true })
 
   return (
     <>
@@ -333,9 +335,9 @@ function AgentToolsView(props: {
                   />
                 </StatGroup>
                 <Show when={contextBundle().retrieval_warning}>
-                  <Alert variant="warning" role="status">
-                    <AlertDescription>{contextBundle().retrieval_warning}</AlertDescription>
-                  </Alert>
+                  <Text as="p">
+                    <Badge variant="warning">Warning</Badge> {contextBundle().retrieval_warning}
+                  </Text>
                 </Show>
                 <Show when={contextBundle().evidence.length > 0}>
                   <ListGroup>
@@ -366,22 +368,10 @@ function AgentToolsView(props: {
                     )}
                     {copied() ? 'Context copied' : 'Copy MCP-equivalent context'}
                   </Button>
-                  <Show when={copyError()}>
-                    <Alert variant="destructive" role="alert">
-                      <AlertDescription>{copyError()}</AlertDescription>
-                    </Alert>
-                  </Show>
                 </div>
               </>
             )}
           </Show>
-        </Show>
-        <Show when={props.contextError}>
-          {(contextError) => (
-            <Alert variant="destructive" role="alert">
-              <AlertDescription>{contextError()}</AlertDescription>
-            </Alert>
-          )}
         </Show>
       </section>
       <section class="flex min-w-0 flex-col gap-3">
@@ -534,14 +524,15 @@ function IndexView(props: {
             </Show>
           </section>
           <Show when={status().stats_stale}>
-            <Alert variant="warning" class="min-[1180px]:col-span-full" role="status">
-              <AlertDescription>
+            <div class="min-[1180px]:col-span-full">
+              <Text as="p">
+                <Badge variant="warning">Stale snapshot</Badge>
                 {status().stats_warning ?? 'Live database statistics are temporarily stale.'}
                 {typeof status().stats_age_seconds === 'number'
                   ? ` Snapshot age: ${status().stats_age_seconds!.toLocaleString()} seconds.`
                   : ''}
-              </AlertDescription>
-            </Alert>
+              </Text>
+            </div>
           </Show>
           <section class="flex min-w-0 flex-col gap-3">
             <Heading size="section">Live metrics</Heading>

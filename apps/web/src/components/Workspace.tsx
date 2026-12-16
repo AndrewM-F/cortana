@@ -1,5 +1,4 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from '@adea-ai/ui/components/ui/tooltip'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
 import { BookOpen, FileText, History } from '@lucide/solid'
 import {
   createEffect,
@@ -16,6 +15,7 @@ import { Dynamic } from '@solidjs/web'
 import { AppIcon } from './AppIcon'
 
 import { Badge } from '@adea-ai/ui/components/ui/badge'
+import { Text } from '@adea-ai/ui/components/ui/typography'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { EmptyState } from '@adea-ai/ui/components/ui/empty'
 import { Tabs, TabsList, TabsTrigger } from '@adea-ai/ui/components/ui/tabs'
@@ -250,20 +250,24 @@ export function Workspace(props: {
             (props.tab === 'document' && (props.document || props.documentLoading)))
         }
       >
-        <Alert variant="destructive" role="alert" class="m-3 w-auto">
-          <AlertDescription>
+        <div
+          class="m-3 flex flex-wrap items-center gap-2"
+          role="group"
+          aria-label="Request recovery"
+        >
+          <Text as="p" role="status">
             {error()}
-            <ActionButton
-              tooltip="Retry the failed request"
-              variant="outline"
-              size="sm"
-              type="button"
-              onClick={props.onRetry}
-            >
-              Try again
-            </ActionButton>
-          </AlertDescription>
-        </Alert>
+          </Text>
+          <ActionButton
+            tooltip="Retry the failed request"
+            variant="outline"
+            size="sm"
+            type="button"
+            onClick={props.onRetry}
+          >
+            Try again
+          </ActionButton>
+        </div>
       </Show>
       {/* The graph view is built once, on its first visit, and then only hidden,
           so returning to the graph does not rebuild every node, control and

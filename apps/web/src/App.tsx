@@ -1,7 +1,7 @@
 import { desktopUpdateAdapter } from '@adea-ai/app-framework/update-adapter'
 import { LoadingBar } from '@adea-ai/ui/components/ui/progress'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { FileText } from '@lucide/solid'
 import {
   lazy,
@@ -333,6 +333,11 @@ function readPaneWidths() {
   }
 }
 
+// The app-level renderer is deferred, but component notices can queue before it mounts.
+const CortanaToaster = lazy(() =>
+  import('@adea-ai/ui/components/ui/toast').then((module) => ({ default: module.Toaster }))
+)
+
 export function App() {
   return (
     <ThemeProvider
@@ -352,6 +357,9 @@ export function App() {
           <CortanaApplication />
         </SettingsConfirmProvider>
       </AppErrorBoundary>
+      <Loading>
+        <CortanaToaster />
+      </Loading>
     </ThemeProvider>
   )
 }
@@ -469,6 +477,7 @@ function CortanaApplication() {
   const [updateDialogOpen, setUpdateDialogOpen] = createSignal(false)
   const [updateDialogMounted, setUpdateDialogMounted] = createSignal(false)
   const [feedbackError, setFeedbackError] = createSignal('')
+  createToastNotice(feedbackError, { persistent: true })
   const aboutOpenerRef: { current: HTMLElement | undefined } = {
     current: undefined,
   }
@@ -2548,13 +2557,6 @@ function CortanaApplication() {
           </StatusBar>
         }
       >
-        <Show when={feedbackError()}>
-          {(message) => (
-            <Alert variant="destructive" role="alert">
-              <AlertDescription>{message()}</AlertDescription>
-            </Alert>
-          )}
-        </Show>
         <div
           class="m7-app-content flex min-h-0 min-w-0 flex-1 overflow-hidden"
           data-m7-production-shell-ready=""

@@ -321,13 +321,19 @@ test('desktop feedback shows a retryable shared error and clears it after retry 
   state.openUrlError = new Error('browser unavailable')
   render(() => <App />)
   await openSidebarDestination('Send Feedback')
-  const error = await screen.findByRole('alert')
-  expect(error.textContent).toContain('Could not open the Cortana feedback form')
-  expect(error.textContent).toContain('browser unavailable')
+  await waitFor(() =>
+    expect(
+      [...document.querySelectorAll('[data-slot="toast"]')].some(
+        (card) =>
+          card.textContent?.includes('Could not open the Cortana feedback form') &&
+          card.textContent.includes('browser unavailable')
+      )
+    ).toBe(true)
+  )
 
   state.openUrlError = null
   await openSidebarDestination('Send Feedback')
-  await waitFor(() => expect(screen.queryByRole('alert') === null).toBe(true))
+  await waitFor(() => expect(document.querySelector('[data-slot="toast"][data-opened]')).toBeNull())
   expect(state.openUrlCalls).toHaveLength(2)
 })
 test('the title bar carries the workspace picker with its own mark', async () => {

@@ -274,7 +274,7 @@ test('discord chooser refuses to discover unsaved changes and surfaces failures'
   await waitFor(() =>
     expect(
       screen
-        .getAllByRole('alert')
+        .getAllByRole('status')
         .some((alert) => alert.textContent?.includes('Discord Desktop RPC is unavailable'))
     ).toBe(true)
   )
@@ -294,7 +294,7 @@ test('discord chooser warns when discovery is truncated at 100 servers', async (
   await waitFor(() =>
     expect(
       screen
-        .getAllByRole('alert')
+        .getAllByRole('status')
         .some((alert) => alert.textContent?.includes('Showing the first 100 servers.'))
     ).toBe(true)
   )

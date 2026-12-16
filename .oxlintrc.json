@@ -95,6 +95,7 @@
     "adea/no-component-roles": "error",
     "adea/no-platform-pickers": "error",
     "adea/no-inline-styles": "error",
+    "adea/no-inline-alerts": "error",
     "adea/no-class-list": "error",
     "adea/require-action-button-tooltip": "error",
     "adea/single-slot-read": "error",

@@ -209,7 +209,7 @@ test('buzz community chooser refuses to discover unsaved changes and surfaces fa
   await waitFor(() =>
     expect(
       screen
-        .getAllByRole('alert')
+        .getAllByRole('status')
         .some((alert) => alert.textContent?.includes('found no identity file'))
     ).toBe(true)
   )
@@ -228,7 +228,7 @@ test('buzz community chooser warns when discovery is truncated at 100 communitie
   await waitFor(() =>
     expect(
       screen
-        .getAllByRole('alert')
+        .getAllByRole('status')
         .some((alert) => alert.textContent?.includes('Showing the first 100 communities.'))
     ).toBe(true)
   )

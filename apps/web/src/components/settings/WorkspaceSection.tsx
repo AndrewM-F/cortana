@@ -1,6 +1,6 @@
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { InputGroup, InputGroupInput, InputGroupAddon } from '@adea-ai/ui/components/ui/input-group'
 import { ArrowDown, ArrowUp, Plus, Search, Trash2, Upload } from '@lucide/solid'
 import { useTheme } from '@adea-ai/ui/components/theme/lazy'
@@ -78,6 +78,7 @@ export function WorkspaceSection(incoming: {
     return variant ? themeDisplayName(variant) : themeId
   }
   const [logoError, setLogoError] = createSignal('')
+  createToastNotice(logoError, { persistent: true })
   const [logoLoading, setLogoLoading] = createSignal<string | null>(null)
   const [workspaceThemes, setWorkspaceThemes] = createSignal(readWorkspaceThemePreferences())
   // Own-property lookup: a workspace id like `constructor` must not find an inherited member.
@@ -458,11 +459,6 @@ export function WorkspaceSection(incoming: {
           }}
         </For>
       </div>
-      {logoError() && (
-        <Alert variant="destructive" role="alert" class="my-2">
-          <AlertDescription>{logoError()}</AlertDescription>
-        </Alert>
-      )}
       <ActionButton
         variant="secondary"
         size="sm"

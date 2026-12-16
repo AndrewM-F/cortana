@@ -1,5 +1,5 @@
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { RefreshCw } from '@lucide/solid'
 import { createUniqueId, lazy, Loading } from 'solid-js'
 import { type JSX } from '@solidjs/web'
@@ -204,6 +204,7 @@ function ProviderSection<T extends ProviderValue>(incoming: {
           },
           ...activeCatalog(),
         ]
+  createToastNotice(() => props.modelsError, { persistent: true })
   const modelDropdown = () => (
     <FormField label="Model" controlId={modelFieldId}>
       <NativeSelect
@@ -246,11 +247,6 @@ function ProviderSection<T extends ProviderValue>(incoming: {
           Refresh models
         </ActionButton>
       </div>
-      {props.modelsError && (
-        <Alert variant="destructive" role="alert" class="my-2">
-          <AlertDescription>{props.modelsError}</AlertDescription>
-        </Alert>
-      )}
       {props.advertisedModels && props.advertisedModels.length > 0 && (
         <Text variant="micro" tone="muted" as="p">
           {props.advertisedModels.length} model{props.advertisedModels.length === 1 ? '' : 's'}{' '}

@@ -252,7 +252,7 @@ test('refreshing a document keeps the current tab while a different document ope
   flush()
   await waitFor(() => expect(changes).toEqual(['document']))
 })
-test('shows a search error while opening a document without duplicating the alert', async () => {
+test('shows a search error while opening a document without duplicating the message', async () => {
   const [loadingDocument, setLoadingDocument] = createSignal(true)
   const [tab, setTab] = createSignal<'document' | 'graph'>('document')
   let retries = 0
@@ -269,18 +269,24 @@ test('shows a search error while opening a document without duplicating the aler
     />
   ))
   expect(screen.getByText('Opening document')).toBeTruthy()
-  expect(screen.getAllByRole('alert')).toHaveLength(1)
-  expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
+  expect(screen.getAllByText(/^Search unavailable/)).toHaveLength(1)
+  expect(
+    screen.getByText(/^Search unavailable/).closest('[role="status"], [role="alert"]')
+  ).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
   expect(retries).toBe(1)
   setLoadingDocument(false)
   flush()
-  await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
-  expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
+  await waitFor(() => expect(screen.getAllByText(/^Search unavailable/)).toHaveLength(1))
+  expect(
+    screen.getByText(/^Search unavailable/).closest('[role="status"], [role="alert"]')
+  ).toBeTruthy()
   setTab('graph')
   flush()
-  await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
-  expect(screen.getByRole('alert').textContent).toContain('Search unavailable')
+  await waitFor(() => expect(screen.getAllByText(/^Search unavailable/)).toHaveLength(1))
+  expect(
+    screen.getByText(/^Search unavailable/).closest('[role="status"], [role="alert"]')
+  ).toBeTruthy()
 })
 test('shadcn workspace names revoked, loading, and malformed-content states without widening scope', () => {
   let retries = 0
@@ -1032,7 +1038,7 @@ test('workspace renders the shipped app icon asset with decorative alt/aria beha
   // No inline CortanaBrandMark markup remains anywhere in the workspace.
   expect(document.querySelector('svg[viewBox="0 0 1024 1024"]')).toBeNull()
 })
-test('answer notes use the shared Callout and keep the memory block a labelled region', () => {
+test('answer notes use a shared Card summary and keep the memory block a labelled region', () => {
   render(() => (
     <Workspace
       {...props}
@@ -1072,22 +1078,20 @@ test('answer notes use the shared Callout and keep the memory block a labelled r
       evidence={[evidenceItem]}
     />
   ))
-  const callouts = [...document.querySelectorAll('[data-slot="callout"]')]
-  // Lead summary, native memories and the extractive-mode note.
-  expect(callouts.length).toBe(3)
-  expect(callouts.every((el) => el.hasAttribute('role'))).toBe(true)
-  expect(callouts[0]?.textContent).toContain('Merge after checks.')
-  expect(callouts[0]?.querySelectorAll('p').length).toBe(2)
+  const summary = screen.getByText('Merge after checks.').closest('[data-slot="card"]')
+  expect(summary).toBeTruthy()
+  expect(summary?.querySelectorAll('p').length).toBe(2)
   const memory = screen.getByRole('region', { name: 'Native agent memory' })
-  expect(memory.getAttribute('data-slot')).toBe('callout')
+  expect(memory.getAttribute('data-slot')).toBe('card')
   expect(memory.querySelectorAll('article').length).toBe(2)
-  // Extractive answers also come from a configured model's fallback (no evidence, invalid
-  // citations, a failed request), so the note does not claim the model is unconfigured.
-  expect(callouts[2]?.textContent).toContain('Extracted from the cited passages.')
-  expect(callouts[2]?.textContent).not.toContain('configured')
+  // A configured model can fall back to extractive answers, so the note must not
+  // imply that the model is unconfigured.
+  expect(screen.getByText('Extracted from the cited passages.').textContent).not.toContain(
+    'configured'
+  )
   expect(document.querySelector('.answer-copy, .answer-memory, .answer-note')).toBeNull()
 })
-test('a reflection keeps its chronology and proposed memories as labelled Callout regions', async () => {
+test('a reflection keeps its chronology and proposed memories as labelled Card regions', async () => {
   render(() => (
     <Workspace
       {...props}
@@ -1140,8 +1144,8 @@ test('a reflection keeps its chronology and proposed memories as labelled Callou
   for (const name of ['Reflection chronology', 'Review-only proposed memories']) {
     // The reflection view loads on demand, so wait for it.
     const region = await screen.findByRole('region', { name })
-    expect(region.getAttribute('data-slot')).toBe('callout')
+    expect(region.getAttribute('data-slot')).toBe('card')
   }
-  expect(screen.getByText('Releases are weekly.').closest('[data-slot="callout"]')).toBeTruthy()
+  expect(screen.getByText('Releases are weekly.').closest('[data-slot="card"]')).toBeTruthy()
   expect(document.querySelector('.answer-copy, .answer-memory, .answer-note')).toBeNull()
 })

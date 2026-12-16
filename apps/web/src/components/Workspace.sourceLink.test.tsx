@@ -1,10 +1,12 @@
+import { Toaster } from '@adea-ai/ui/components/ui/toast'
+import type { ComponentProps } from 'solid-js'
 import { afterEach, expect, mock, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import { canonicalDocument } from '../test/fixtures'
 
 afterEach(cleanup)
 
-// The source-link alert only exists in the desktop shell, where a blocked
+// The source-link toast only exists in the desktop shell, where a blocked
 // native open reports back to the page instead of falling back to a window.
 const realApi = await import('../api/api')
 mock.module('../api/api', () => ({
@@ -34,28 +36,45 @@ const props = {
   onRetry: () => {},
 }
 
-// The Alert is full width, so its inset comes from a plain wrapper: margins on
-// the Alert itself would push it past the right edge of the pane.
-async function expectInsetSourceLinkAlert() {
-  fireEvent.click(await screen.findByRole('link', { name: 'Open original source' }))
-  const alert = await waitFor(() => screen.getByRole('alert'))
-  expect(alert.textContent).toContain('Cortana could not open the original source.')
-  expect(alert.classList.contains('source-link-error')).toBe(false)
-  expect(Array.from(alert.classList).some((name) => /^-?m[trblxy]?-/.test(name))).toBe(false)
-  expect(alert.parentElement?.classList.contains('mx-7')).toBe(true)
-  expect(alert.parentElement?.parentElement?.tagName).toBe('ARTICLE')
+function WorkspaceWithFeedback(input: ComponentProps<typeof Workspace>) {
+  return (
+    <>
+      <Workspace {...input} />
+      <Toaster />
+    </>
+  )
 }
 
-test('a blocked source link in the document tab keeps the alert inside the pane', async () => {
+async function expectSourceLinkToast() {
+  fireEvent.click(await screen.findByRole('link', { name: 'Open original source' }))
+  const toast = await waitFor(() => {
+    const visible = [...document.querySelectorAll('[data-slot="toast"]')].find((card) =>
+      card.textContent?.includes('Cortana could not open the original source.')
+    )
+    expect(visible).toBeTruthy()
+    return visible!
+  })
+  expect(toast.closest('article')).toBeNull()
+  await waitFor(() =>
+    expect(document.querySelector('[aria-live="assertive"]')?.textContent).toContain(
+      'Cortana could not open the original source.'
+    )
+  )
+}
+
+test('a blocked source link in the document tab announces the error without shifting the pane', async () => {
   render(() => (
-    <Workspace {...props} document={{ ...canonicalDocument, uri: 'https://example.test/doc' }} />
+    <WorkspaceWithFeedback
+      {...props}
+      document={{ ...canonicalDocument, uri: 'https://example.test/doc' }}
+    />
   ))
-  await expectInsetSourceLinkAlert()
+  await expectSourceLinkToast()
 })
 
-test('a blocked source link in the evidence tab keeps the alert inside the pane', async () => {
+test('a blocked source link in the evidence tab announces the error without shifting the pane', async () => {
   render(() => (
-    <Workspace
+    <WorkspaceWithFeedback
       {...props}
       tab="sources"
       evidence={[
@@ -74,5 +93,5 @@ test('a blocked source link in the evidence tab keeps the alert inside the pane'
       ]}
     />
   ))
-  await expectInsetSourceLinkAlert()
+  await expectSourceLinkToast()
 })

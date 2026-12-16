@@ -1,7 +1,7 @@
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { SettingsSection } from '@adea-ai/ui/components/composites/settings'
-import { Alert, AlertDescription } from '@adea-ai/ui/components/ui/alert'
+import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { For, Show, createSignal, onCleanup } from 'solid-js'
 import {
   getDesktopInstaller,
@@ -50,6 +50,7 @@ export default function LocalModelSetup(props: {
   const [busy, setBusy] = createSignal(false)
   const [message, setMessage] = createSignal('')
   const [error, setError] = createSignal('')
+  createToastNotice(error, { persistent: true })
   const [job, setJob] = createSignal<DesktopInstallJob | null>(null)
   let active = false
   let alive = true
@@ -348,11 +349,6 @@ export default function LocalModelSetup(props: {
       </Show>
       <Show when={message() || busy()}>
         <p role="status">{message() || 'Checking recommended models…'}</p>
-      </Show>
-      <Show when={error()}>
-        <Alert variant="destructive" role="alert">
-          <AlertDescription>{error()}</AlertDescription>
-        </Alert>
       </Show>
     </SettingsSection>
   )
