@@ -19,21 +19,11 @@ done
 cd "$repo_dir"
 # Take the binary's path from cargo itself, so CARGO_TARGET_DIR, build.target-dir
 # and build.target are honored and a stale target/release binary is never installed.
+bun install --frozen-lockfile
 binary_source="$(
   cargo build --release --locked --bin cortana --message-format=json-render-diagnostics |
-    bun -e '
-      let executable = ""
-      for (const line of (await Bun.stdin.text()).split("\n")) {
-        if (!line.startsWith("{")) continue
-        const message = JSON.parse(line)
-        if (message.reason === "compiler-artifact" && message.target?.name === "cortana" &&
-            message.target.kind?.includes("bin") && message.executable)
-          executable = message.executable
-      }
-      if (!executable) { console.error("cargo reported no cortana executable"); process.exit(1) }
-      console.log(executable)'
+    bun scripts/ops/cargo-executable.mjs
 )"
-bun install --frozen-lockfile
 bun run build
 
 install -d -m 0755 "$bin_dir" "$share_dir" "$config_root" "$data_root"

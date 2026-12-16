@@ -1,4 +1,6 @@
-import { Cause, Effect, Exit, Result } from 'effect'
+import { Effect } from 'effect'
+import { runCiProcessEffect } from './ci-process.mjs'
+import { hostSync, runHostOperation } from './operation-effect.mjs'
 
 /** @param {string[]} argv */
 function runWithDefaultsEffect(argv) {
@@ -12,7 +14,6 @@ function runWithDefaultsEffect(argv) {
       )
       return 2
     }
-
     for (const spec of argv.slice(0, sep)) {
       const eq = spec.indexOf('=')
       if (eq === -1) {
@@ -25,22 +26,25 @@ function runWithDefaultsEffect(argv) {
         if (!process.env[key]) process.env[key] = fallback
       })
     }
-
     const command = argv
       .slice(sep + 1)
       .map((arg) => arg.replace(/\{([A-Z_][A-Z0-9_]*)\}/g, (_, key) => process.env[key] ?? ''))
-    const child = yield* Effect.sync(() =>
-      Bun.spawnSync(command, { stdio: ['inherit', 'inherit', 'inherit'], env: process.env })
-    )
-    return child.exitCode ?? 1
+    const result = yield* runCiProcessEffect({
+      command: command[0],
+      args: command.slice(1),
+      env: process.env,
+      timeoutMs: Infinity,
+      inheritStdio: true,
+    })
+    if (result.error)
+      return yield* hostSync(() => {
+        throw result.error
+      })
+    return result.code ?? 1
   })
 }
 
-/** @param {string[]} args */
-export function runWithDefaults(args) {
-  const exit = Effect.runSyncExit(runWithDefaultsEffect(args))
-  if (Exit.isSuccess(exit)) return exit.value
-  const defect = Cause.findDefect(exit.cause)
-  if (Result.isSuccess(defect)) throw defect.success
-  throw new Error('run-with-defaults: interrupted')
+/** @param {string[]} args @param {{signal?: AbortSignal}} [options] */
+export function runWithDefaults(args, options) {
+  return runHostOperation(runWithDefaultsEffect(args), options)
 }

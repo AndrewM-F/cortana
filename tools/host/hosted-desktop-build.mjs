@@ -1,11 +1,27 @@
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { constants, createReadStream, readFileSync } from 'node:fs'
-import { copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { constants, createReadStream } from 'node:fs'
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Effect } from 'effect'
-import { hostIo, hostResource, hostSync, runHostOperation } from './operation-effect.mjs'
+import { runCiProcessEffect } from './ci-process.mjs'
+import {
+  hostIo,
+  hostNative,
+  hostResource,
+  hostSync,
+  runHostOperation,
+} from './operation-effect.mjs'
 
 /** @typedef {import('../../scripts/release/hosted-desktop-build.mjs').HostedDesktopPlatform} HostedDesktopPlatform */
 /** @typedef {{app: 'cortana', tag: string, sourceSha: string, platform: HostedDesktopPlatform, gitlabPipelineId: string, githubRunId: string, githubRunAttempt: string}} HostedIdentity */
@@ -58,15 +74,30 @@ export function hostedDesktopIdentity(env, host = process) {
 }
 
 /** @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env @param {boolean} [capture] */
-function run(args, cwd, env, capture = false) {
-  const result = spawnSync(args[0], args.slice(1), {
-    cwd,
-    env,
-    encoding: 'utf8',
-    stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+export function hostedDesktopStepEffect(args, cwd, env, capture = false) {
+  return Effect.gen(function* () {
+    /** @type {Buffer[]} */
+    const chunks = []
+    let size = 0
+    const result = yield* runCiProcessEffect({
+      command: args[0],
+      args: args.slice(1),
+      cwd,
+      env,
+      inheritStdio: !capture,
+      timeoutMs: Infinity,
+      onChunk: (stream, chunk) => {
+        if (stream === 'stderr') process.stderr.write(chunk)
+        else {
+          size += chunk.length
+          if (size > 1024 * 1024) throw new Error('Hosted desktop output exceeds its limit')
+          chunks.push(chunk)
+        }
+      },
+    })
+    if (result.error || result.code !== 0) throw new Error(`Hosted desktop step failed: ${args[0]}`)
+    return capture ? Buffer.concat(chunks).toString('utf8').trim() : ''
   })
-  if (result.error || result.status !== 0) throw new Error(`Hosted desktop step failed: ${args[0]}`)
-  return capture ? result.stdout.trim() : ''
 }
 
 /** @param {string} tag @param {HostedDesktopPlatform} platform */
@@ -117,15 +148,19 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
     const arch = id.platform === 'linux-arm64' ? 'arm64' : 'x64'
     const imageArch = arch === 'arm64' ? 'aarch64' : 'x86_64'
     const config = JSON.parse(
-      readFileSync(join(root, 'packaging/linux-candidate', arch + '.json'), 'utf8')
+      yield* hostNative(() =>
+        readFile(join(root, 'packaging/linux-candidate', arch + '.json'), 'utf8')
+      )
     )
-    const appConfig = JSON.parse(readFileSync(join(appRoot, 'release-config.json'), 'utf8'))
+    const appConfig = JSON.parse(
+      yield* hostNative(() => readFile(join(appRoot, 'release-config.json'), 'utf8'))
+    )
     if (config.schema !== 'linux-format-build-policy/v1' || config.renderer !== 'native')
       throw new Error('Unexpected Linux format build policy')
     const [, archiveName] = assetNames(id.tag, id.platform)
     const archive = yield* assetEffect(staged, archiveName)
     return yield* hostResource(
-      hostIo(() => mkdtemp(join(dirname(staged), 'cortana-linux-formats-'))),
+      hostNative(() => mkdtemp(join(dirname(staged), 'cortana-linux-formats-'))),
       (work) =>
         Effect.gen(function* () {
           const tool = join(work, 'appimagetool')
@@ -143,7 +178,7 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
                 imageArch,
             ],
           ]) {
-            run(
+            yield* hostedDesktopStepEffect(
               [
                 'curl',
                 '--disable',
@@ -179,10 +214,15 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
               )
             )
           const sourceDateEpoch = Number(
-            run(['git', 'show', '-s', '--format=%ct', 'HEAD'], root, env, true)
+            yield* hostedDesktopStepEffect(
+              ['git', 'show', '-s', '--format=%ct', 'HEAD'],
+              root,
+              env,
+              true
+            )
           )
           const output = join(work, 'output')
-          const formats = yield* hostIo(() =>
+          const formats = yield* hostNative((signal) =>
             buildLinuxFormats(
               {
                 architecture: arch,
@@ -210,7 +250,7 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
                 extractVerifiedAppArchive: (copy, destination) =>
                   runHostOperation(
                     hostResource(
-                      hostIo(() =>
+                      hostNative(() =>
                         extractPrivateLinuxBuildArchive({
                           archive: copy,
                           directory: dirname(destination),
@@ -225,14 +265,15 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
                         })
                       ),
                       (unpacked) =>
-                        hostIo(() =>
+                        hostNative(() =>
                           rename(unpacked.payload, join(destination, config.policy.bundleRoot))
                         ),
                       (unpacked) =>
                         Effect.promise(() =>
                           rm(unpacked.directory, { recursive: true, force: true })
                         )
-                    )
+                    ),
+                    { signal }
                   ),
                 run: async (command, args, options) => {
                   const binary =
@@ -242,12 +283,15 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
                         ? options.executable
                         : undefined
                   if (!binary) throw new Error('Unexpected Linux package builder')
-                  run([binary, ...args], root, {
-                    PATH: '/usr/bin:/bin',
-                    HOME: work,
-                    TMPDIR: work,
-                    ...options.env,
-                  })
+                  await runHostOperation(
+                    hostedDesktopStepEffect([binary, ...args], root, {
+                      PATH: '/usr/bin:/bin',
+                      HOME: work,
+                      TMPDIR: work,
+                      ...options.env,
+                    }),
+                    { signal }
+                  )
                 },
               }
             )
@@ -260,7 +304,7 @@ function stageLinuxFormatsEffect({ id, root, appRoot, staged, version, env }) {
           )
             throw new Error('Linux packaging produced the wrong format pair')
           for (const name of expected) {
-            yield* hostIo(() =>
+            yield* hostNative(() =>
               copyFile(join(output, name), join(staged, name), constants.COPYFILE_EXCL)
             )
           }
@@ -294,11 +338,19 @@ export function hostedDesktopBuildEffect() {
     /** @type {NodeJS.ProcessEnv} */
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
     if (
-      run(['git', 'rev-parse', 'HEAD'], root, env, true) !== id.sourceSha ||
-      run(['git', 'status', '--porcelain', '--untracked-files=all'], root, env, true)
+      (yield* hostedDesktopStepEffect(['git', 'rev-parse', 'HEAD'], root, env, true)) !==
+        id.sourceSha ||
+      (yield* hostedDesktopStepEffect(
+        ['git', 'status', '--porcelain', '--untracked-files=all'],
+        root,
+        env,
+        true
+      ))
     )
       throw new Error('Desktop build source is not the clean admitted commit')
-    const version = JSON.parse(readFileSync(join(root, 'apps/web/package.json'), 'utf8')).version
+    const version = JSON.parse(
+      yield* hostNative(() => readFile(join(root, 'apps/web/package.json'), 'utf8'))
+    ).version
     if ('v' + version !== id.tag) throw new Error('Release tag does not match the source version')
     const envBuild = {
       ...env,
@@ -310,21 +362,29 @@ export function hostedDesktopBuildEffect() {
     }
     if (!env.RUNNER_TEMP) throw new Error('Missing hosted temporary directory')
     const staged = resolve(env.RUNNER_TEMP, 'cortana-desktop')
-    yield* hostIo(() => mkdir(staged, { mode: 0o700 }))
+    yield* hostNative(() => mkdir(staged, { mode: 0o700 }))
     const appRoot = join(root, 'apps/desktop-electrobun')
     // Electrobun fetches its paired Hutch once with no retry; cache it first, retrying transient
     // failures, under Node as Electrobun's own launcher runs it.
-    run(
+    yield* hostedDesktopStepEffect(
       ['node', join(root, 'scripts/release/provision-electrobun-hutch.mjs'), appRoot],
       root,
       envBuild
     )
-    run(['bun', 'run', 'build:release'], appRoot, envBuild)
-    run(['bun', 'run', 'release:stage-build', id.platform, staged], appRoot, envBuild)
-    run(['bun', 'run', 'release:inspect', '--local', id.platform, staged], appRoot, envBuild)
+    yield* hostedDesktopStepEffect(['bun', 'run', 'build:release'], appRoot, envBuild)
+    yield* hostedDesktopStepEffect(
+      ['bun', 'run', 'release:stage-build', id.platform, staged],
+      appRoot,
+      envBuild
+    )
+    yield* hostedDesktopStepEffect(
+      ['bun', 'run', 'release:inspect', '--local', id.platform, staged],
+      appRoot,
+      envBuild
+    )
     if (id.platform === 'windows-x64') {
       const cli = join(appRoot, 'node_modules/@adea-ai/app-framework-release-tools/dist/cli.js')
-      run(
+      yield* hostedDesktopStepEffect(
         [
           'bun',
           cli,
@@ -347,7 +407,7 @@ export function hostedDesktopBuildEffect() {
     const assets = yield* Effect.forEach(names, (name) => assetEffect(staged, name), {
       concurrency: 'unbounded',
     })
-    yield* hostIo(() =>
+    yield* hostNative(() =>
       writeFile(
         join(staged, 'desktop-build.json'),
         JSON.stringify({
@@ -361,6 +421,7 @@ export function hostedDesktopBuildEffect() {
     )
   })
 }
-export function runHostedDesktopBuild() {
-  return runHostOperation(hostedDesktopBuildEffect())
+/** @param {AbortSignal} [signal] */
+export function runHostedDesktopBuild(signal) {
+  return runHostOperation(hostedDesktopBuildEffect(), { signal })
 }

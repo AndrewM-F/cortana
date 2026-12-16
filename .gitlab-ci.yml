@@ -277,6 +277,9 @@ unit:
 
 # Keep temporary database fixtures off the shared Docker builds volume.
 rust-test:
+  before_script:
+    - !reference [.adea-rust-test-lane, before_script]
+    - bun install --frozen-lockfile
   rules:
     # Each suite reports on its own: it waits for no other job, so a failed check or suite
     # elsewhere in the run does not skip it.
@@ -413,10 +416,11 @@ hardware-linux-x64:
     # This job sets its own before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    # node runs the JUnit converter (scripts/ci/libtest-junit.mjs).
-    - mise install --yes rust node
+    # The Node JUnit converter uses the private Effect host workspace.
+    - mise install --yes rust node bun
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
+    - bun install --frozen-lockfile
     - cargo fetch --locked
   script:
     - test "$(uname -m)" = x86_64

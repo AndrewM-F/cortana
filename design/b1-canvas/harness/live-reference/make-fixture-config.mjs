@@ -1,5 +1,6 @@
 // Create an opt-in Vite config next to the app's normal config. Never overwrite one.
-import { writeFile } from 'node:fs/promises'
+import { runHostCli } from '../../../../tools/host/operation-effect.mjs'
+import { writeDesignFixtureConfig } from '../../../../tools/host/design-fixture-config.mjs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -25,5 +26,5 @@ import { knowledgeFixturePlugin } from ${JSON.stringify(knowledgePlugin)}
 import { settingsFixturePlugin } from ${JSON.stringify(settingsPlugin)}
 export default { ...base, plugins: [graphFixturePlugin(), knowledgeFixturePlugin(), settingsFixturePlugin(), ...base.plugins] }
 `
-await writeFile(target, source, { flag: 'wx' })
-console.log(target)
+const written = await runHostCli((signal) => writeDesignFixtureConfig(target, source, signal))
+if (written) console.log(written)

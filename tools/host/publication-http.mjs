@@ -1,5 +1,5 @@
 import { Effect } from 'effect'
-import { hostIo, hostSync } from './operation-effect.mjs'
+import { hostIo, hostSync, timeoutPreservingDefects } from './operation-effect.mjs'
 
 /** @typedef {(input: string, options: RequestInit) => Promise<Response>} PublicationFetch */
 
@@ -51,7 +51,7 @@ export function withPublicationResponse(
     )
     return yield* use(response)
   }).pipe(Effect.scoped)
-  return Effect.timeoutOrElse(request, {
+  return timeoutPreservingDefects(request, {
     duration: timeoutMs,
     orElse: () =>
       hostSync(() => {

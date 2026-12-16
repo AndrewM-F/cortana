@@ -43,7 +43,7 @@ const REVIEWED_MACRO = {
   fingerprint: '6352907543270ae9c61fcaf59cb3e07b0b989ea1',
 }
 
-function macroBuildEnvironment(lock, derivedData, env) {
+function macroBuildPlan(lock, derivedData, env) {
   if (env.CORTANA_MLX_PINNED_MACRO_APPROVAL === undefined) return undefined
   const gitlab =
     env.GITLAB_CI === 'true' &&
@@ -69,25 +69,39 @@ function macroBuildEnvironment(lock, derivedData, env) {
   const home = join(derivedData, 'xcode-home')
   const temporary = join(home, 'tmp')
   const security = join(home, 'Library', 'org.swift.swiftpm', 'security')
-  mkdirSync(security, { recursive: true, mode: 0o700 })
-  mkdirSync(temporary, { mode: 0o700 })
-  // Same one-target record Xcode creates for Trust & Enable, but only visible to
-  // this build. Never edit the login account's trust or disable validation.
-  writeFileSync(join(security, 'macros.json'), JSON.stringify([REVIEWED_MACRO]) + '\n', {
-    flag: 'wx',
-    mode: 0o600,
-  })
   const child = { HOME: home, CFFIXED_USER_HOME: home, TMPDIR: temporary }
   for (const key of ['PATH', 'DEVELOPER_DIR', 'LANG', 'LC_ALL']) {
     if (env[key]) child[key] = env[key]
   }
-  return child
+  return { child, security, temporary, record: JSON.stringify([REVIEWED_MACRO]) + '\n' }
+}
+
+function macroBuildEnvironment(lock, derivedData, env) {
+  const plan = macroBuildPlan(lock, derivedData, env)
+  if (!plan) return undefined
+  mkdirSync(plan.security, { recursive: true, mode: 0o700 })
+  mkdirSync(plan.temporary, { mode: 0o700 })
+  // The trust record is private to this build.
+  writeFileSync(join(plan.security, 'macros.json'), plan.record, { flag: 'wx', mode: 0o600 })
+  return plan.child
 }
 
 class MlxBundleSetMismatch extends Error {}
 
 const safeBundleName = (name) =>
   /^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,89}[.]bundle$/.test(name) ? name : '<invalid name>'
+
+function checkedXcodeVersion(text) {
+  const version = /^Xcode (26[.]6|27[.]2)(?:[.]0)?\r?\nBuild version [A-Za-z0-9]+\s*$/u.exec(text)
+  if (!version) throw new Error('Pinned MLX macro approval requires reviewed Xcode 26.6 or 27.2')
+  return version[1]
+}
+
+function bundleMismatchError(error, swiftText) {
+  const version =
+    /^Apple Swift version (\d+(?:[.]\d+){1,3})\b/m.exec(swiftText)?.[1] ?? 'unavailable'
+  return new Error(`${error.message}; Apple Swift version: ${version}`, { cause: error })
+}
 
 export function buildAndStageMlxRuntime({
   root,
@@ -107,34 +121,12 @@ export function buildAndStageMlxRuntime({
   try {
     const childEnv = macroBuildEnvironment(lock, derivedData, env)
     if (childEnv) {
-      const version = /^Xcode (26[.]6|27[.]2)(?:[.]0)?\r?\nBuild version [A-Za-z0-9]+\s*$/u.exec(
-        xcodeVersion()
-      )
-      if (!version)
-        throw new Error('Pinned MLX macro approval requires reviewed Xcode 26.6 or 27.2')
-      console.log(`MLX Xcode version: ${version[1]}; lock: ${REVIEWED_MACRO_LOCK_SHA256}`)
+      const version = checkedXcodeVersion(xcodeVersion())
+      console.log(`MLX Xcode version: ${version}; lock: ${REVIEWED_MACRO_LOCK_SHA256}`)
     }
     // mlx-swift's Cmlx target obtains default.metallib from Xcode's Metal
     // compiler. A successful plain "swift build" need not emit that bundle.
-    execute(
-      [
-        '-scheme',
-        'mlx-embeddings',
-        '-configuration',
-        'Release',
-        '-destination',
-        'platform=macOS,arch=arm64',
-        '-derivedDataPath',
-        derivedData,
-        '-disableAutomaticPackageResolution',
-        '-onlyUsePackageVersionsFromResolvedFile',
-        '-jobs',
-        '2',
-        'build',
-      ],
-      packageDirectory,
-      childEnv
-    )
+    execute(mlxBuildArguments(derivedData), packageDirectory, childEnv)
     if (!readFileSync(lockPath).equals(lock))
       throw new Error('MLX build changed its dependency lock')
     // Fresh DerivedData and an exact Release layout: never discover a previous
@@ -145,19 +137,36 @@ export function buildAndStageMlxRuntime({
     })
   } catch (error) {
     if (error instanceof MlxBundleSetMismatch) {
-      let version = 'unavailable'
+      let swiftText = ''
       try {
-        version =
-          /^Apple Swift version (\d+(?:[.]\d+){1,3})\b/m.exec(swiftVersion())?.[1] ?? version
+        swiftText = swiftVersion()
       } catch {
         // Preserve the original exact-set failure if the diagnostic is unavailable.
       }
-      throw new Error(`${error.message}; Apple Swift version: ${version}`, { cause: error })
+      throw bundleMismatchError(error, swiftText)
     }
     throw error
   } finally {
     rmSync(derivedData, { recursive: true, force: true })
   }
+}
+
+function mlxBuildArguments(derivedData) {
+  return [
+    '-scheme',
+    'mlx-embeddings',
+    '-configuration',
+    'Release',
+    '-destination',
+    'platform=macOS,arch=arm64',
+    '-derivedDataPath',
+    derivedData,
+    '-disableAutomaticPackageResolution',
+    '-onlyUsePackageVersionsFromResolvedFile',
+    '-jobs',
+    '2',
+    'build',
+  ]
 }
 
 function executeXcode(args, cwd, env) {
@@ -494,6 +503,20 @@ function normalizeDirectoryPermissions(path) {
   chmodSync(path, 0o755)
 }
 
+export const mlxStagingContract = Object.freeze({
+  requiredBundles: REQUIRED_BUNDLES,
+  optionalPrivacyBundles: OPTIONAL_PRIVACY_BUNDLES,
+  maxBytes: MAX_BYTES,
+  maxEntries: MAX_ENTRIES,
+  safeBundleName,
+  canonicalBundleInfo,
+  privacySize: PRIVACY_SIZE,
+  privacySha256: PRIVACY_SHA256,
+  manifest: MANIFEST,
+  infoMax: INFO_MAX,
+  bundleSetMismatch: (message) => new MlxBundleSetMismatch(message),
+})
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [action, root, sidecars, ...extra] = process.argv.slice(2)
   if (action !== 'build' || !root || !sidecars || extra.length) {
@@ -501,10 +524,25 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exitCode = 1
   } else {
     try {
-      const staged = buildAndStageMlxRuntime({
-        root: resolve(root),
-        sidecarDirectory: resolve(sidecars),
-      })
+      const { runMlxBuild } = await import('../../tools/host/mlx-build.mjs')
+      const { stageBuiltMlxRuntimeEffect } = await import('../../tools/host/mlx-stage.mjs')
+      const { runHostCli } = await import('../../tools/host/operation-effect.mjs')
+      const staged = await runHostCli((signal) =>
+        runMlxBuild({
+          root: resolve(root),
+          sidecarDirectory: resolve(sidecars),
+          signal,
+          prepareEnvironmentPlan: macroBuildPlan,
+          buildArguments: mlxBuildArguments,
+          stage: stageBuiltMlxRuntime,
+          stageEffect: (options) =>
+            stageBuiltMlxRuntimeEffect({ ...options, contract: mlxStagingContract }),
+          isBundleMismatch: (error) => error instanceof MlxBundleSetMismatch,
+          checkedXcodeVersion,
+          bundleMismatchError,
+          reviewedLock: REVIEWED_MACRO_LOCK_SHA256,
+        })
+      )
       if (staged) console.log(`Staged MLX runtime: ${staged.executable}`)
     } catch (error) {
       console.error(`Unable to stage MLX runtime: ${error.message}`)

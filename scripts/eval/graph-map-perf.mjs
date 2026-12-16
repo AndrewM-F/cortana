@@ -12,16 +12,16 @@
 // Use --headed on a real machine so the canvas rasterizes on the GPU; headless
 // containers use software raster and are not the acceptance environment.
 
-import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
 import { arch, cpus, platform, release } from 'node:os'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { chromium } from 'playwright'
 
-import { stopDetachedChild } from '../ci/detached-child.mjs'
+import { runGraphMapPerf } from '../../tools/host/graph-map-perf.mjs'
+import { runHostCli } from '../../tools/host/operation-effect.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const PORT = 4184
@@ -55,22 +55,9 @@ export function judge(phases, limits) {
   return failures
 }
 
-async function waitForServer(url, timeoutMs = 60_000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(url)).ok) return
-    } catch {
-      // Keep polling until Vite accepts connections.
-    }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 200))
-  }
-  throw new Error('web server did not become ready')
-}
-
 // Record rAF intervals and long tasks in the page for `durationMs` while
 // `action` runs alongside.
-async function measure(page, durationMs, action = async () => {}) {
+async function measure(page, durationMs, signal, action = async () => {}) {
   await page.evaluate(() => {
     const state = { intervals: [], longTasks: [], last: 0, running: true }
     globalThis.cortanaGraphPerf = state
@@ -89,7 +76,16 @@ async function measure(page, durationMs, action = async () => {}) {
     }
     requestAnimationFrame(tick)
   })
-  await Promise.all([action(), new Promise((resolveWait) => setTimeout(resolveWait, durationMs))])
+  const timer = new AbortController()
+  const abort = () => timer.abort()
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) abort()
+  try {
+    await Promise.all([action(), sleep(durationMs, undefined, { signal: timer.signal })])
+  } finally {
+    timer.abort()
+    signal.removeEventListener('abort', abort)
+  }
   const raw = await page.evaluate(() => {
     const state = globalThis.cortanaGraphPerf
     state.running = false
@@ -130,106 +126,108 @@ async function run() {
   const base = values['base-url'] || `http://127.0.0.1:${PORT}/`
   const url = new URL('?demo=graph-scale', base).toString()
   const evidenceDirectory = resolve(ROOT, values['evidence-dir'])
-  mkdirSync(evidenceDirectory, { recursive: true })
-
-  const server = values['base-url']
-    ? null
-    : spawn(
-        'bun',
-        ['run', '--cwd', 'apps/web', 'dev', '--', '--host', '127.0.0.1', '--port', String(PORT)],
-        { cwd: ROOT, detached: true, stdio: 'ignore' }
-      )
-  let browser
-  try {
-    await waitForServer(url)
-    browser = await chromium.launch({ headless: !values.headed })
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
-    const page = await context.newPage()
-    const consoleErrors = []
-    page.on('console', (message) => {
-      if (message.type() === 'error') consoleErrors.push(message.text().slice(0, 500))
+  const code = await runHostCli((signal) =>
+    runGraphMapPerf({
+      root: ROOT,
+      port: PORT,
+      url,
+      externalServer: Boolean(values['base-url']),
+      evidenceDirectory,
+      launchBrowser: () => chromium.launch({ headless: !values.headed }),
+      collect: (browser, browserSignal) =>
+        collectMeasurements(browser, {
+          url,
+          throttle,
+          limits,
+          headed: values.headed,
+          evidenceDirectory,
+          signal: browserSignal,
+        }),
+      signal,
     })
-    await page.goto(url, { waitUntil: 'networkidle' })
-    await page.getByRole('button', { name: 'Graph', exact: true }).click()
-    await page.getByRole('button', { name: 'Map layout' }).click()
-    await page.locator('canvas[data-node-count]').first().waitFor()
+  )
+  if (code !== undefined) process.exitCode = code
+}
 
-    // Page the whole graph in, one "Load more nodes" click per page.
-    const loadMore = page.getByRole('button', { name: 'Load more nodes' })
-    const pagingStartedAt = Date.now()
-    let loaded = await mapNodeCount(page)
-    while (loaded < TARGET_NODES) {
-      await loadMore.click({ timeout: 30_000 })
-      const before = loaded
-      const deadline = Date.now() + 30_000
-      while ((loaded = await mapNodeCount(page)) === before) {
-        if (Date.now() > deadline) throw new Error(`map stopped growing at ${loaded} nodes`)
-        await page.waitForTimeout(50)
-      }
+async function collectMeasurements(
+  browser,
+  { url, throttle, limits, headed, evidenceDirectory, signal }
+) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const page = await context.newPage()
+  const consoleErrors = []
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text().slice(0, 500))
+  })
+  await page.goto(url, { waitUntil: 'networkidle' })
+  await page.getByRole('button', { name: 'Graph', exact: true }).click()
+  await page.getByRole('button', { name: 'Map layout' }).click()
+  await page.locator('canvas[data-node-count]').first().waitFor()
+
+  // Page the whole graph in, one "Load more nodes" click per page.
+  const loadMore = page.getByRole('button', { name: 'Load more nodes' })
+  const pagingStartedAt = Date.now()
+  let loaded = await mapNodeCount(page)
+  while (loaded < TARGET_NODES) {
+    await loadMore.click({ timeout: 30_000 })
+    const before = loaded
+    const deadline = Date.now() + 30_000
+    while ((loaded = await mapNodeCount(page)) === before) {
+      if (Date.now() > deadline) throw new Error(`map stopped growing at ${loaded} nodes`)
+      await page.waitForTimeout(50)
     }
-    const pagingMs = Date.now() - pagingStartedAt
-    const nodes = await mapNodeCount(page)
-
-    const cdp = await context.newCDPSession(page)
-    await cdp.send('Emulation.setCPUThrottlingRate', { rate: throttle })
-    const canvas = page.locator('canvas').first()
-    const box = await canvas.boundingBox()
-    if (!box) throw new Error('graph map canvas has no layout box')
-    const centerX = box.x + box.width / 2
-    const centerY = box.y + box.height / 2
-
-    const phases = {}
-    phases.settle = await measure(page, 5_000)
-    phases.pan_zoom = await measure(page, 5_000, async () => {
-      await page.mouse.move(centerX, centerY)
-      await page.mouse.down()
-      for (let step = 0; step < 40; step += 1) {
-        await page.mouse.move(
-          centerX + Math.sin(step / 4) * 200,
-          centerY + Math.cos(step / 4) * 120
-        )
-      }
-      await page.mouse.up()
-      for (let step = 0; step < 20; step += 1) {
-        await page.mouse.wheel(0, step < 10 ? -120 : 120)
-      }
-    })
-    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 })
-    await page.screenshot({ path: resolve(evidenceDirectory, 'graph-map-10k.png') })
-
-    const failures = judge(phases, limits)
-    if (nodes < TARGET_NODES) failures.push(`map shows ${nodes} nodes, expected ${TARGET_NODES}`)
-    if (consoleErrors.length) failures.push(`console errors: ${consoleErrors.length}`)
-    const receipt = {
-      check: 'cortana#198 graph map 10k nodes at 4x CPU throttle',
-      verdict: failures.length ? 'fail' : 'pass',
-      failures,
-      nodes,
-      paging_ms: pagingMs,
-      throttle,
-      limits,
-      headed: values.headed,
-      browser: browser.version(),
-      host: { platform: platform(), release: release(), arch: arch(), cpu: cpus()[0]?.model },
-      phases,
-      console_errors: consoleErrors,
-      recorded_at: new Date().toISOString(),
-    }
-    writeFileSync(
-      resolve(evidenceDirectory, 'graph-map-perf.json'),
-      `${JSON.stringify(receipt, null, 2)}\n`
-    )
-    console.log(JSON.stringify(receipt, null, 2))
-    if (failures.length) process.exitCode = 1
-  } finally {
-    await browser?.close()
-    if (server) await stopDetachedChild(server)
   }
+  const pagingMs = Date.now() - pagingStartedAt
+  const nodes = await mapNodeCount(page)
+
+  const cdp = await context.newCDPSession(page)
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: throttle })
+  const canvas = page.locator('canvas').first()
+  const box = await canvas.boundingBox()
+  if (!box) throw new Error('graph map canvas has no layout box')
+  const centerX = box.x + box.width / 2
+  const centerY = box.y + box.height / 2
+
+  const phases = {}
+  phases.settle = await measure(page, 5_000, signal)
+  phases.pan_zoom = await measure(page, 5_000, signal, async () => {
+    await page.mouse.move(centerX, centerY)
+    await page.mouse.down()
+    for (let step = 0; step < 40; step += 1) {
+      await page.mouse.move(centerX + Math.sin(step / 4) * 200, centerY + Math.cos(step / 4) * 120)
+    }
+    await page.mouse.up()
+    for (let step = 0; step < 20; step += 1) {
+      await page.mouse.wheel(0, step < 10 ? -120 : 120)
+    }
+  })
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+  await page.screenshot({ path: resolve(evidenceDirectory, 'graph-map-10k.png') })
+
+  const failures = judge(phases, limits)
+  if (nodes < TARGET_NODES) failures.push(`map shows ${nodes} nodes, expected ${TARGET_NODES}`)
+  if (consoleErrors.length) failures.push(`console errors: ${consoleErrors.length}`)
+  const receipt = {
+    check: 'cortana#198 graph map 10k nodes at 4x CPU throttle',
+    verdict: failures.length ? 'fail' : 'pass',
+    failures,
+    nodes,
+    paging_ms: pagingMs,
+    throttle,
+    limits,
+    headed,
+    browser: browser.version(),
+    host: { platform: platform(), release: release(), arch: arch(), cpu: cpus()[0]?.model },
+    phases,
+    console_errors: consoleErrors,
+    recorded_at: new Date().toISOString(),
+  }
+  return receipt
 }
 
 if (import.meta.main ?? process.argv[1] === fileURLToPath(import.meta.url)) {
-  run().catch((error) => {
+  await run().catch((error) => {
     console.error(error)
-    process.exit(1)
+    process.exitCode = 1
   })
 }

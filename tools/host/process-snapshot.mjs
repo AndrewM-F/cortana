@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { Effect } from 'effect'
+import { runCiProcessEffect } from './ci-process.mjs'
 
 const MAX_PROCESS_ROWS = 8
 
@@ -45,4 +46,46 @@ export function snapshotProcessGroupEffect(processGroupId, run = spawnSync) {
       return { available: false, reason: 'process list unavailable', members: [], total: 0 }
     }
   })
+}
+
+/** @param {number} processGroupId */
+export function snapshotProcessGroupAsyncEffect(processGroupId) {
+  return Effect.gen(function* () {
+    if (!Number.isSafeInteger(processGroupId) || processGroupId < 1)
+      return { available: false, reason: 'process group id unavailable', members: [], total: 0 }
+    /** @type {Buffer[]} */
+    const output = []
+    let size = 0
+    const result = yield* runCiProcessEffect({
+      command: 'ps',
+      args: ['-eo', 'pid=,ppid=,pgid=,comm='],
+      timeoutMs: 250,
+      onChunk: (stream, chunk) => {
+        if (stream !== 'stdout') return
+        size += chunk.length
+        if (size > 64 * 1024) throw new Error('Process snapshot exceeded its limit')
+        output.push(chunk)
+      },
+    })
+    if (result.error || result.code !== 0 || result.timedOut)
+      return {
+        available: false,
+        reason: result.timedOut ? 'process snapshot timed out' : 'process list unavailable',
+        members: [],
+        total: 0,
+      }
+    return {
+      available: true,
+      ...parseProcessGroupMembers(Buffer.concat(output).toString('utf8'), processGroupId),
+    }
+  }).pipe(
+    Effect.catch(() =>
+      Effect.succeed({
+        available: false,
+        reason: 'process list unavailable',
+        members: [],
+        total: 0,
+      })
+    )
+  )
 }

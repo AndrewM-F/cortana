@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { watch } from 'node:fs'
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'bun:test'
@@ -13,6 +14,96 @@ import {
   verifyIntake,
 } from './publish-hosted-preview.mjs'
 import { mirrorPublish } from './github-installer-publish.mjs'
+import { commandEffect } from '../../tools/host/publish-hosted-preview.mjs'
+import { runHostOperation } from '../../tools/host/operation-effect.mjs'
+
+test('publication commands bound output and suppress child diagnostics', async () => {
+  const result = await runHostOperation(
+    commandEffect('fixture', process.execPath, ['-e', "process.stdout.write('ok')"], process.env, 8)
+  )
+  assert.equal(result.toString(), 'ok')
+  await assert.rejects(
+    runHostOperation(
+      commandEffect(
+        'fixture',
+        process.execPath,
+        ['-e', "process.stderr.write('private-data'); process.stdout.write('too long')"],
+        process.env,
+        4
+      )
+    ),
+    (error) =>
+      /output limit exceeded/.test(error.message) && !error.message.includes('private-data')
+  )
+})
+
+test('interrupting a publication command stops its descendant and waits for closure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cortana-publisher-command-'))
+  const ready = Promise.withResolvers()
+  const watcher = watch(dir, (_event, name) => {
+    if (String(name) === 'ready') ready.resolve()
+  })
+  const controller = new AbortController()
+  try {
+    const code = `const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['-e', ${JSON.stringify("const fs=require('node:fs'); process.on('SIGTERM',()=>{fs.writeFileSync(process.argv[2], 'stopped'); process.exit(0)}); fs.writeFileSync(process.argv[1], 'ready'); setInterval(()=>{},1000)")}, process.argv[1], process.argv[2]],{stdio:'inherit'}); setInterval(()=>{},1000)`
+    const running = runHostOperation(
+      commandEffect(
+        'fixture',
+        process.execPath,
+        ['-e', code, join(dir, 'ready'), join(dir, 'stopped')],
+        process.env,
+        1024
+      ),
+      { signal: controller.signal }
+    )
+    await ready.promise
+    controller.abort()
+    await assert.rejects(running)
+    assert.deepEqual((await readdir(dir)).toSorted(), ['ready', 'stopped'])
+  } finally {
+    watcher.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('interruption kills a descendant that closes its pipes and ignores termination', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cortana-publisher-group-'))
+  const ready = Promise.withResolvers()
+  const watcher = watch(dir, (_event, name) => {
+    if (String(name) === 'ready') ready.resolve()
+  })
+  const controller = new AbortController()
+  try {
+    const child =
+      "const fs=require('node:fs'); process.on('SIGTERM',()=>{}); fs.writeFileSync(process.argv[1],String(process.pid)); setInterval(()=>{},1000)"
+    const code = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(child)},process.argv[1]],{stdio:'ignore'}); setInterval(()=>{},1000)`
+    const running = runHostOperation(
+      commandEffect(
+        'fixture',
+        process.execPath,
+        ['-e', code, join(dir, 'ready')],
+        process.env,
+        1024
+      ),
+      { signal: controller.signal }
+    )
+    await ready.promise
+    const pid = Number(await readFile(join(dir, 'ready'), 'utf8'))
+    controller.abort()
+    await assert.rejects(running)
+    try {
+      process.kill(pid, 0)
+      assert.equal(process.platform, 'linux')
+      const stat = await readFile(`/proc/${pid}/stat`, 'utf8')
+      assert.equal(stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3), 'Z')
+    } catch (error) {
+      if (error.code !== 'ESRCH' && error.code !== 'ENOENT') throw error
+    }
+  } finally {
+    watcher.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 function fixture() {
   const tag = 'v0.94.2'

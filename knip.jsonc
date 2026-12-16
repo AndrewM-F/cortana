@@ -33,7 +33,25 @@
     // (IngestionStatus among them) by its `export type X = {` text, so the
     // types in this file stay exported even when no module imports them.
     "apps/web/src/types.ts": ["types"],
+    // The central desktop lifecycle suite imports this host boundary directly.
+    "tools/host/desktop-stage.mjs": ["exports"],
+    "tools/host/stage-desktop.mjs": ["exports"],
   },
+  // TypeScript resolves this declaration for the desktop staging adapter; Knip follows the JS implementation.
+  "ignore": [
+    "tools/host/stage-native-runtime.d.mts",
+    "tools/host/voice-archive.d.mts",
+    "tools/host/stage-voice.d.mts",
+    "tools/host/desktop-stage.d.mts",
+    "tools/host/stage-desktop.d.mts",
+    "tools/host/desktop-build-command.d.mts",
+    "tools/host/vite-build.d.mts",
+    "tools/host/hosted-intel-voice.d.mts",
+    "tools/host/hosted-preview-smoke.d.mts",
+    "tools/host/desktop-smoke.d.mts",
+    "tools/host/desktop-smoke-discovery.d.mts",
+    "tools/host/mac-installer-handoff.d.mts",
+  ],
   // External Python runner and macOS Swift compiler used by build scripts.
   "ignoreBinaries": ["uv"],
 }

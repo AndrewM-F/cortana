@@ -4,13 +4,19 @@ import {
   runElectrobunBuild,
   tarEnv,
   type BuildEnv,
+  type BuildCommandRunner,
   type DesktopBuildEnvironment,
 } from '@adea-ai/app-framework/desktop-build'
-import { hostedIntelVoiceInputs } from './hosted-intel-voice'
+import { hostedIntelVoiceInputs, hostedIntelVoiceInputsAsync } from './hosted-intel-voice'
 import { verifyArchivedVoiceHelpers } from '@adea-ai/app-framework/voice-build'
 import { buildPatchedWindowsInstaller } from '@adea-ai/app-framework/windows-extractor-build'
 import { join } from 'node:path'
+import { verifyVoiceArchive as runVoiceArchiveGate } from '../../../tools/host/voice-archive.mjs'
 import { appConfig } from '../src/app-config'
+import {
+  runDesktopBuildCli,
+  runDesktopBuildCommand,
+} from '../../../tools/host/desktop-build-command.mjs'
 
 export async function buildDesktop(
   options: {
@@ -20,6 +26,7 @@ export async function buildDesktop(
     platform?: string
     arch?: string
     env?: BuildEnv
+    run?: BuildCommandRunner
   },
   builders: Partial<{
     runElectrobunBuild: typeof runElectrobunBuild
@@ -48,6 +55,7 @@ export async function buildDesktop(
     platform,
     arch,
     env,
+    ...(options.run ? { run: options.run } : {}),
   })
 }
 
@@ -83,11 +91,55 @@ export function verifyPackagedVoiceHelpers(
     release: true,
     host: { platform, arch },
   })
+  return verifyVoiceArchive(options, verify, archive, arch, intel)
+}
+
+function verifyVoiceArchive(
+  options: { appName: string; appRoot: string },
+  verify: typeof verifyArchivedVoiceHelpers,
+  archive: string,
+  arch: string,
+  intel: { appRoot: string } | undefined
+) {
   verify({
     appRoot: intel?.appRoot ?? options.appRoot,
     archive,
     appName: options.appName,
     target: arch === 'arm64' ? 'macos-arm64' : 'macos-x64',
+  })
+  return archive
+}
+
+async function verifyPackagedVoiceHelpersAsync(options: {
+  environment: DesktopBuildEnvironment
+  appName: string
+  appRoot: string
+  platform?: string
+  arch?: string
+  signal?: AbortSignal
+}) {
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  if (options.environment !== 'stable' || platform !== 'darwin') return undefined
+  const archive = join(
+    options.appRoot,
+    'artifacts',
+    `stable-macos-${arch}-${options.appName}.app.tar.zst`
+  )
+  const intel = await hostedIntelVoiceInputsAsync({
+    release: true,
+    host: { platform, arch },
+    signal: options.signal,
+  })
+  options.signal?.throwIfAborted()
+  await runVoiceArchiveGate({
+    script: join(import.meta.dir, 'verify-voice-archive.ts'),
+    cwd: options.appRoot,
+    appRoot: intel?.appRoot ?? options.appRoot,
+    archive,
+    appName: options.appName,
+    target: arch === 'arm64' ? 'macos-arm64' : 'macos-x64',
+    signal: options.signal,
   })
   return archive
 }
@@ -99,6 +151,12 @@ if (import.meta.main) {
     appName: appConfig.name,
     appRoot: process.cwd(),
   }
-  await buildDesktop(options)
-  verifyPackagedVoiceHelpers(options)
+  await runDesktopBuildCli(async (signal) => {
+    await buildDesktop({
+      ...options,
+      run: (command, commandOptions) => runDesktopBuildCommand(command, commandOptions, signal),
+    })
+    signal.throwIfAborted()
+    await verifyPackagedVoiceHelpersAsync({ ...options, signal })
+  })
 }

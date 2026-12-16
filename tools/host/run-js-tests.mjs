@@ -1,6 +1,12 @@
 import { mkdir, readdir } from 'node:fs/promises'
 import { Effect } from 'effect'
-import { HostOperationFailure, hostIo, hostSync, runHostOperation } from './operation-effect.mjs'
+import {
+  HostOperationFailure,
+  hostIo,
+  hostNative,
+  hostSync,
+  runHostOperation,
+} from './operation-effect.mjs'
 import { resolveMaxParallelEffect } from './test-parallelism.mjs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -135,7 +141,7 @@ function runJsTestsEffect({ root = repositoryRoot, env = process.env, spawnProce
     // each needs its own file; Bun writes test files relative to the repository root, which is where
     // the groups run.
     const junitDirectory = env.CORTANA_JUNIT_DIR
-    if (junitDirectory) yield* hostIo(() => mkdir(junitDirectory, { recursive: true }))
+    if (junitDirectory) yield* hostNative(() => mkdir(junitDirectory, { recursive: true }))
     /** @param {number} index */
     const junitReport = (index) => join(junitDirectory ?? '', `unit-js-${index + 1}.xml`)
     /** @param {number} index */

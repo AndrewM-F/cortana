@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { copyFile, lstat, mkdir, open, writeFile } from 'node:fs/promises'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
@@ -15,12 +15,13 @@ import {
   runHostOperation,
 } from './operation-effect.mjs'
 import { ciDelay } from './ci-process.mjs'
+import { taskkillEffect } from './windows-taskkill.mjs'
 
 /** @typedef {{name: string, status: 'running' | 'passed' | 'failed', durationMs: number}} WindowsStage */
 /** @typedef {{name: string, bytes: number, sha256: string}} WindowsArtifact */
 /** @typedef {{schema: number, platform: string, arch: string, ci: boolean, passed: boolean, stages: WindowsStage[], artifacts: WindowsArtifact[], evidence: string, failure?: {stage: string, reason: string}}} WindowsReport */
 /** @typedef {{status?: number, exitCode?: number, stdout?: string, stderr?: string, timedOut?: boolean}} CommandResult */
-/** @typedef {import('./ci-process.mjs').ClockOptions & {name?: string, command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeout?: number, signal?: AbortSignal, onOutput?: (stream: 'stdout' | 'stderr', chunk: Buffer) => void, spawnProcess?: typeof spawn, spawnSyncProcess?: typeof spawnSync}} CommandOptions */
+/** @typedef {import('./ci-process.mjs').ClockOptions & {name?: string, command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeout?: number, signal?: AbortSignal, onOutput?: (stream: 'stdout' | 'stderr', chunk: Buffer) => void, spawnProcess?: typeof spawn, spawnSyncProcess?: typeof import('node:child_process').spawnSync}} CommandOptions */
 /** @typedef {{child?: import('node:child_process').ChildProcess, closed: boolean, exited: boolean, settled: boolean, stopped: boolean, status: number, timedOut: boolean, stdout: Buffer, stderr: Buffer, failure?: unknown, waiters: Set<() => void>, exits: Set<() => void>, onExit: () => void, onClose: (code: number | null) => void, onError: () => void, onStdout: (chunk: Buffer) => void, onStderr: (chunk: Buffer) => void}} WindowsChild */
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -108,14 +109,20 @@ function terminateCommand(state, options) {
       if (!child || state.closed) return
       if (!state.stopped) {
         state.stopped = true
-        yield* hostSync(() => {
+        yield* Effect.gen(function* () {
           if (child.pid) {
-            const result = (options.spawnSyncProcess ?? spawnSync)(
-              'taskkill.exe',
-              ['/PID', String(child.pid), '/T', '/F'],
-              { stdio: 'ignore', timeout: 10_000, windowsHide: true }
-            )
-            if (result.error || result.status !== 0) child.kill('SIGKILL')
+            const pid = child.pid
+            const killed = options.spawnSyncProcess
+              ? yield* hostSync(() => {
+                  const result = options.spawnSyncProcess?.(
+                    'taskkill.exe',
+                    ['/PID', String(pid), '/T', '/F'],
+                    { stdio: 'ignore', timeout: 10_000, windowsHide: true }
+                  )
+                  return !result?.error && result?.status === 0
+                })
+              : yield* taskkillEffect(pid, 10_000)
+            if (!killed) child.kill('SIGKILL')
           }
         }).pipe(
           Effect.ensuring(
