@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
-import { readFileSync, statSync } from 'node:fs'
-import { createHash } from 'node:crypto'
 import { THEME_INDEX } from '@adea-ai/ui/lib/theme-defaults'
 import { resolve } from 'node:path'
+import { runHostCli } from '../../tools/host/operation-effect.mjs'
+import { runWebBundleBudget } from '../../tools/host/web-bundle-budget.mjs'
 
 const root = resolve(import.meta.dir, '../..')
 const dist = resolve(root, 'apps/web/dist')
@@ -12,20 +12,6 @@ export function assertWithinBudget(label, bytes, budget) {
   if (bytes > budget) {
     throw new Error(`${label} is ${bytes} bytes; budget is ${budget} bytes`)
   }
-}
-
-function size(path) {
-  return statSync(resolve(dist, path)).size
-}
-
-function uniqueAssetBytes(manifest, keys) {
-  const files = new Set([...keys].map((key) => manifest[key]?.file).filter(Boolean))
-  return [...files].reduce((total, file) => total + size(file), 0)
-}
-
-function uniqueCssBytes(manifest, keys) {
-  const files = new Set([...keys].flatMap((key) => manifest[key]?.css ?? []))
-  return [...files].reduce((total, file) => total + size(file), 0)
 }
 
 export function staticImportKeys(manifest, roots) {
@@ -40,45 +26,17 @@ export function staticImportKeys(manifest, roots) {
   return visited
 }
 
-function largestBootThemeStylesheet() {
-  const manifest = JSON.parse(readFileSync(resolve(dist, 'client-assets-manifest.json'), 'utf8'))
-  const boot = readFileSync(resolve(dist, 'theme-boot.js'), 'utf8')
-  const ids = THEME_INDEX.filter(([, appearance]) => appearance === 'dark').map(([id]) => id)
-  return Math.max(
-    ...ids.map((id) => {
-      const prefix = `/assets/theme-${id}-`
-      const matches = manifest.assets.filter(
-        (asset) =>
-          asset.path.startsWith(prefix) &&
-          /^[a-zA-Z0-9_-]{8}\.css$/.test(asset.path.slice(prefix.length))
-      )
-      if (matches.length !== 1 || !boot.includes(JSON.stringify(matches[0].path)))
-        throw new Error(`Expected one retained boot stylesheet for ${id}`)
-      const bytes = readFileSync(resolve(dist, matches[0].path.slice(1)))
-      if (createHash('sha256').update(bytes).digest('hex') !== matches[0].sha256)
-        throw new Error(`Boot stylesheet digest changed for ${id}`)
-      return bytes.length
-    })
-  )
+export function verifyWebBundleBudget(options = {}) {
+  return runWebBundleBudget({
+    dist,
+    themeIds: THEME_INDEX.filter(([, appearance]) => appearance === 'dark').map(([id]) => id),
+    staticImportKeys,
+    check: checkMeasurements,
+    signal: options.signal,
+  })
 }
 
-export function verifyWebBundleBudget() {
-  const manifest = JSON.parse(readFileSync(resolve(dist, '.vite/manifest.json'), 'utf8'))
-  const entryKey = Object.entries(manifest).find(([, entry]) => entry.isEntry)?.[0]
-  // App.tsx is statically imported by the entry so its module key may be
-  // absent (folded into the entry chunk) rather than a lazy chunk of its own.
-  const appKey = Object.keys(manifest).find(
-    (key) => key.startsWith('_App-') || key.endsWith('/App.tsx') || key === 'src/App.tsx'
-  )
-  if (!entryKey) throw new Error('Vite manifest is missing the application entry')
-
-  const initialKeys = staticImportKeys(manifest, appKey ? [entryKey, appKey] : [entryKey])
-  const productionKeys = new Set(
-    Object.keys(manifest).filter(
-      (key) => key !== 'src/demo/demoDesktop.ts' && manifest[key]?.file?.endsWith('.js')
-    )
-  )
-
+function checkMeasurements(initialBytes, productionBytes, cssBytes) {
   const measurements = [
     // The SolidJS audit moved Settings and the command palette out of the
     // eager graph (measured 409,960 bytes); the ceiling stays tight so a lazy
@@ -110,7 +68,7 @@ export function verifyWebBundleBudget() {
     // Loading the open-document and evidence-passage views on demand (they only render once a
     // reader picks a document or a result, with the accordion, breadcrumb and metadata list they
     // use) measured 721,909 → 702,888 and restores the 710,000 ceiling (2026-12-11, ui #35).
-    ['initial application JavaScript graph', uniqueAssetBytes(manifest, initialKeys), 710_000],
+    ['initial application JavaScript graph', initialBytes, 710_000],
     // Measured 752,955 before the shared theme adoption, 836,260 after it; the
     // same catalogue cost. The 0.77.0 component adoption measured 849,489.
     // Shared-ui growth through 0.113.0 (the update-channel composite) measured
@@ -134,7 +92,7 @@ export function verifyWebBundleBudget() {
     // The same ui-sdk beta.25 move as above: 1,346,566 → 1,364,786 (2026-12-11). The document
     // views' own chunk adds its import header: 1,367,312 (2026-12-11). Restoring 1,355,000 needs a
     // real reduction, not a move between chunks (ui #35).
-    ['complete production JavaScript graph', uniqueAssetBytes(manifest, productionKeys), 1_375_000],
+    ['complete production JavaScript graph', productionBytes, 1_375_000],
     // The knowledge graph, vault picker, and accessibility states extend the
     // shared stylesheet to 208,626 bytes in the audited build; the shared theme
     // CSS plus the deleted local theme blocks measured 207,033 (2026-09-28).
@@ -145,11 +103,7 @@ export function verifyWebBundleBudget() {
     // scanning every shared component measured 274,212 → 246,160 (2026-10-14).
     // A stored theme now requests just its own hashed sheet. Count the largest
     // possible selected file as well as the normal CSS graph.
-    [
-      'application CSS graph plus selected theme',
-      uniqueCssBytes(manifest, productionKeys) + largestBootThemeStylesheet(),
-      285_000,
-    ],
+    ['application CSS graph plus selected theme', cssBytes, 285_000],
   ]
 
   for (const [label, bytes, budget] of measurements) {
@@ -162,4 +116,4 @@ export function verifyWebBundleBudget() {
   }
 }
 
-if (import.meta.main) verifyWebBundleBudget()
+if (import.meta.main) await runHostCli((signal) => verifyWebBundleBudget({ signal }))

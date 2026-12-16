@@ -1,19 +1,34 @@
-import { existsSync, statSync } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
 import { Effect } from 'effect'
+import { hostNative } from './operation-effect.mjs'
 
 /** @param {string} path */
-const nonEmptyFile = (path) => existsSync(path) && statSync(path).size > 0
+const nonEmptyFileEffect = (path) =>
+  Effect.gen(function* () {
+    const exists = yield* hostNative(async () => {
+      try {
+        await access(path)
+        return true
+      } catch {
+        return false
+      }
+    })
+    return exists && (yield* hostNative(() => stat(path))).size > 0
+  })
 
 /**
  * @param {readonly string[]} paths
  * @param {(path: string) => boolean} [isNonEmptyFile]
  */
-export function missingReportsEffect(paths, isNonEmptyFile = nonEmptyFile) {
+export function missingReportsEffect(paths, isNonEmptyFile) {
   return Effect.gen(function* () {
     /** @type {string[]} */
     const missing = []
     for (const path of paths) {
-      if (!(yield* Effect.sync(() => isNonEmptyFile(path)))) missing.push(path)
+      const present = isNonEmptyFile
+        ? yield* Effect.sync(() => isNonEmptyFile(path))
+        : yield* nonEmptyFileEffect(path)
+      if (!present) missing.push(path)
     }
     return missing
   })
@@ -25,12 +40,7 @@ export function missingReportsEffect(paths, isNonEmptyFile = nonEmptyFile) {
  * @param {(path: string) => boolean} [isNonEmptyFile]
  * @param {(message: string) => void} [log]
  */
-export function reportsPresentEffect(
-  lane,
-  paths,
-  isNonEmptyFile = nonEmptyFile,
-  log = console.error
-) {
+export function reportsPresentEffect(lane, paths, isNonEmptyFile, log = console.error) {
   return Effect.gen(function* () {
     const missing = yield* missingReportsEffect(paths, isNonEmptyFile)
     for (const path of missing)

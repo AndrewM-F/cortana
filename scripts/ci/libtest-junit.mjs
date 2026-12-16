@@ -15,9 +15,10 @@
 // Every case carries a repository-relative `file`, resolved through `cargo metadata`: cargo prints
 // a test binary's source path relative to its own package, which is not unique across a workspace.
 
-import { readFileSync, writeFileSync } from 'node:fs'
 import { relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runLibtestJunit } from '../../tools/host/libtest-junit.mjs'
+import { runHostCli } from '../../tools/host/operation-effect.mjs'
 
 const RUNNING = /^\s*Running (?:unittests )?(\S+) \((\S+)\)\s*$/u
 const DOC_TESTS = /^\s*Doc-tests (\S+)\s*$/u
@@ -230,28 +231,9 @@ export function toJunit(suites) {
   return lines.join('\n')
 }
 
-function main([logPath, metadataPath, reportPath, root = process.cwd()]) {
-  if (!logPath || !metadataPath || !reportPath) {
-    console.error(
-      'usage: libtest-junit.mjs CARGO_TEST_LOG CARGO_METADATA_JSON REPORT_XML [REPOSITORY_ROOT]'
-    )
-    return 2
-  }
-  try {
-    const suites = parseLibtest(
-      readFileSync(logPath, 'utf8'),
-      JSON.parse(readFileSync(metadataPath, 'utf8')),
-      root
-    )
-    if (suites.length === 0) throw new Error('the log holds no test binary')
-    writeFileSync(reportPath, toJunit(suites))
-    const cases = suites.reduce((sum, suite) => sum + suite.cases.length, 0)
-    console.log(`libtest-junit: ${suites.length} test binaries, ${cases} tests -> ${reportPath}`)
-    return 0
-  } catch (error) {
-    console.error(`libtest-junit: ${error.message}`)
-    return 1
-  }
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const result = await runHostCli((signal) =>
+    runLibtestJunit(process.argv.slice(2), parseLibtest, toJunit, { signal })
+  )
+  if (result !== undefined) process.exitCode = result
 }
-
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exit(main(process.argv.slice(2)))

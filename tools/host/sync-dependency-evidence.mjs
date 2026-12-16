@@ -17,7 +17,7 @@
 // name the expected package and version. The existing release consistency guard and the release
 // workflow test then check the lock against this evidence, unchanged.
 import { createHash } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
@@ -27,7 +27,13 @@ import {
   requireEvidence,
   untilInterruptedEffect,
 } from './dependency-evidence-io.mjs'
-import { HostOperationFailure, hostIo, hostSync, runHostOperation } from './operation-effect.mjs'
+import {
+  HostOperationFailure,
+  hostIo,
+  hostNative,
+  hostSync,
+  runHostOperation,
+} from './operation-effect.mjs'
 
 /** @typedef {{version?: string, dependencies?: Record<string, string>, devDependencies?: Record<string, string>, peerDependencies?: Record<string, string>, optionalDependencies?: Record<string, string>}} PackageManifest */
 /** @typedef {Record<string, PackageManifest>} Manifests */
@@ -35,7 +41,7 @@ import { HostOperationFailure, hostIo, hostSync, runHostOperation } from './oper
 /** @typedef {(name: string, version: string) => Effect.Effect<VerifiedArchive, HostOperationFailure>} ArchiveEffect */
 /** @typedef {(name: string, version: string) => Promise<VerifiedArchive>} ArchivePort */
 /** @typedef {(url: string, options: RequestInit) => Promise<Response>} EvidenceFetch */
-/** @typedef {{root?: string, fetchImpl?: EvidenceFetch, write?: typeof writeFileSync, signal?: AbortSignal}} EvidenceCommandOptions */
+/** @typedef {{root?: string, fetchImpl?: EvidenceFetch, write?: (path: string, data: string) => void | Promise<void>, signal?: AbortSignal}} EvidenceCommandOptions */
 
 /** @template A @param {Effect.Effect<A, unknown>} effect */
 const evidenceIo = (effect) =>
@@ -269,11 +275,13 @@ function verifiedPinsEffect(manifests, archive) {
 }
 
 /** Every file this script owns, as it should read for the declared versions. */
-/** @param {(path: string) => string} read @param {EvidenceFetch} fetchImpl @param {AbortSignal | undefined} signal */
+/** @param {(path: string) => Effect.Effect<string, HostOperationFailure>} read @param {EvidenceFetch} fetchImpl @param {AbortSignal | undefined} signal */
 function syncEvidenceEffect(read, fetchImpl, signal) {
   return Effect.gen(function* () {
     requireEvidence(signal)
-    const manifests = Object.fromEntries(MANIFESTS.map((path) => [path, JSON.parse(read(path))]))
+    /** @type {Manifests} */
+    const manifests = {}
+    for (const path of MANIFESTS) manifests[path] = JSON.parse(yield* read(path))
     /** @type {Map<string, Effect.Effect<VerifiedArchive, HostOperationFailure>>} */
     const cache = new Map()
     /** @type {ArchiveEffect} */
@@ -289,10 +297,10 @@ function syncEvidenceEffect(read, fetchImpl, signal) {
       })
     return {
       'bun.lock': restoreReleaseMarker(
-        read('bun.lock'),
+        yield* read('bun.lock'),
         manifests['apps/web/package.json'].version
       ),
-      NOTICE: yield* regenerateNoticeEffect(read('NOTICE'), manifests, archive),
+      NOTICE: yield* regenerateNoticeEffect(yield* read('NOTICE'), manifests, archive),
       [RECEIPT]: yield* verifiedPinsEffect(manifests, archive),
     }
   })
@@ -301,11 +309,11 @@ function syncEvidenceEffect(read, fetchImpl, signal) {
 /** @param {string[]} argv @param {EvidenceCommandOptions} [options] */
 function runEvidenceCommandEffect(argv, options = {}) {
   return Effect.gen(function* () {
-    const { root = ROOT, fetchImpl = fetch, write = writeFileSync, signal } = options
+    const { root = ROOT, fetchImpl = fetch, write = writeFile, signal } = options
 
     requireEvidence(signal)
     /** @param {string} path */
-    const read = (path) => readFileSync(resolve(root, path), 'utf8')
+    const read = (path) => hostNative(() => readFile(resolve(root, path), 'utf8'))
     const check = argv.includes('--check')
     if (argv.some((arg) => arg !== '--check')) {
       console.error('usage: node scripts/release/sync-dependency-evidence.mjs [--check]')
@@ -315,7 +323,10 @@ function runEvidenceCommandEffect(argv, options = {}) {
       yield* syncEvidenceEffect(read, fetchImpl, signal)
     )
     requireEvidence(signal)
-    const stale = Object.keys(next).filter((path) => next[path] !== read(path))
+    /** @type {string[]} */
+    const stale = []
+    for (const path of Object.keys(next)) if (next[path] !== (yield* read(path))) stale.push(path)
+    requireEvidence(signal)
     if (stale.length === 0) {
       console.log('Dependency release evidence matches the declared, published versions.')
       return 0
@@ -327,9 +338,12 @@ function runEvidenceCommandEffect(argv, options = {}) {
     }
     // Once started, complete this write set as before. A cancellation cannot leave
     // the lock, notice and integrity receipts at different versions.
-    yield* hostSync(() => {
-      for (const path of stale) write(resolve(root, path), next[path])
-    })
+    yield* Effect.gen(function* () {
+      for (const path of stale)
+        yield* hostNative(async () => {
+          await write(resolve(root, path), next[path])
+        })
+    }).pipe(Effect.uninterruptible)
     requireEvidence(signal)
     console.log(`Updated from verified registry bytes: ${stale.join(', ')}`)
     return 0
@@ -356,7 +370,9 @@ export function verifiedPins(manifests, archive) {
 }
 /** @param {(path: string) => string} read @param {EvidenceFetch} fetchImpl @param {AbortSignal} [signal] */
 export function syncEvidence(read, fetchImpl, signal) {
-  return runHostOperation(syncEvidenceEffect(read, fetchImpl, signal))
+  return runHostOperation(
+    syncEvidenceEffect((path) => hostSync(() => read(path)), fetchImpl, signal)
+  )
 }
 /** @param {string[]} argv @param {EvidenceCommandOptions} [options] */
 export function runEvidenceCommand(argv, options) {

@@ -39,6 +39,12 @@ clean=(env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin HOME="$work/home" TMPDIR="$work
   "CI_PROJECT_PATH=$CI_PROJECT_PATH" "CI_COMMIT_REF_PROTECTED=$CI_COMMIT_REF_PROTECTED"
   "CI_PIPELINE_ID=$CI_PIPELINE_ID" "CI_PIPELINE_IID=$CI_PIPELINE_IID" "CI_JOB_ID=$CI_JOB_ID"
   "CI_COMMIT_SHA=$CI_COMMIT_SHA" "CI_COMMIT_TAG=$CI_COMMIT_TAG")
+# The MLX host CLI uses the lockfile-pinned Effect workspace. Install without lifecycle scripts
+# or the runner's environment before entering the credential-free compiler process.
+bun_bin="$(mise where bun)/bin/bun"
+[[ -x "$bun_bin" ]] || refuse 'pinned Bun is unavailable'
+[[ "$("${clean[@]}" "$bun_bin" --version)" == 1.4.5 ]] || refuse 'unexpected Bun version'
+"${clean[@]}" BUN_INSTALL_CACHE_DIR="$work/bun-cache" "$bun_bin" install --frozen-lockfile --ignore-scripts
 # Full checkout does not promise a local tag ref. Independently peel only
 # the exact tag from canonical public GitLab in a disposable bare repository.
 # Never alter any refs or FETCH_HEAD in the checked-out app repository.
@@ -62,15 +68,7 @@ metal="$work/verified/mlx/mlx-swift_Cmlx.bundle/Contents/Resources/default.metal
 [[ "$(/usr/bin/xcrun lipo -archs "$exec")" == arm64 ]] || refuse 'MLX executable is not arm64-only'
 /usr/bin/xcrun vtool -show-build "$exec" | grep -Eq 'platform[[:space:]]+MACOS$'
 [[ "$(LC_ALL=C dd if="$metal" bs=4 count=1 2>/dev/null)" == MTLB ]] || refuse 'default.metallib is not a Metal library'
-"${clean[@]}" "$node" - "$exec" <<'JS'
-const { spawnSync } = require('node:child_process')
-const p = spawnSync(process.argv[2], [], {
-  encoding: 'utf8', timeout: 30000, maxBuffer: 4096, stdio: ['ignore', 'pipe', 'pipe'],
-})
-if (p.error || p.signal || p.status !== 2 || p.stdout !== '' ||
-    p.stderr.trim() !== '{"ok":false,"error":"INVALID_ARGUMENTS"}')
-  throw Error('Native MLX argument handshake did not reach the staged executable')
-JS
+"${clean[@]}" "$node" scripts/release/verify-mlx-handshake.mjs "$exec"
 "${clean[@]}" "$node" scripts/release/mlx-handoff.mjs seal "$PWD" "$work/verified"
 export_root=${CORTANA_MLX_EXPORT:-/tmp/cortana-mlx-export}
 [[ ! -e "$export_root" && ! -L "$export_root" ]] || refuse 'export path already exists'

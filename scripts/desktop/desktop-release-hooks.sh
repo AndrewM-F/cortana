@@ -33,14 +33,7 @@ case "${1:-}" in
     need_key
     CORTANA_ADDON_SIGNING_KEY="$(b64d "$CORTANA_ADDON_SIGNING_KEY_B64")" bun "$signer" "$tag" "$platform" "$out"
     CORTANA_ADDON_SIGNING_KEY="$(b64d "$CORTANA_ADDON_SIGNING_KEY_B64")" bun "$catalog_signer" "$tag" "$out"
-    bun -e '
-      const [plan, tag, platform] = process.argv.slice(1)
-      const keys = JSON.parse(require("node:fs").readFileSync(plan, "utf8")).objects.map((o) => o.key)
-      const artifact = `cortana/${tag}/cortana-addon-${tag}-${platform}`
-      const required = [artifact, `${artifact}.addon.json`, `cortana/${tag}/model-catalog-v1.json`]
-      const missing = required.filter((key) => !keys.includes(key))
-      if (missing.length) { console.error("refusing: required release assets missing from the plan: " + missing.join(", ")); process.exit(1) }' \
-      "$out/upload-plan.json" "$tag" "$platform"
+    bun "$(dirname "$signer")/verify-release-plan.mjs" "$out/upload-plan.json" "$tag" "$platform"
     ;;
   *) say "usage: desktop-release-hooks.sh preflight|extend-plan ..."; exit 2 ;;
 esac

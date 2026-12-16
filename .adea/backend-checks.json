@@ -15,17 +15,22 @@
     {
       "id": "web",
       "root": "apps/web",
-      "reason": "Solid client and its integration with the Rust runtime."
+      "reason": "Solid browser client and Rust integration remain protected; Vite's owned filesystem operations delegate to tools/host."
     },
     {
       "id": "desktop-shell",
       "root": "apps/desktop-electrobun",
-      "reason": "TypeScript Electrobun shell and entry points for the native Rust bridge."
+      "reason": "The Electrobun native shell and Rust bridge remain protected; build and smoke entry points delegate owned host work to tools/host. The framework Voice stage and synchronous archive verifier run in supervised child processes."
     },
     {
       "id": "tooling",
       "root": "scripts",
-      "reason": "Existing script entry points stay Effect-free while host implementations move into tools/host; remaining scripts still require review."
+      "reason": "Active script host operations delegate to tools/host. Browser-evaluated fixtures and pure transforms remain outside Effect; synchronous compatibility exports are retained for existing callers."
+    },
+    {
+      "id": "design-canvas",
+      "root": "design/b1-canvas",
+      "reason": "Canvas content and browser fixture assets remain protected. Active Node renderer and reference captures delegate I/O and lifecycles to tools/host; Vite fixture transforms are pure. The unfenced legacy renderer is retained only as historical evidence."
     }
   ]
 }

@@ -2,8 +2,19 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostedDesktopIdentity } from '../../../scripts/release/hosted-desktop-build.mjs'
+import {
+  intelVoiceLockHash,
+  runHostedIntelVoiceInputs,
+} from '../../../tools/host/hosted-intel-voice.mjs'
 
-const lockHash = '4646849b4dad0f4bde533f529996cef4bc88395c2ed73ac34176e700a7bda85b'
+export function hostedIntelVoiceInputsAsync(options: {
+  release: boolean
+  env?: NodeJS.ProcessEnv
+  host?: { platform: string; arch: string }
+  signal?: AbortSignal
+}) {
+  return runHostedIntelVoiceInputs(options)
+}
 
 // Other targets and local modes keep the tracked Voice lock and existing build behavior.
 export function hostedIntelVoiceInputs({
@@ -29,7 +40,7 @@ export function hostedIntelVoiceInputs({
     !lstatSync(file).isFile() ||
     lstatSync(file).size > 16384 ||
     !lstatSync(cache).isDirectory() ||
-    createHash('sha256').update(readFileSync(file)).digest('hex') !== lockHash
+    createHash('sha256').update(readFileSync(file)).digest('hex') !== intelVoiceLockHash
   )
     throw new Error('Missing independently verified Intel Voice lock and cache')
   return { appRoot: input, cacheDir: cache }

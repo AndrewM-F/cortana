@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash, createPrivateKey } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises'
@@ -11,16 +11,20 @@ import {
   signDiscoveryDescriptors,
 } from '@adea-ai/app-framework/release-descriptor-staging'
 import { Effect } from 'effect'
-import { verifySignedModelCatalogFile } from './check-model-catalog.mjs'
+import { verifySignedModelCatalogFileEffect } from './check-model-catalog.mjs'
 import { mirrorPublishEffect } from './github-installer-publish.mjs'
-import {
-  advanceGithubDaily,
-  publicFeed,
-  r2Store,
-} from '../../scripts/release/github-daily-feed.mjs'
+import { r2Store } from '../../scripts/release/github-daily-feed.mjs'
+import { advanceGithubDailyEffect, publicFeedEffect } from './github-daily-feed.mjs'
 import { feed, repository } from '../../scripts/release/github-installer-plan.mjs'
 import { assetNames, platforms } from '../../scripts/release/hosted-desktop-build.mjs'
-import { hostIo, hostResource, hostSync, runHostOperation } from './operation-effect.mjs'
+import {
+  hostIo,
+  hostNative,
+  hostResource,
+  hostSync,
+  runHostOperation,
+} from './operation-effect.mjs'
+import { groupHasLiveMembersEffect } from './process-group.mjs'
 import { publicationJson, publicationReader, withPublicationResponse } from './publication-http.mjs'
 
 /** @typedef {import('../../scripts/release/github-installer-plan.mjs').InstallerAsset} InstallerAsset */
@@ -47,10 +51,10 @@ const launchPlatforms =
 /** @param {string} path @param {number} limit */
 function measureEffect(path, limit) {
   return hostResource(
-    hostIo(() => open(path, constants.O_RDONLY | constants.O_NOFOLLOW)),
+    hostNative(() => open(path, constants.O_RDONLY | constants.O_NOFOLLOW)),
     (file) =>
       Effect.gen(function* () {
-        const before = yield* hostIo(() => file.stat())
+        const before = yield* hostNative(() => file.stat())
         require(before.isFile() && before.size > 0 && before.size <= limit, 'Unsafe preview asset')
         const hash = createHash('sha256')
         let size = 0
@@ -60,14 +64,14 @@ function measureEffect(path, limit) {
             Effect.promise(() => Promise.resolve(iterator.return?.())).pipe(Effect.asVoid)
         )
         for (;;) {
-          const next = yield* hostIo(() => chunks.next())
+          const next = yield* hostNative(() => chunks.next())
           if (next.done) break
           const chunk = next.value
           size += chunk.length
           require(size <= limit, 'Preview asset exceeded its byte limit')
           hash.update(chunk)
         }
-        const after = yield* hostIo(() => file.stat())
+        const after = yield* hostNative(() => file.stat())
         require(after.size === size &&
           size === before.size &&
           after.mtimeMs === before.mtimeMs &&
@@ -81,16 +85,16 @@ function measureEffect(path, limit) {
 /** @param {string} path */
 function smallJsonEffect(path) {
   return Effect.gen(function* () {
-    const state = yield* hostIo(() => lstat(path))
+    const state = yield* hostNative(() => lstat(path))
     require(state.isFile() &&
       state.size > 0 &&
       state.size <= 128 * 1024, 'Invalid release evidence file')
     return yield* hostResource(
-      hostIo(() => open(path, constants.O_RDONLY | constants.O_NOFOLLOW)),
+      hostNative(() => open(path, constants.O_RDONLY | constants.O_NOFOLLOW)),
       (file) =>
         Effect.gen(function* () {
           const bytes = Buffer.alloc(128 * 1024 + 1)
-          const { bytesRead } = yield* hostIo(() => file.read(bytes, 0, bytes.length, 0))
+          const { bytesRead } = yield* hostNative(() => file.read(bytes, 0, bytes.length, 0))
           require(bytesRead === state.size, 'Release evidence changed during read')
           return /** @type {unknown} */ (JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')))
         }),
@@ -195,21 +199,98 @@ export function previewDescriptors({ config, assets, identity, privateKey }) {
 }
 
 /** @param {string} label @param {string} tool @param {string[]} args @param {NodeJS.ProcessEnv} env @param {number} maxBuffer @param {Buffer} [input] */
-const command = (label, tool, args, env, maxBuffer, input) => {
-  const run = spawnSync(tool, args, { cwd: root, env, maxBuffer, input, timeout: 900_000 })
-  // The signer can see key material; only report fixed stage names and bounded status codes.
-  const errorCode = run.error && 'code' in run.error ? run.error.code : undefined
-  const outcome = Number.isInteger(run.status)
-    ? `exit ${run.status}`
-    : errorCode === 'ETIMEDOUT'
-      ? 'timed out'
-      : errorCode === 'ENOBUFS'
-        ? 'output limit exceeded'
-        : 'could not run'
-  require(!run.error &&
-    run.status === 0 &&
-    run.stdout, `Cortana preview ${label} failed (${outcome})`)
-  return run.stdout
+export function commandEffect(label, tool, args, env, maxBuffer, input) {
+  return hostNative(
+    (signal) =>
+      /** @type {Promise<Buffer>} */ (
+        new Promise((resolve, reject) => {
+          const child = spawn(tool, args, {
+            cwd: root,
+            env,
+            detached: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+          /** @type {Buffer[]} */ const stdout = []
+          let stdoutSize = 0,
+            stderrSize = 0
+          /** @type {string | undefined} */ let failure
+          /** @type {NodeJS.Timeout | undefined} */ let escalation
+          let closed = false
+          let forced = false
+          let checking = false
+          let settled = false
+          /** @type {number | null} */ let exitCode = null
+          const finish = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(deadline)
+            if (escalation) clearTimeout(escalation)
+            signal.removeEventListener('abort', abort)
+            if (failure || exitCode !== 0)
+              reject(
+                new Error(`Cortana preview ${label} failed (${failure ?? `exit ${exitCode}`})`)
+              )
+            else resolve(Buffer.concat(stdout))
+          }
+          const kill = (/** @type {NodeJS.Signals} */ kind) => {
+            if (!child.pid) return
+            try {
+              process.kill(-child.pid, kind)
+            } catch (error) {
+              if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'ESRCH') child.kill(kind)
+            }
+          }
+          const waitForGroup = async () => {
+            if (!closed || checking || settled) return
+            checking = true
+            const exists = child.pid
+              ? await Effect.runPromise(groupHasLiveMembersEffect(child.pid))
+              : false
+            checking = false
+            if (settled) return
+            if (!failure && exists) stop('left child processes')
+            if (!failure || !exists) return finish()
+            if (forced) escalation = setTimeout(() => void waitForGroup(), 20)
+          }
+          const stop = (/** @type {string} */ why) => {
+            if (failure) return
+            failure = why
+            kill('SIGTERM')
+            escalation = setTimeout(() => {
+              kill('SIGKILL')
+              escalation = undefined
+              forced = true
+              void waitForGroup()
+            }, 2000)
+          }
+          const deadline = setTimeout(() => stop('timed out'), 900_000)
+          const abort = () => stop('interrupted')
+          signal.addEventListener('abort', abort, { once: true })
+          if (signal.aborted) abort()
+          child.stdout.on('data', (/** @type {Buffer} */ chunk) => {
+            stdoutSize += chunk.length
+            if (stdoutSize > maxBuffer) stop('output limit exceeded')
+            else stdout.push(chunk)
+          })
+          child.stderr.on('data', (/** @type {Buffer} */ chunk) => {
+            stderrSize += chunk.length
+            if (stderrSize > maxBuffer) stop('output limit exceeded')
+          })
+          child.stdin.on('error', () => {})
+          child.on('error', () => {
+            stop('could not run')
+          })
+          child.on('close', (code) => {
+            closed = true
+            exitCode = code
+            // Descendants can close their inherited pipes and outlive the leader. Keep the
+            // escalation timer until the entire group has had the forced-stop signal.
+            void waitForGroup()
+          })
+          child.stdin.end(input)
+        })
+      )
+  )
 }
 const runtimeZstd = {
   // Debian Trixie's protected publisher image has GNU tar but not its zstd executable.
@@ -221,10 +302,10 @@ const runtimeZstd = {
 /** @param {string} directory @param {InstallerAsset[]} assets */
 function verifyIntakeEffect(directory, assets) {
   return Effect.gen(function* () {
-    const state = yield* hostIo(() => lstat(directory))
+    const state = yield* hostNative(() => lstat(directory))
     require(state.isDirectory() && (state.mode & 0o077) === 0, 'Intake must be a private directory')
     const expected = new Set(['hosted-intake.json', ...assets.map((asset) => asset.name)])
-    const rows = yield* hostIo(() => readdir(directory))
+    const rows = yield* hostNative(() => readdir(directory))
     require(rows.length === expected.size &&
       rows.every((name) => expected.has(name)), 'Unexpected intake inventory')
     for (const asset of assets) {
@@ -258,7 +339,7 @@ function stageRuntimeMetadataEffect(staged, directory, identity, env) {
     const archiveEnv = yield* stageRuntimeArchiveToolEffect(staged, protectedEnv)
     const keyConfig = join(root, 'packaging/app-library/signing-key.json')
     const target = join(staged, 'verified-signer-target')
-    command(
+    yield* commandEffect(
       'Runtime signer build',
       'cargo',
       [
@@ -279,19 +360,25 @@ function stageRuntimeMetadataEffect(staged, directory, identity, env) {
     )
     /** @param {string} binary @param {string[]} args */
     const cargo = (binary, args) =>
-      command(binary, join(target, 'debug', binary), [keyConfig, ...args], signerEnv, 1024 * 1024)
+      commandEffect(
+        binary,
+        join(target, 'debug', binary),
+        [keyConfig, ...args],
+        signerEnv,
+        1024 * 1024
+      )
     const names = []
     for (const platform of launchPlatforms) {
       const windows = platform === 'windows-x64'
       const archiveName = assetNames(identity.tag, platform)[1]
       const archive = join(directory, archiveName)
-      const entries = command(
+      const entries = (yield* commandEffect(
         `Runtime archive listing (${platform})`,
         '/usr/bin/tar',
         ['--zstd', '-tf', archive],
         archiveEnv,
         4 * 1024 * 1024
-      )
+      ))
         .toString('utf8')
         .split('\n')
         .filter((name) => /(?:^|\/)sidecars\/cortana(?:\.exe)?$/.test(name))
@@ -303,7 +390,7 @@ function stageRuntimeMetadataEffect(staged, directory, identity, env) {
           .includes('..'), 'Missing unique Runtime binary in admitted app archive')
       const name = `cortana-addon-${identity.tag}-${platform}${windows ? '.exe' : ''}`
       const artifact = join(staged, name)
-      const runtime = command(
+      const runtime = yield* commandEffect(
         `Runtime archive extraction (${platform})`,
         '/usr/bin/tar',
         ['--zstd', '-xOf', archive, '--', entries[0]],
@@ -311,14 +398,18 @@ function stageRuntimeMetadataEffect(staged, directory, identity, env) {
         256 * 1024 * 1024
       )
       require(runtime.length > 0, 'Empty Cortana Runtime payload')
-      yield* hostIo(() => writeFile(artifact, runtime, { flag: 'wx', mode: 0o600 }))
-      cargo('sign-addon-manifest', [artifact, identity.tag.slice(1), artifact + '.addon.json'])
+      yield* hostNative(() => writeFile(artifact, runtime, { flag: 'wx', mode: 0o600 }))
+      yield* cargo('sign-addon-manifest', [
+        artifact,
+        identity.tag.slice(1),
+        artifact + '.addon.json',
+      ])
       names.push(name, name + '.addon.json')
     }
     const catalog = 'model-catalog-v1.json'
     const output = join(staged, catalog)
-    cargo('sign-model-catalog', [join(root, 'packaging/models/catalog-v1.json'), output])
-    yield* hostSync(() => verifySignedModelCatalogFile(output))
+    yield* cargo('sign-model-catalog', [join(root, 'packaging/models/catalog-v1.json'), output])
+    yield* verifySignedModelCatalogFileEffect(output)
     names.push(catalog)
     return names
   })
@@ -338,46 +429,45 @@ function hostedPreviewPublicationEffect(args, env) {
     const identity = authorize()
     // The controller's protected job must validate the ordinary fleet before delivering
     // the receipt; bind that exact admission independently to this protected checkout.
-    require(command(
+    const checkout = yield* commandEffect(
       'checkout revision check',
       'git',
       ['rev-parse', 'HEAD'],
       { PATH: env.PATH },
       4096
     )
-      .toString()
-      .trim() === identity.sourceSha, 'Preview publication checkout does not match admission')
+    require(checkout.toString().trim() ===
+      identity.sourceSha, 'Preview publication checkout does not match admission')
     // Independently follow the exact protected tag, pipeline and required job
     // in GitLab before any signing. No credential is needed for this metadata.
-    const publicAdmission = JSON.parse(
-      command(
-        'anonymous GitLab admission check',
-        'python3',
+    const publicAdmissionBytes = yield* commandEffect(
+      'anonymous GitLab admission check',
+      'python3',
+      [
+        '-c',
         [
-          '-c',
-          [
-            'import json, sys',
-            'sys.path.insert(0, sys.argv[1])',
-            'from cortana_admission import Candidate, admitted_recipient, read_json',
-            'candidate = Candidate("cortana", sys.argv[2], sys.argv[3], int(sys.argv[4]))',
-            'proof = []',
-            'def get(path):',
-            '    value = read_json(path)',
-            '    if path.endswith("/artifacts/desktop-release-admission.json"): proof.append(value)',
-            '    return value',
-            'admitted_recipient(candidate, get)',
-            'assert len(proof) == 1',
-            'print(json.dumps(proof[0]))',
-          ].join('\n'),
-          join(root, 'scripts/release/hosted-envelope'),
-          identity.tag,
-          identity.sourceSha,
-          /** @type {string} */ (env.CI_PIPELINE_ID),
-        ],
-        { PATH: env.PATH, PYTHONDONTWRITEBYTECODE: '1' },
-        128 * 1024
-      ).toString('utf8')
+          'import json, sys',
+          'sys.path.insert(0, sys.argv[1])',
+          'from cortana_admission import Candidate, admitted_recipient, read_json',
+          'candidate = Candidate("cortana", sys.argv[2], sys.argv[3], int(sys.argv[4]))',
+          'proof = []',
+          'def get(path):',
+          '    value = read_json(path)',
+          '    if path.endswith("/artifacts/desktop-release-admission.json"): proof.append(value)',
+          '    return value',
+          'admitted_recipient(candidate, get)',
+          'assert len(proof) == 1',
+          'print(json.dumps(proof[0]))',
+        ].join('\n'),
+        join(root, 'scripts/release/hosted-envelope'),
+        identity.tag,
+        identity.sourceSha,
+        /** @type {string} */ (env.CI_PIPELINE_ID),
+      ],
+      { PATH: env.PATH, PYTHONDONTWRITEBYTECODE: '1' },
+      128 * 1024
     )
+    const publicAdmission = JSON.parse(publicAdmissionBytes.toString('utf8'))
     admitPreview({ env, receipt, admission: publicAdmission })
     require(
       /** @type {(keyof PreviewAdmission)[]} */ ([
@@ -387,7 +477,7 @@ function hostedPreviewPublicationEffect(args, env) {
       ]).every((field) => publicAdmission[field] === admission[field]),
       'Protected job proof changed before publication'
     )
-    const source = yield* hostIo(() => realpath(directory))
+    const source = yield* hostNative(() => realpath(directory))
     require(source === directory, 'Intake directory must be absolute and resolved')
     yield* verifyIntakeEffect(source, receipt.assets)
     const config = /** @type {ReleaseConfiguration} */ (
@@ -398,7 +488,7 @@ function hostedPreviewPublicationEffect(args, env) {
     ).version
     require(identity.tag === 'v' + version, 'The checkout version differs from the protected tag')
     return yield* hostResource(
-      hostIo(() => mkdtemp(join(tmpdir(), 'cortana-protected-preview-'))),
+      hostNative(() => mkdtemp(join(tmpdir(), 'cortana-protected-preview-'))),
       (staging) =>
         Effect.gen(function* () {
           const privateKey = createPrivateKey(
@@ -411,7 +501,9 @@ function hostedPreviewPublicationEffect(args, env) {
             privateKey,
           })
           for (const { name, bytes } of signed)
-            yield* hostIo(() => writeFile(join(staging, name), bytes, { flag: 'wx', mode: 0o600 }))
+            yield* hostNative(() =>
+              writeFile(join(staging, name), bytes, { flag: 'wx', mode: 0o600 })
+            )
           const extras = [
             ...signed.map(({ name }) => name),
             ...(yield* stageRuntimeMetadataEffect(staging, source, identity, env)),
@@ -428,25 +520,23 @@ function hostedPreviewPublicationEffect(args, env) {
             authorize,
             token: env.ADEA_GITHUB_RELEASE_TOKEN,
           })
-          yield* hostIo(() =>
-            advanceGithubDaily({
-              app: 'cortana',
-              tag: identity.tag,
-              sourceSha: identity.sourceSha,
-              publishedAt: new Date().toISOString(),
-              assets,
-              store: r2Store(env),
-              readPublic: publicFeed(),
-            })
-          ).pipe(Effect.uninterruptible)
+          yield* advanceGithubDailyEffect({
+            app: 'cortana',
+            tag: identity.tag,
+            sourceSha: identity.sourceSha,
+            publishedAt: new Date().toISOString(),
+            assets,
+            store: r2Store(env),
+            readPublicEffect: publicFeedEffect(),
+          })
         }),
       (staging) => Effect.promise(() => rm(staging, { recursive: true, force: true }))
     )
   })
 }
-/** @param {string[]} args @param {NodeJS.ProcessEnv} env */
-export function runHostedPreviewPublication(args, env) {
-  return runHostOperation(hostedPreviewPublicationEffect(args, env))
+/** @param {string[]} args @param {NodeJS.ProcessEnv} env @param {{signal?: AbortSignal}} [options] */
+export function runHostedPreviewPublication(args, env, options) {
+  return runHostOperation(hostedPreviewPublicationEffect(args, env), options)
 }
 
 /** @param {string} staged @param {NodeJS.ProcessEnv} env @param {import('./publication-http.mjs').PublicationFetch} [download] */
@@ -479,18 +569,18 @@ function stageRuntimeArchiveToolEffect(staged, env, download = fetch) {
       { timeoutMs: 45_000, fetchImpl: download }
     )
     const tools = join(staged, 'runtime-archive-tools')
-    yield* hostIo(() => mkdir(tools, { mode: 0o700 }))
+    yield* hostNative(() => mkdir(tools, { mode: 0o700 }))
     const archive = join(tools, 'zstd.deb')
-    yield* hostIo(() => writeFile(archive, payload, { mode: 0o600, flag: 'wx' }))
+    yield* hostNative(() => writeFile(archive, payload, { mode: 0o600, flag: 'wx' }))
     // No package install, maintainer scripts, symlinks or other package entries.
-    const files = command(
+    const files = yield* commandEffect(
       'archive tool package read',
       '/usr/bin/dpkg-deb',
       ['--fsys-tarfile', archive],
       env,
       4 * 1024 * 1024
     )
-    const executable = command(
+    const executable = yield* commandEffect(
       'archive tool extraction',
       '/usr/bin/tar',
       ['-xOf', '-', '--', './usr/bin/zstd'],
@@ -499,7 +589,7 @@ function stageRuntimeArchiveToolEffect(staged, env, download = fetch) {
       files
     )
     require(executable.length > 0, 'Pinned Cortana archive tool is empty')
-    yield* hostIo(() => writeFile(join(tools, 'zstd'), executable, { mode: 0o700, flag: 'wx' }))
+    yield* hostNative(() => writeFile(join(tools, 'zstd'), executable, { mode: 0o700, flag: 'wx' }))
     return { ...env, PATH: tools + ':' + (env.PATH ?? '/usr/bin:/bin') }
   })
 }
@@ -520,7 +610,7 @@ function publishToGitHubEffect({ identity, assets, source, staging, authorize, t
       accept: 'application/vnd.github+json',
       'x-github-api-version': '2022-11-28',
     }
-    const sourceNames = new Set(yield* hostIo(() => readdir(source)))
+    const sourceNames = new Set(yield* hostNative(() => readdir(source)))
     yield* mirrorPublishEffect({
       tag: identity.tag,
       source: identity.sourceSha,

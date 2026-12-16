@@ -1,6 +1,3 @@
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
@@ -20,18 +17,26 @@ import {
 } from '@adea-ai/app-framework/client-asset-manifest'
 import { fileURLToPath, URL } from 'node:url'
 import { minify } from 'terser'
+import {
+  readThemeStylesheet,
+  resolveFontDirectories,
+  vitePathExists,
+  writeClientAssets,
+} from '../../tools/host/vite-build.mjs'
 
 import { themeBootSource } from './src/themeBoot.ts'
 
 // The shared library owns font choices. Bun resolves its assets outside the
 // checkout, so development serves only those dependency directories.
 const sharedRequire = createRequire(import.meta.resolve('@adea-ai/ui/package.json'))
-const fontPackagePaths = [
-  '@fontsource-variable/space-grotesk',
-  '@fontsource-variable/jetbrains-mono',
-  '@fontsource-variable/geist',
-  '@fontsource-variable/geist-mono',
-].map((name) => realpathSync(dirname(sharedRequire.resolve(`${name}/package.json`))))
+const fontPackagePaths = await resolveFontDirectories(
+  [
+    '@fontsource-variable/space-grotesk',
+    '@fontsource-variable/jetbrains-mono',
+    '@fontsource-variable/geist',
+    '@fontsource-variable/geist-mono',
+  ].map((name) => dirname(sharedRequire.resolve(`${name}/package.json`)))
+)
 
 // @solidjs/vite-plugin resolves the `solid` export condition, which points @lucide/solid at its
 // JSX barrel: the compiler then compiled the barrel and every icon it pulls in on each build. Its
@@ -128,7 +133,7 @@ function frameworkClientAssets() {
     name: 'framework-client-asset-manifest',
     apply: 'build',
     enforce: 'post',
-    configResolved(config) {
+    async configResolved(config) {
       const output = config.build.rollupOptions.output
       configuredOutputDirectory = resolve(config.root, config.build.outDir)
       if (
@@ -139,7 +144,10 @@ function frameworkClientAssets() {
         output.entryFileNames !== hashedOutput.entryFileNames
       )
         throw new Error('Client asset caching requires the configured hashed Vite output names')
-      if (config.publicDir && existsSync(join(config.publicDir, CLIENT_ASSET_MANIFEST_FILE)))
+      if (
+        config.publicDir &&
+        (await vitePathExists(join(config.publicDir, CLIENT_ASSET_MANIFEST_FILE)))
+      )
         throw new Error('The client asset manifest path is reserved for generated build output')
     },
     buildStart: {
@@ -169,18 +177,7 @@ function frameworkClientAssets() {
       )
       const outputDirectory = output.dir ? resolve(output.dir) : configuredOutputDirectory
       if (!outputDirectory) throw new Error('The client asset output directory is unavailable')
-      const assets = await Promise.all(
-        candidate.assets.map(async ({ path }) => ({
-          path,
-          sha256: createHash('sha256')
-            .update(await readFile(join(outputDirectory, path.slice(1))))
-            .digest('hex'),
-        }))
-      )
-      await writeFile(
-        join(outputDirectory, CLIENT_ASSET_MANIFEST_FILE),
-        JSON.stringify({ ...candidate, assets })
-      )
+      await writeClientAssets(outputDirectory, CLIENT_ASSET_MANIFEST_FILE, candidate)
     },
   }
 
@@ -194,16 +191,9 @@ export interface CortanaViteConfigOptions {
   tailwindSourcesRepositoryRoot?: string
 }
 
-function readThemeStylesheet(id: string): string {
-  const source = readFileSync(
-    fileURLToPath(import.meta.resolve(`@adea-ai/ui/themes/${id}.css`)),
-    'utf8'
-  )
-  // Boot executes before Vite’s shared stylesheet link. Pin its one palette
-  // rule to the root so later base dark rules cannot take first-paint priority.
-  const selector = `\n[data-theme='${id}'] {`
-  if (source.split(selector).length !== 2) throw new Error(`Unexpected palette rule for ${id}`)
-  return source.replace(selector, `\n:root[data-theme='${id}'] {`)
+function themeStylesheet(id: string): Promise<string> {
+  // Pin the palette rule to the root so base dark rules cannot take first-paint priority.
+  return readThemeStylesheet(fileURLToPath(import.meta.resolve(`@adea-ai/ui/themes/${id}.css`)), id)
 }
 
 function themeBoot(): Plugin {
@@ -224,14 +214,14 @@ function themeBoot(): Plugin {
         const id = /^\/([a-z0-9-]+)\.css$/.exec(request.url ?? '')?.[1]
         if (request.method !== 'GET' || !id || !Object.hasOwn(devSheetPaths, id)) return next()
         response.setHeader('Content-Type', 'text/css; charset=utf-8')
-        response.end(readThemeStylesheet(id))
+        void themeStylesheet(id).then((source) => response.end(source), next)
       })
       server.middlewares.use(`/${THEME_BOOT_FILE}`, (_request, response) => {
         response.setHeader('Content-Type', 'text/javascript')
         response.end(themeBootSource(devSheetPaths))
       })
     },
-    buildStart() {
+    async buildStart() {
       if (!building) return
       references.clear()
       for (const id of darkThemes)
@@ -240,7 +230,7 @@ function themeBoot(): Plugin {
           this.emitFile({
             type: 'asset',
             name: `theme-${id}.css`,
-            source: readThemeStylesheet(id),
+            source: await themeStylesheet(id),
           })
         )
     },

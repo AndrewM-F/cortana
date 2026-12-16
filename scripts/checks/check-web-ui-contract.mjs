@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import * as nativeFs from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname, relative, resolve, matchesGlob as pathMatchesGlob } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -11,6 +12,15 @@ import {
   parseContractSource,
   visitContractAst,
 } from './contract-ast.mjs'
+
+/** @typedef {{existsSync: typeof nativeFs.existsSync, readFileSync: typeof nativeFs.readFileSync, readdirSync: typeof nativeFs.readdirSync}} ContractFileSystem */
+const contractFileSystem = new AsyncLocalStorage()
+/** @type {typeof nativeFs.existsSync} */
+const existsSync = (...args) => (contractFileSystem.getStore() ?? nativeFs).existsSync(...args)
+/** @type {typeof nativeFs.readFileSync} */
+const readFileSync = (...args) => (contractFileSystem.getStore() ?? nativeFs).readFileSync(...args)
+/** @type {typeof nativeFs.readdirSync} */
+const readdirSync = (...args) => (contractFileSystem.getStore() ?? nativeFs).readdirSync(...args)
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const sourceRootPath = 'apps/web/src'
@@ -2676,6 +2686,11 @@ export function collectWebUiContractFailures(root = defaultRoot) {
   return failures
 }
 
+/** @param {string} root @param {ContractFileSystem} snapshot */
+export function collectWebUiContractSnapshotFailures(root, snapshot) {
+  return contractFileSystem.run(snapshot, () => collectWebUiContractFailures(root))
+}
+
 export function verifyWebUiContract(root = defaultRoot) {
   const failures = collectWebUiContractFailures(root)
   if (failures.length) {
@@ -2688,4 +2703,7 @@ export function verifyWebUiContract(root = defaultRoot) {
   )
 }
 
-if (import.meta.main) verifyWebUiContract()
+if (import.meta.main) {
+  const { runWebUiContract } = await import('../../tools/host/web-ui-contract.mjs')
+  await runWebUiContract(defaultRoot, collectWebUiContractSnapshotFailures, removedFiles)
+}

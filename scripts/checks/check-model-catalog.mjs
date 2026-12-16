@@ -2,7 +2,8 @@
 
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { verifySignedModelCatalogFile } from '../../tools/host/check-model-catalog.mjs'
+import { verifySignedModelCatalogFileEffect } from '../../tools/host/check-model-catalog.mjs'
+import { runHostCli, runHostOperation } from '../../tools/host/operation-effect.mjs'
 
 export {
   SIGNING_KEY_CONFIG,
@@ -17,8 +18,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(2)
   }
   try {
-    const digest = verifySignedModelCatalogFile(catalogPath)
-    console.log(`verified model catalog ${digest}`)
+    const digest = await runHostCli((signal) =>
+      runHostOperation(verifySignedModelCatalogFileEffect(catalogPath), { signal })
+    )
+    if (digest !== undefined) console.log(`verified model catalog ${digest}`)
   } catch {
     console.error('refusing: model_catalog_signature_invalid')
     process.exit(1)

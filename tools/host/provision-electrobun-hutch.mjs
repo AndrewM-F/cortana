@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module'
+import { get as httpsGet } from 'node:https'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Effect, Result } from 'effect'
-import { hostIo, runHostOperation } from './operation-effect.mjs'
+import { hostNative, runHostOperation } from './operation-effect.mjs'
 
 /** Waits between attempts: four attempts over about a minute. */
 export const RETRY_DELAYS_MS = [5_000, 15_000, 45_000]
@@ -50,7 +51,9 @@ function retryDownloadEffect(download, url, options, retry) {
   return Effect.gen(function* () {
     const { delays = RETRY_DELAYS_MS, wait, log = (line) => console.error(line) } = retry
     for (let attempt = 0; ; attempt++) {
-      const outcome = yield* Effect.result(hostIo(() => download(url, options)))
+      const outcome = yield* Effect.result(
+        hostNative(() => Promise.resolve(download(url, options)))
+      )
       if (Result.isSuccess(outcome)) return outcome.success
       const error = outcome.failure.original
       if (attempt >= delays.length || !transientDownloadFailure(error))
@@ -59,7 +62,7 @@ function retryDownloadEffect(download, url, options, retry) {
       log(
         `${label} attempt ${attempt + 1} failed (${downloadFailure(error)?.message}); retrying in ${delays[attempt] / 1000} s`
       )
-      if (wait) yield* hostIo(() => wait(delays[attempt]))
+      if (wait) yield* hostNative(() => Promise.resolve(wait(delays[attempt])))
       else yield* Effect.sleep(delays[attempt])
     }
   })
@@ -88,7 +91,32 @@ export function retryingDownload(download, options = {}) {
  * validateCachedHutch: (root: string, platformKey: string, platform: string, version: string, requireManifest: boolean, hostPlatform: string) => string | null | undefined
  * }} HutchResolver
  */
-/** @typedef {{environment?: NodeJS.ProcessEnv, platform?: string, arch?: string, userHome?: string, resolver?: HutchResolver, retry?: RetryOptions}} ProvisionOptions */
+/** @typedef {{environment?: NodeJS.ProcessEnv, platform?: string, arch?: string, userHome?: string, resolver?: HutchResolver, retry?: RetryOptions, signal?: AbortSignal}} ProvisionOptions */
+
+/** @param {HutchResolver['download']} download @param {RetryOptions} retry @param {AbortSignal} signal */
+function scopedDownload(download, retry, signal) {
+  return (/** @type {string} */ url, /** @type {DownloadOptions} */ request = {}) => {
+    const originalGet = /** @type {typeof httpsGet} */ (request.requestGet ?? httpsGet)
+    /** @type {DownloadOptions} */
+    const guarded = {
+      ...request,
+      requestGet: (
+        /** @type {URL} */ target,
+        /** @type {(response: import('node:http').IncomingMessage) => void} */ callback
+      ) => {
+        const pending = originalGet(target, callback)
+        const abort = () => pending.destroy(new Error('Hutch download interrupted'))
+        if (signal.aborted) abort()
+        else {
+          signal.addEventListener('abort', abort, { once: true })
+          pending.once('close', () => signal.removeEventListener('abort', abort))
+        }
+        return pending
+      },
+    }
+    return runHostOperation(retryDownloadEffect(download, url, guarded, retry), { signal })
+  }
+}
 
 /** @param {string} appRoot @param {ProvisionOptions} [options] */
 function provisionPairedHutchEffect(appRoot, options = {}) {
@@ -109,18 +137,20 @@ function provisionPairedHutchEffect(appRoot, options = {}) {
     if (!platformKey)
       throw new Error(`Electrobun publishes no paired Hutch for ${platform}-${arch}`)
     const root = resolver.downloadedHutchRoot(environment, platform, userHome, platformKey)
-    const binary = yield* hostIo(() =>
-      resolver.resolveHutchBinary({
-        environment,
-        platform,
-        arch,
-        userHome,
-        download: retryingDownload(resolver.download, retry),
-        installHutch: () =>
-          Promise.reject(
-            new Error('the unpinned global Hutch installer is not used for release builds')
-          ),
-      })
+    const binary = yield* hostNative((signal) =>
+      Promise.resolve(
+        resolver.resolveHutchBinary({
+          environment,
+          platform,
+          arch,
+          userHome,
+          download: scopedDownload(resolver.download, retry, signal),
+          installHutch: () =>
+            Promise.reject(
+              new Error('the unpinned global Hutch installer is not used for release builds')
+            ),
+        })
+      )
     )
     const cached = resolver.validateCachedHutch(
       root,
@@ -142,5 +172,5 @@ function provisionPairedHutchEffect(appRoot, options = {}) {
 
 /** @param {string} appRoot @param {ProvisionOptions} [options] */
 export function provisionPairedHutch(appRoot, options) {
-  return runHostOperation(provisionPairedHutchEffect(appRoot, options))
+  return runHostOperation(provisionPairedHutchEffect(appRoot, options), { signal: options?.signal })
 }

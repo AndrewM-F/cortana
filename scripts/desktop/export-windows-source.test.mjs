@@ -203,7 +203,10 @@ test('kills the Linux process group and settles when an inherited pipe never clo
       spawnOptions.push(options)
       return child
     },
-    killProcessGroup: (pid, signal) => groupSignals.push({ pid, signal }),
+    killProcessGroup: (pid, signal) => {
+      groupSignals.push({ pid, signal })
+      child.emit('exit', null, signal)
+    },
   }).then(
     () => assert.fail('a timed out Git command must fail'),
     (caught) => caught

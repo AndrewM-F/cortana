@@ -16,7 +16,9 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stageBuiltMlxRuntime } from './stage-mlx-runtime.mjs'
+import { stageBuiltMlxRuntime, mlxStagingContract } from './stage-mlx-runtime.mjs'
+import { runHostCli } from '../../tools/host/operation-effect.mjs'
+import { runMlxHandoff } from '../../tools/host/mlx-handoff.mjs'
 
 const receiptName = 'mlx-stage-receipt.json'
 const schema = 'cortana.mlx-workspace.v2'
@@ -66,6 +68,20 @@ function identity(env, host) {
     lock,
   }
 }
+
+export const mlxHandoffContract = Object.freeze({
+  receiptName,
+  schema,
+  lock,
+  lockPath,
+  positive,
+  maxBytes,
+  maxManifest,
+  maxEntries,
+  safeFilename,
+  identity,
+  stagingContract: mlxStagingContract,
+})
 
 function visitFile(path, maxSize, consume) {
   const handle = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
@@ -229,6 +245,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [verb, root, workspace, ...rest] = process.argv.slice(2)
   if (!['seal', 'verify'].includes(verb) || !root || !workspace || rest.length)
     throw Error('Usage: mlx-handoff.mjs <seal|verify> ROOT WORKSPACE')
-  if (verb === 'seal') sealMlxWorkspace({ root, workspace })
-  else verifyMlxWorkspace({ root, workspace })
+  await runHostCli((signal) => runMlxHandoff({ verb, root, workspace, signal }))
 }

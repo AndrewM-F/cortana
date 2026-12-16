@@ -8,6 +8,16 @@ type PublicReader = (
   headers?: Record<string, string>
 ) => Promise<{ status: number; headers: Headers; bytes: Uint8Array }>
 
+export const FEED: string
+export function releaseDocument(options: {
+  tag: string
+  publishedAt: string
+  assets: Asset[]
+}): string
+export function ledgerDocument(
+  current: string | null,
+  options: { app: string; tag: string; sourceSha: string; publishedAt: string }
+): string | null
 export function r2Store(env: NodeJS.ProcessEnv): Store
 export function publicFeed(fetchImpl?: typeof fetch, feed?: string): PublicReader
 export function advanceGithubDaily(options: {

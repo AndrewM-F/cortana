@@ -5,21 +5,35 @@ import {
   closeSync,
   fchmodSync,
   fstatSync,
-  existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
-  renameSync,
-  rmSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { join } from 'node:path'
 import { Data, Effect } from 'effect'
+import {
+  HostOperationFailure,
+  hostNative,
+  runHostOperation,
+  timeoutPreservingDefects,
+} from './operation-effect.mjs'
 
 const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 /** @typedef {{ name: string, url: string, size_bytes: number, sha256: string }} ArchivePin */
@@ -44,6 +58,11 @@ function bootstrapError(cause) {
 /** @template A @param {() => A} operation */
 function bootstrapOperation(operation) {
   return Effect.try({ try: operation, catch: bootstrapError })
+}
+
+/** @template A @param {() => Promise<A>} operation */
+function bootstrapNative(operation) {
+  return hostNative(operation).pipe(Effect.mapError((failure) => bootstrapError(failure.original)))
 }
 
 /** @type {Record<string, readonly [string, string]>} */
@@ -150,6 +169,85 @@ function readSelection(root, platform, arch) {
   return selectPythonBootstrap(JSON.parse(readFileSync(path, 'utf8')), platform, arch)
 }
 
+/** @param {string} root @param {string | undefined} platform @param {string | undefined} arch */
+function readSelectionEffect(root, platform, arch) {
+  return Effect.gen(function* () {
+    const path = join(root, 'packaging/runtimes/python/distributions-v1.json')
+    const metadata = yield* bootstrapNative(() => lstat(path))
+    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 1024 * 1024)
+      throw new Error('Invalid Python bootstrap manifest file')
+    const text = yield* bootstrapNative(() => readFile(path, 'utf8'))
+    return yield* bootstrapOperation(() => selectPythonBootstrap(JSON.parse(text), platform, arch))
+  })
+}
+
+/** @param {string} source @param {string | undefined} destination @param {ArchivePin} pin */
+function copyPinnedArchiveEffect(source, destination, pin) {
+  return Effect.suspend(() => {
+    let created = false
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const metadata = yield* bootstrapNative(() => lstat(source))
+        if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size !== pin.size_bytes)
+          throw new Error('Python bootstrap archive is not a matching regular file')
+        const input = yield* Effect.acquireRelease(
+          bootstrapNative(() =>
+            open(
+              source,
+              constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+            )
+          ),
+          (file) => Effect.promise(() => file.close())
+        )
+        const opened = yield* bootstrapNative(() => input.stat())
+        if (!opened.isFile() || opened.size !== pin.size_bytes)
+          throw new Error('Python bootstrap archive changed before verification')
+        const output = destination
+          ? yield* Effect.acquireRelease(
+              bootstrapNative(async () => {
+                const file = await open(destination, 'wx', 0o600)
+                created = true
+                return file
+              }),
+              (file) => Effect.promise(() => file.close())
+            )
+          : undefined
+        const hash = createHash('sha256')
+        const buffer = Buffer.alloc(64 * 1024)
+        let total = 0
+        for (;;) {
+          const { bytesRead } = yield* bootstrapNative(() =>
+            input.read(buffer, 0, buffer.length, null)
+          )
+          if (!bytesRead) break
+          total += bytesRead
+          if (total > pin.size_bytes) throw new Error('Python bootstrap archive exceeds its pin')
+          hash.update(buffer.subarray(0, bytesRead))
+          if (output) {
+            let written = 0
+            while (written < bytesRead) {
+              const { bytesWritten } = yield* bootstrapNative(() =>
+                output.write(buffer, written, bytesRead - written)
+              )
+              if (!bytesWritten) throw new Error('Python bootstrap archive write did not progress')
+              written += bytesWritten
+            }
+          }
+        }
+        if (total !== pin.size_bytes || hash.digest('hex') !== pin.sha256)
+          throw new Error('Python bootstrap archive checksum mismatch')
+        if (output) yield* bootstrapNative(() => output.chmod(0o644))
+      })
+    ).pipe(
+      Effect.onError(() =>
+        Effect.promise(async () => {
+          if (created && destination) await unlink(destination)
+        })
+      )
+    )
+  })
+}
+
 /** @param {ReadableStream<Uint8Array> | null} body */
 function cancelBody(body) {
   // An external stream may never settle its cancellation callback.
@@ -199,19 +297,25 @@ export function ensurePythonBootstrapArchiveEffect(
   return Effect.gen(function* () {
     if (signal?.aborted)
       return yield* new PythonBootstrapError('Python bootstrap download interrupted')
-    const { archive: pin } = yield* bootstrapOperation(() => readSelection(root, platform, arch))
+    const { archive: pin } = yield* readSelectionEffect(root, platform, arch)
     const cache = join(root, 'apps/desktop-electrobun/build/runtime-bootstrap-cache')
-    yield* bootstrapOperation(() => {
-      mkdirSync(cache, { recursive: true, mode: 0o700 })
-      if (!lstatSync(cache).isDirectory() || lstatSync(cache).isSymbolicLink())
-        throw new PythonBootstrapError('Invalid Python bootstrap cache directory')
-    })
+    yield* bootstrapNative(() => mkdir(cache, { recursive: true, mode: 0o700 }))
+    const cacheMetadata = yield* bootstrapNative(() => lstat(cache))
+    if (!cacheMetadata.isDirectory() || cacheMetadata.isSymbolicLink())
+      return yield* new PythonBootstrapError('Invalid Python bootstrap cache directory')
     const destination = join(cache, `${pin.sha256}.tar.gz`)
-    if (yield* bootstrapOperation(() => existsSync(destination))) {
-      yield* bootstrapOperation(() => copyPinnedArchive(destination, undefined, pin))
+    const existing = yield* bootstrapNative(() => lstat(destination)).pipe(
+      Effect.catch((error) =>
+        /** @type {NodeJS.ErrnoException} */ (error.cause)?.code === 'ENOENT'
+          ? Effect.succeed(undefined)
+          : Effect.fail(error)
+      )
+    )
+    if (existing) {
+      yield* copyPinnedArchiveEffect(destination, undefined, pin)
       return destination
     }
-    return yield* Effect.timeoutOrElse(
+    return yield* timeoutPreservingDefects(
       Effect.scoped(
         Effect.gen(function* () {
           const controller = yield* Effect.acquireRelease(
@@ -219,8 +323,8 @@ export function ensurePythonBootstrapArchiveEffect(
             (owned) => Effect.sync(() => owned.abort())
           )
           const temporary = yield* Effect.acquireRelease(
-            bootstrapOperation(() => mkdtempSync(join(cache, '.download-'))),
-            (directory) => Effect.sync(() => rmSync(directory, { recursive: true, force: true }))
+            bootstrapNative(() => mkdtemp(join(cache, '.download-'))),
+            (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true }))
           )
           const archive = join(temporary, 'archive')
           let url = pin.url
@@ -260,13 +364,13 @@ export function ensurePythonBootstrapArchiveEffect(
               })
           )
           const output = yield* Effect.acquireRelease(
-            bootstrapOperation(() => ({
-              descriptor: openSync(archive, 'wx', 0o600),
+            bootstrapNative(async () => ({
+              file: await open(archive, 'wx', 0o600),
               closed: false,
             })),
             (owned) =>
-              Effect.sync(() => {
-                if (!owned.closed) closeSync(owned.descriptor)
+              Effect.promise(async () => {
+                if (!owned.closed) await owned.file.close()
               })
           )
           const hash = createHash('sha256')
@@ -280,26 +384,28 @@ export function ensurePythonBootstrapArchiveEffect(
             total += value.byteLength
             if (total > pin.size_bytes)
               return yield* new PythonBootstrapError('Python bootstrap download exceeds its pin')
-            yield* bootstrapOperation(() => {
-              hash.update(value)
-              let offset = 0
-              while (offset < value.byteLength) {
-                const count = writeSync(output.descriptor, value, offset, value.byteLength - offset)
-                if (!count)
-                  throw new PythonBootstrapError('Python bootstrap download write did not progress')
-                offset += count
-              }
-            })
+            hash.update(value)
+            let offset = 0
+            while (offset < value.byteLength) {
+              const { bytesWritten } = yield* bootstrapNative(() =>
+                output.file.write(value, offset, value.byteLength - offset)
+              )
+              if (!bytesWritten)
+                return yield* new PythonBootstrapError(
+                  'Python bootstrap download write did not progress'
+                )
+              offset += bytesWritten
+            }
           }
           if (total !== pin.size_bytes || hash.digest('hex') !== pin.sha256)
             return yield* new PythonBootstrapError('Python bootstrap download checksum mismatch')
-          yield* bootstrapOperation(() => {
+          yield* Effect.gen(function* () {
             if (signal?.aborted)
-              throw new PythonBootstrapError('Python bootstrap download interrupted')
-            closeSync(output.descriptor)
+              return yield* new PythonBootstrapError('Python bootstrap download interrupted')
+            yield* bootstrapNative(() => output.file.close())
             output.closed = true
-            renameSync(archive, destination)
-          })
+            yield* bootstrapNative(() => rename(archive, destination))
+          }).pipe(Effect.uninterruptible)
           return destination
         })
       ),
@@ -314,14 +420,54 @@ export function ensurePythonBootstrapArchiveEffect(
 /** @param {string} root @param {BootstrapOptions} [options] */
 export async function ensurePythonBootstrapArchive(root, options = {}) {
   try {
-    return await Effect.runPromise(ensurePythonBootstrapArchiveEffect(root, options), {
-      signal: options.signal,
-    })
+    return await runHostOperation(
+      ensurePythonBootstrapArchiveEffect(root, options).pipe(
+        Effect.mapError((error) => new HostOperationFailure(error))
+      ),
+      { signal: options.signal }
+    )
   } catch (error) {
-    if (options.signal?.aborted)
+    if (
+      options.signal?.aborted &&
+      error instanceof Error &&
+      error.message === 'Host operation interrupted'
+    )
       throw new PythonBootstrapError('Python bootstrap download interrupted', error)
     throw error
   }
+}
+
+/** @param {string} root @param {string} staging @param {string} archive @param {string} [platform] @param {string} [arch] */
+export function copyPythonBootstrapResourceEffect(
+  root,
+  staging,
+  archive,
+  platform = process.platform,
+  arch = process.arch
+) {
+  return Effect.gen(function* () {
+    const selection = yield* readSelectionEffect(root, platform, arch)
+    const destination = join(staging, 'runtime-bootstrap')
+    yield* bootstrapNative(() => mkdir(destination, { mode: 0o755 }))
+    yield* bootstrapNative(() => chmod(destination, 0o755))
+    yield* copyPinnedArchiveEffect(
+      archive,
+      join(destination, selection.archive.name),
+      selection.archive
+    )
+    yield* bootstrapNative(() =>
+      writeFile(
+        join(destination, 'manifest.json'),
+        `${JSON.stringify({ contract_version: 'cortana.runtime-bootstrap-resource.v1', ...selection }, null, 2)}\n`,
+        { flag: 'wx', mode: 0o644 }
+      )
+    )
+    yield* bootstrapNative(() => chmod(join(destination, 'manifest.json'), 0o644))
+    return {
+      archive: join('runtime-bootstrap', selection.archive.name),
+      platform: selection.platform,
+    }
+  })
 }
 
 /** @param {string} root @param {string} staging @param {string} archive @param {string} [platform] @param {string} [arch] */

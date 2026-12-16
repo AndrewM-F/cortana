@@ -5,7 +5,14 @@ import { spawn } from 'node:child_process'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Effect } from 'effect'
-import { hostIo, hostResource, hostSync, runHostOperation } from './operation-effect.mjs'
+import {
+  hostIo,
+  hostNative,
+  hostResource,
+  hostSync,
+  runHostOperation,
+} from './operation-effect.mjs'
+import { groupHasLiveMembersEffect } from './process-group.mjs'
 
 const RESTORE_SCRIPT = fileURLToPath(
   new URL('../../scripts/desktop/restore-windows-source.ps1', import.meta.url)
@@ -28,7 +35,7 @@ function appendTail(current, chunk) {
 function errorCode(error) {
   return error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined
 }
-/** @typedef {{cwd: string, timeoutMs?: number, outputPath?: string, maxOutputBytes?: number, terminateGraceMs?: number, platform?: string, spawnProcess?: typeof spawn, killProcessGroup?: (pid: number, signal: NodeJS.Signals) => unknown}} GitOptions */
+/** @typedef {{cwd: string, timeoutMs?: number, outputPath?: string, maxOutputBytes?: number, terminateGraceMs?: number, platform?: NodeJS.Platform, spawnProcess?: typeof spawn, killProcessGroup?: (pid: number, signal?: string | number) => boolean, signal?: AbortSignal, onTerminationFailure?: () => void, groupHasLiveMembers?: (pid: number) => Promise<boolean>}} GitOptions */
 /** @typedef {{status: number, stdout: string}} GitResult */
 
 /** @param {string} command @param {string[]} args @param {GitOptions} options */
@@ -43,7 +50,22 @@ function runGitEffect(command, args, options) {
       platform = process.platform,
       spawnProcess = spawn,
       killProcessGroup = process.kill,
+      groupHasLiveMembers,
     } = options
+    /** @type {typeof process.kill} */
+    const probeGroup = (pid, signal) => {
+      if (killProcessGroup(pid, signal) === false) {
+        const error = /** @type {NodeJS.ErrnoException} */ (new Error('process group absent'))
+        error.code = 'ESRCH'
+        throw error
+      }
+      return true
+    }
+    /** @param {number} pid */
+    const groupAlive = (pid) =>
+      groupHasLiveMembers
+        ? hostNative(() => groupHasLiveMembers(pid)).pipe(Effect.catch(() => Effect.succeed(true)))
+        : groupHasLiveMembersEffect(pid, { platform, kill: probeGroup })
     const owner = yield* Effect.acquireRelease(
       hostSync(() => {
         let child
@@ -61,6 +83,7 @@ function runGitEffect(command, args, options) {
         const state = {
           child,
           closed: false,
+          exited: false,
           failedStart: false,
           onClose: () => {
             state.closed = true
@@ -68,27 +91,33 @@ function runGitEffect(command, args, options) {
           onError: () => {
             state.failedStart = true
           },
+          onExit: () => {
+            state.exited = true
+          },
         }
         child.once('close', state.onClose)
         child.once('error', state.onError)
+        child.once('exit', state.onExit)
         return state
       }),
       (owned) =>
         Effect.gen(function* () {
           const { child } = owned
-          if (!owned.closed && !owned.failedStart) {
+          const hasLiveGroup =
+            platform === 'linux' && child.pid ? yield* groupAlive(child.pid) : false
+          if ((!owned.closed || hasLiveGroup) && !owned.failedStart) {
             let groupSignaled = false
+            let childSignaled = false
             if (platform === 'linux' && child.pid) {
               try {
-                killProcessGroup(-child.pid, 'SIGKILL')
-                groupSignaled = true
+                groupSignaled = killProcessGroup(-child.pid, 'SIGKILL') !== false
               } catch {
                 /* Fall back to the direct child. */
               }
             }
             if (!groupSignaled) {
               try {
-                child.kill('SIGKILL')
+                childSignaled = child.kill('SIGKILL')
               } catch {
                 /* Pipes are still bounded below. */
               }
@@ -110,9 +139,18 @@ function runGitEffect(command, args, options) {
               child.stdout?.destroy()
               child.stderr?.destroy()
             }
+            const exited =
+              owned.exited || child.exitCode != null || child.signalCode != null || settled
+            const liveGroup =
+              platform === 'linux' && child.pid ? yield* groupAlive(child.pid) : false
+            if ((!groupSignaled && !childSignaled) || !exited || liveGroup) {
+              options.onTerminationFailure?.()
+              throw new Error('Could not terminate Git source export safely.')
+            }
           }
           child.off('close', owned.onClose)
           child.off('error', owned.onError)
+          child.off('exit', owned.onExit)
         })
     )
     const completed = /** @type {Effect.Effect<GitResult>} */ (
@@ -179,7 +217,7 @@ function runGitEffect(command, args, options) {
 
 /** @param {string} command @param {string[]} args @param {GitOptions} options */
 export function runGit(command, args, options) {
-  return runHostOperation(runGitEffect(command, args, options))
+  return runHostOperation(runGitEffect(command, args, options), { signal: options.signal })
 }
 
 /** @param {string} path */
@@ -236,7 +274,7 @@ function canonicalDirectoryEffect(path) {
   })
 }
 
-/** @typedef {{sourceDirectory?: string, outputDirectory?: string, expectedSha?: string, restoreScriptPath?: string, maxBundleBytes?: number, runGit?: typeof runGit}} ExportOptions */
+/** @typedef {{sourceDirectory?: string, outputDirectory?: string, expectedSha?: string, restoreScriptPath?: string, maxBundleBytes?: number, runGit?: typeof runGit, gitProcessOptions?: Partial<GitOptions>, signal?: AbortSignal}} ExportOptions */
 /** @param {ExportOptions} [options] */
 function exportWindowsSourceEffect(options = {}) {
   return Effect.gen(function* () {
@@ -246,7 +284,8 @@ function exportWindowsSourceEffect(options = {}) {
       expectedSha,
       restoreScriptPath = RESTORE_SCRIPT,
       maxBundleBytes = MAX_BUNDLE_BYTES,
-      runGit: gitRunner = runGit,
+      runGit: gitRunner,
+      gitProcessOptions = {},
     } = options
 
     if (!/^[0-9a-f]{40}$/.test(expectedSha ?? '')) {
@@ -290,27 +329,35 @@ function exportWindowsSourceEffect(options = {}) {
     }
 
     const restoreInfo = yield* requirePlainFileEffect(restoreScriptPath, MAX_RESTORE_SCRIPT_BYTES)
-    yield* hostIo(() => mkdir(parent, { recursive: true }))
+    yield* hostNative(() => mkdir(parent, { recursive: true }))
     let published = false
+    let preserveStaging = false
+    /** @param {string[]} args @param {GitOptions} gitOptions */
+    const git = (args, gitOptions) =>
+      gitRunner
+        ? hostNative(() => gitRunner('git', args, gitOptions))
+        : runGitEffect('git', args, {
+            ...gitProcessOptions,
+            ...gitOptions,
+            onTerminationFailure: () => {
+              preserveStaging = true
+            },
+          })
     return yield* hostResource(
-      hostIo(() => mkdtemp(join(parent, '.windows-source-export-'))),
+      hostNative(() => mkdtemp(join(parent, '.windows-source-export-'))),
       (staging) =>
         Effect.gen(function* () {
-          const head = (yield* hostIo(() =>
-            gitRunner('git', ['rev-parse', 'HEAD'], { cwd: sourceRoot })
-          )).stdout.trim()
+          const head = (yield* git(['rev-parse', 'HEAD'], { cwd: sourceRoot })).stdout.trim()
           if (!/^[0-9a-f]{40}$/.test(head) || head !== expectedSha) {
             throw new Error('Source HEAD does not match the requested revision.')
           }
 
           const bundlePath = join(staging, 'source.bundle')
-          yield* hostIo(() =>
-            gitRunner('git', ['bundle', 'create', bundlePath, 'HEAD'], {
-              cwd: sourceRoot,
-              outputPath: bundlePath,
-              maxOutputBytes: maxBundleBytes,
-            })
-          )
+          yield* git(['bundle', 'create', bundlePath, 'HEAD'], {
+            cwd: sourceRoot,
+            outputPath: bundlePath,
+            maxOutputBytes: maxBundleBytes,
+          })
           const bundleInfo = yield* hostIo(() => lstat(bundlePath).catch(() => null))
           if (!bundleInfo?.isFile() || bundleInfo.isSymbolicLink() || bundleInfo.size < 1) {
             throw new Error('Git bundle is missing or is not a regular file.')
@@ -318,11 +365,9 @@ function exportWindowsSourceEffect(options = {}) {
           if (bundleInfo.size > maxBundleBytes) {
             throw new Error(`Git bundle exceeded maximum ${maxBundleBytes}-byte size.`)
           }
-          yield* hostIo(() =>
-            gitRunner('git', ['bundle', 'verify', bundlePath], { cwd: sourceRoot })
-          )
+          yield* git(['bundle', 'verify', bundlePath], { cwd: sourceRoot })
           const restoreCopy = join(staging, 'restore.ps1')
-          yield* hostIo(() => copyFile(restoreScriptPath, restoreCopy))
+          yield* hostNative(() => copyFile(restoreScriptPath, restoreCopy))
           const receipt = {
             contract: RECEIPT_CONTRACT,
             source_sha: expectedSha,
@@ -336,15 +381,17 @@ function exportWindowsSourceEffect(options = {}) {
           const receiptBytes = Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`)
           if (receiptBytes.length > MAX_RECEIPT_BYTES)
             throw new Error('Windows source receipt exceeded its size limit.')
-          yield* hostIo(() =>
+          yield* hostNative(() =>
             writeFile(join(staging, 'receipt.json'), receiptBytes, { flag: 'wx' })
           )
-          yield* hostIo(() => rename(staging, target))
-          published = true
+          yield* Effect.gen(function* () {
+            yield* hostNative(() => rename(staging, target))
+            published = true
+          }).pipe(Effect.uninterruptible)
           return receipt
         }),
       (staging) =>
-        published
+        published || preserveStaging
           ? Effect.void
           : Effect.promise(() => rm(staging, { recursive: true, force: true }))
     )
@@ -352,7 +399,17 @@ function exportWindowsSourceEffect(options = {}) {
 }
 /** @param {ExportOptions} [options] */
 export function exportWindowsSource(options) {
-  return runHostOperation(exportWindowsSourceEffect(options))
+  return runHostOperation(exportWindowsSourceEffect(options), { signal: options?.signal }).catch(
+    (error) => {
+      if (
+        options?.signal?.aborted &&
+        error instanceof Error &&
+        error.message === 'Host operation interrupted'
+      )
+        throw new Error('Windows source export interrupted.')
+      throw error
+    }
+  )
 }
 /** @param {string[]} argv */
 export function parseArguments(argv) {

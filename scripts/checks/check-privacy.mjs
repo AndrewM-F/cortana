@@ -5,10 +5,9 @@
 // train runs it. A failure names the file and line; the fix is to drop the call or, when it is
 // needed, to add the host and its reason to HOSTS in the same change, so the reviewer sees it.
 // The public page is https://adea.dev/docs/reference/privacy/.
-import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runPrivacyCheck } from '../../tools/host/check-privacy.mjs'
+import { runHostCli } from '../../tools/host/operation-effect.mjs'
 
 const root = fileURLToPath(new URL('../..', import.meta.url))
 
@@ -184,28 +183,19 @@ export function checkSource(sources, hosts = HOSTS) {
   return findings
 }
 
-function main() {
-  const run = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
-  if (run.status !== 0) throw new Error('git ls-files failed')
-  const files = run.stdout.split('\0').filter(Boolean)
-  const read = (file) => ({ file, text: readFileSync(join(root, file), 'utf8') })
-  const manifests = files
-    .filter((file) => MANIFEST.test(file) && !/(^|\/)(fixtures|node_modules|design)\//.test(file))
-    .map(read)
-  const sources = files
-    .filter((file) => SOURCE.test(file) && SOURCE_FILE.test(file) && !NOT_SHIPPED.test(file))
-    .map(read)
-  const findings = [...checkManifests(manifests), ...checkSource(sources)]
-  for (const finding of findings)
-    console.error(`${finding.file}:${finding.line}: ${finding.message}`)
-  if (findings.length > 0) {
-    console.error(`check:privacy: ${findings.length} finding(s)`)
-    return 1
-  }
-  console.log(
-    `check:privacy: ${sources.length} source files and ${manifests.length} manifests are clean`
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const result = await runHostCli((signal) =>
+    runPrivacyCheck(
+      root,
+      {
+        isManifest: (file) =>
+          MANIFEST.test(file) && !/(^|\/)(fixtures|node_modules|design)\//.test(file),
+        isSource: (file) => SOURCE.test(file) && SOURCE_FILE.test(file) && !NOT_SHIPPED.test(file),
+        checkManifests,
+        checkSource,
+      },
+      { signal }
+    )
   )
-  return 0
+  if (result !== undefined) process.exitCode = result
 }
-
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exit(main())

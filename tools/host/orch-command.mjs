@@ -1,44 +1,46 @@
-import { spawnSync } from 'node:child_process'
 import { runtimeExecutable } from '@adea-ai/app-framework/toolchain-identity'
-import { Cause, Effect, Exit, Result } from 'effect'
+import { Effect } from 'effect'
+import { runCiProcessEffect } from './ci-process.mjs'
+import { hostSync, runHostOperation } from './operation-effect.mjs'
 
-/**
- * The cached-task host operation. Its callers supply the process boundary.
- * @param {string[]} args
- */
+/** @param {string[]} args */
 function orchCommandEffect(args) {
   return Effect.gen(function* () {
     const [expected, ...command] = args
     if (!expected || expected === 'unidentified' || command.length === 0) {
-      console.error('orch-command: identified toolchain and Bun arguments are required')
+      yield* Effect.sync(() =>
+        console.error('orch-command: identified toolchain and Bun arguments are required')
+      )
       return 2
     }
-    // Only these values are changed so unrelated environment does not affect the cache key.
-    process.env.ORCH_TOOLCHAIN = expected
-    delete process.env.FORCE_COLOR
-    const executable = yield* Effect.sync(() => runtimeExecutable('bun')).pipe(
-      Effect.catchDefect((error) =>
+    yield* Effect.sync(() => {
+      process.env.ORCH_TOOLCHAIN = expected
+      delete process.env.FORCE_COLOR
+    })
+    const executable = yield* hostSync(() => runtimeExecutable('bun')).pipe(
+      Effect.catch((failure) =>
         Effect.sync(() => {
-          console.error(`orch-command: ${/** @type {Error} */ (error).message}`)
+          console.error(
+            `orch-command: ${failure.original instanceof Error ? failure.original.message : String(failure.original)}`
+          )
           return undefined
         })
       )
     )
     if (!executable) return 1
-    const result = yield* Effect.sync(() => spawnSync(executable, command, { stdio: 'inherit' }))
-    if (result.error) console.error(`orch-command: ${result.error.message}`)
-    return result.status ?? 1
+    const result = yield* runCiProcessEffect({
+      command: executable,
+      args: command,
+      timeoutMs: Infinity,
+      inheritStdio: true,
+    })
+    if (result.error)
+      yield* Effect.sync(() => console.error(`orch-command: ${result.error?.message}`))
+    return result.code ?? 1
   })
 }
 
-/**
- * Preserve the synchronous Node CLI contract and the original thrown defects.
- * @param {string[]} args
- */
-export function runOrchCommand(args) {
-  const exit = Effect.runSyncExit(orchCommandEffect(args))
-  if (Exit.isSuccess(exit)) return exit.value
-  const defect = Cause.findDefect(exit.cause)
-  if (Result.isSuccess(defect)) throw defect.success
-  throw new Error('orch-command: interrupted')
+/** @param {string[]} args @param {{signal?: AbortSignal}} [options] */
+export function runOrchCommand(args, options) {
+  return runHostOperation(orchCommandEffect(args), options)
 }

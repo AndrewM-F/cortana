@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { readHostText } from './operation-effect.mjs'
 
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Cause, Effect, Exit, Result } from 'effect'
+import { hostNative, hostSync } from './operation-effect.mjs'
 
 const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 export const SIGNING_KEY_CONFIG = 'packaging/app-library/signing-key.json'
@@ -140,4 +142,17 @@ export function verifySignedModelCatalogFile(catalogPath, root = repositoryRoot)
   const defect = Cause.findDefect(exit.cause)
   if (Result.isSuccess(defect)) throw defect.success
   throw new Error('model catalog verification interrupted')
+}
+
+/** @param {string} catalogPath @param {string} [root] */
+export function verifySignedModelCatalogFileEffect(catalogPath, root = repositoryRoot) {
+  return Effect.gen(function* () {
+    const configText = yield* hostNative((signal) =>
+      readHostText(resolve(root, SIGNING_KEY_CONFIG), signal)
+    )
+    const config = yield* hostSync(() => JSON.parse(configText))
+    const signedText = yield* hostNative((signal) => readHostText(resolve(catalogPath), signal))
+    const signed = yield* hostSync(() => JSON.parse(signedText))
+    return yield* hostSync(() => verifySignedModelCatalog(signed, config))
+  })
 }

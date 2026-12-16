@@ -9,7 +9,13 @@ import {
   releaseIdentity,
   repository,
 } from '../../scripts/release/github-installer-plan.mjs'
-import { hostIo, hostResource, hostSync, runHostOperation } from './operation-effect.mjs'
+import {
+  hostIo,
+  hostNative,
+  hostResource,
+  hostSync,
+  runHostOperation,
+} from './operation-effect.mjs'
 import { publicationJson, publicationReader, withPublicationResponse } from './publication-http.mjs'
 
 /** @typedef {import('../../scripts/release/github-installer-plan.mjs').InstallerAsset} InstallerAsset */
@@ -45,7 +51,7 @@ function download(url, file, asset) {
       const digest = createHash('sha256')
       const reader = yield* publicationReader(body)
       yield* hostResource(
-        hostIo(() => open(file, 'wx', 0o600)),
+        hostNative(() => open(file, 'wx', 0o600)),
         (output) =>
           Effect.gen(function* () {
             for (;;) {
@@ -57,7 +63,7 @@ function download(url, file, asset) {
               digest.update(chunk)
               let offset = 0
               while (offset < chunk.byteLength) {
-                const { bytesWritten } = yield* hostIo(() =>
+                const { bytesWritten } = yield* hostNative(() =>
                   output.write(chunk, offset, chunk.byteLength - offset)
                 )
                 assert(bytesWritten > 0, 'Installer write did not progress')
@@ -242,7 +248,7 @@ function installerPublicationEffect(environment) {
       'x-github-api-version': '2022-11-28',
     }
     yield* hostResource(
-      hostIo(() => mkdtemp(join(tmpdir(), 'cortana-github-publish.'))),
+      hostNative(() => mkdtemp(join(tmpdir(), 'cortana-github-publish.'))),
       (scratch) =>
         Effect.gen(function* () {
           yield* mirrorPublishEffect({
@@ -316,7 +322,7 @@ function installerPublicationEffect(environment) {
   })
 }
 
-/** @param {NodeJS.ProcessEnv} [environment] */
-export function runInstallerPublication(environment = process.env) {
-  return runHostOperation(installerPublicationEffect(environment))
+/** @param {NodeJS.ProcessEnv} [environment] @param {AbortSignal} [signal] */
+export function runInstallerPublication(environment = process.env, signal) {
+  return runHostOperation(installerPublicationEffect(environment), { signal })
 }

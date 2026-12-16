@@ -1,11 +1,11 @@
 // Protected metadata-only preparation. No provider write, publisher label, channel, or binaries.
-import { spawnSync } from 'node:child_process'
 import { createHash, createPrivateKey } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Effect } from 'effect'
-import { hostIo, hostSync, runHostCli, runHostOperation } from './operation-effect.mjs'
+import { hostIo, runHostCli, runHostOperation } from './operation-effect.mjs'
+import { runCiProcessEffect } from './ci-process.mjs'
 import { publicationReader, withPublicationResponse } from './publication-http.mjs'
 import { feed, repository } from '../../scripts/release/github-installer-plan.mjs'
 import {
@@ -191,16 +191,26 @@ function stageStableEffect() {
       process.platform === 'linux' && process.argv.length === 2,
       'Expected protected Linux Stable staging'
     )
-    const checkout = yield* hostSync(() =>
-      spawnSync('git', ['rev-parse', 'HEAD'], {
-        cwd: root,
-        encoding: 'utf8',
-        timeout: 10_000,
-        maxBuffer: 2_000,
-      })
+    /** @type {Buffer[]} */
+    const stdout = []
+    let size = 0
+    const checkout = yield* runCiProcessEffect({
+      command: 'git',
+      args: ['rev-parse', 'HEAD'],
+      cwd: root,
+      timeoutMs: 10_000,
+      onChunk: (stream, chunk) => {
+        if (stream !== 'stdout') return
+        size += chunk.length
+        if (size > 2_000) throw new Error('Stable checkout output exceeded its limit')
+        stdout.push(chunk)
+      },
+    })
+    check(
+      checkout.code === 0 && !checkout.error && !checkout.timedOut,
+      'Could not verify the Stable staging checkout'
     )
-    check(checkout.status === 0 && !checkout.error, 'Could not verify the Stable staging checkout')
-    requireProtectedManualContext(process.env, checkout.stdout.trim())
+    requireProtectedManualContext(process.env, Buffer.concat(stdout).toString('utf8').trim())
     const configuration = yield* Effect.uninterruptible(
       hostIo(() => Bun.file(join(root, configPath)).arrayBuffer())
     )

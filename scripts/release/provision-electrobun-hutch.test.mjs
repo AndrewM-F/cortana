@@ -143,10 +143,10 @@ test('the hosted build caches the paired Hutch before the Electrobun build', () 
     'utf8'
   )
   const provision = source.indexOf("'scripts/release/provision-electrobun-hutch.mjs'")
-  const build = source.indexOf("run(['bun', 'run', 'build:release']")
+  const build = source.indexOf("hostedDesktopStepEffect(['bun', 'run', 'build:release']")
   assert.ok(provision > 0 && provision < build)
   assert.match(
     source,
-    /run\(\s*\['node', join\(root, 'scripts\/release\/provision-electrobun-hutch\.mjs'\), appRoot\]/
+    /hostedDesktopStepEffect\(\s*\['node', join\(root, 'scripts\/release\/provision-electrobun-hutch\.mjs'\), appRoot\]/
   )
 })

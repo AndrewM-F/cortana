@@ -10,12 +10,12 @@
 //   bun run --cwd apps/web build
 //   node scripts/eval/e2e-journeys.mjs
 
-import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { chromium } from 'playwright'
+import { runE2EJourneys } from '../../tools/host/e2e-journeys.mjs'
+import { runHostCli } from '../../tools/host/operation-effect.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const PORT = process.env.E2E_JOURNEYS_PORT ? Number(process.env.E2E_JOURNEYS_PORT) : 4184
@@ -26,20 +26,6 @@ const JOURNEY_TIMEOUT_MS = 20_000
 
 function ensure(condition, message) {
   if (!condition) throw new Error(message)
-}
-
-async function waitForServer(timeoutMs = SERVER_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(BASE_URL)
-      if (response.ok) return
-    } catch {
-      // The bounded poll continues until Vite is accepting connections.
-    }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 100))
-  }
-  throw new Error('e2e journeys server did not become ready')
 }
 
 async function waitForPaint(page) {
@@ -223,81 +209,19 @@ async function workspaceSelectionSurvivesReload(context) {
   return { journey: 'workspace-persistence-reload', workspace: afterReload?.trim() ?? '' }
 }
 
-const server = process.env.E2E_JOURNEYS_BASE_URL
-  ? null
-  : spawn(
-      'bun',
-      [
-        'run',
-        '--cwd',
-        'apps/web',
-        'preview',
-        '--',
-        '--host',
-        '127.0.0.1',
-        '--port',
-        String(PORT),
-        '--strictPort',
-      ],
-      {
-        cwd: ROOT,
-        detached: true,
-        stdio: 'ignore',
-      }
-    )
-
-mkdirSync(dirname(EVIDENCE_DIRECTORY), { recursive: true })
-mkdirSync(EVIDENCE_DIRECTORY, { recursive: true })
-
-let browser
-const journeys = []
-try {
-  await waitForServer()
-  browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 900 },
-    reducedMotion: 'reduce',
+await runHostCli((signal) =>
+  runE2EJourneys({
+    root: ROOT,
+    port: PORT,
+    baseUrl: BASE_URL,
+    externalServer: Boolean(process.env.E2E_JOURNEYS_BASE_URL),
+    evidenceDirectory: EVIDENCE_DIRECTORY,
+    serverTimeoutMs: SERVER_TIMEOUT_MS,
+    launchBrowser: () => chromium.launch({ headless: true }),
+    searchProducesAnswerWithEvidence,
+    openDocumentAndCopyCitation,
+    approveMemoryCandidate,
+    workspaceSelectionSurvivesReload,
+    signal,
   })
-
-  // Isolated contexts keep localStorage/clipboard state from leaking between
-  // journeys; persistence intentionally reloads inside its own journey.
-  journeys.push(await searchProducesAnswerWithEvidence(context))
-  journeys.push(await openDocumentAndCopyCitation(context))
-  journeys.push(
-    await approveMemoryCandidate(
-      await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
-    )
-  )
-  journeys.push(
-    await workspaceSelectionSurvivesReload(
-      await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
-    )
-  )
-
-  const evidence = {
-    generated_at: new Date().toISOString(),
-    base_url: BASE_URL,
-    journeys,
-    passed: journeys.length === 4,
-  }
-  writeFileSync(
-    resolve(EVIDENCE_DIRECTORY, 'e2e-journeys.json'),
-    `${JSON.stringify(evidence, null, 2)}\n`
-  )
-  console.log(`e2e journeys passed: ${journeys.map((entry) => entry.journey).join(', ')}`)
-} catch (error) {
-  writeFileSync(
-    resolve(EVIDENCE_DIRECTORY, 'e2e-journeys.json'),
-    `${JSON.stringify({ error: String(error), journeys }, null, 2)}\n`
-  )
-  throw error
-} finally {
-  await browser?.close()
-  if (server) {
-    try {
-      process.kill(-server.pid)
-    } catch {
-      // The server may have already exited; cleanup is best-effort.
-    }
-  }
-}
+)

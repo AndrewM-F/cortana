@@ -8,6 +8,8 @@ import {
   r2Store,
   releaseDocument,
 } from './github-daily-feed.mjs'
+import { advanceGithubDailyEffect, publicFeedEffect } from '../../tools/host/github-daily-feed.mjs'
+import { runHostOperation } from '../../tools/host/operation-effect.mjs'
 
 const sha = (text) => createHash('sha256').update(text).digest('hex')
 const descriptor = '{"signed":"daily"}'
@@ -204,4 +206,127 @@ test('the public reader asks adea.dev without following redirects', async () => 
   assert.deepEqual(seen, [
     ['https://adea.dev/releases/cortana/v0.96.0/release.json', 'error', 'bytes=0-0'],
   ])
+})
+
+test('interrupting a blocked public read aborts it without moving Daily', async () => {
+  const store = memoryStore()
+  const started = Promise.withResolvers()
+  let aborted = false
+  const readPublicEffect = publicFeedEffect(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        started.resolve()
+        init.signal.addEventListener(
+          'abort',
+          () => {
+            aborted = true
+            reject(new Error('aborted'))
+          },
+          { once: true }
+        )
+      })
+  )
+  const controller = new AbortController()
+  const running = runHostOperation(
+    advanceGithubDailyEffect({
+      app: 'cortana',
+      tag,
+      sourceSha: source,
+      publishedAt: at,
+      assets,
+      store,
+      readPublicEffect,
+    }),
+    { signal: controller.signal }
+  )
+  await started.promise
+  controller.abort()
+  await assert.rejects(running)
+  assert.equal(aborted, true)
+  assert.equal(store.objects['cortana/channels/daily.json'], undefined)
+})
+
+test('interruption waits for an in-flight store write before returning', async () => {
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  let settled = false
+  const store = {
+    async read() {
+      return null
+    },
+    async write() {
+      started.resolve()
+      await finish.promise
+      settled = true
+    },
+  }
+  const controller = new AbortController()
+  const running = runHostOperation(
+    advanceGithubDailyEffect({
+      app: 'cortana',
+      tag,
+      sourceSha: source,
+      publishedAt: at,
+      assets,
+      store,
+      readPublicEffect: publicFeedEffect(),
+    }),
+    { signal: controller.signal }
+  )
+  await started.promise
+  let returned = false
+  void running.then(
+    () => (returned = true),
+    () => (returned = true)
+  )
+  controller.abort()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(returned, false)
+  finish.resolve()
+  await assert.rejects(running)
+  assert.equal(settled, true)
+})
+
+test('interruption during the Daily update waits for its readback', async () => {
+  const store = memoryStore()
+  const originalWrite = store.write
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  let readBack = false
+  const originalRead = store.read
+  store.read = async (key) => {
+    if (key === 'cortana/channels/daily.json' && store.objects[key]) readBack = true
+    return originalRead(key)
+  }
+  store.write = async (key, text) => {
+    if (key === 'cortana/channels/daily.json') {
+      started.resolve()
+      await finish.promise
+    }
+    return originalWrite(key, text)
+  }
+  const controller = new AbortController()
+  const running = runHostOperation(
+    advanceGithubDailyEffect({
+      app: 'cortana',
+      tag,
+      sourceSha: source,
+      publishedAt: at,
+      assets,
+      store,
+      readPublic: publicFrom(store),
+      log: () => {},
+      attempts: 1,
+    }),
+    { signal: controller.signal }
+  )
+  await started.promise
+  controller.abort()
+  finish.resolve()
+  await running.catch(() => {})
+  assert.equal(readBack, true)
+  assert.equal(
+    store.objects['cortana/channels/daily.json'],
+    store.objects[`cortana/${tag}/release.json`]
+  )
 })
