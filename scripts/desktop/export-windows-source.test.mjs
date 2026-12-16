@@ -194,6 +194,7 @@ test('kills the Linux process group and settles when an inherited pipe never clo
   }
   const spawnOptions = []
   const groupSignals = []
+  let liveGroup = true
   const error = await runGit('git-fixture', ['bundle', 'create'], {
     cwd: '/tmp',
     timeoutMs: 5,
@@ -203,9 +204,16 @@ test('kills the Linux process group and settles when an inherited pipe never clo
       spawnOptions.push(options)
       return child
     },
+    groupHasLiveMembers: async (pid) => {
+      assert.equal(pid, child.pid)
+      return liveGroup
+    },
     killProcessGroup: (pid, signal) => {
       groupSignals.push({ pid, signal })
+      assert.equal(signal, 'SIGKILL')
+      liveGroup = false
       child.emit('exit', null, signal)
+      return true
     },
   }).then(
     () => assert.fail('a timed out Git command must fail'),
@@ -215,6 +223,7 @@ test('kills the Linux process group and settles when an inherited pipe never clo
   assert.match(error.message, /timed out/)
   assert.equal(spawnOptions[0].detached, true)
   assert.deepEqual(groupSignals, [{ pid: -child.pid, signal: 'SIGKILL' }])
+  assert.equal(liveGroup, false)
   assert.equal(child.stdout.destroyed, true)
   assert.equal(child.stderr.destroyed, true)
 })
