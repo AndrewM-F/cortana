@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.96.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.0...v0.96.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @adea-ai/ui to v0.181.6 ([f95c96f](https://gitlab.com/adea-ai/ade/cortana/commit/f95c96fc3857fa511972245bd3d8bf414c813281))
+* **web:** adopt shared UI feedback without growing the bundle ([b4a8e41](https://gitlab.com/adea-ai/ade/cortana/commit/b4a8e41bfe8ba003ca9b0458ba725e4575187fd5))
+
+
+### Tests
+
+* **release:** model Windows export process-group liveness ([109e89b](https://gitlab.com/adea-ai/ade/cortana/commit/109e89b613a4ad8370faac68dc6fea7af3185168))
+
+
+### Maintenance
+
+* **tooling:** complete Effect host migration ([9fdfed5](https://gitlab.com/adea-ai/ade/cortana/commit/9fdfed5a027fcdabe4d1e3a9c0efe7acb696f2c9))
+
 ## [0.96.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.95.16...v0.96.0) (2026-12-15)
 
 
