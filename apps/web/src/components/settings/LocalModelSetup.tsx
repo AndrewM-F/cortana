@@ -237,9 +237,9 @@ export default function LocalModelSetup(props: {
           Check recommended models
         </ActionButton>
       </div>
-      <Show when={props.dirty}>
-        <p role="status">Save or discard your settings changes before setting up models.</p>
-      </Show>
+      <p role="status" class="min-h-lh">
+        {props.dirty ? 'Save or discard your settings changes before setting up models.' : ''}
+      </p>
       <Show when={report()} keyed>
         {(info) => (
           <p>
@@ -250,9 +250,11 @@ export default function LocalModelSetup(props: {
           </p>
         )}
       </Show>
-      <Show when={report() && choices().length === 0}>
-        <p role="status">No supported local pair fits this computer and the signed catalog.</p>
-      </Show>
+      <p role="status" class="min-h-lh">
+        {report() && choices().length === 0
+          ? 'No supported local pair fits this computer and the signed catalog.'
+          : ''}
+      </p>
       <For each={choices()}>
         {(stack) => (
           <ListRow
@@ -347,9 +349,9 @@ export default function LocalModelSetup(props: {
           </ActionButton>
         )}
       </Show>
-      <Show when={message() || busy()}>
-        <p role="status">{message() || 'Checking recommended models…'}</p>
-      </Show>
+      <p role="status" class="min-h-lh">
+        {message() || (busy() ? 'Checking recommended models…' : '')}
+      </p>
     </SettingsSection>
   )
 }

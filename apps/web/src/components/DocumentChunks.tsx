@@ -124,14 +124,13 @@ export default function DocumentChunks(props: {
       <Heading as="h2" size="subsection">
         Indexed chunks
       </Heading>
-      <Show when={loading()}>
-        <p role="status">Loading indexed chunks…</p>
-      </Show>
-      <Show when={!page() && !loading()}>
+      <Show when={!page()}>
         <ActionButton
           size="sm"
           variant="secondary"
           tooltip="Read the document’s stored retrieval chunks"
+          busy={loading()}
+          busyLabel="Loading indexed chunks…"
           onClick={() => void load(props.id, props.citedChunk)}
         >
           Show indexed chunks
@@ -190,7 +189,8 @@ export default function DocumentChunks(props: {
                 size="sm"
                 variant="secondary"
                 tooltip="Read the next page of stored chunks"
-                disabled={loading()}
+                busy={loading()}
+                busyLabel="Loading indexed chunks…"
                 onClick={() => void load(props.id, undefined, true)}
               >
                 Load more chunks
