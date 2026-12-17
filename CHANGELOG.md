@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.96.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.1...v0.96.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([7f58fa3](https://gitlab.com/adea-ai/ade/cortana/commit/7f58fa388c9d0b5163aef8e719e7b29db0f39836))
+* nightly repair of unit ([00a1a74](https://gitlab.com/adea-ai/ade/cortana/commit/00a1a74007076fd9d795090fee63750cf1c6373a))
+
 ## [0.96.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.0...v0.96.1) (2026-12-16)
 
 
