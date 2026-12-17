@@ -52,20 +52,11 @@ function runGitEffect(command, args, options) {
       killProcessGroup = process.kill,
       groupHasLiveMembers,
     } = options
-    /** @type {typeof process.kill} */
-    const probeGroup = (pid, signal) => {
-      if (killProcessGroup(pid, signal) === false) {
-        const error = /** @type {NodeJS.ErrnoException} */ (new Error('process group absent'))
-        error.code = 'ESRCH'
-        throw error
-      }
-      return true
-    }
     /** @param {number} pid */
     const groupAlive = (pid) =>
       groupHasLiveMembers
         ? hostNative(() => groupHasLiveMembers(pid)).pipe(Effect.catch(() => Effect.succeed(true)))
-        : groupHasLiveMembersEffect(pid, { platform, kill: probeGroup })
+        : groupHasLiveMembersEffect(pid, { platform })
     const owner = yield* Effect.acquireRelease(
       hostSync(() => {
         let child
