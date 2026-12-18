@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun check && bun ../../scripts/checks/check-web-ui-contract.mjs && bun ../../scripts/tooling/run-with-defaults.mjs NODE_ENV=production -- vite build && bun ../../scripts/checks/check-web-bundle-budget.mjs",
+    "build": "bun check && bun ../../scripts/checks/check-web-ui-contract.ts && bun ../../scripts/tooling/run-with-defaults.ts NODE_ENV=production -- vite build && bun ../../scripts/checks/check-web-bundle-budget.ts",
     "dev": "vite",
     "preview": "vite preview",
     "typecheck": "bun check --no-pretty && bun check --no-pretty -p tsconfig.node.json"

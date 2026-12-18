@@ -31,7 +31,7 @@ import uuid
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RENDERER = os.path.join(HERE, "render-all.mjs")
+RENDERER = os.path.join(HERE, "render-all.ts")
 WIDTH, HEIGHT = 1440, 900
 TOOL = "render_run/3"
 ASSETS = os.path.join(HERE, "assets")

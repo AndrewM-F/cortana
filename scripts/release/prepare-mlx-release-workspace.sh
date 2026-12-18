@@ -4,7 +4,7 @@
 # The identity is GitLab's: this project, gitlab.com, a protected tag, and the pipeline, iid and job
 # ids the sealed receipt binds the runtime to. The daily job that consumes the workspace runs in the
 # same pipeline, so the ids match by construction; a workspace from any other pipeline is refused by
-# scripts/release/mlx-handoff.mjs.
+# scripts/release/mlx-handoff.ts.
 #
 # Writes the sealed tree to $CORTANA_MLX_EXPORT (default /tmp/cortana-mlx-export), which the job
 # turns into its artifact.
@@ -62,14 +62,14 @@ printf '%s  %s\n' aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c97
 /usr/bin/tar -xzf "$work/node.tar.gz" -C "$work" --strip-components=1 node-v26.13.1-darwin-arm64/bin/node
 node="$work/bin/node"
 "${clean[@]}" "$node" -e 'if (process.arch !== "arm64" || process.platform !== "darwin" || process.version !== "v26.13.1") process.exit(1)'
-"${clean[@]}" CORTANA_MLX_PINNED_MACRO_APPROVAL=1 "$node" scripts/release/stage-mlx-runtime.mjs build "$PWD" "$work/verified"
+"${clean[@]}" CORTANA_MLX_PINNED_MACRO_APPROVAL=1 "$node" scripts/release/stage-mlx-runtime.ts build "$PWD" "$work/verified"
 exec="$work/verified/mlx/mlx-embeddings"
 metal="$work/verified/mlx/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
 [[ "$(/usr/bin/xcrun lipo -archs "$exec")" == arm64 ]] || refuse 'MLX executable is not arm64-only'
 /usr/bin/xcrun vtool -show-build "$exec" | grep -Eq 'platform[[:space:]]+MACOS$'
 [[ "$(LC_ALL=C dd if="$metal" bs=4 count=1 2>/dev/null)" == MTLB ]] || refuse 'default.metallib is not a Metal library'
-"${clean[@]}" "$node" scripts/release/verify-mlx-handshake.mjs "$exec"
-"${clean[@]}" "$node" scripts/release/mlx-handoff.mjs seal "$PWD" "$work/verified"
+"${clean[@]}" "$node" scripts/release/verify-mlx-handshake.ts "$exec"
+"${clean[@]}" "$node" scripts/release/mlx-handoff.ts seal "$PWD" "$work/verified"
 export_root=${CORTANA_MLX_EXPORT:-/tmp/cortana-mlx-export}
 [[ ! -e "$export_root" && ! -L "$export_root" ]] || refuse 'export path already exists'
 mkdir -m 700 "$export_root"

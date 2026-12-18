@@ -15,8 +15,8 @@
 set -euo pipefail
 say() { printf '%s\n' "$*"; }
 b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || printf '%s' "$1" | base64 -D; }
-signer="$(cd "$(dirname "$0")" && pwd)/sign-addon-manifest.mjs"
-catalog_signer="$(cd "$(dirname "$0")" && pwd)/sign-model-catalog.mjs"
+signer="$(cd "$(dirname "$0")" && pwd)/sign-addon-manifest.ts"
+catalog_signer="$(cd "$(dirname "$0")" && pwd)/sign-model-catalog.ts"
 need_key() {
   [ -n "${CORTANA_ADDON_SIGNING_KEY_B64:-}" ] || { say "refusing: CORTANA_ADDON_SIGNING_KEY_B64 is not set"; exit 1; }
 }
@@ -33,7 +33,7 @@ case "${1:-}" in
     need_key
     CORTANA_ADDON_SIGNING_KEY="$(b64d "$CORTANA_ADDON_SIGNING_KEY_B64")" bun "$signer" "$tag" "$platform" "$out"
     CORTANA_ADDON_SIGNING_KEY="$(b64d "$CORTANA_ADDON_SIGNING_KEY_B64")" bun "$catalog_signer" "$tag" "$out"
-    bun "$(dirname "$signer")/verify-release-plan.mjs" "$out/upload-plan.json" "$tag" "$platform"
+    bun "$(dirname "$signer")/verify-release-plan.ts" "$out/upload-plan.json" "$tag" "$platform"
     ;;
   *) say "usage: desktop-release-hooks.sh preflight|extend-plan ..."; exit 2 ;;
 esac

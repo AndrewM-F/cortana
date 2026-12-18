@@ -1,5 +1,5 @@
 import { stageAppVoiceHelpers } from '@adea-ai/app-framework/voice-build'
-import { writeVoiceReceipt } from '../../../tools/host/stage-voice.mjs'
+import { writeVoiceReceipt } from '../../../tools/host/stage-voice.ts'
 
 const [raw] = process.argv.slice(2)
 if (!raw) throw new Error('Voice staging options are required')

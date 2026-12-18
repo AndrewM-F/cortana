@@ -7,7 +7,7 @@
 #
 # `cargo metadata` runs with --locked, so it never rewrites Cargo.lock.
 #
-# A report that cannot be written (the output did not add up, see scripts/ci/libtest-junit.mjs) fails
+# A report that cannot be written (the output did not add up, see scripts/ci/libtest-junit.ts) fails
 # the job even when the tests passed: a qualification run must not lose a test silently.
 set -u
 
@@ -39,7 +39,7 @@ status=${PIPESTATUS[0]}
 
 converted=0
 cargo metadata --no-deps --locked --format-version 1 ${manifest[@]+"${manifest[@]}"} > "$work/metadata.json" &&
-  node "$(dirname "$0")/libtest-junit.mjs" "$work/output.log" "$work/metadata.json" \
+  node "$(dirname "$0")/libtest-junit.ts" "$work/output.log" "$work/metadata.json" \
     "$CORTANA_JUNIT_DIR/$report_name.xml" "$PWD" || converted=$?
 
 if [ "$status" -ne 0 ]; then exit "$status"; fi
