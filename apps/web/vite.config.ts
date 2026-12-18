@@ -22,7 +22,7 @@ import {
   resolveFontDirectories,
   vitePathExists,
   writeClientAssets,
-} from '../../tools/host/vite-build.mjs'
+} from '../../tools/host/vite-build.ts'
 
 import { themeBootSource } from './src/themeBoot.ts'
 import { poolStaticStrings } from './tooling/pool-static-strings.ts'

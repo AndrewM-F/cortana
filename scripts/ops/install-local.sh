@@ -22,7 +22,7 @@ cd "$repo_dir"
 bun install --frozen-lockfile
 binary_source="$(
   cargo build --release --locked --bin cortana --message-format=json-render-diagnostics |
-    bun scripts/ops/cargo-executable.mjs
+    bun scripts/ops/cargo-executable.ts
 )"
 bun run build
 

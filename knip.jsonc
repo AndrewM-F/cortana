@@ -5,9 +5,9 @@
   // reported.
   "workspaces": {
     ".": {
-      "entry": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
-      "project": ["scripts/**/*.{mjs,ts}", "design/**/*.{mjs,js}", "!design/b1-canvas/project/**"],
-      // scripts/tooling/run-lint.mjs (`bun run lint`) runs the oxlint binary. The
+      "entry": ["scripts/**/*.ts", "design/**/*.{ts,mjs,js}", "!design/b1-canvas/project/**"],
+      "project": ["scripts/**/*.ts", "design/**/*.{ts,mjs,js}", "!design/b1-canvas/project/**"],
+      // scripts/tooling/run-lint.ts (`bun run lint`) runs the oxlint binary. The
       // Solid compiler is loaded by the @adea-ai/ui/testing/solid-transform
       // test preload (bunfig.toml).
       "ignoreDependencies": ["oxlint", "@solidjs/compiler"],
@@ -15,7 +15,7 @@
     "apps/web": {
       "entry": ["tooling/**/*.ts"],
       "project": ["src/**/*.{ts,tsx,css}", "tooling/**/*.ts"],
-      // scripts/checks/check-web-ui-contract.mjs requires the published themes
+      // scripts/checks/check-web-ui-contract.ts requires the published themes
       // package as a direct dependency of the web app. ui-sdk is installed for
       // its docs, which AGENTS.md points to, and is not imported yet.
       "ignoreDependencies": ["@adea-ai/themes", "@ui-sdk/core", "@ui-sdk/solid"],
@@ -29,29 +29,14 @@
     },
   },
   "ignoreIssues": {
-    // scripts/checks/wire-schema-contract.test.mjs finds each hand-mirrored wire type
+    // scripts/checks/wire-schema-contract.test.ts finds each hand-mirrored wire type
     // (IngestionStatus among them) by its `export type X = {` text, so the
     // types in this file stay exported even when no module imports them.
     "apps/web/src/types.ts": ["types"],
     // The central desktop lifecycle suite imports this host boundary directly.
-    "tools/host/desktop-stage.mjs": ["exports"],
-    "tools/host/stage-desktop.mjs": ["exports"],
+    "tools/host/desktop-stage.ts": ["exports"],
+    "tools/host/stage-desktop.ts": ["exports"],
   },
-  // TypeScript resolves this declaration for the desktop staging adapter; Knip follows the JS implementation.
-  "ignore": [
-    "tools/host/stage-native-runtime.d.mts",
-    "tools/host/voice-archive.d.mts",
-    "tools/host/stage-voice.d.mts",
-    "tools/host/desktop-stage.d.mts",
-    "tools/host/stage-desktop.d.mts",
-    "tools/host/desktop-build-command.d.mts",
-    "tools/host/vite-build.d.mts",
-    "tools/host/hosted-intel-voice.d.mts",
-    "tools/host/hosted-preview-smoke.d.mts",
-    "tools/host/desktop-smoke.d.mts",
-    "tools/host/desktop-smoke-discovery.d.mts",
-    "tools/host/mac-installer-handoff.d.mts",
-  ],
   // External Python runner and macOS Swift compiler used by build scripts.
   "ignoreBinaries": ["uv"],
 }

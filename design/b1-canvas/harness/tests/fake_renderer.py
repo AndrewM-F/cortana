@@ -1,4 +1,4 @@
-# Stand-in for render-all.mjs used only by test_harness.py. It writes solid-colour PNGs whose colour
+# Stand-in for render-all.ts used only by test_harness.py. It writes solid-colour PNGs whose colour
 # depends on each board's source bytes, so an edited board changes its pixels. FAKE_MODE selects a behaviour:
 #   ok              normal run
 #   crash           exit 1 before writing anything

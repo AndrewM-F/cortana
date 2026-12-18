@@ -10,7 +10,7 @@
  *   build/native-runtimes <- the verified archive for the target's native runtime
  *   build/cortana-connectors <- the connector workspace (pyproject.toml and
  *                      src/cortana), written by
- *                      scripts/desktop/prepare-desktop-resources.mjs; the bridge's
+ *                      scripts/desktop/prepare-desktop-resources.ts; the bridge's
  *                      installer builds the connector environment from it
  *   build/update-helper.js <- the framework's post-exit update helper, which
  *                      the updater runs to swap in a staged update
@@ -25,13 +25,13 @@
  */
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stageVoice } from '../../../tools/host/stage-voice.mjs'
+import { stageVoice } from '../../../tools/host/stage-voice.ts'
 import { BRIDGE_NAME, CLI_NAME } from '../src/bun/bridge'
 import { recentChangelog } from '../src/bun/changelog'
 import { builtExecutable } from './cargo-executable'
 import { nativeArchivePin } from './stage-native-runtime'
-import { runDesktopStageCli } from '../../../tools/host/stage-desktop.mjs'
-import { shouldImportMlxRelease } from '../../../scripts/release/mlx-handoff.mjs'
+import { runDesktopStageCli } from '../../../tools/host/stage-desktop.ts'
+import { shouldImportMlxRelease } from '../../../scripts/release/mlx-handoff.ts'
 
 const extra = process.argv.slice(2).filter((argument) => argument !== '--release')
 if (extra.length) throw new Error(`Unknown arguments: ${extra.join(' ')}`)

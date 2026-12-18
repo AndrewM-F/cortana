@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { hostedDesktopIdentity } from '../../../scripts/release/hosted-desktop-build.mjs'
+import { hostedDesktopIdentity } from '../../../scripts/release/hosted-desktop-build.ts'
 import {
   intelVoiceLockHash,
   runHostedIntelVoiceInputs,
-} from '../../../tools/host/hosted-intel-voice.mjs'
+} from '../../../tools/host/hosted-intel-voice.ts'
 
 export function hostedIntelVoiceInputsAsync(options: {
   release: boolean

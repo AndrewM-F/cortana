@@ -1,6 +1,6 @@
 // This exact candidate check runs only in an admitted, disposable GitHub runner VM.
 import { runHostedMacInstallerSmoke, runSmoke } from '../../apps/desktop-electrobun/scripts/smoke'
-import { runHostedPreviewCli } from '../../tools/host/hosted-preview-smoke.mjs'
+import { runHostedPreviewCli } from '../../tools/host/hosted-preview-smoke.ts'
 
 const [mode, launcher, launchVersion] = process.argv.slice(2)
 await runHostedPreviewCli({

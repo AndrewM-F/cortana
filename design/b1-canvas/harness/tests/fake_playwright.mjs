@@ -1,4 +1,4 @@
-// A stand-in for Playwright, for the render-all capture-order regressions. render-all.mjs loads it through its
+// A stand-in for Playwright, for the render-all capture-order regressions. render-all.ts loads it through its
 // --playwright argument. It records events only as the scenario in FAKE_PW_SCENARIO says, so the tests can place a
 // request event exactly inside the capture. No browser is started.
 //   clean          no events

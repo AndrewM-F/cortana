@@ -15,6 +15,8 @@
     "tooling/generate-ui-tailwind-sources.ts",
     "tooling/pool-static-strings.ts",
     "tooling/pool-static-strings.test.ts",
-    "tooling/ui-tailwind-sources.test.ts"
+    "tooling/ui-tailwind-sources.test.ts",
+    "../../tools/host/vite-build.ts",
+    "../../tools/host/operation-effect.ts"
   ]
 }

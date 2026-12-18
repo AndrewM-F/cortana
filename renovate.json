@@ -3,7 +3,7 @@
   "extends": ["local>88688115"],
   "minimumReleaseAge": "7 days",
   "postUpgradeTasks": {
-    "commands": ["node scripts/release/sync-dependency-evidence.mjs"],
+    "commands": ["node scripts/release/sync-dependency-evidence.ts"],
     "fileFilters": ["bun.lock", "NOTICE", "scripts/release/release-package-pins.json"],
     "executionMode": "branch"
   },

@@ -8,12 +8,12 @@
  *
  * Usage: bun scripts/smoke.ts [--environment=dev|stable] [--timeout-ms=180000]
  */
-import { runDesktopSmoke, runDesktopSmokeCli } from '../../../tools/host/desktop-smoke.mjs'
-import { runSmokeDiscovery } from '../../../tools/host/desktop-smoke-discovery.mjs'
+import { runDesktopSmoke, runDesktopSmokeCli } from '../../../tools/host/desktop-smoke.ts'
+import { runSmokeDiscovery } from '../../../tools/host/desktop-smoke-discovery.ts'
 import {
   macInstallerOpenScript,
   resolveHostedMacBundle,
-} from '../../../tools/host/mac-installer-handoff.mjs'
+} from '../../../tools/host/mac-installer-handoff.ts'
 import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import {

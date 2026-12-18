@@ -92,7 +92,7 @@ jobs:
       - name: Install the locked workspaces
         run: bun install --frozen-lockfile
       - name: Build and measure staged desktop files
-        run: bun scripts/release/hosted-desktop-build.mjs
+        run: bun scripts/release/hosted-desktop-build.ts
       - name: Install and launch the exact unsigned preview installers
         run: bun scripts/release/hosted-preview-smoke.ts
       - name: Encrypt with the exact admitted public recipient

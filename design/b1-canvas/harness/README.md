@@ -11,7 +11,7 @@ raw pixel differences only. It does not establish visual acceptance.
 Build the app in a clean checkout and serve its production build separately. To
 capture the supported synthetic demo Graph states into a new directory:
 
-    node design/b1-canvas/harness/live-reference/graph.mjs <app-checkout> <demo-base-url> <new-output-dir> <chromium>
+    node design/b1-canvas/harness/live-reference/graph.ts <app-checkout> <demo-base-url> <new-output-dir> <chromium>
 
 The helper checks that the served HTML matches the checkout's built index,
 records the app HEAD, framework dependency, browser, viewport and image hashes,
@@ -24,9 +24,9 @@ It does not navigate to canvas boards; render them with `render_run.py`.
 For the two transient Graph states, create an opt-in Vite config in the app
 checkout, start its development server with that config, then capture:
 
-    node design/b1-canvas/harness/live-reference/make-fixture-config.mjs <app-checkout>
+    node design/b1-canvas/harness/live-reference/make-fixture-config.ts <app-checkout>
     # In <app-checkout>/apps/web: bun run dev --config .b1-fixture.config.ts --port 4175 --strictPort
-    node design/b1-canvas/harness/live-reference/graph-transient.mjs <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
+    node design/b1-canvas/harness/live-reference/graph-transient.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
 
 Remove the generated `.b1-fixture.config.ts` after stopping the server. The
 opt-in transform only changes demo Graph pagination during that development
@@ -35,10 +35,10 @@ not modify product source or a production build. Its manifest records the app
 commit, API and fixture hashes, browser, viewport and screenshot hashes. These
 development-server images are candidate references, not visual acceptance.
 
-Knowledge references use the same arguments as `graph.mjs`:
+Knowledge references use the same arguments as `graph.ts`:
 
-    node design/b1-canvas/harness/live-reference/knowledge.mjs <app-checkout> <demo-base-url> <new-output-dir> <chromium>
-    node design/b1-canvas/harness/live-reference/knowledge.mjs <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium> --fixture
+    node design/b1-canvas/harness/live-reference/knowledge.ts <app-checkout> <demo-base-url> <new-output-dir> <chromium>
+    node design/b1-canvas/harness/live-reference/knowledge.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium> --fixture
 
 The second command uses the generated opt-in development config. Its
 serve-only fixture supplies synthetic document metadata, truncation, loading,
@@ -51,7 +51,7 @@ claiming coverage. Other states still need appropriate fixtures and review.
 
 Agent Tools and Conversations candidates use the same fixture development server:
 
-    node design/b1-canvas/harness/live-reference/utility.mjs <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
+    node design/b1-canvas/harness/live-reference/utility.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
 
 This exercises demo answers and context retrieval, including explicitly held
 and failed requests. Copy-success and copy-failure states use a synthetic
@@ -61,7 +61,7 @@ errors. These captures do not qualify production native behavior or canvas visua
 
 Settings Sources, Workspaces, Access, Ingestion, Embedding and Query candidates use:
 
-    node design/b1-canvas/harness/live-reference/settings.mjs <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
+    node design/b1-canvas/harness/live-reference/settings.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
 
 The generated development config supplies opt-in synthetic settings, source job
 and Discord channel data. The Discord discovery fixture returns local synthetic
@@ -74,9 +74,9 @@ remain state-checked candidates, not proof of native or visual acceptance.
 
 To refresh the guided Embedding setup references, start a separate fixture server:
 
-    node design/b1-canvas/harness/live-reference/make-fixture-config.mjs <app-checkout> --guided
+    node design/b1-canvas/harness/live-reference/make-fixture-config.ts <app-checkout> --guided
     # In <app-checkout>/apps/web: bun run dev --config .b1-guided.config.ts --port 4175 --strictPort
-    node design/b1-canvas/harness/live-reference/settings.mjs <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium> --guided
+    node design/b1-canvas/harness/live-reference/settings.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium> --guided
 
 The capture checks recommendation, pair selection, both license controls, install approval,
 download progress, cancellation, verification, activation approval, index conflict and Services.
@@ -127,7 +127,7 @@ The suite covers: stale-directory refusal, a crashed renderer, error reports wit
 undersized boards, a board with no report, a missing declared board, incomplete boards (refused by default,
 manifested only with `--allow-incomplete`, excluded by compare), live and snapshot source changes during a
 render, a failed rerun that cannot be compared against a good run, tampered PNGs, legacy and allowlisted
-baselines, input mismatch, and the real `render-all.mjs` refusals. `RealBrowserTests` run the real renderer in
+baselines, input mismatch, and the real `render-all.ts` refusals. `RealBrowserTests` run the real renderer in
 Chromium on fixture boards with a missing image, font, stylesheet, and an external stylesheet; they check that
 each is incomplete and that the clean board is not. Set `HARNESS_CHROME` and `HARNESS_PLAYWRIGHT` to override
 the default paths. `tests/fake_renderer.py` stands in for the browser in the other tests.

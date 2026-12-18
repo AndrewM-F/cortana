@@ -11,12 +11,12 @@ import { hostedIntelVoiceInputs, hostedIntelVoiceInputsAsync } from './hosted-in
 import { verifyArchivedVoiceHelpers } from '@adea-ai/app-framework/voice-build'
 import { buildPatchedWindowsInstaller } from '@adea-ai/app-framework/windows-extractor-build'
 import { join } from 'node:path'
-import { verifyVoiceArchive as runVoiceArchiveGate } from '../../../tools/host/voice-archive.mjs'
+import { verifyVoiceArchive as runVoiceArchiveGate } from '../../../tools/host/voice-archive.ts'
 import { appConfig } from '../src/app-config'
 import {
   runDesktopBuildCli,
   runDesktopBuildCommand,
-} from '../../../tools/host/desktop-build-command.mjs'
+} from '../../../tools/host/desktop-build-command.ts'
 
 export async function buildDesktop(
   options: {

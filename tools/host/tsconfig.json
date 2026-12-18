@@ -1,12 +1,13 @@
 {
   "compilerOptions": {
-    "allowJs": true,
-    "checkJs": true,
     "strict": true,
     "noEmit": true,
     "target": "ES2024",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
     "types": ["node", "bun"],
     "skipLibCheck": true,
     "plugins": [
@@ -26,6 +27,6 @@
       }
     ]
   },
-  "include": ["**/*.mjs"],
+  "include": ["**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

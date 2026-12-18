@@ -1,4 +1,4 @@
-import { stageNativeRuntime as stageNativeRuntimeHost } from '../../../tools/host/stage-native-runtime.mjs'
+import { stageNativeRuntime as stageNativeRuntimeHost } from '../../../tools/host/stage-native-runtime.ts'
 import registry from '../../../packaging/runtimes/registry-v1.json'
 
 type ArchivePin = { name: string; url: string; size_bytes: number; sha256: string }

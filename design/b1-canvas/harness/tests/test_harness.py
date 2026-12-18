@@ -1,7 +1,7 @@
 # Regression tests for the fail-closed render and compare harness.
 # Most tests run render_run.py with a fake renderer (no browser), so they check the harness logic itself:
 # a failed, partial, incomplete or drifted run must never leave a manifest that a later compare would accept,
-# and stale PNGs must never be reused. The RealBrowserTests run the real render-all.mjs in Chromium against
+# and stale PNGs must never be reused. The RealBrowserTests run the real render-all.ts in Chromium against
 # fixture boards with a missing image, font and stylesheet; they are skipped when no browser is installed.
 #
 # Run: python3 -m unittest discover -s design/b1-canvas/harness/tests -v
@@ -320,11 +320,11 @@ class RenderRunTests(unittest.TestCase):
         self.assertIn("REFUSED", res.stdout)
 
 
-RENDER_ALL = os.path.join(HARNESS, "render-all.mjs")
+RENDER_ALL = os.path.join(HARNESS, "render-all.ts")
 
 
 class RealRendererChecksTests(unittest.TestCase):
-    """The real render-all.mjs refuses before it starts a browser: stale directories and missing boards."""
+    """The real render-all.ts refuses before it starts a browser: stale directories and missing boards."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="harness-node-")
@@ -903,13 +903,13 @@ class PublicAssetTests(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
-RENDER_ALL = os.path.join(HARNESS, "render-all.mjs")
+RENDER_ALL = os.path.join(HARNESS, "render-all.ts")
 FAKE_PLAYWRIGHT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_playwright.mjs")
 
 
-@unittest.skipUnless(shutil.which("node"), "node is required to run render-all.mjs")
+@unittest.skipUnless(shutil.which("node"), "node is required to run render-all.ts")
 class RenderAllCaptureOrderTests(unittest.TestCase):
-    """Event-order regressions for render-all.mjs, driven through the real script with a fake Playwright.
+    """Event-order regressions for render-all.ts, driven through the real script with a fake Playwright.
 
     A request that fails or starts while the screenshot is taken must still make its board incomplete. The old
     script read its reasons before the capture, so these boards were reported as rendered.
