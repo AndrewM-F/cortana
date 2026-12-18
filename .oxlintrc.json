@@ -103,7 +103,8 @@
     "adea/shortcut-in-tooltip": "error",
     "adea/icon-button-size": "error",
     "adea/loading-indicators": "error",
-    "adea/overlay-bounds": "error"
+    "adea/overlay-bounds": "error",
+    "adea/title-first-rows": "error"
   },
   "overrides": [],
   "ignorePatterns": [
