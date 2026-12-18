@@ -112,7 +112,6 @@
     "coverage/**",
     "target/**",
     "design/b1-canvas/project/support.js",
-    "design/b1-canvas/harness/legacy/**",
-    "design/b1-canvas/harness/kn-main-capture.mjs"
+    "design/b1-canvas/harness/legacy/**"
   ]
 }
