@@ -1,5 +1,6 @@
 import { runtimeExecutable } from '@adea-ai/app-framework/toolchain-identity'
 import { Effect } from 'effect'
+import { isAbsolute } from 'node:path'
 import { runCiProcessEffect } from './ci-process.ts'
 import { hostSync, runHostOperation } from './operation-effect.ts'
 
@@ -16,7 +17,13 @@ function orchCommandEffect(args: string[]) {
       process.env.ORCH_TOOLCHAIN = expected
       delete process.env.FORCE_COLOR
     })
-    const executable = yield* hostSync(() => runtimeExecutable('bun')).pipe(
+    const executable = yield* hostSync(() => {
+      const resolved = runtimeExecutable('bun')
+      // A bare command name would let Windows search CWD before PATH when spawned.
+      if (!isAbsolute(resolved))
+        throw new Error(`\`bun\` resolved to a non-absolute path: ${resolved}`)
+      return resolved
+    }).pipe(
       Effect.catch((failure) =>
         Effect.sync(() => {
           console.error(
