@@ -23,16 +23,24 @@ test('a preview tag cannot select any legacy R2, mirror or Stable job', () => {
 })
 
 test('release routing is pinned without setting any project arming flags in source', () => {
-  const release = ci.include.find(({ file }) => file.includes('templates/release.yml'))
-  assert.deepEqual(release.file, ['templates/release.yml', 'templates/desktop-github-preview.yml'])
-  assert.equal(release.project, '$ADEA_FACTORY_CI_TEMPLATES_PROJECT')
+  const findOnlyInclude = (expected: string) => {
+    const matches = ci.include.filter(({ file }) => [file].flat().includes(expected))
+    assert.equal(matches.length, 1, expected)
+    assert.equal(matches[0].file, expected)
+    assert.equal(matches[0].project, '$ADEA_FACTORY_CI_TEMPLATES_PROJECT')
+    return matches[0]
+  }
+  const release = findOnlyInclude('templates/release.yml')
+  const preview = findOnlyInclude('templates/desktop-github-preview.yml')
   const route = ci.include.find(({ file }) => file === 'templates/factory-route.yml')
   assert.ok(route, 'the shared runtime route must be present')
   assert.equal(route.project, release.project)
   assert.equal(route.ref, 'ef5cc9fb432a9df1bd1682b886f26ff8474364a1')
-  const reviewedPublishTemplate = '19c146aae7824b16e5cbf8c41b7f1d118c8c3463'
+  const reviewedReleaseTemplate = '19c146aae7824b16e5cbf8c41b7f1d118c8c3463'
+  const reviewedPublishTemplate = 'bc03c161241909ef1af794821063a711f2a6a6eb'
   const reviewedRuntimeHelper = '14d49bd42360a8630b8cc176d5c5ffed89364deb'
-  assert.equal(release.ref, reviewedPublishTemplate)
+  assert.equal(release.ref, reviewedReleaseTemplate)
+  assert.equal(preview.ref, reviewedPublishTemplate)
   assert.equal(ci.release.variables.RELEASE_TOOLING_REF, reviewedRuntimeHelper)
   assert.ok(
     ci.release.script.some(
