@@ -134,6 +134,7 @@ function remote(options = {}) {
         if (path.startsWith('/releases/tags/')) return row?.draft === false ? row : null
         if (path.startsWith('/releases?')) return row ? [row] : []
         if (method === 'POST') {
+          expect(body).toMatchObject({ name: tag, prerelease: true, make_latest: 'false' })
           row = { ...body, id: 9 }
           return row
         }

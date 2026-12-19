@@ -138,7 +138,7 @@ export function mirrorPublishEffect(input: MirrorEffectOptions) {
       known ??
       ((yield* gh('POST', '/releases', {
         tag_name: tag,
-        name: preview ? `Cortana ${tag} Unsigned Preview` : `Cortana ${tag} Daily`,
+        name: tag,
         body,
         draft: true,
         prerelease: true,
