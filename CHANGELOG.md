@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.96.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.2...v0.96.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** adopt UI 0.181.13 with title-first lint ([e7846bd](https://gitlab.com/adea-ai/ade/cortana/commit/e7846bd0c72b1af524a3afa5eb8b0b65a99f2f55))
+* **deps:** update adea-ai design system ([bef063d](https://gitlab.com/adea-ai/ade/cortana/commit/bef063d7b75a9e1bc6c99c0d71e9f7f10baea1f3))
+* **deps:** update adea-ai design system ([60d829b](https://gitlab.com/adea-ai/ade/cortana/commit/60d829b329d2e225002c83815ad7e522004a67e8))
+* **deps:** update dependency @adea-ai/ui to v0.181.14 ([607b2dd](https://gitlab.com/adea-ai/ade/cortana/commit/607b2dd2f2307908fcf5d50ef4d94c3b963f0aa9))
+* **deps:** update dependency @adea-ai/ui to v0.181.9 ([331bfcb](https://gitlab.com/adea-ai/ade/cortana/commit/331bfcbaa9529cff33d34303126bf409167120da))
+* nightly repair of the evidence check ([f9af9ab](https://gitlab.com/adea-ai/ade/cortana/commit/f9af9ab6e9d60543e44838dc4d34947d87932294))
+
+
+### Maintenance
+
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.10 ([078ca96](https://gitlab.com/adea-ai/ade/cortana/commit/078ca9696134eb39c715b170bde7410c77488ecb))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.11 ([28a05ad](https://gitlab.com/adea-ai/ade/cortana/commit/28a05ad5ae2481ab7537e38992ae9b01c4ba509c))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.12 ([6fcd7c1](https://gitlab.com/adea-ai/ade/cortana/commit/6fcd7c187b4e46da246ce51aa2dec50a6e1b8160))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.9 ([5b7b2e0](https://gitlab.com/adea-ai/ade/cortana/commit/5b7b2e0138f40211449b4037aec25c3e711e873c))
+* **design:** remove stray Knowledge capture script ([fbffbf5](https://gitlab.com/adea-ai/ade/cortana/commit/fbffbf578ff3f2c4ce7f3d889029339f651f5810))
+* **scripts:** convert leftover JavaScript to TypeScript ([1322f18](https://gitlab.com/adea-ai/ade/cortana/commit/1322f182272bad5430e878898baca1eb40c9ccfb))
+
 ## [0.96.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.1...v0.96.2) (2026-12-17)
 
 
