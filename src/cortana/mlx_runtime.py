@@ -288,8 +288,7 @@ class NativeInference:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise MLXRuntimeError("timeout")
-            if self._process.poll() is not None:
-                raise MLXRuntimeError("helper_exited")
+            # Process exit can precede consumption of its final stdout bytes.
             try:
                 readable, _, _ = select.select([descriptor], [], [], remaining)
             except (OSError, ValueError):
