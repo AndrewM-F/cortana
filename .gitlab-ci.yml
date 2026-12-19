@@ -13,9 +13,10 @@ include:
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
     ref: 19c146aae7824b16e5cbf8c41b7f1d118c8c3463
-    file:
-      - templates/release.yml
-      - templates/desktop-github-preview.yml
+    file: templates/release.yml
+  - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
+    ref: bc03c161241909ef1af794821063a711f2a6a6eb
+    file: templates/desktop-github-preview.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     ref: ef5cc9fb432a9df1bd1682b886f26ff8474364a1
     file: templates/factory-route.yml
