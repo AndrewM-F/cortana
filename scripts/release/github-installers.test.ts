@@ -109,6 +109,8 @@ test('requires complete exact-tag Daily and GitLab commit agreement', () => {
   }
 })
 
+const publicTime = '2026-12-15T11:54:17Z'
+
 function remote(options = {}) {
   const assets = installerPlan(fixture())
   const events = []
@@ -151,6 +153,7 @@ function remote(options = {}) {
         return {
           ...row,
           assets: options.publicMissing ? stored.slice(1) : stored,
+          published_at: Object.hasOwn(options, 'publishedAt') ? options.publishedAt : publicTime,
         }
       },
       prepare: async (a) => {
@@ -168,12 +171,12 @@ function remote(options = {}) {
 
 test('verifies the full set before the first upload, then publishes and retries cleanly', async () => {
   const r = remote()
-  await mirrorPublish(r.args)
+  expect(await mirrorPublish(r.args)).toBe(publicTime)
   const firstUpload = r.events.findIndex((x) => x.startsWith('upload '))
   expect(r.events.slice(0, firstUpload).filter((x) => x.startsWith('verified '))).toHaveLength(7)
   expect(r.events.slice(-2)).toEqual(['PATCH /releases/9', `public /releases/tags/${tag}`])
   r.events.length = 0
-  await mirrorPublish(r.args)
+  expect(await mirrorPublish(r.args)).toBe(publicTime)
   expect(r.events.some((x) => /^(POST|PATCH|upload)/.test(x))).toBe(false)
 })
 
@@ -198,6 +201,8 @@ test('does not count a private-only or incomplete GitHub release as publicly ver
   for (const [options, message] of [
     [{ hidden: true }, 'not visible to unauthenticated'],
     [{ publicMissing: true }, 'missing verified assets'],
+    [{ publishedAt: undefined }, 'missing its canonical publication time'],
+    [{ publishedAt: '2026-02-30T12:00:00Z' }, 'missing its canonical publication time'],
   ]) {
     const r = remote(options)
     await expect(mirrorPublish(r.args)).rejects.toThrow(message)

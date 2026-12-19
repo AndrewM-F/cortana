@@ -549,7 +549,7 @@ function hostedPreviewPublicationEffect(args: string[], env: NodeJS.ProcessEnv) 
           for (const name of extras)
             assets.push({ name, ...(yield* measureEffect(join(staging, name), 2 ** 31 - 1)) })
           yield* verifyIntakeEffect(source, receipt.assets)
-          yield* publishToGitHubEffect({
+          const publishedAt = yield* publishToGitHubEffect({
             identity,
             assets,
             source,
@@ -561,7 +561,7 @@ function hostedPreviewPublicationEffect(args: string[], env: NodeJS.ProcessEnv) 
             app: 'cortana',
             tag: identity.tag,
             sourceSha: identity.sourceSha,
-            publishedAt: new Date().toISOString(),
+            publishedAt,
             assets,
             store: r2Store(env),
             readPublicEffect: publicFeedEffect(),
@@ -669,7 +669,7 @@ function publishToGitHubEffect({
       'x-github-api-version': '2022-11-28',
     }
     const sourceNames = new Set(yield* hostNative(() => readdir(source)))
-    yield* mirrorPublishEffect({
+    return yield* mirrorPublishEffect({
       tag: identity.tag,
       source: identity.sourceSha,
       assets,
