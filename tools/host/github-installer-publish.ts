@@ -20,6 +20,7 @@ type GitHubRelease = {
   body: string
   draft: boolean
   prerelease: boolean
+  published_at?: string
   assets: unknown[]
 }
 type Preview = { runId: string; runAttempt: number; authorize: () => unknown }
@@ -186,13 +187,21 @@ export function mirrorPublishEffect(input: MirrorEffectOptions) {
           verifiedAssets(publicRelease.assets).size === expected.size,
           'Public GitHub release is missing verified assets'
         )
+        const publishedAt = publicRelease.published_at
+        assert(
+          typeof publishedAt === 'string' &&
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(publishedAt) &&
+            Number.isFinite(Date.parse(publishedAt)) &&
+            new Date(publishedAt).toISOString() === publishedAt.replace('Z', '.000Z'),
+          'Public GitHub release is missing its canonical publication time'
+        )
+        return publishedAt
       })
     const existing = yield* checkRemote()
     if (row.draft === false) {
       assert(!preview || row.prerelease === true, 'Refusing to reuse a Stable release for preview')
       assert(existing.size === assets.length, 'Published GitHub release is incomplete')
-      yield* verifyPublic(row.prerelease)
-      return
+      return yield* verifyPublic(row.prerelease)
     }
     assert(row.draft === true && row.prerelease === true, 'Unexpected release publication state')
     // Verify every missing installer before sending any bytes to GitHub.
@@ -219,7 +228,7 @@ export function mirrorPublishEffect(input: MirrorEffectOptions) {
       result?.tag_name === tag && result.draft === false && result.prerelease === true,
       'GitHub prerelease did not publish'
     )
-    yield* verifyPublic(true)
+    return yield* verifyPublic(true)
   })
 }
 export function mirrorPublish(input: MirrorOptions) {

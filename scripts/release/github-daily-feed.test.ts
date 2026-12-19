@@ -115,6 +115,35 @@ test('writes release.json and the ledger, verifies them publicly, and moves Dail
   assert.deepEqual(store.writes, [])
 })
 
+test('retries after a lost metadata write response using the same GitHub publication time', async () => {
+  const key = 'cortana/channels/daily.json'
+  const previous = releaseDocument({ tag: 'v0.92.1', publishedAt: at, assets })
+  const store = memoryStore({ [key]: previous })
+  const write = store.write
+  let failed = false
+  store.write = async (name, bytes) => {
+    await write(name, bytes)
+    if (!failed && name === `cortana/${tag}/release.json`) {
+      failed = true
+      throw new Error('lost write response')
+    }
+  }
+
+  const publishedAt = '2026-12-15T11:54:17Z'
+  await assert.rejects(run(store, publicFrom(store), { publishedAt }), /lost write response/)
+  assert.equal(store.objects[key], previous)
+  const metadata = store.objects[`cortana/${tag}/release.json`]
+  assert.equal(Date.parse(JSON.parse(metadata).publishedAt), Date.parse(publishedAt))
+  store.writes.length = 0
+
+  assert.deepEqual(await run(store, publicFrom(store), { publishedAt }), {
+    advanced: true,
+    daily: tag,
+  })
+  assert.deepEqual(store.writes, ['cortana/index.json', key])
+  assert.equal(store.objects[key], metadata)
+})
+
 test('keeps the previous pointer when adea.dev does not serve the new assets', async () => {
   const previous = releaseDocument({ tag: 'v0.92.1', publishedAt: at, assets })
   const store = memoryStore({ 'cortana/channels/daily.json': previous })
