@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.96.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.3...v0.96.4) (2026-12-19)
+
+
+### Bug Fixes
+
+* **mlx:** read buffered stdout after helper exit ([a1c56c0](https://gitlab.com/adea-ai/ade/cortana/commit/a1c56c0ebefc67234cb7caccff52b01ade812fb7))
+* **release:** restore hosted publishing with version-only titles ([43ba88e](https://gitlab.com/adea-ai/ade/cortana/commit/43ba88ecf809f1b7963fd5e05eb980b0d54f6d37))
+* **release:** retain the verified GitHub publication time ([325847a](https://gitlab.com/adea-ai/ade/cortana/commit/325847adc2014398d9d29acdbebd3bbf17fba8f8))
+
+
+### Tests
+
+* **release:** verify both Cortana release template pins ([ca7510f](https://gitlab.com/adea-ai/ade/cortana/commit/ca7510fd2816076db792dc63fd5233c53c278e3d))
+
+
+### Maintenance
+
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.15 ([01eadc5](https://gitlab.com/adea-ai/ade/cortana/commit/01eadc5f6d35e8cff86551247efe495c43cd46c0))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.17.16 ([c81e3dd](https://gitlab.com/adea-ai/ade/cortana/commit/c81e3dd05f87b4287f687246a900d9a29857939a))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.18.0 ([0a654b4](https://gitlab.com/adea-ai/ade/cortana/commit/0a654b46fb31a7f401315cfb229696c0f02b47a3))
+
 ## [0.96.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.2...v0.96.3) (2026-12-19)
 
 
