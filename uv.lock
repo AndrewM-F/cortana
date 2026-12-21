@@ -202,7 +202,7 @@ wheels = [
 
 [[package]]
 name = "cortana-brain"
-version = "0.96.5"
+version = "0.96.6"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
