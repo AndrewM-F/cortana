@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@adea-ai/app-framework": "0.78.22",
-    "@adea-ai/themes": "0.13.41",
+    "@adea-ai/themes": "0.13.42",
     "@adea-ai/ui": "0.182.0",
     "@lucide/solid": "1.86.0",
     "@solidjs/web": "2.0.5",
