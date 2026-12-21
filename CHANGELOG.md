@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.96.6](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.5...v0.96.6) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @adea-ai/themes to v0.13.42 ([a512f46](https://gitlab.com/adea-ai/ade/cortana/commit/a512f4685911e6bbcfce874057f9378395149a2d))
+
 ## [0.96.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.4...v0.96.5) (2026-12-20)
 
 
