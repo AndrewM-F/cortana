@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.96.7](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.6...v0.96.7) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @adea-ai/ui to v0.182.1 ([44fc463](https://gitlab.com/adea-ai/ade/cortana/commit/44fc4635580b1ae5d4684509853c6aa8036a316f))
+
 ## [0.96.6](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.5...v0.96.6) (2026-12-21)
 
 
