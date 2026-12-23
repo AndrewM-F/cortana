@@ -1,4 +1,4 @@
-import MagicString from 'magic-string'
+import MagicStringEditor from 'magic-string'
 import { parseAst, type Plugin } from 'vite'
 
 type Ast = {
@@ -66,7 +66,7 @@ export function poolChunkStrings(code: string, fileName: string) {
   const sorted = [...candidates].toSorted(
     ([a, left], [b, right]) => right.length * (b.length - 4) - left.length * (a.length - 4)
   )
-  const output = new MagicString(code)
+  const output = new MagicStringEditor(code)
   let declarations = ''
   let index = 0
   for (const [raw, nodes] of sorted) {
