@@ -49,18 +49,18 @@
     "@testing-library/dom": "^10.4.2",
     "@types/bun": "^1.4.4",
     "code-foundry": "1.54.1",
-    "knip": "6.53.0",
-    "oxfmt": "^0.82.0",
+    "knip": "6.56.0",
+    "oxfmt": "^0.83.0",
     "oxlint": "^1.93.0",
     "playwright": "^1.65.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.7",
-    "vite-plus": "1.9.0"
+    "vite-plus": "1.10.0"
   },
   "overrides": {
     "happy-dom": "21.0.4",
-    "seroval": "1.8.6",
-    "seroval-plugins": "1.8.1"
+    "seroval": "1.9.4",
+    "seroval-plugins": "1.9.1"
   },
   "engines": {
     "node": "26.15.0"
