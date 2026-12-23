@@ -25,6 +25,7 @@ import {
 } from '../../tools/host/vite-build.ts'
 
 import { themeBootSource } from './src/themeBoot.ts'
+import { lucideIconData } from './tooling/lucide-icon-data.ts'
 import { poolStaticStrings } from './tooling/pool-static-strings.ts'
 
 // The shared library owns font choices. Bun resolves its assets outside the
@@ -43,54 +44,6 @@ const fontPackagePaths = await resolveFontDirectories(
 // JSX barrel: the compiler then compiled the barrel and every icon it pulls in on each build. Its
 // published ESM build is the same components already compiled for the DOM (@solidjs/web).
 const lucideSolidModule = fileURLToPath(import.meta.resolve('@lucide/solid'))
-
-const LUCIDE_ICON_RENDERER = 'virtual:cortana-lucide-renderer'
-const LUCIDE_ICON_MODULE = /[\\/]@lucide[\\/]solid[\\/]dist[\\/]esm[\\/]icons[\\/][^\\/]+\.mjs$/
-
-/**
- * Each @lucide/solid icon module ships React-style `key` props (Solid renders them as stray `key`
- * attributes) and the default `size: 24`, which the icon builder already falls back to. Dropping
- * them trims every icon without changing what renders. The pinned ESM renderer is also
- * identical across the icons, so share its factory instead of repeating it per glyph.
- */
-function lucideIconData(): Plugin {
-  return {
-    name: 'cortana-lucide-icon-data',
-    apply: 'build',
-    enforce: 'pre',
-    resolveId(id) {
-      if (id === LUCIDE_ICON_RENDERER) return '\0' + id
-    },
-    load(id) {
-      if (id !== '\0' + LUCIDE_ICON_RENDERER) return
-      const icon = JSON.stringify(join(dirname(lucideSolidModule), 'Icon.mjs'))
-      return `
-        import { createComponent, mergeProps } from '@solidjs/web';
-        import Icon from ${icon};
-        export const createIcon = (data) => (props) => createComponent(Icon, mergeProps(props, { icon: data }));
-      `
-    },
-    transform: {
-      filter: { id: LUCIDE_ICON_MODULE },
-      handler(code) {
-        const optimised = code.replace(/,\s*key: '[^']*'/g, '').replace(/^\s*size: 24,\n/m, '')
-        const imports =
-          "import { createComponent, mergeProps } from '@solidjs/web';\nimport Icon from '../Icon.mjs';"
-        const render =
-          /props => createComponent\(Icon, mergeProps\(props, \{\s*icon: iconData\s*\}\)\)/
-        return {
-          code:
-            optimised.includes(imports) && render.test(optimised)
-              ? optimised
-                  .replace(imports, `import { createIcon } from '${LUCIDE_ICON_RENDERER}';`)
-                  .replace(render, 'createIcon(iconData)')
-              : optimised,
-          map: null,
-        }
-      },
-    },
-  }
-}
 
 const THEME_BOOT_FILE = 'theme-boot.js'
 const webRoot = fileURLToPath(new URL('.', import.meta.url))
@@ -283,7 +236,7 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
           ? { repositoryRoot: options.tailwindSourcesRepositoryRoot }
           : {}),
       }),
-      lucideIconData(),
+      lucideIconData(lucideSolidModule),
       solid(),
       tailwindcss(),
       compressWebChunks(),
