@@ -43,7 +43,7 @@ clean=(env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin HOME="$work/home" TMPDIR="$work
 # or the runner's environment before entering the credential-free compiler process.
 bun_bin="$(mise where bun)/bin/bun"
 [[ -x "$bun_bin" ]] || refuse 'pinned Bun is unavailable'
-[[ "$("${clean[@]}" "$bun_bin" --version)" == 1.4.5 ]] || refuse 'unexpected Bun version'
+[[ "$("${clean[@]}" "$bun_bin" --version)" == 1.5.0 ]] || refuse 'unexpected Bun version'
 "${clean[@]}" BUN_INSTALL_CACHE_DIR="$work/bun-cache" "$bun_bin" install --frozen-lockfile --ignore-scripts
 # Full checkout does not promise a local tag ref. Independently peel only
 # the exact tag from canonical public GitLab in a disposable bare repository.
