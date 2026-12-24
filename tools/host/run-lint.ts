@@ -19,7 +19,6 @@ function run(command: string, args: string[]) {
     // On Windows package-manager shims are .cmd files. Invoke the package
     // entrypoints directly so no command shell interprets the arguments.
     const entrypoints: Record<string, string> = {
-      oxlint: 'node_modules/oxlint/bin/oxlint',
       knip: 'node_modules/knip/bin/knip.js',
     }
     const entrypoint = process.platform === 'win32' ? entrypoints[command] : undefined
@@ -62,7 +61,7 @@ const lintEffect = Effect.gen(function* () {
     [
       chain([
         ['bun', ['apps/web/tooling/generate-ui-tailwind-sources.ts']],
-        ['oxlint', ['--deny-warnings']],
+        ['bun', ['lint', '--no-script', '--deny-warnings']],
       ]),
       chain([['bun', ['scripts/checks/check-web-ui-contract.ts']]]),
       chain([['bun', ['scripts/checks/check-privacy.ts']]]),

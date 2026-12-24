@@ -27,3 +27,29 @@ globalStore = false
 # tests (apps/web) can use the render helpers in apps/web/src/test/render.ts.
 # Pure unit tests are unaffected by the presence of the mocked browser globals.
 preload = ["@adea-ai/ui/testing/solid-transform", "./apps/web/src/test/harness.ts"]
+
+[fmt]
+semi = false
+singleQuote = true
+trailingComma = "es5"
+printWidth = 100
+ignorePatterns = [
+  "tests/fixtures/local-lane-wire-examples.json",
+  "tests/fixtures/status-memory-wire-examples.json",
+  "CHANGELOG.md",
+  ".github/.code-foundry",
+  ".github/actions/",
+  "plugin.json",
+  "eval/live-manifest.example.json",
+  "eval/relationship-quality-private.example.json",
+  "apps/web/dist",
+  "coverage",
+  "target",
+  "uv.lock",
+  "Cargo.lock",
+  "design/b1-canvas/harness/assets/",
+  "design/b1-canvas/project/Confirm*.dc.html",
+  "design/b1-canvas/project/Update*.dc.html",
+  ".code-foundry",
+  ".agents",
+]
