@@ -65,7 +65,7 @@
   "engines": {
     "node": "26.15.0"
   },
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "packageExtensions": {
     "@lucide/solid@1.77.0": {
       "peerDependencies": {

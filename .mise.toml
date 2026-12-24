@@ -1,6 +1,6 @@
 [tools]
 node = "26.15.0"
-bun = "1.4.5"
+bun = "1.5.0"
 rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"] }
 uv = "0.13.7"
 # Linux release lane R2 uploads and feed checks. Runners share one /mise volume, so another project's aws shim is on PATH; without a pin it fails with "No version is set for shim: aws". macOS and Windows runners provide their own aws.
