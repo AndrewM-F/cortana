@@ -1,4 +1,22 @@
 [install]
+# Supply-chain guard: match renovate.json's minimumReleaseAge of 7 days (604800 seconds).
+# Bun applies it when it resolves versions (bun add/update), not to versions already in bun.lock.
+# Renovate exempts @adea-ai/* packages, which cascade as soon as they publish. Bun's exclude list
+# takes exact package names only (no globs), so the published @adea-ai packages are listed here.
+minimumReleaseAge = 604800
+minimumReleaseAgeExcludes = [
+  "@adea-ai/app-framework",
+  "@adea-ai/app-framework-release-tools",
+  "@adea-ai/contracts",
+  "@adea-ai/plugins",
+  "@adea-ai/runtime-gateway-protocol",
+  "@adea-ai/runtime-sdk",
+  "@adea-ai/sdk",
+  "@adea-ai/themes",
+  "@adea-ai/tool-sdk",
+  "@adea-ai/ui",
+  "@adea-ai/voice",
+]
 # Lucide reaches @solidjs/web through the workspace until its peer is declared.
 # Keep links local so this also resolves when the user enables Bun's shared store.
 globalStore = false
