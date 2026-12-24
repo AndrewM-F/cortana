@@ -20,7 +20,7 @@ const input = [
   'apps/web/**',
   'apps/desktop-electrobun/**',
   '.oxlintrc.json',
-  '.oxfmtrc.json',
+  'bunfig.toml',
   '!apps/web/dist/**',
   '!apps/web/node_modules/**',
   '!apps/web/coverage/**',
