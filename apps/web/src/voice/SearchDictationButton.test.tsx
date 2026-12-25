@@ -21,6 +21,7 @@ const client = {
   capabilities: async () => ({
     platform: 'desktop',
     speechToText: { route: {}, availability: { status: 'available' } },
+    textToSpeech: { route: {}, availability: { status: 'available' } },
   }),
   permission: async () => ({ state: 'granted', microphone: 'granted', speech: 'granted' }),
   async dictate(options: { onPartial?: (text: string) => void } = {}) {

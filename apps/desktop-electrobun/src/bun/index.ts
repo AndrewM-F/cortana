@@ -20,7 +20,7 @@ import {
 } from '@adea-ai/app-framework/packaged-launch-admission'
 import {
   preparePackagedUpdateStartup,
-  recoverPackagedUpdateLaunchGate,
+  settlePackagedUpdateLaunch,
 } from '@adea-ai/app-framework/packaged-update-startup'
 import { createServiceRegistry } from '@adea-ai/app-framework/service-registry'
 import {
@@ -70,15 +70,16 @@ delete process.env[INHERITED_LAUNCH_LEASE_ENV]
 const dataDirectory = Utils.paths.userData
 mkdirSync(dataDirectory, { recursive: true, mode: 0o700 })
 if (inheritedLaunchDescriptor === undefined) {
-  // This process holds no instance lease yet, so it can reconcile a launch gate a crashed
-  // update helper left behind before services start. Recovery reads only the bundled
-  // release trust and never weakens the gate; a failure is logged, not fatal.
-  const gateRecovery = await recoverPackagedUpdateLaunchGate({
+  // This process holds no instance lease yet, so it can wait for a live update helper and
+  // reconcile a launch gate a crashed one left behind before services start. A launch the
+  // update overtook hands over to the installed app instead of mixing two versions.
+  const launch = await settlePackagedUpdateLaunch({
     entryDirectory: import.meta.dir,
     dataDirectory,
     identity: PACKAGED_IDENTITY,
-  }).catch((error: unknown) => `failed: ${String(error)}`)
-  if (gateRecovery !== 'absent') console.error(`update launch gate recovery: ${gateRecovery}`)
+    log: (line) => console.error(line),
+  })
+  if (launch === 'exit') process.exit(0)
 }
 const clientRoot = join(appDirectory, 'client')
 const immutableClientAssets = await loadClientAssetManifest(
