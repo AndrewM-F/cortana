@@ -121,17 +121,6 @@ export function captureDesignGraph(options: Options) {
               await p.getByRole('button', { name: 'Return to graph overview' }).waitFor()
             },
           })
-          await capture('GraphPinned', {
-            action: async (p) => {
-              await p
-                .getByRole('button', { name: /^Open document:/ })
-                .first()
-                .click()
-              const panel = p.getByRole('complementary', { name: 'Selected graph node' })
-              await panel.getByRole('button', { name: 'Pin node' }).click()
-              await panel.getByRole('button', { name: 'Unpin node' }).waitFor()
-            },
-          })
           await capture('GraphLoadMore', {
             demo: 'large',
             action: async (p) => {
