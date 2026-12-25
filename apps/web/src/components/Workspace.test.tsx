@@ -103,14 +103,14 @@ test('source links reject executable and credential-bearing URLs', () => {
   expect(safeSourceLink('buzz://persona/npub123/session?')).toBeNull()
   expect(safeSourceLink('https://example.test/releases')).toBe('https://example.test/releases')
 })
-test('unsafe document links are not rendered into the web shell', () => {
+test('unsafe document links are not rendered into the web shell', async () => {
   const unsafe = {
     ...canonicalDocument,
     uri: 'javascript:alert(1)',
   }
   render(() => <Workspace {...props} document={unsafe} />)
   expect(
-    screen.getByRole('heading', {
+    await screen.findByRole('heading', {
       name: unsafe.title,
     })
   ).toBeTruthy()
@@ -288,7 +288,7 @@ test('shows a search error while opening a document without duplicating the mess
     screen.getByText(/^Search unavailable/).closest('[role="status"], [role="alert"]')
   ).toBeTruthy()
 })
-test('shadcn workspace names revoked, loading, and malformed-content states without widening scope', () => {
+test('shadcn workspace names revoked, loading, and malformed-content states without widening scope', async () => {
   let retries = 0
   render(() => (
     <Workspace
@@ -315,7 +315,7 @@ test('shadcn workspace names revoked, loading, and malformed-content states with
     content: '<script>window.location="https://example.test"</script>',
   }
   render(() => <Workspace {...props} document={malformed} />)
-  expect(screen.getByText(malformed.content)).toBeTruthy()
+  expect(await screen.findByText(malformed.content)).toBeTruthy()
   expect(document.querySelector('.canonical-content script')).toBeNull()
 })
 test('unsafe retrieved-evidence links are not rendered into the web shell', async () => {
@@ -351,7 +351,7 @@ test('unsafe retrieved-evidence links are not rendered into the web shell', asyn
     })
   ).toBeNull()
 })
-test('supported app source links keep an explicit open-source affordance', () => {
+test('supported app source links keep an explicit open-source affordance', async () => {
   for (const uri of [
     'notes://showNote?identifier=x-coredata%3A%2F%2Fnote-1',
     'buzz://persona/npub123/session%3A1',
@@ -366,7 +366,7 @@ test('supported app source links keep an explicit open-source affordance', () =>
         }}
       />
     ))
-    const link = screen.getByRole('link', {
+    const link = await screen.findByRole('link', {
       name: 'Open original source',
     })
     expect(link.getAttribute('href')).toBe(uri)
@@ -963,7 +963,7 @@ test('result tabs cannot be activated before a search because they are hidden', 
   ).toBeNull()
   expect(changed).toBe('')
 })
-test('answer, evidence, and timeline tabs enable once evidence arrives and keep direct result navigation', () => {
+test('answer, evidence, and timeline tabs enable once evidence arrives and keep direct result navigation', async () => {
   let changed = ''
   render(() => (
     <Workspace
@@ -993,7 +993,7 @@ test('answer, evidence, and timeline tabs enable once evidence arrives and keep 
 
   // Clicking a cited passage still routes straight to the Evidence tab.
   fireEvent.click(
-    screen.getByRole('button', {
+    await screen.findByRole('button', {
       name: /Release notes/,
     })
   )
@@ -1038,7 +1038,7 @@ test('workspace renders the shipped app icon asset with decorative alt/aria beha
   // No inline CortanaBrandMark markup remains anywhere in the workspace.
   expect(document.querySelector('svg[viewBox="0 0 1024 1024"]')).toBeNull()
 })
-test('answer notes use a shared Card summary and keep the memory block a labelled region', () => {
+test('answer notes use a shared Card summary and keep the memory block a labelled region', async () => {
   render(() => (
     <Workspace
       {...props}
@@ -1078,7 +1078,7 @@ test('answer notes use a shared Card summary and keep the memory block a labelle
       evidence={[evidenceItem]}
     />
   ))
-  const summary = screen.getByText('Merge after checks.').closest('[data-slot="card"]')
+  const summary = (await screen.findByText('Merge after checks.')).closest('[data-slot="card"]')
   expect(summary).toBeTruthy()
   expect(summary?.querySelectorAll('p').length).toBe(2)
   const memory = screen.getByRole('region', { name: 'Native agent memory' })

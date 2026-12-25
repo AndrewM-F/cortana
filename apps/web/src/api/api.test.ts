@@ -333,7 +333,11 @@ const refusedBurst = (answer: string | null, accepted: string) => {
 }
 describe('access token prompt', () => {
   const originalPrompt = window.prompt
-  afterEach(() => {
+  afterEach(async () => {
+    // An answered prompt ends the dismissal a test left behind, which the module remembers.
+    window.sessionStorage.removeItem('cortana_api_token')
+    await refusedBurst('answered', 'answered').responses
+    globalThis.fetch = originalFetch
     window.prompt = originalPrompt
     window.sessionStorage.removeItem('cortana_api_token')
   })

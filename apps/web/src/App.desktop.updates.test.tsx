@@ -312,7 +312,7 @@ test('the footer updates shortcut opens the shared updater directly', async () =
   )
   const dialog = await screen.findByRole('dialog', { name: /Version & updates/i })
   expect(within(dialog).getByText('Installed version')).toBeTruthy()
-  expect(within(dialog).getByLabelText('Update channel')).toBeTruthy()
+  expect(await within(dialog).findByLabelText('Update channel')).toBeTruthy()
   expect(await within(dialog).findByText('A newer release, v9.9.9, is ready.')).toBeTruthy()
   expect(within(dialog).getByRole('button', { name: 'Install and restart' })).toBeTruthy()
 })

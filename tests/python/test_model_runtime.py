@@ -1091,13 +1091,12 @@ def test_local_model_artifact_scanning_stops_at_the_first_entry_over_the_limit(
 def test_ipv6_loopback_runtime_serves_health_when_the_host_supports_ipv6(
     tmp_path: Path,
 ) -> None:
-    probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    # A host without IPv6 can refuse the socket itself, not only the address.
     try:
-        probe.bind(("::1", 0))
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
     except OSError as error:
         pytest.skip(f"IPv6 loopback is unavailable: {error}")
-    finally:
-        probe.close()
     runtime = ModelRuntime(config(tmp_path), inference=FixtureInference())
     server = runtime.make_server("::1", 0)
     thread, address = start_server(server, tmp_path, "synthetic-ipv6-loopback-test")

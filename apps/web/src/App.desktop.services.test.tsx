@@ -1694,7 +1694,7 @@ test('a failed background restart after saving names the failure and offers reco
     expect(
       screen.queryByText('Settings saved. Affected services are restarting in the background.')
     ).toBeNull()
-    expect(screen.getByRole('alert')).toBeTruthy()
+    expect(screen.getByText(/the service restart failed/).closest('[role="status"]')).toBeTruthy()
     const openServices = screen.getByRole('button', {
       name: 'Open services',
     })

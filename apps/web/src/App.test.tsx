@@ -1505,7 +1505,7 @@ test('keeps a newer document choice when an older search finishes', async () => 
     await document.promise
   })
   expect(screen.getByRole('tab', { name: /^Document/ }).getAttribute('aria-selected')).toBe('true')
-  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  expect(await screen.findByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
 })
 
 test('shows a failed search without replacing the document the user chose', async () => {
@@ -1747,7 +1747,7 @@ test('a document opened from the sources drawer over another view is shown', asy
     expect(screen.queryByRole('dialog', { name: 'Sources and documents' })).toBeNull()
   )
   expect(screen.queryByRole('heading', { name: 'Conversations', level: 1 })).toBeNull()
-  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  expect(await screen.findByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
 })
 
 test('a cited document that cannot be read says so where it was opened, and can be retried', async () => {
@@ -1794,5 +1794,5 @@ test('inspecting evidence from the agent context panel opens that passage', asyn
       'true'
     )
   )
-  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+  expect(await screen.findByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
 })

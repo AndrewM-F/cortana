@@ -27,10 +27,9 @@ test('Graph is a separate full-screen sidebar view and Timeline remains result-o
       })
     ).toBeTruthy()
   )
+  // Not the page's only alert: the screen-reader announcer has the role too, once used.
   expect(
-    within(screen.getByRole('alert')).getByRole('heading', {
-      name: 'Graph unavailable',
-    })
+    screen.getByRole('heading', { name: 'Graph unavailable' }).closest('[role="alert"]')
   ).toBeTruthy()
   expect(
     screen.queryByRole('tab', {
@@ -206,7 +205,8 @@ test('graph and timeline evidence actions open the selected source', async () =>
         ).toBe('true')
       )
     }
-    const evidenceButton = screen.getByRole('button', {
+    // The view's code can still be loading when its tab is selected.
+    const evidenceButton = await screen.findByRole('button', {
       name:
         surface === 'Graph'
           ? 'Open evidence: Deployment playbook'
@@ -1078,7 +1078,7 @@ test('timeline order controls navigate to the selected evidence entry', async ()
     ).toBe('true')
   )
   fireEvent.click(
-    screen.getByRole('button', {
+    await screen.findByRole('button', {
       name: 'Timeline evidence: Old notes',
     })
   )
@@ -1092,7 +1092,7 @@ test('timeline order controls navigate to the selected evidence entry', async ()
     ).toBe('true')
   )
   expect(
-    screen.getByRole('heading', {
+    await screen.findByRole('heading', {
       level: 1,
       name: 'Old notes',
     })

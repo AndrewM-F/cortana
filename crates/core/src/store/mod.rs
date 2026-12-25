@@ -1340,6 +1340,22 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Write several metadata values that only make sense together: either
+    /// all of them are stored or none is.
+    pub(crate) fn meta_set_all(&self, entries: &[(&str, &str)]) -> Result<()> {
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        for (key, value) in entries {
+            transaction.execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
