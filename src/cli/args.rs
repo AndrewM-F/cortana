@@ -679,6 +679,21 @@ pub(crate) enum ServiceAction {
         )]
         vault_seconds: u64,
     },
+    /// Bring installed service definitions up to date after an update.
+    ///
+    /// Installs, enables and starts nothing, and restarts only a running service
+    /// whose definition changed.
+    Refresh {
+        #[arg(long, help = "New sync interval; the installed one is kept otherwise")]
+        sync_seconds: Option<u64>,
+        #[arg(
+            long,
+            help = "New backup interval; the installed one is kept otherwise"
+        )]
+        backup_seconds: Option<u64>,
+        #[arg(long, help = "Print a machine-readable report")]
+        json: bool,
+    },
     /// Print current background service states.
     Status {
         #[arg(long, help = "Print a machine-readable service report")]

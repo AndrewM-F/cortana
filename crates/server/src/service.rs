@@ -8,6 +8,9 @@ use serde::Serialize;
 
 use crate::config::Config;
 
+mod refresh;
+pub use refresh::{RefreshOptions, RefreshReport, outdated, refresh};
+
 const LABELS: [&str; 5] = [
     "ai.cortana.embedding",
     "ai.cortana.server",
@@ -36,7 +39,6 @@ pub struct ServiceStatus {
 
 pub(crate) type ServiceObservation = (&'static str, Option<ServiceStatus>);
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn regular_service_definition(path: &Path) -> Option<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Some(true),
@@ -594,14 +596,20 @@ fn windows_schedule(schedule: Schedule) -> Result<WindowsSchedule> {
     }
 }
 
+/// The schedule as the PowerShell scripts take it.
 #[cfg(target_os = "windows")]
-fn windows_create_task(plan: WindowsTaskPlan<'_>) -> Result<()> {
-    let task = plan.name;
-    let (schedule, interval) = match plan.schedule {
+fn windows_schedule_fields(schedule: WindowsSchedule) -> (&'static str, u64) {
+    match schedule {
         WindowsSchedule::Logon => ("logon", 0),
         WindowsSchedule::Minutes(minutes) => ("minutes", minutes),
         WindowsSchedule::Days(days) => ("days", days),
-    };
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_create_task(plan: WindowsTaskPlan<'_>) -> Result<()> {
+    let task = plan.name;
+    let (schedule, interval) = windows_schedule_fields(plan.schedule);
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -798,7 +806,7 @@ fn windows_task_name(label: &str) -> Result<&'static str> {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn windows_command_line(arguments: &[String]) -> String {
     arguments
         .iter()
@@ -807,7 +815,7 @@ fn windows_command_line(arguments: &[String]) -> String {
         .join(" ")
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn windows_quote(value: &str) -> String {
     let mut output = String::from("\"");
     let mut backslashes = 0usize;
@@ -1031,6 +1039,8 @@ enum Schedule {
     Interval(u64),
 }
 
+/// `refresh` recognises an installed plist by this text: teach it the previous
+/// one when it changes.
 fn plist(job: &Job, working_directory: &Path, logs: &Path) -> String {
     let arguments = job
         .arguments
@@ -1265,14 +1275,8 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
     let logs = config.data_dir.join("logs");
     std::fs::create_dir_all(&unit_directory)?;
     std::fs::create_dir_all(&logs)?;
-    if options.install_embedding
-        && let Some(home) = dirs::home_dir()
-    {
-        // The unit can write to this cache but not create it in a read-only
-        // home, and the first model load downloads into it.
-        let cache = home.join(HUGGING_FACE_CACHE);
-        std::fs::create_dir_all(&cache)
-            .with_context(|| format!("create model cache {}", cache.display()))?;
+    if options.install_embedding {
+        create_model_cache()?;
     }
 
     let common = vec![
@@ -1321,6 +1325,17 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
         systemd_run(&["enable", "--now", unit])?;
     }
     Ok(())
+}
+
+/// The embedding unit can write to this cache but not create it in a
+/// read-only home, and the first model load downloads into it.
+fn create_model_cache() -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let cache = home.join(HUGGING_FACE_CACHE);
+    std::fs::create_dir_all(&cache)
+        .with_context(|| format!("create model cache {}", cache.display()))
 }
 
 fn uninstall_systemd() -> Result<()> {
@@ -1577,6 +1592,43 @@ fn systemd_service_unit_body(
         .map(|argument| systemd_quote(argument))
         .collect::<Vec<_>>()
         .join(" ");
+    let home_cache = dirs::home_dir()
+        .map(|home| home.join(HUGGING_FACE_CACHE))
+        // "-" lets a unit start when the path does not exist; without it
+        // systemd fails the whole service while setting up its namespace.
+        .map(|path| format!(" {}", systemd_quote(&format!("-{}", path.display()))))
+        .unwrap_or_default();
+    let additional_writable_paths = job
+        .writable_paths
+        .iter()
+        .map(|path| format!(" {}", systemd_quote(&path.display().to_string())))
+        .chain(
+            if name == "sync" {
+                refreshed_token_directories(config)
+            } else {
+                Default::default()
+            }
+            .iter()
+            // Optional, so a removed folder does not stop every other source.
+            .map(|path| format!(" {}", systemd_quote(&format!("-{}", path.display())))),
+        )
+        .collect::<String>();
+    let writable_paths = format!(
+        "{}{home_cache}{additional_writable_paths}",
+        systemd_quote(&config.data_dir.display().to_string())
+    );
+    systemd_service_template(name, &arguments, working_directory, &writable_paths)
+}
+
+/// The unit around values that are already written as systemd reads them.
+/// `refresh` recognises an installed unit by this text: keep the previous
+/// template there when it changes.
+fn systemd_service_template(
+    name: &str,
+    command: &str,
+    working_directory: &str,
+    writable_paths: &str,
+) -> String {
     let description = match name {
         "embedding" => "Cortana local embedding supervisor",
         "server" => "Cortana second-brain API",
@@ -1602,41 +1654,13 @@ fn systemd_service_unit_body(
     } else {
         ""
     };
-    let home_cache = dirs::home_dir()
-        .map(|home| home.join(HUGGING_FACE_CACHE))
-        // "-" lets a unit start when the path does not exist; without it
-        // systemd fails the whole service while setting up its namespace.
-        .map(|path| systemd_quote(&format!("-{}", path.display())))
-        .unwrap_or_default();
-    let additional_writable_paths = job
-        .writable_paths
-        .iter()
-        .map(|path| format!(" {}", systemd_quote(&path.display().to_string())))
-        .chain(
-            if name == "sync" {
-                refreshed_token_directories(config)
-            } else {
-                Default::default()
-            }
-            .iter()
-            // Optional, so a removed folder does not stop every other source.
-            .map(|path| format!(" {}", systemd_quote(&format!("-{}", path.display())))),
-        )
-        .collect::<String>();
+    let install = if service_type == "simple" {
+        "\n[Install]\nWantedBy=default.target\n"
+    } else {
+        ""
+    };
     format!(
-        "[Unit]\nDescription={description}\nAfter={after}\n\n[Service]\nType={service_type}\nExecStart={arguments}\nWorkingDirectory={working_directory}\n{restart}UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={}{}{}\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n{}",
-        systemd_quote(&config.data_dir.display().to_string()),
-        if home_cache.is_empty() {
-            String::new()
-        } else {
-            format!(" {home_cache}")
-        },
-        additional_writable_paths,
-        if service_type == "simple" {
-            "\n[Install]\nWantedBy=default.target\n"
-        } else {
-            ""
-        }
+        "[Unit]\nDescription={description}\nAfter={after}\n\n[Service]\nType={service_type}\nExecStart={command}\nWorkingDirectory={working_directory}\n{restart}UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={writable_paths}\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n{install}"
     )
 }
 
@@ -1689,6 +1713,8 @@ fn systemd_timer_unit_body(name: &str, seconds: u64) -> String {
     let service = systemd_service_unit(name);
     // The first run counts from the timer's own start, at login or at install.
     // Counted from boot, a repeated install would leave no next run at all.
+    // `refresh` recognises an installed timer by this text: add the previous
+    // one to `systemd_timer_versions` when it changes.
     format!(
         "[Unit]\nDescription={description}\n\n[Timer]\nOnActiveSec=5m\nOnUnitActiveSec={}s\nPersistent=true\nRandomizedDelaySec=30\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n",
         seconds.max(60)

@@ -83,34 +83,80 @@ pub(crate) fn manage_service(
                 },
             )
         }
-        _ => manage_installed_service(action),
+        ServiceAction::Refresh {
+            sync_seconds,
+            backup_seconds,
+            json,
+        } => {
+            let report = service::refresh(
+                config,
+                &service::RefreshOptions {
+                    config: config_path,
+                    sync_seconds: *sync_seconds,
+                    backup_seconds: *backup_seconds,
+                },
+            )?;
+            if *json {
+                println!("{}", serde_json::to_string(&report)?);
+                return Ok(());
+            }
+            for (names, outcome) in [
+                (&report.refreshed, "updated"),
+                (
+                    &report.postponed,
+                    "out of date; in use by a running job, so run this again later",
+                ),
+                (
+                    &report.skipped,
+                    "left alone; edited, or installed by another copy of Cortana",
+                ),
+            ] {
+                for name in names {
+                    println!("{name}: {outcome}");
+                }
+            }
+            if report.refreshed.is_empty() && report.postponed.is_empty() {
+                println!("nothing to update");
+            }
+            Ok(())
+        }
+        _ => manage_installed_service(action, Some(config_path)),
     }
 }
 
 /// Service actions that never read the Cortana configuration: status,
 /// start, stop, restart and uninstall talk only to the service manager, so
 /// they run before the configuration is loaded and still work (for example,
-/// to stop services) when the configuration is broken. Only `install` needs
-/// it.
-pub(crate) fn manage_installed_service(action: &ServiceAction) -> Result<()> {
+/// to stop services) when the configuration is broken. Only `install` and
+/// `refresh` need it.
+pub(crate) fn manage_installed_service(
+    action: &ServiceAction,
+    config_path: Option<&std::path::Path>,
+) -> Result<()> {
     match action {
-        ServiceAction::Install { .. } => {
-            anyhow::bail!("service install requires the Cortana configuration")
+        ServiceAction::Install { .. } | ServiceAction::Refresh { .. } => {
+            anyhow::bail!("this service action requires the Cortana configuration")
         }
         ServiceAction::Status { json } => {
             let report = service::status()?;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
+                let outdated = outdated_services(config_path);
                 for item in report.services {
                     println!(
-                        "{}: {}",
+                        "{}: {}{}",
                         item.label,
                         item.state.as_deref().unwrap_or(if item.installed {
                             "not loaded"
                         } else {
                             "not installed"
-                        })
+                        }),
+                        if outdated.contains(&item.name) {
+                            " (definition out of date; run `cortana service refresh`)"
+                        } else {
+                            ""
+                        }
                     );
                 }
             }
@@ -121,4 +167,16 @@ pub(crate) fn manage_installed_service(action: &ServiceAction) -> Result<()> {
         ServiceAction::Restart { service: name } => service::restart(name.as_str()),
         ServiceAction::Uninstall => service::uninstall(),
     }
+}
+
+/// An addition to the status, so a configuration that cannot be read only
+/// leaves it out.
+fn outdated_services(config_path: Option<&std::path::Path>) -> Vec<&'static str> {
+    let path = config_path.map_or_else(default_config_path, std::path::Path::to_path_buf);
+    let load = || -> Result<Vec<&'static str>> {
+        let mut config = Config::load(Some(&path))?;
+        config.load_environment()?;
+        service::outdated(&config, &path)
+    };
+    load().unwrap_or_default()
 }

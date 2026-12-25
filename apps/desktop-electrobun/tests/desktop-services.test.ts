@@ -9,6 +9,7 @@ import {
   connectorWorkspace,
   createBridge,
   reconcileConnectors,
+  refreshServices,
   STARTUP_BRIDGE_COMMANDS,
 } from '../src/bun/bridge'
 import { PICKER_BRIDGE_COMMANDS } from '../src/bun/desktop-pickers'
@@ -53,6 +54,37 @@ describe('bridge services', () => {
     ])
     expect(lines).toEqual([
       'automatic connector environment reconciliation could not start: no runtime',
+    ])
+  })
+
+  test('startup asks the bridge once to refresh services and logs what happened', async () => {
+    const calls: unknown[][] = []
+    const lines: string[] = []
+    const replying = (reply: unknown) =>
+      ({
+        call: async (...call: unknown[]) => {
+          calls.push(call)
+          return reply
+        },
+      }) as never
+    const log = (line: string) => lines.push(line)
+    const value = { refreshed: [], postponed: [], skipped: ['vault'] }
+    await refreshServices(replying({ ok: true, value }), log)
+    expect(calls).toEqual([['desktop_services_refresh', {}, { timeoutMs: 360_000 }]])
+    expect(lines).toEqual([])
+    await refreshServices(
+      replying({
+        ok: true,
+        value: { ...value, refreshed: ['server', 'sync'], postponed: ['embedding'] },
+      }),
+      log
+    )
+    await refreshServices(replying({ ok: false, error: 'daemon-reload failed' }), log)
+    expect(calls).toHaveLength(3)
+    expect(lines).toEqual([
+      'updated background service definitions: server, sync',
+      'background service definitions in use, left for the next launch: embedding',
+      'background service definitions could not be brought up to date: daemon-reload failed',
     ])
   })
 

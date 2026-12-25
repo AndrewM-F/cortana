@@ -182,6 +182,55 @@ pub async fn install(
     Ok(with_latest_activity(report, config_path))
 }
 
+/// What the runtime's `service refresh` did, by service name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RefreshReport {
+    pub refreshed: Vec<String>,
+    pub postponed: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// Bring the installed service definitions up to date after an app update or
+/// a saved schedule. The runtime installs, enables and starts nothing and
+/// leaves unchanged definitions alone, so this needs no approval. The host
+/// calls it once at startup.
+///
+/// It is not a recorded activity: the owner did not ask for it, and the
+/// service status shows anything that needs attention.
+pub async fn refresh(cli: &CortanaCli, config_path: &Path) -> Result<RefreshReport, String> {
+    let _guard = lock(config_path)?;
+    let mut args = vec!["service".to_string(), "refresh".into(), "--json".into()];
+    // Without a saved schedule the intervals belong to whoever installed the
+    // services, possibly on the command line.
+    if let Some(schedule) = schedule::load_saved(config_path)? {
+        for (flag, seconds) in [
+            ("--sync-seconds", schedule.sync_interval_seconds),
+            ("--backup-seconds", schedule.backup_interval_seconds),
+        ] {
+            args.extend([flag.into(), seconds.to_string()]);
+        }
+    }
+    let result = run(cli, &args).await.and_then(|stdout| {
+        serde_json::from_slice::<RefreshReport>(&stdout)
+            .map_err(|_| "Cortana service refresh report was invalid".into())
+    });
+    let (services, outcome) = match &result {
+        Ok(report) => (report.refreshed.clone(), "completed"),
+        Err(_) => (Vec::new(), "failed"),
+    };
+    if result.is_err() || !services.is_empty() {
+        let event = json!({
+            "at_unix_seconds": unix_now(),
+            "event": "service.refresh",
+            "services": services,
+            "outcome": outcome,
+            "secret_values_recorded": false,
+        });
+        let _ = settings::append_audit_event(config_path, &event);
+    }
+    result
+}
+
 /// Start, stop or restart one service.
 pub async fn action(
     cli: &CortanaCli,
@@ -855,6 +904,63 @@ mod tests {
         status(&cli, &config).await.expect("later call");
         let runs = std::fs::read_to_string(&count).expect("count");
         assert_eq!(runs.lines().count(), 2, "a later call probes again");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_passes_only_a_saved_schedule_and_records_only_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        let script = directory.path().join("cortana");
+        let reply = |body: &str| {
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n{body}\n"),
+            )
+            .expect("script");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        };
+        let events = || {
+            settings::desktop_audit_events_at(&config, 100)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|event| event["event"] == "service.refresh")
+                .collect::<Vec<_>>()
+        };
+        let cli = CortanaCli::new(&script);
+        reply(r#"echo '{"refreshed":[],"postponed":["embedding"],"skipped":["vault"]}'"#);
+        let report = refresh(&cli, &config).await.expect("nothing to do");
+        assert_eq!(report.postponed, ["embedding"]);
+        assert!(events().is_empty());
+
+        schedule::save(&config, schedule(1_800, 7_200)).expect("schedule");
+        reply(r#"echo '{"refreshed":["server"],"postponed":[],"skipped":[]}'"#);
+        refresh(&cli, &config).await.expect("refreshed");
+        assert_eq!(events()[0]["services"], json!(["server"]));
+
+        reply("echo 'systemctl --user daemon-reload failed: denied' >&2; exit 1");
+        let error = refresh(&cli, &config).await.expect_err("failed");
+        assert!(error.contains("daemon-reload failed: denied"), "{error}");
+        assert_eq!(events().len(), 2);
+        let status = with_latest_activity(
+            ServiceReport {
+                platform: "test".into(),
+                supported: true,
+                services: Vec::new(),
+                activity: None,
+            },
+            &config,
+        );
+        assert!(status.activity.is_none(), "not an action the owner took");
+
+        let calls = std::fs::read_to_string(directory.path().join("cortana.calls"));
+        let scheduled = "service refresh --json --sync-seconds 1800 --backup-seconds 7200";
+        assert_eq!(
+            calls.expect("calls").lines().collect::<Vec<_>>(),
+            ["service refresh --json", scheduled, scheduled]
+        );
     }
 
     #[tokio::test]

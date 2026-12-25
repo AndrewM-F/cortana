@@ -149,6 +149,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_settings_export_file",
     "desktop_database_backup_file",
     "desktop_connector_reconcile",
+    "desktop_services_refresh",
 ];
 
 /// What the host tells the bridge at spawn time.
@@ -987,6 +988,11 @@ pub async fn dispatch(
             let NoArgs {} = parse_args(&command, args)?;
             let workspace = connector_workspace.as_deref();
             to_value(readiness::reconcile_connectors(cli, config_path, workspace, installer).await?)
+        }
+        // The host asks once at startup; the renderer cannot.
+        "desktop_services_refresh" => {
+            let NoArgs {} = parse_args(&command, args)?;
+            to_value(services::refresh(cli, config_path).await?)
         }
         // A call that only ends when it is cancelled, for the cancellation tests.
         #[cfg(test)]
