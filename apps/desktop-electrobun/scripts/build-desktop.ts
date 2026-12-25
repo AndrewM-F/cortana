@@ -8,11 +8,11 @@ import {
   type DesktopBuildEnvironment,
 } from '@adea-ai/app-framework/desktop-build'
 import { hostedIntelVoiceInputs, hostedIntelVoiceInputsAsync } from './hosted-intel-voice'
-import { verifyArchivedVoiceHelpers } from '@adea-ai/app-framework/voice-build'
 import { buildPatchedWindowsInstaller } from '@adea-ai/app-framework/windows-extractor-build'
 import { join } from 'node:path'
 import { verifyVoiceArchive as runVoiceArchiveGate } from '../../../tools/host/voice-archive.ts'
 import { appConfig } from '../src/app-config'
+import { runPackagedVoiceGate, type PackagedVoiceTarget } from './packaged-voice'
 import {
   runDesktopBuildCli,
   runDesktopBuildCommand,
@@ -60,14 +60,14 @@ export async function buildDesktop(
 }
 
 /**
- * The release gate for the Voice helpers: a stable macOS build must package exactly the helpers
+ * The release gate for the Voice helpers: a stable build must package exactly the helpers
  * voice-helpers.lock.json pins (present, the pinned release and code, never a local staging, no
  * symlinks, and each one starts) at `Resources/app/voice-helpers` of the built app.
  *
- * It reads the app archive (`artifacts/stable-macos-<arch>-<App>.app.tar.zst`): the stable
- * `build/` app is only Electrobun's self-extracting wrapper. The build signs the helpers again,
- * so the framework's gate compares their signature-independent code digest, not the file sha256.
- * Returns the checked archive, or undefined where no helpers ship.
+ * It reads the app archive (`artifacts/stable-<os>-<arch>-<App>[.app].tar.zst`): the stable
+ * `build/` app is only Electrobun's self-extracting wrapper. macOS signs the helpers again, so the
+ * framework's gate compares their signature-independent code digest, not the file sha256.
+ * Returns the checked archive, or undefined for a development build.
  */
 export function verifyPackagedVoiceHelpers(
   options: {
@@ -77,37 +77,51 @@ export function verifyPackagedVoiceHelpers(
     platform?: string
     arch?: string
   },
-  verify: typeof verifyArchivedVoiceHelpers = verifyArchivedVoiceHelpers
+  verify: typeof runPackagedVoiceGate = runPackagedVoiceGate
 ): string | undefined {
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
-  if (options.environment !== 'stable' || platform !== 'darwin') return undefined
-  const archive = join(
-    options.appRoot,
-    'artifacts',
-    `stable-macos-${arch}-${options.appName}.app.tar.zst`
-  )
+  const packaged = packagedVoice(options, platform, arch)
+  if (!packaged) return undefined
   const intel = hostedIntelVoiceInputs({
     release: true,
     host: { platform, arch },
   })
-  return verifyVoiceArchive(options, verify, archive, arch, intel)
+  return verifyVoiceArchive(options, verify, packaged, intel)
 }
 
 function verifyVoiceArchive(
   options: { appName: string; appRoot: string },
-  verify: typeof verifyArchivedVoiceHelpers,
-  archive: string,
-  arch: string,
+  verify: typeof runPackagedVoiceGate,
+  packaged: { archive: string; target: PackagedVoiceTarget },
   intel: { appRoot: string } | undefined
 ) {
   verify({
     appRoot: intel?.appRoot ?? options.appRoot,
-    archive,
     appName: options.appName,
-    target: arch === 'arm64' ? 'macos-arm64' : 'macos-x64',
+    ...packaged,
   })
-  return archive
+  return packaged.archive
+}
+
+/** The archive a stable build leaves in `artifacts/`, and the platform its helpers are for. */
+function packagedVoice(
+  options: { environment: DesktopBuildEnvironment; appName: string; appRoot: string },
+  platform: string,
+  arch: string
+): { archive: string; target: PackagedVoiceTarget } | undefined {
+  if (options.environment !== 'stable') return undefined
+  const cpu = arch === 'arm64' ? 'arm64' : 'x64'
+  const [name, target] =
+    platform === 'darwin'
+      ? [`stable-macos-${arch}-${options.appName}.app.tar.zst`, `macos-${cpu}` as const]
+      : platform === 'linux'
+        ? [`stable-linux-${arch}-${options.appName}.tar.zst`, `linux-${cpu}` as const]
+        : platform === 'win32'
+          ? [`stable-win-${arch}-${options.appName}.tar.zst`, 'windows-x64' as const]
+          : [undefined, undefined]
+  if (!name || !target) return undefined
+  return { archive: join(options.appRoot, 'artifacts', name), target }
 }
 
 async function verifyPackagedVoiceHelpersAsync(options: {
@@ -120,12 +134,8 @@ async function verifyPackagedVoiceHelpersAsync(options: {
 }) {
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
-  if (options.environment !== 'stable' || platform !== 'darwin') return undefined
-  const archive = join(
-    options.appRoot,
-    'artifacts',
-    `stable-macos-${arch}-${options.appName}.app.tar.zst`
-  )
+  const packaged = packagedVoice(options, platform, arch)
+  if (!packaged) return undefined
   const intel = await hostedIntelVoiceInputsAsync({
     release: true,
     host: { platform, arch },
@@ -136,12 +146,11 @@ async function verifyPackagedVoiceHelpersAsync(options: {
     script: join(import.meta.dir, 'verify-voice-archive.ts'),
     cwd: options.appRoot,
     appRoot: intel?.appRoot ?? options.appRoot,
-    archive,
     appName: options.appName,
-    target: arch === 'arm64' ? 'macos-arm64' : 'macos-x64',
+    ...packaged,
     signal: options.signal,
   })
-  return archive
+  return packaged.archive
 }
 
 // stage.ts supplies the update helper and the bundle inputs electrobun.config.ts copies.

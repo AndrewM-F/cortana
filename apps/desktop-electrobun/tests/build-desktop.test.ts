@@ -135,14 +135,30 @@ test('the Voice gate fails the build when the packaged helpers differ from the l
   ).toThrow('voice helper digest mismatch')
 })
 
-for (const [platform, environment] of [
-  ['darwin', 'dev'],
-  ['linux', 'stable'],
-  ['win32', 'stable'],
+for (const [platform, archive, target] of [
+  ['linux', 'stable-linux-x64-Cortana.tar.zst', 'linux-x64'],
+  ['win32', 'stable-win-x64-Cortana.tar.zst', 'windows-x64'],
 ] as const) {
-  test(`${platform} ${environment} builds ship no Voice helpers to gate`, () => {
+  test(`a stable ${platform} build gates on the packaged Voice helpers`, () => {
+    const calls: unknown[] = []
+    const path = join(base.appRoot, 'artifacts', archive)
     expect(
-      verifyPackagedVoiceHelpers({ ...base, environment, platform, arch: 'x64' }, () => {
+      verifyPackagedVoiceHelpers(
+        { ...base, environment: 'stable', platform, arch: 'x64' },
+        (options) => {
+          calls.push(options)
+          return 1
+        }
+      )
+    ).toBe(path)
+    expect(calls).toEqual([{ appRoot: base.appRoot, archive: path, appName: 'Cortana', target }])
+  })
+}
+
+for (const platform of ['darwin', 'linux', 'win32'] as const) {
+  test(`${platform} dev builds have no archive to gate`, () => {
+    expect(
+      verifyPackagedVoiceHelpers({ ...base, environment: 'dev', platform, arch: 'x64' }, () => {
         throw new Error('gate must not run')
       })
     ).toBeUndefined()
@@ -245,3 +261,68 @@ test('the Voice gate refuses an archive that packages symlinks among the helpers
     rmSync(appRoot, { recursive: true, force: true })
   }
 })
+
+/** A built Linux archive, with the lock pinning a helper for `pinned`. */
+function linuxApp(options: { pinned: string; helper?: string | null }) {
+  const appRoot = mkdtempSync(join(tmpdir(), 'cortana-voice-gate-'))
+  const pinnedHelper = `#!/bin/sh\necho '{"event":"version","wire":1,"contract":"1.0","contractMajor":1,"release":"1.2.3"}'\n`
+  const digests = { sha256: 'a'.repeat(64), executableSha256: sha256(pinnedHelper) }
+  const file = `adea-transcribe-helper-1.2.3-${options.pinned}.tar.gz`
+  writeFileSync(
+    join(appRoot, 'voice-helpers.lock.json'),
+    JSON.stringify({
+      schema: 1,
+      version: '1.2.3',
+      base: 'https://adea.dev/releases/voice/',
+      helpers: { 'adea-transcribe-helper': { [options.pinned]: { file, ...digests } } },
+    })
+  )
+  const helpers = join(appRoot, 'stage', 'Cortana', 'Resources', 'app', 'voice-helpers')
+  mkdirSync(helpers, { recursive: true })
+  const helper = options.helper === undefined ? pinnedHelper : options.helper
+  if (helper !== null) {
+    writeFileSync(join(helpers, 'adea-transcribe-helper'), helper)
+    chmodSync(join(helpers, 'adea-transcribe-helper'), 0o755)
+    writeFileSync(
+      join(helpers, 'voice-helpers.json'),
+      JSON.stringify({
+        schema: 1,
+        version: '1.2.3',
+        target: 'linux-x64',
+        helpers: { 'adea-transcribe-helper': digests },
+      })
+    )
+  }
+  mkdirSync(join(appRoot, 'artifacts'))
+  const tarball = join(appRoot, 'stage.tar')
+  expect(spawnSync('tar', ['-cf', tarball, '-C', join(appRoot, 'stage'), 'Cortana']).status).toBe(0)
+  const archive = join(appRoot, 'artifacts', 'stable-linux-x64-Cortana.tar.zst')
+  writeFileSync(archive, Bun.zstdCompressSync(readFileSync(tarball)))
+  return { appRoot, archive }
+}
+
+for (const [name, options, refusal] of [
+  ['accepts the pinned helpers', { pinned: 'linux-x64' }, undefined],
+  ['refuses another helper', { pinned: 'linux-x64', helper: 'other' }, 'adea-transcribe-helper'],
+  ['refuses missing helpers', { pinned: 'linux-x64', helper: null }, 'no voice helpers'],
+  ['accepts none where none is pinned', { pinned: 'windows-x64', helper: null }, undefined],
+  ['refuses helpers nothing pins', { pinned: 'windows-x64' }, 'not pinned for linux-x64'],
+] as const) {
+  test(`the Linux Voice gate ${name}`, () => {
+    const { appRoot, archive } = linuxApp(options)
+    const run = () =>
+      verifyPackagedVoiceHelpers({
+        ...base,
+        appRoot,
+        environment: 'stable',
+        platform: 'linux',
+        arch: 'x64',
+      })
+    try {
+      if (refusal) expect(run).toThrow(refusal)
+      else expect(run()).toBe(archive)
+    } finally {
+      rmSync(appRoot, { recursive: true, force: true })
+    }
+  })
+}

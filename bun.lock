@@ -71,6 +71,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@adea-ai/voice@0.8.55": "patches/@adea-ai%2Fvoice@0.8.55.patch",
+  },
   "overrides": {
     "happy-dom": "21.0.4",
     "seroval": "1.9.4",
