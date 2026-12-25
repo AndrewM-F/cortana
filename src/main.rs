@@ -853,6 +853,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Sync {
             source,
             no_reconcile,
+            remove_emptied,
             plan: false,
             max_documents,
             max_bytes,
@@ -875,7 +876,11 @@ async fn run(cli: Cli) -> Result<()> {
                 &store,
                 embedder.as_ref(),
                 source.as_deref(),
-                !no_reconcile,
+                match (no_reconcile, remove_emptied) {
+                    (true, _) => Reconcile::Off,
+                    (false, false) => Reconcile::KeepEmptied,
+                    (false, true) => Reconcile::RemoveEmptied,
+                },
                 SyncOverrides {
                     max_documents,
                     max_bytes,

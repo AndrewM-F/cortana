@@ -9,12 +9,12 @@ use clap::Parser;
 
 use super::{
     AclAction, Cancellation, Cli, Command, DEFAULT_CONTEXT_LIMIT, FleetAction, IdentityAction,
-    MemoryAction, ServiceAction, SourceControl, SourceLimits, SyncBundleAction, SyncLock,
-    SyncOverrides, SyncProgress, SyncRunStatus, cleanup_connector_spools,
+    MemoryAction, Reconcile, ServiceAction, SourceControl, SourceLimits, SyncBundleAction,
+    SyncLock, SyncOverrides, SyncProgress, SyncRunStatus, cleanup_connector_spools,
     command_requires_sync_lock, configured_connector_command, context_bundle,
     ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings, ingest,
     ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory,
-    normalize_documents, require_sync_validation, sync_source_documents,
+    normalize_documents, require_sync_validation, sync_configured_sources, sync_source_documents,
     validate_configured_source, validate_connector_spool, validation_overrides,
     write_bounded_candidate_json,
 };
@@ -3125,4 +3125,206 @@ async fn an_unchanged_redacted_document_keeps_the_caches_of_everything_else() {
     let chunks = store.all_chunks(None, None).expect("chunks");
     assert!(chunks[0].content.contains("open the page"));
     assert!(!chunks[0].content.contains(&token));
+}
+
+/// One `notes` folder source per project, all indexed under the same name.
+struct FolderSync {
+    directory: tempfile::TempDir,
+    config: Config,
+}
+
+impl FolderSync {
+    fn new(projects: &[&str]) -> Self {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut config = Config {
+            data_dir: directory.path().join("data"),
+            ..Config::default()
+        };
+        for project in projects {
+            let root = directory.path().join(project);
+            std::fs::create_dir(&root).expect("source folder");
+            let mut source = filesystem_source(&format!("{project}-notes"));
+            source.source = Some("notes".into());
+            source.project = (*project).into();
+            source.root = Some(root);
+            source.enabled = true;
+            config.sources.push(source);
+        }
+        Self { directory, config }
+    }
+
+    fn write(&self, project: &str, name: &str) {
+        std::fs::write(
+            self.directory.path().join(project).join(name),
+            format!("lantern notes for {project}"),
+        )
+        .expect("write note");
+    }
+
+    fn delete(&self, project: &str, name: &str) {
+        std::fs::remove_file(self.directory.path().join(project).join(name)).expect("delete note");
+    }
+
+    /// Every sync and read opens the store again, as each process does.
+    fn store(&self) -> Store {
+        Store::open(&self.config.data_dir.join("cortana.sqlite3")).expect("store")
+    }
+
+    async fn sync(&self, reconcile: Reconcile) {
+        let cancellation = Cancellation::inert();
+        sync_configured_sources(
+            &self.config,
+            &self.store(),
+            &DeterministicEmbedder::new(self.config.embedding.dimension),
+            None,
+            reconcile,
+            SyncOverrides::default(),
+            &cancellation,
+        )
+        .await
+        .expect("sync succeeds");
+    }
+
+    fn documents(&self, project: &str) -> usize {
+        self.store()
+            .source_evidence_counts("notes", project)
+            .expect("counts")
+            .0
+    }
+
+    fn emptied_since(&self, project: &str) -> Option<String> {
+        self.store()
+            .stats()
+            .expect("stats")
+            .sync_runs
+            .into_iter()
+            .find(|run| run.project == project)
+            .expect("sync run")
+            .emptied_since
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_folder_keeps_its_documents_until_they_return() {
+    let folder = FolderSync::new(&["work"]);
+    folder.write("work", "one.md");
+    folder.write("work", "two.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.emptied_since("work"), None);
+
+    // One of two deleted: removed as always.
+    folder.delete("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.documents("work"), 1);
+    assert_eq!(folder.emptied_since("work"), None);
+
+    // Nothing left: kept, marked and still searchable.
+    folder.delete("work", "two.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.documents("work"), 1);
+    let since = folder.emptied_since("work").expect("marked");
+    assert_eq!(
+        folder
+            .store()
+            .lexical_ids_scoped("lantern", Some("work"), None, 5, &["*".into()])
+            .expect("search")
+            .len(),
+        1
+    );
+
+    // The next scheduled sync is the same occurrence.
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.emptied_since("work"), Some(since));
+
+    folder.write("work", "three.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.emptied_since("work"), None);
+    assert_eq!(
+        folder.documents("work"),
+        1,
+        "two.md is gone, three.md is in"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_sync_that_finds_documents_clears_the_emptied_mark() {
+    let folder = FolderSync::new(&["work"]);
+    folder.write("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.delete("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.sync(Reconcile::Off).await;
+    assert!(folder.emptied_since("work").is_some());
+
+    folder.write("work", "one.md");
+    folder.sync(Reconcile::Off).await;
+    assert_eq!(folder.emptied_since("work"), None);
+}
+
+#[tokio::test]
+async fn confirming_an_emptied_source_removes_its_documents() {
+    let folder = FolderSync::new(&["work"]);
+    folder.write("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.delete("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.sync(Reconcile::RemoveEmptied).await;
+    assert_eq!(folder.documents("work"), 0);
+    assert_eq!(folder.emptied_since("work"), None);
+
+    // Still empty afterwards, with nothing left to keep.
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.emptied_since("work"), None);
+}
+
+#[tokio::test]
+async fn confirming_keeps_documents_that_came_back_meanwhile() {
+    let folder = FolderSync::new(&["work"]);
+    folder.write("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.delete("work", "one.md");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.write("work", "one.md");
+    folder.sync(Reconcile::RemoveEmptied).await;
+    assert_eq!(folder.documents("work"), 1);
+    assert_eq!(folder.emptied_since("work"), None);
+}
+
+#[tokio::test]
+async fn a_first_sync_that_finds_nothing_is_not_marked() {
+    let folder = FolderSync::new(&["work"]);
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.emptied_since("work"), None);
+}
+
+#[tokio::test]
+async fn an_emptied_folder_is_kept_per_project() {
+    let folder = FolderSync::new(&["work", "home"]);
+    folder.write("work", "one.md");
+    folder.write("home", "one.txt");
+    folder.write("home", "two.txt");
+    folder.sync(Reconcile::KeepEmptied).await;
+    folder.delete("work", "one.md");
+    folder.delete("home", "one.txt");
+    // Work is wholly gone, although the same source name has documents in home.
+    folder.sync(Reconcile::KeepEmptied).await;
+    assert_eq!(folder.documents("work"), 1);
+    assert!(folder.emptied_since("work").is_some());
+    assert_eq!(folder.documents("home"), 1);
+    assert_eq!(folder.emptied_since("home"), None);
+}
+
+#[test]
+fn removing_an_emptied_source_names_the_source() {
+    let parse = |arguments: &[&str]| {
+        Cli::try_parse_from([&["cortana", "sync"], arguments].concat()).is_ok()
+    };
+    assert!(parse(&["--source", "notes", "--remove-emptied"]));
+    assert!(!parse(&["--remove-emptied"]));
+    assert!(!parse(&[
+        "--source",
+        "notes",
+        "--remove-emptied",
+        "--no-reconcile"
+    ]));
 }

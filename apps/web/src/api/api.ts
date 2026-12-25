@@ -156,6 +156,15 @@ export async function invokeDesktopSourceJob(
   return parseDesktopSourceJob(await invokeDesktop<DesktopSourceJob>(command, args))
 }
 
+/** Sync a source again and remove its kept documents if it is still empty. */
+export async function startDesktopEmptiedRemoval(source: string): Promise<DesktopSourceJob> {
+  requireDesktop(isDesktopApp, 'Removing documents is')
+  return invokeDesktopSourceJob('desktop_source_emptied_remove_start', {
+    source,
+    approved: true,
+  })
+}
+
 export async function startDesktopSourceAuthorization(source: string): Promise<DesktopSourceJob> {
   requireDesktop(isDesktopApp, 'Source authorization is')
   return invokeDesktopSourceJob('desktop_source_authorization_start', { source })

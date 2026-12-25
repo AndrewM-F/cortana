@@ -556,6 +556,19 @@ pub struct SourceSyncStats {
     pub budget_seconds: i64,
     pub secret_documents_redacted: i64,
     pub secret_documents_skipped: i64,
+    /// When a sync first found no documents at all while the index still held
+    /// some of this source. They are kept until a sync finds documents again
+    /// or the person confirms the source is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emptied_since: Option<String>,
+}
+
+/// What reconciling one completed source snapshot did to the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotOutcome {
+    pub deleted: usize,
+    /// Documents kept because the snapshot was completely empty.
+    pub kept: usize,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -753,6 +766,9 @@ impl Store {
                budget_seconds INTEGER NOT NULL,
                secret_documents_redacted INTEGER NOT NULL DEFAULT 0,
                secret_documents_skipped INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS emptied_sources(
+               source TEXT NOT NULL, project TEXT NOT NULL, since TEXT NOT NULL,
+               PRIMARY KEY(source,project)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS query_cache(
                cache_key TEXT PRIMARY KEY, response_json TEXT NOT NULL,
                created_at TEXT NOT NULL, last_used_at TEXT NOT NULL,

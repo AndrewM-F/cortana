@@ -1,7 +1,7 @@
 use super::*;
 use cortana::{
     config::{GITLAB_ACL_PREFIX, GitLabProjectBinding},
-    store::GitLabMembershipSnapshot,
+    store::{GitLabMembershipSnapshot, SnapshotOutcome},
 };
 
 pub(crate) fn mcp_source_groups(config: &Config) -> (Vec<String>, Vec<String>) {
@@ -35,6 +35,17 @@ pub(crate) struct SyncOverrides {
     pub(crate) max_documents: Option<usize>,
     pub(crate) max_bytes: Option<u64>,
     pub(crate) max_seconds: Option<u64>,
+}
+
+/// What a completed sync may delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reconcile {
+    /// Nothing: records absent from the snapshot stay.
+    Off,
+    /// Records absent from the snapshot, unless it found no documents at all.
+    KeepEmptied,
+    /// Also every record of a source that is still empty (`--remove-emptied`).
+    RemoveEmptied,
 }
 
 pub(crate) fn validation_overrides(
@@ -299,7 +310,7 @@ pub(crate) async fn sync_configured_sources(
     store: &Store,
     embedder: &dyn Embedder,
     selected: Option<&str>,
-    reconcile: bool,
+    reconcile: Reconcile,
     overrides: SyncOverrides,
     cancellation: &Cancellation,
 ) -> Result<()> {
@@ -343,23 +354,41 @@ pub(crate) async fn sync_configured_sources(
             } else {
                 None
             };
-            let scope =
-                sync_source_documents(config, store, embedder, source, &control, reconcile).await?;
+            let scope = sync_source_documents(
+                config,
+                store,
+                embedder,
+                source,
+                &control,
+                reconcile != Reconcile::Off,
+            )
+            .await?;
             control.check(&source.name)?;
-            let deleted = if reconcile {
-                store.reconcile(&canonical_source, &source.project, &scope.seen)?
+            let outcome = if reconcile == Reconcile::Off {
+                if !scope.seen.is_empty() {
+                    store.clear_emptied_source(&canonical_source, &source.project)?;
+                }
+                SnapshotOutcome {
+                    deleted: 0,
+                    kept: 0,
+                }
             } else {
-                0
+                store.reconcile_snapshot(
+                    &canonical_source,
+                    &source.project,
+                    &scope.seen,
+                    reconcile == Reconcile::RemoveEmptied,
+                )?
             };
             if let Some((refresh, snapshot)) = membership {
                 control.check(&source.name)?;
                 store.install_gitlab_membership(refresh, snapshot)?;
             }
-            Ok::<_, anyhow::Error>((scope, deleted))
+            Ok::<_, anyhow::Error>((scope, outcome))
         }
         .await;
         match result {
-            Ok((scope, deleted)) => {
+            Ok((scope, SnapshotOutcome { deleted, kept })) => {
                 store.finish_sync(
                     &run_id,
                     SyncRunStatus::Succeeded,
@@ -367,10 +396,21 @@ pub(crate) async fn sync_configured_sources(
                     Some(scope.bytes),
                     Some(deleted),
                 )?;
+                let kept_field = if kept > 0 {
+                    format!(" kept={kept}")
+                } else {
+                    String::new()
+                };
                 println!(
-                    "synced source={} deleted={deleted} secret_paths_skipped={}",
+                    "synced source={} deleted={deleted}{kept_field} secret_paths_skipped={}",
                     source.name, scope.secret_paths_skipped
                 );
+                if kept > 0 {
+                    eprintln!(
+                        "source {name} came back empty; its indexed documents were kept ({kept}). If it really is empty, remove them with: cortana sync --source {name:?} --remove-emptied",
+                        name = source.name
+                    );
+                }
             }
             Err(error) => {
                 let status = failure_status(&error);

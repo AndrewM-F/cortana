@@ -164,6 +164,9 @@ type SourceSummary = {
   latest_updated_at: string | null
 }
 
+/** A configured source with its latest sync, when the caller knows it. */
+export type SourceWithSync = ConfiguredSourceSummary & { sync?: SourceSyncSummary | null }
+
 export type SourceSyncSummary = {
   source: string
   project: string
@@ -180,6 +183,8 @@ export type SourceSyncSummary = {
   /** Count only; absent when talking to an older server. */
   secret_documents_redacted?: number
   secret_documents_skipped?: number
+  /** Since when syncs find no documents while the indexed ones are kept. */
+  emptied_since?: string | null
   budget_documents: number
   budget_bytes: number
   budget_seconds: number
@@ -587,7 +592,13 @@ export type DesktopVaultExport = {
 
 export type DesktopSourceJob = {
   id: string
-  operation: 'connection-check' | 'validation' | 'authorization' | 'trial-sync' | 'initial-sync'
+  operation:
+    | 'connection-check'
+    | 'validation'
+    | 'authorization'
+    | 'trial-sync'
+    | 'initial-sync'
+    | 'document-removal'
   source: string
   kind: string
   project: string

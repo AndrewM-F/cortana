@@ -910,6 +910,36 @@ impl SourceJobs {
         )
     }
 
+    /// Sync one source again and, if it still holds no documents, remove the
+    /// ones an earlier empty sync kept. The CLI makes that decision, so a
+    /// drive that is mounted again keeps its documents.
+    pub fn start_emptied_removal(
+        &self,
+        cli: &CortanaCli,
+        config_path: &Path,
+        source_name: &str,
+        approved: bool,
+    ) -> Result<SourceJobSnapshot, String> {
+        if !approved {
+            return Err("removing a source's documents requires explicit approval".into());
+        }
+        let source = settings::configured_source(config_path, source_name)?;
+        if !source.enabled {
+            return Err("save and enable this source before removing its documents".into());
+        }
+        self.start(
+            cli,
+            config_path,
+            source,
+            "document-removal",
+            emptied_removal_args(source_name),
+            "Checking the source again. Its documents are removed only if it is still empty."
+                .into(),
+            None,
+            true,
+        )
+    }
+
     fn active(&self) -> Result<bool, String> {
         Ok(self
             .jobs
@@ -1092,7 +1122,9 @@ impl SourceJobs {
             exit.is_none(),
             &snapshot.kind,
         );
-        snapshot.retryable = snapshot.status != "succeeded";
+        // Removing documents again needs its own approval, from the source's mark.
+        snapshot.retryable =
+            snapshot.status != "succeeded" && snapshot.operation != "document-removal";
         audit(config_path, snapshot, "completed");
     }
 }
@@ -1239,6 +1271,21 @@ fn trial_sync_args(source: &str) -> Vec<String> {
         VALIDATION_MAX_BYTES,
         "--max-seconds",
         TRIAL_SYNC_MAX_SECONDS,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// The scheduled sync of one source, with its configured budgets, plus the
+/// confirmation that it may be empty.
+fn emptied_removal_args(source: &str) -> Vec<String> {
+    [
+        "sync",
+        "--source",
+        source,
+        "--require-validation",
+        "--remove-emptied",
     ]
     .into_iter()
     .map(str::to_string)
@@ -1441,6 +1488,15 @@ fn terminal_summary(operation: &str, status: &str, disconnected: bool, kind: &st
         }
         ("initial-sync", _, false) => {
             "Guarded initial sync failed; deletion reconciliation did not run.".into()
+        }
+        ("document-removal", "succeeded", _) => {
+            "Checked the source again. Its documents were removed only if it was still empty.".into()
+        }
+        ("document-removal", "cancelled", _) => {
+            "Removing the source's documents was cancelled.".into()
+        }
+        ("document-removal", _, _) => {
+            "The source could not be checked again, so its documents were not removed.".into()
         }
         ("authorization", "succeeded", _) => match kind {
             "discord" => {
@@ -1894,6 +1950,20 @@ mod tests {
         assert!(serde_json::from_str::<InitialSyncOperation>("\"plan\"").is_ok());
         assert!(serde_json::from_str::<InitialSyncOperation>("\"execute\"").is_ok());
         assert!(serde_json::from_str::<InitialSyncOperation>("\"plan-and-run\"").is_err());
+    }
+
+    #[test]
+    fn emptied_removal_runs_one_validation_gated_sync_that_may_remove() {
+        assert_eq!(
+            emptied_removal_args("work-notes"),
+            [
+                "sync",
+                "--source",
+                "work-notes",
+                "--require-validation",
+                "--remove-emptied",
+            ]
+        );
     }
 
     #[test]

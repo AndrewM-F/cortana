@@ -289,6 +289,13 @@ pub(crate) enum Command {
         no_reconcile: bool,
         #[arg(
             long,
+            requires = "source",
+            conflicts_with_all = ["no_reconcile", "plan"],
+            help = "Remove the indexed documents of --source if this sync still finds none; without it they are kept in case the drive or site is only unavailable"
+        )]
+        remove_emptied: bool,
+        #[arg(
+            long,
             help = "Inspect source scope and budgets without fetching or writing data"
         )]
         plan: bool,

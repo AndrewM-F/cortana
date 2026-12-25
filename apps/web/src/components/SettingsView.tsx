@@ -89,7 +89,6 @@ import {
 import { buildSetupSteps } from '../setup'
 import { type ProviderModelKind } from '../types'
 import type {
-  ConfiguredSourceSummary,
   DesktopInstallJob,
   DesktopInfo,
   DesktopReadiness,
@@ -101,6 +100,7 @@ import type {
   DesktopSettings,
   DesktopSourceJob,
   SourceSettings,
+  SourceWithSync,
 } from '../types'
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { NumberField, FieldGroup } from '@adea-ai/ui/components/ui/field'
@@ -206,7 +206,7 @@ function SettingsViewContent(incoming: {
    * Per-source authorization and validation summaries from the brain status.
    * Absent in standalone renders, which simply show no access line.
    */
-  sourceSummaries?: ConfiguredSourceSummary[]
+  sourceSummaries?: SourceWithSync[]
   /** Report a standalone settings load back to the Desktop shell. */
   onLoaded?: (settings: DesktopSettings) => void
   /** Drop a shell snapshot that no longer represents persisted settings. */

@@ -45,6 +45,7 @@ import {
   isDemoMode,
   isDesktopApp,
   openDesktopUrl,
+  startDesktopEmptiedRemoval,
   startDesktopSourceAuthorization,
 } from './api/api'
 import { isGraphEdgeKind, isGraphEdgeKindList, isGraphEdgeOrigin } from './graphEdgeKinds'
@@ -123,7 +124,8 @@ import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
 import { StatusBarItem } from '@adea-ai/ui/components/layout/status-bar'
 import type { UpdateAdapter } from '@adea-ai/ui/components/composites/update-dialog'
 import { buildAgentContext, estimateTokens } from './context'
-import { embeddingLabel } from './operations'
+import { createEmptiedSourceNotice } from './emptiedSources'
+import { configuredSources, embeddingLabel } from './operations'
 import {
   readSourceSelectionPreference,
   readWorkspacePreference,
@@ -640,6 +642,7 @@ function CortanaApplication() {
     current: null as HTMLElement | null,
   }
   const sourceJobs = useSourceJobs()
+  createEmptiedSourceNotice(status, isDesktopApp)
   const sourceCancelInFlight = new Set<string>()
   const sourceJobsError = () => sourceJobError() || sourceJobs.error()
   const sourceJobsRetry = () =>
@@ -1761,16 +1764,21 @@ function CortanaApplication() {
       setSourceToggleBusy(null)
     }
   }
-  // The guards for starting browser authorization, run before the confirmation
+  // The guards for starting a source job from the panel, run before the confirmation
   // and again after it for the same reason as permittedSourceToToggle. Returns
-  // the saved source to authorize, or null when authorization must not start.
-  function permittedSourceToAuthorize(sourceName: string, project: string, redirect = true) {
+  // the saved source, or null when the job must not start.
+  function permittedSourceToAuthorize(
+    sourceName: string,
+    project: string,
+    redirect = true,
+    action = 'authorizing a source'
+  ) {
     if (sourceToggleBusy()) return null
     if (!isDesktopApp || !desktopSettings() || desktopSettings()!.needs_setup || settingsDirty()) {
       if (redirect) {
         openSettingsAt('sources')
       } else if (settingsDirty()) {
-        setSourceToggleError('Save or discard settings changes before authorizing a source.')
+        setSourceToggleError(`Save or discard settings changes before ${action}.`)
       }
       return null
     }
@@ -1813,6 +1821,38 @@ function CortanaApplication() {
       setSourceToggleNotice(`${provider} authorization opened in ${place}.`)
     } catch (caught) {
       setSourceToggleError(errorMessage(caught, `${provider} authorization could not start`))
+    } finally {
+      setSourceToggleBusy(null)
+    }
+  }
+  async function removeEmptied(sourceName: string, project: string) {
+    const action = 'removing documents'
+    const confirmedSource = permittedSourceToAuthorize(sourceName, project, true, action)
+    if (!confirmedSource) return
+    if (
+      !(await confirm(
+        `Remove the documents of ${sourceName} in ${project}? Cortana checks the source again first and removes them only if it is still empty.`,
+        { destructive: true }
+      ))
+    ) {
+      return
+    }
+    const configuredSource = permittedSourceToAuthorize(sourceName, project, false, action)
+    if (!configuredSource) return
+    if (
+      configuredSource.name !== confirmedSource.name ||
+      configuredSource.kind !== confirmedSource.kind
+    ) {
+      setSourceToggleError(changedWhileConfirming(sourceName, project))
+      return
+    }
+    setSourceToggleBusy(`remove:${sourceName}`)
+    setSourceToggleError('')
+    setSourceToggleNotice('')
+    try {
+      sourceJobs.remember(await startDesktopEmptiedRemoval(configuredSource.name))
+    } catch (caught) {
+      setSourceToggleError(errorMessage(caught, 'The documents could not be removed'))
     } finally {
       setSourceToggleBusy(null)
     }
@@ -2578,7 +2618,7 @@ function CortanaApplication() {
             >
               <SettingsView
                 desktopSettings={desktopSettings() ?? undefined}
-                sourceSummaries={status()?.ingestion.configured_sources ?? []}
+                sourceSummaries={configuredSources(status())}
                 onLoaded={applyDesktopSettings}
                 onInvalidated={() => setDesktopSettings(null)}
                 initialSection={settingsSection()}
@@ -2711,6 +2751,11 @@ function CortanaApplication() {
                       onAuthorizeSource={
                         desktopSourceActionsReady()
                           ? (name, project) => void authorizeSource(name, project)
+                          : undefined
+                      }
+                      onRemoveEmptied={
+                        desktopSourceActionsReady()
+                          ? (name, project) => void removeEmptied(name, project)
                           : undefined
                       }
                       onToggleSource={

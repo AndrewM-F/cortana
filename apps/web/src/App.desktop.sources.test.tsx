@@ -2087,3 +2087,57 @@ test('completed source jobs refresh source health without waiting for the status
     state.sourceJob = null
   }
 })
+const removeWorkDocuments = () =>
+  screen.findByRole('button', { name: 'Remove the documents of work-code' })
+test('an emptied source keeps its documents until their removal is confirmed', async () => {
+  const originalConfirm = window.confirm
+  const originalSettings = state.settings
+  const originalStatus = state.status
+  const questions: string[] = []
+  let answer = false
+  window.confirm = (question) => {
+    questions.push(String(question))
+    return answer
+  }
+  state.settings = { ...desktopSettings, sources: [workSource] }
+  const status = structuredClone(demoStatus)
+  status.ingestion.configured_sources.find((item) => item.name === 'work-code')!.enabled = true
+  status.sync_runs.push({
+    ...status.sync_runs[0],
+    source: 'work-code',
+    project: 'work',
+    documents: 0,
+    deleted: 0,
+    emptied_since: '2026-07-29T14:38:00Z',
+  })
+  state.status = () => Promise.resolve(status)
+  try {
+    render(() => <App />)
+    fireEvent.click(await removeWorkDocuments())
+    await waitFor(() => expect(questions).toHaveLength(1))
+    expect(questions[0]).toBe(
+      'Remove the documents of work-code in work? Cortana checks the source again first and removes them only if it is still empty.'
+    )
+    expect(state.emptiedRemovalCalls).toEqual([])
+
+    answer = true
+    fireEvent.click(await removeWorkDocuments())
+    await waitFor(() => expect(state.emptiedRemovalCalls).toEqual(['work-code']))
+    // The running job blocks a second removal.
+    await waitFor(async () => expect(isActionDisabled(await removeWorkDocuments())).toBe(true))
+
+    // Settings shows the same mark on the source.
+    await openSidebarDestination('Settings')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Sources' }))
+    await waitFor(() =>
+      expect(document.querySelector('.source-settings-list')?.textContent).toContain(
+        'Found no documents; kept the indexed ones'
+      )
+    )
+  } finally {
+    window.confirm = originalConfirm
+    state.settings = originalSettings
+    state.status = originalStatus
+    state.sourceJob = null
+  }
+})
