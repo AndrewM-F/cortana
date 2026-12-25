@@ -9,12 +9,16 @@ The protected intake and CLI also include the shared transport update from
 Test Suite !1522, protected merge `b6e51d64e30399a1b67b1b73d541e0ad559e59a0`, under `shadow/hosted/`.
 The only vendor adaptation is the local import namespace.
 
-- shadow/hosted_desktop_release.py: SHA-256 bb1f1b27689481da4c3203c93cc1b79dc6ace3be3ff7ef32643e040687b59bef
+The control, intake, intake CLI and wait modules also accept one second GitHub attempt after a
+lost hosted runner. This change started here and in Adea's vendored copy. Until Test Suite adopts
+it, these four files differ from `shadow/hosted/`; the pins below are the local bytes.
+
+- shadow/hosted_desktop_release.py: SHA-256 f24bc311641fa974a4cd00fcc19bcf1ee5c683732331b7a6c60da388868c8366
 - shadow/hosted_release_admission.py: SHA-256 e986e2a3f9302b52a6b4b208071e0ddb8ba627c150739dfbaab0b6aedc582000
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
-- shadow/hosted_release_intake.py: SHA-256 b7971332f8f83572c6e8a67a692a624037a890e69179a889163d9691331751ac
-- shadow/hosted_release_intake_cli.py: SHA-256 2f6044f43d7d8e5516979576326e7404d6f8674c6f21e29c7f22b78cd1d50da1
-- shadow/hosted_release_wait_cli.py: SHA-256 3bac114888ba4ae3d7ec628e06b1a22a5dc63c08f684d80682bb43f3f6b04e9c
+- shadow/hosted_release_intake.py: SHA-256 e7a2b370de628b337418b6e398044bd850e28f1e015d839f16aa668f94f80aa1
+- shadow/hosted_release_intake_cli.py: SHA-256 d6fd3c18bcb8ee2f3b235bc9874c23197283280ec9c5e0c02275aa847eaaeecc
+- shadow/hosted_release_wait_cli.py: SHA-256 2b7d23646d3dd7e918425f3696115540a7de8aa2ab3861dad2988188bcd43806
 - qualification/fleet/hosted-release-age.json: SHA-256 a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e
 
 The public runner reads the public recipient from exact GitLab job evidence. It

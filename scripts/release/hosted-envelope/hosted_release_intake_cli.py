@@ -14,7 +14,7 @@ from hosted_desktop_release import (
     github_action_credential, identifier, require, require_preview_policy,
 )
 from hosted_release_envelope import bounded_read, install_age, source_file
-from hosted_release_intake import ArtifactReadInterrupted, artifact_download, intake
+from hosted_release_intake import ArtifactReadInterrupted, artifact_download, hosted_run_attempt, intake
 
 
 AGE_PINS = Path(__file__).resolve().with_name('hosted-release-age.json')
@@ -172,7 +172,9 @@ def main(argv=None):
         keygen = expected_age.with_name('age-keygen')
         require(expected_age.is_file() and not expected_age.is_symlink()
                 and keygen.is_file() and not keygen.is_symlink(), 'expected pinned native age programs')
-        intake(candidate, *protected_evidence, run_id=dispatch['githubRunId'], attempt=1,
+        stage('inventory')
+        attempt = hosted_run_attempt(candidate, dispatch['githubRunId'], lambda path: github('GET', path))
+        intake(candidate, *protected_evidence, run_id=dispatch['githubRunId'], attempt=attempt,
                github=lambda path: github('GET', path),
                download=lambda artifact_id: artifact_download(candidate.repository, gh_read, artifact_id),
                age=expected_age, identity=identity,

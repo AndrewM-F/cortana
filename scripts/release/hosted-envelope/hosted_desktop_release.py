@@ -167,8 +167,11 @@ def allowed_build_assets(candidate, platform):
     return names | {cli + '.tar.gz'}
 
 
-def build_cohort(candidate, run_id, run_attempt, manifests):
-    """Validate exact build worker receipts. The output still cannot authorize publishing."""
+def build_cohort(candidate, run_id, run_attempt, manifests, *, carried=()):
+    """Validate exact build worker receipts. The output still cannot authorize publishing.
+
+    `carried` names the platforms whose first-attempt job is reused by the second attempt.
+    """
     require(identifier(run_id) and identifier(run_attempt), 'invalid GitHub workflow identity')
     require(isinstance(manifests, list) and len(manifests) == len(PLATFORMS),
             'the full five-platform cohort is required')
@@ -185,7 +188,7 @@ def build_cohort(candidate, run_id, run_attempt, manifests):
                 and manifest.get('tag') == candidate.tag
                 and manifest.get('gitlabPipelineId') == str(candidate.pipeline)
                 and manifest.get('githubRunId') == str(run_id)
-                and manifest.get('githubRunAttempt') == str(run_attempt)
+                and manifest.get('githubRunAttempt') == str(1 if platform in carried else run_attempt)
                 and manifest.get('releaseAuthorized') is False,
                 'a hosted build receipt belongs to a different or unauthorized cohort')
         assets = manifest.get('assets')
@@ -245,7 +248,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def api_client(origin, headers):
     opener = urllib.request.build_opener(NoRedirect())
 
-    def call(method, path, payload=None):
+    def call(method, path, payload=None, *, expected=200):
         require(isinstance(path, str) and path.startswith('/') and not path.startswith('//'),
                 'invalid release API path')
         request = urllib.request.Request(
@@ -256,7 +259,9 @@ def api_client(origin, headers):
         )
         try:
             with opener.open(request, timeout=20) as response:
-                require(response.status == 200, 'release API did not return the expected status')
+                require(response.status == expected, 'release API did not return the expected status')
+                if expected == 201:
+                    return None  # GitHub documents no response body for an accepted re-run.
                 body = response.read(1024 * 1024 + 1)
         except (urllib.error.URLError, TimeoutError) as error:
             status = getattr(error, 'code', None)
