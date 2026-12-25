@@ -1,6 +1,3 @@
-import { verifyArchivedVoiceHelpers } from '@adea-ai/app-framework/voice-build'
+import { runPackagedVoiceGate, type PackagedVoiceOptions } from './packaged-voice'
 
-const options = JSON.parse(process.argv[2] ?? '') as Parameters<
-  typeof verifyArchivedVoiceHelpers
->[0]
-verifyArchivedVoiceHelpers(options)
+runPackagedVoiceGate(JSON.parse(process.argv[2] ?? '') as PackagedVoiceOptions)

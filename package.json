@@ -69,5 +69,8 @@
         "@solidjs/web": "^2.0.0"
       }
     }
+  },
+  "patchedDependencies": {
+    "@adea-ai/voice@0.8.55": "patches/@adea-ai%2Fvoice@0.8.55.patch"
   }
 }

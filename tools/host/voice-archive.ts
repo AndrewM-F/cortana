@@ -11,7 +11,7 @@ type Options = {
   appRoot: string
   archive: string
   appName: string
-  target: 'macos-arm64' | 'macos-x64'
+  target: 'macos-arm64' | 'macos-x64' | 'linux-x64' | 'linux-arm64' | 'windows-x64'
   signal?: AbortSignal
 }
 export function verifyVoiceArchive(options: Options) {

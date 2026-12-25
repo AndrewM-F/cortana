@@ -1,24 +1,54 @@
 {
   "schema": 1,
-  "version": "0.4.0",
+  "version": "0.8.55",
   "base": "https://adea.dev/releases/voice/",
   "helpers": {
     "adea-voice-helper": {
       "macos-arm64": {
-        "file": "adea-voice-helper-0.4.0-macos-arm64.tar.gz",
-        "sha256": "a63f32e26c485b7f00dcccdf00bcf1c46f6450b3be9026bbdda81486da93fb03",
-        "executableSha256": "5a4c596a58a192de704e59261f22083d03c6ef2f74fa075bedddc1367b158370",
-        "codeSha256": "26fe3db616d3b9933cf0fe7bd833e91bf5318f022286e531becfd9e9d76ae0f6",
-        "bytes": 518695
+        "file": "adea-voice-helper-0.8.55-macos-arm64.tar.gz",
+        "sha256": "8e97e722b5fd50e04c6979d3de6e416e5b3444d7388936e306d88eca436a0822",
+        "executableSha256": "8e052a84d1b61512d3de4ee8cf45b349cc53677d1dc8dfcc438da8e7c121a1b8",
+        "codeSha256": "67403622102f5d8c64d9fa38861ff4d7f94d79ece308669915c6aebcfbd8d2cb",
+        "bytes": 522346
       }
     },
     "adea-transcribe-helper": {
       "macos-arm64": {
-        "file": "adea-transcribe-helper-0.4.0-macos-arm64.tar.gz",
-        "sha256": "84c829ec63aa7cde7b818248f148f28ecbee4b5f11576ce25c301c2870f06a20",
-        "executableSha256": "935072cd14b6894bee941debd8236adb0aa9031db6f16e82e269d1617793b12a",
-        "codeSha256": "66c9e7c389d8f63b18659fddcedef7fe67de33012c563b517629fe29fbf28cbf",
-        "bytes": 5668981
+        "file": "adea-transcribe-helper-0.8.55-macos-arm64.tar.gz",
+        "sha256": "78c2eaeba4f2c454c76c630188c2cae79230f4891a6c139ef1d843d25ef02d20",
+        "executableSha256": "ae38f120d3f0ae927619a2baade617196c702388125527e0437f0eb3b9b5cef0",
+        "codeSha256": "fa2cfc21a073f8b01e231b2959ef51f03cda69bc8b9d889be8f702b3a8e280bd",
+        "bytes": 3158198
+      },
+      "linux-x64": {
+        "file": "adea-transcribe-helper-0.8.55-linux-x64.tar.gz",
+        "sha256": "63a0edc75eae544d1ac7aea98ba3acd72a012b38f9084d3f5151f20db71696d9",
+        "executableSha256": "207f5b6ac0067110ddeef6ae4ae6607c487b81ee2b479fe402197e45095e0f4b",
+        "codeSha256": "207f5b6ac0067110ddeef6ae4ae6607c487b81ee2b479fe402197e45095e0f4b",
+        "bytes": 2916491
+      },
+      "windows-x64": {
+        "file": "adea-transcribe-helper-0.8.55-windows-x64.tar.gz",
+        "sha256": "95dad818cfa2e4624f4c75042206f04b6ddde248b72cb7caf58dad554c1701e8",
+        "executableSha256": "b284785c1efe95cbd3a7c5413a1bf592338d3b39d9ea8f2b040238f5551c6f79",
+        "codeSha256": "b284785c1efe95cbd3a7c5413a1bf592338d3b39d9ea8f2b040238f5551c6f79",
+        "bytes": 1790946
+      }
+    },
+    "adea-tts-helper": {
+      "linux-x64": {
+        "file": "adea-tts-helper-0.8.55-linux-x64.tar.gz",
+        "sha256": "c8b27b66113c0a720385dbe251290ae6de8ae226ed6404ba2da72a877f197cef",
+        "executableSha256": "a370ab92091f4ffcb1f26e968404650e1a4df006699fa30ed31a026487874710",
+        "codeSha256": "a370ab92091f4ffcb1f26e968404650e1a4df006699fa30ed31a026487874710",
+        "bytes": 5587838
+      },
+      "windows-x64": {
+        "file": "adea-tts-helper-0.8.55-windows-x64.tar.gz",
+        "sha256": "bc04af4f5d2a4c444156ff812e43e4a757079327cfa1efc7efc2c1e7350ed72f",
+        "executableSha256": "cf453d914c568f700d21ba8368935308d3fb18f1ca88440a0480ba962879e1a4",
+        "codeSha256": "cf453d914c568f700d21ba8368935308d3fb18f1ca88440a0480ba962879e1a4",
+        "bytes": 2976726
       }
     }
   }

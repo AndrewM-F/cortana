@@ -8,6 +8,11 @@
    they compose with and lazy surfaces), so unused components add no utilities.
    See tooling/ui-tailwind-sources.ts. */
 @import '../node_modules/.cache/cortana-ui-tailwind-sources.css';
+/* That list holds UI modules only. The framework views Cortana renders (shell, about,
+   help, settings and voice) carry utilities of their own. */
+@source '../node_modules/@adea-ai/app-framework/src/shell/*.tsx';
+@source '../node_modules/@adea-ai/app-framework/src/views/*.tsx';
+@source '../node_modules/@adea-ai/app-framework/src/voice/*.tsx';
 /* The build tooling's test fixtures spell marker utilities on purpose. */
 @source not '../tooling';
 

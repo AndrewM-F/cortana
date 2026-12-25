@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import solid from '@solidjs/vite-plugin'
@@ -85,6 +85,19 @@ describe('standalone generation', () => {
       rmSync(fixtureRoot, { recursive: true, force: true })
     }
   }, 30_000)
+})
+
+describe('framework views', () => {
+  test('scans the framework views Cortana renders', () => {
+    const styles = resolve(webRoot, 'src')
+    const stylesheet = readFileSync(join(styles, 'shadcn.css'), 'utf8')
+    const patterns = stylesheet.matchAll(/^@source '([^']+app-framework[^']+)';$/gm)
+    const scanned = Array.from(patterns, ([, pattern]) =>
+      Array.from(new Bun.Glob(basename(pattern!)).scanSync(resolve(styles, dirname(pattern!))))
+    ).flat()
+    for (const view of ['app-shell.tsx', 'app-help.tsx', 'app-settings.tsx', 'voice-settings.tsx'])
+      expect(scanned).toContain(view)
+  })
 })
 
 describe("Cortana's own client graph", () => {
