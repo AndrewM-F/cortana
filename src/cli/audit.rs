@@ -22,30 +22,9 @@ pub(crate) fn manage_audit(config: &Config, store: &Store, action: &AuditAction)
                     "audit export destination already exists: {}; rerun with --force",
                     path.display()
                 );
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true);
-                if *force {
-                    options.create(true).truncate(true);
-                } else {
-                    options.create_new(true);
-                }
-                configure_no_follow(&mut options);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let file = options
-                    .open(path)
-                    .with_context(|| format!("failed to create audit export {}", path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                }
-                let mut writer = std::io::BufWriter::new(file);
-                write_audit_export(&mut writer, &events, *format)?;
-                writer.flush()?;
+                publish_private_file(path, *force, "audit export", |writer| {
+                    write_audit_export(writer, &events, *format)
+                })?;
                 println!("audit export wrote {count} events: {}", path.display());
             } else {
                 let mut writer = std::io::BufWriter::new(std::io::stdout());
@@ -58,7 +37,7 @@ pub(crate) fn manage_audit(config: &Config, store: &Store, action: &AuditAction)
 }
 
 fn write_audit_export(
-    writer: &mut impl Write,
+    writer: &mut dyn Write,
     events: &[cortana::store::AuditEvent],
     format: AuditExportFormat,
 ) -> Result<()> {

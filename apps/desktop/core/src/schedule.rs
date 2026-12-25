@@ -92,7 +92,7 @@ pub fn save(config_path: &Path, settings: ScheduleSettings) -> Result<ScheduleSe
         "backup_interval_seconds": settings.backup_interval_seconds,
         "secret_values_recorded": false,
     });
-    settings::append_audit_event(config_path, &event)?;
+    settings::note_missing_audit(settings::append_audit_event(config_path, &event));
     Ok(settings)
 }
 

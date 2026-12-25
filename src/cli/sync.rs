@@ -1,6 +1,7 @@
 use super::*;
 use cortana::{
     config::{GITLAB_ACL_PREFIX, GitLabProjectBinding},
+    connectors::SourceStop,
     store::{GitLabMembershipSnapshot, SnapshotOutcome},
 };
 
@@ -183,12 +184,14 @@ impl SourceControl<'_> {
     pub(super) fn check(&self, source: &str) -> Result<()> {
         anyhow::ensure!(
             !self.cancellation.is_requested(),
-            "source {source} cancelled before reconciliation"
+            SourceStop::Cancelled(format!("source {source} cancelled before reconciliation"))
         );
         anyhow::ensure!(
             self.started.elapsed() <= Duration::from_secs(self.limits.max_seconds),
-            "source {source} exceeded the {} second budget before reconciliation",
-            self.limits.max_seconds
+            SourceStop::BudgetExceeded(format!(
+                "source {source} exceeded the {} second budget before reconciliation",
+                self.limits.max_seconds
+            ))
         );
         Ok(())
     }
@@ -496,34 +499,16 @@ pub(crate) fn record_failed_sync(
 }
 
 pub(crate) fn failure_status(error: &anyhow::Error) -> SyncRunStatus {
-    let message = format!("{error:#}").to_lowercase();
-    if is_cancelled_status(&message) {
-        SyncRunStatus::Cancelled
-    } else if is_budget_exceeded(&message) {
-        SyncRunStatus::BudgetExceeded
-    } else {
-        SyncRunStatus::Failed
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SourceStop>())
+    {
+        Some(SourceStop::Cancelled(_)) => SyncRunStatus::Cancelled,
+        Some(SourceStop::BudgetExceeded(_)) => SyncRunStatus::BudgetExceeded,
+        None => SyncRunStatus::Failed,
     }
 }
 
-fn is_cancelled_status(message: &str) -> bool {
-    message.contains("cancel")
-}
-
-pub(super) fn is_budget_exceeded(message: &str) -> bool {
-    const BUDGET_EXCEEDED_MARKERS: [&str; 6] = [
-        "budget",
-        "safety bound",
-        "timed out after",
-        "timed out before",
-        "exceeded duration budget",
-        "connector timed out",
-    ];
-
-    BUDGET_EXCEEDED_MARKERS
-        .into_iter()
-        .any(|marker| message.contains(marker))
-}
 pub(crate) async fn sync_source_documents(
     config: &Config,
     store: &Store,
@@ -585,15 +570,17 @@ pub(crate) async fn sync_source_documents(
                 content_bytes = content_bytes.saturating_add(document_bytes);
                 anyhow::ensure!(
                     seen.len() < control.limits.max_documents,
-                    "source {} exceeds the {} document budget",
-                    source.name,
-                    control.limits.max_documents
+                    SourceStop::BudgetExceeded(format!(
+                        "source {} exceeds the {} document budget",
+                        source.name, control.limits.max_documents
+                    ))
                 );
                 anyhow::ensure!(
                     content_bytes <= control.limits.max_bytes,
-                    "source {} exceeds the {} byte budget",
-                    source.name,
-                    control.limits.max_bytes
+                    SourceStop::BudgetExceeded(format!(
+                        "source {} exceeds the {} byte budget",
+                        source.name, control.limits.max_bytes
+                    ))
                 );
             } else if seen.len() >= control.limits.max_documents
                 || content_bytes.saturating_add(document_bytes) > control.limits.max_bytes

@@ -1,4 +1,5 @@
 use super::*;
+use cortana::connectors::SourceStop;
 #[cfg(all(windows, not(test)))]
 use cortana_process_job::JobObject;
 
@@ -35,9 +36,10 @@ pub(super) fn validate_connector_spool(
     let spool_bytes = std::fs::metadata(spool)?.len();
     anyhow::ensure!(
         spool_bytes <= maximum_spool_bytes,
-        "source {} spool exceeds the {} byte safety bound",
-        source.name,
-        maximum_spool_bytes
+        SourceStop::BudgetExceeded(format!(
+            "source {} spool exceeds the {} byte safety bound",
+            source.name, maximum_spool_bytes
+        ))
     );
     let reader = std::io::BufReader::new(std::fs::File::open(spool)?);
     let mut documents = 0_usize;
@@ -56,15 +58,17 @@ pub(super) fn validate_connector_spool(
             content_bytes.saturating_add(u64::try_from(document.content.len()).unwrap_or(u64::MAX));
         anyhow::ensure!(
             documents <= control.limits.max_documents,
-            "source {} exceeds the {} document budget",
-            source.name,
-            control.limits.max_documents
+            SourceStop::BudgetExceeded(format!(
+                "source {} exceeds the {} document budget",
+                source.name, control.limits.max_documents
+            ))
         );
         anyhow::ensure!(
             content_bytes <= control.limits.max_bytes,
-            "source {} exceeds the {} byte budget",
-            source.name,
-            control.limits.max_bytes
+            SourceStop::BudgetExceeded(format!(
+                "source {} exceeds the {} byte budget",
+                source.name, control.limits.max_bytes
+            ))
         );
         anyhow::ensure!(
             !document.source_id.trim().is_empty(),
@@ -563,7 +567,10 @@ pub(super) async fn run_spooled_command(
             guard.terminate().await;
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
-            anyhow::bail!("connector {} cancelled before reconciliation", source.name);
+            anyhow::bail!(SourceStop::Cancelled(format!(
+                "connector {} cancelled before reconciliation",
+                source.name
+            )));
         }
         let spool_bytes = std::fs::metadata(&spool).map_or(0, |metadata| metadata.len());
         let diagnostic_bytes = std::fs::metadata(&diagnostics).map_or(0, |metadata| metadata.len());
@@ -571,10 +578,10 @@ pub(super) async fn run_spooled_command(
             guard.terminate().await;
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
-            anyhow::bail!(
+            anyhow::bail!(SourceStop::BudgetExceeded(format!(
                 "connector {} exceeded its live output safety bound",
                 source.name
-            );
+            )));
         }
         #[cfg(all(unix, not(test)))]
         if let Ok(value) =
@@ -612,11 +619,11 @@ pub(super) async fn run_spooled_command(
             guard.terminate().await;
             let _ = std::fs::remove_file(&spool);
             let _ = std::fs::remove_file(&diagnostics);
-            anyhow::bail!(
+            anyhow::bail!(SourceStop::BudgetExceeded(format!(
                 "connector {} timed out after {} seconds",
                 source.name,
                 timeout.as_secs()
-            );
+            )));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -632,17 +639,41 @@ pub(super) async fn run_spooled_command(
             .unwrap_or_default();
         let _ = std::fs::remove_file(&spool);
         let _ = std::fs::remove_file(&diagnostics);
-        anyhow::bail!(
-            "connector {} failed: {}",
-            source.name,
-            message.trim().chars().take(16_384).collect::<String>()
-        );
+        let message = message.trim().chars().take(16_384).collect::<String>();
+        let failure = format!("connector {} failed: {message}", source.name);
+        if connector_ran_out(&message) {
+            anyhow::bail!(SourceStop::BudgetExceeded(failure));
+        }
+        anyhow::bail!(failure);
     }
     #[cfg(any(not(unix), test))]
     {
         guard.completed = true;
     }
     Ok((spool, diagnostics))
+}
+
+/// Whether a failed connector gave up at one of its own limits. A connector is
+/// a separate program, so its message is all there is to go by: only its last
+/// line, which states the error, and only the phrases connectors use. The bare
+/// word "budget" may be the name of a repository or a channel.
+pub(super) fn connector_ran_out(message: &str) -> bool {
+    const PHRASES: [&str; 8] = [
+        "budget exceeded",
+        "budget exhausted",
+        "budget of ",
+        "byte budget",
+        "time budget",
+        "wait budget",
+        "safety bound",
+        "timed out after ",
+    ];
+    let line = message
+        .lines()
+        .next_back()
+        .unwrap_or_default()
+        .to_lowercase();
+    PHRASES.iter().any(|phrase| line.contains(phrase))
 }
 
 fn prepare_connector_staging(data_dir: &std::path::Path, create: bool) -> Result<PathBuf> {
@@ -693,6 +724,76 @@ pub(super) fn reject_symlink_path(path: &std::path::Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+/// Write a private file the user asked for. A file that is replaced stays
+/// whole until the new one is complete on disk, so a full disk or an error
+/// half way never costs the old copy.
+pub(super) fn publish_private_file(
+    path: &std::path::Path,
+    replace: bool,
+    what: &str,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if replace && existing.as_ref().is_some_and(|old| old.is_file()) {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        // Created readable by its owner only, and removed if anything fails.
+        let mut file = tempfile::Builder::new()
+            .prefix(".cortana-export-")
+            .tempfile_in(directory)
+            .with_context(|| format!("failed to create {what} {}", path.display()))?;
+        write_and_sync(file.as_file_mut(), write)
+            .with_context(|| format!("failed to write {what} {}", path.display()))?;
+        file.persist(path)
+            .with_context(|| format!("failed to replace {what} {}", path.display()))?;
+        return Ok(());
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    // With `replace`, what exists here is a device or a pipe: write into it.
+    if existing.is_none() || !replace {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    configure_no_follow(&mut options);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to create {what} {}", path.display()))?;
+    let written = if existing.is_none() {
+        write_and_sync(&mut file, write)
+    } else {
+        write(&mut file)
+    };
+    if written.is_err() && existing.is_none() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written.with_context(|| format!("failed to write {what} {}", path.display()))
+}
+
+fn write_and_sync(
+    file: &mut std::fs::File,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let mut writer = std::io::BufWriter::new(&mut *file);
+    write(&mut writer)?;
+    writer.flush()?;
+    drop(writer);
+    file.sync_all()?;
     Ok(())
 }
 

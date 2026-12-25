@@ -129,7 +129,7 @@ impl Installer {
         let config = config_path.to_path_buf();
         tokio::spawn(async move {
             let result = match (run_plan(plan, cancelled.clone()).await, connector_command) {
-                (Ok((Some(0), log)), Some(command)) if !cancelled.is_cancelled() => {
+                (Ok((Some(0), log)), Some(command)) => {
                     match settings::configure_connector_command_at(&config, &command) {
                         Ok(()) => Ok((Some(0), log)),
                         Err(error) => Err(format!("{error}; connector installation output: {log}")),
@@ -478,10 +478,12 @@ impl Installer {
             Ok((exit_code, log)) => {
                 job.snapshot.exit_code = exit_code;
                 job.snapshot.log = log;
-                job.snapshot.status = if cancelled {
-                    "cancelled"
-                } else if exit_code == Some(0) {
+                // The installation may finish just as it is cancelled: it is
+                // on this computer then, so say so.
+                job.snapshot.status = if exit_code == Some(0) {
                     "succeeded"
+                } else if cancelled {
+                    "cancelled"
                 } else {
                     "failed"
                 };
@@ -496,6 +498,8 @@ impl Installer {
     }
 }
 
+/// Run a plan's commands in order. The exit code is 0 only when all of them
+/// finished; a plan cancelled with commands left has none.
 async fn run_plan(
     plan: CommandPlan,
     cancelled: Arc<Cancellation>,
@@ -504,7 +508,7 @@ async fn run_plan(
     let mut log = String::new();
     for command in plan.commands {
         if cancelled.is_cancelled() {
-            return Ok((last_exit_code, sanitize_log(&log, MAX_LOG_BYTES as usize)));
+            return Ok((None, log));
         }
         let (exit_code, command_log) = run_command(&command, &cancelled).await?;
         last_exit_code = exit_code;
@@ -515,7 +519,7 @@ async fn run_plan(
             log.push_str(&command_log);
             log = sanitize_log(&log, MAX_LOG_BYTES as usize);
         }
-        if cancelled.is_cancelled() || exit_code != Some(0) {
+        if exit_code != Some(0) {
             break;
         }
     }
@@ -1080,6 +1084,71 @@ mod tests {
         cancelled.cancel();
         let result = task.await.expect("cancel task").expect("cancelled job");
         assert_ne!(result.0, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_cancelled_between_commands_is_not_a_finished_one() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let started = directory.path().join("started");
+        let command = |script: String| CommandSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), script],
+        };
+        let first = directory.path().join("first");
+        let cancelled = Arc::new(Cancellation::default());
+        let plan = run_plan(
+            CommandPlan {
+                commands: vec![
+                    command(format!("touch '{}'", first.display())),
+                    command(format!("touch '{}'", started.display())),
+                ],
+                summary: "test".into(),
+                connector_command: None,
+            },
+            cancelled.clone(),
+        );
+        // Cancelled when the first command has finished, before its result is
+        // seen: this test's runtime does nothing else while it waits here.
+        let result = {
+            tokio::pin!(plan);
+            tokio::select! {
+                biased;
+                _ = &mut plan => panic!("the first command has only been started"),
+                () = std::future::ready(()) => {}
+            }
+            while !first.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            cancelled.cancel();
+            plan.await.expect("cancelled plan")
+        };
+        assert_ne!(result.0, Some(0));
+        assert!(!started.exists());
+    }
+
+    #[test]
+    fn an_installation_that_finished_as_it_was_cancelled_is_shown_as_installed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        for (result, status) in [
+            (Ok((Some(0), "installed".to_string())), "succeeded"),
+            (Ok((None, String::new())), "cancelled"),
+            (Ok((Some(1), String::new())), "cancelled"),
+            (Err("stopped".to_string()), "cancelled"),
+        ] {
+            let installer = Installer::default();
+            let (snapshot, cancelled) = installer
+                .reserve("uv", "Install uv".into(), true)
+                .expect("reserve");
+            installer.cancel(&snapshot.id).expect("cancel");
+            installer.complete(&config, &snapshot.id, result, cancelled.is_cancelled());
+            assert_eq!(
+                installer.status(&snapshot.id).expect("status").status,
+                status
+            );
+        }
     }
 
     #[cfg(windows)]

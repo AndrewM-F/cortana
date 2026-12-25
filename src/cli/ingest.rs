@@ -1,4 +1,5 @@
 use super::*;
+use cortana::connectors::SourceStop;
 
 pub(crate) async fn ingest(store: &Store, embedder: &dyn Embedder, input: &str) -> Result<()> {
     let reader: Box<dyn BufRead> = if input == "-" {
@@ -498,11 +499,11 @@ pub(super) async fn flush_ingest_batch(
     let result: Result<()> = tokio::select! {
         result = tokio::time::timeout(remaining, embed_and_commit) => {
             result
-                .with_context(|| format!("source {source} exceeded its duration budget during embedding"))??;
+                .map_err(|_| SourceStop::BudgetExceeded(format!("source {source} exceeded its duration budget during embedding")))??;
             Ok(())
         }
         () = cancellation => {
-            Err(anyhow::anyhow!("source {source} cancelled during embedding before reconciliation"))
+            Err(SourceStop::Cancelled(format!("source {source} cancelled during embedding before reconciliation")).into())
         }
     };
     if let Err(error) = result {
