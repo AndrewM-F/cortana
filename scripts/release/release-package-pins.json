@@ -1,7 +1,7 @@
 {
   "@adea-ai/app-framework": {
-    "version": "0.83.0",
-    "integrity": "sha512-pQOSXEDXOtAcRbA6CvEkyzHEU4a5AqvQJ4uuY0NCcSudpZCPl3oEKTOkElgiVJ7QCZ4scbkowOo46Nuyt6joiA=="
+    "version": "0.83.3",
+    "integrity": "sha512-Uo59jqRs/FTcNW99sqfnS3OrOBb9EHxVSgRoWshPvtdp7TZPbiYgN3rbRwK9Q3IDoti8KOyuQGyrd7n3VutkWQ=="
   },
   "@adea-ai/app-framework-release-tools": {
     "version": "0.20.1",
