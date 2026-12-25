@@ -168,6 +168,7 @@ fn target() -> Target {
         executable: "/opt/cortana/cortana".into(),
         config: "/home/synthetic user/.config/cortana/config.toml".into(),
         adopt_missing: false,
+        appimage_program: None,
         sync_seconds: None,
         backup_seconds: None,
     }
@@ -878,4 +879,198 @@ fn windows_tasks_are_compared_with_what_this_version_registers() {
     assert_eq!(decide("server", &server(), &elsewhere), Plan::Skip);
     let quoted = task(&["serve", "--web-dir", r#"C:\a "b"\web dir\"#], "logon", 0);
     assert_eq!(decide("server", &quoted, &target()), Plan::Nothing);
+}
+
+/// Programs here are text files that hold the version they would report.
+fn written_version(program: &Path) -> Option<semver::Version> {
+    semver::Version::parse(std::fs::read_to_string(program).ok()?.lines().next()?).ok()
+}
+
+struct AppImage {
+    computer: Computer,
+    program: PathBuf,
+    copy: appimage::ServiceProgram,
+    target: Target,
+}
+
+impl AppImage {
+    /// An AppImage of this version on a computer whose services were installed
+    /// from an AppImage that has quit.
+    fn new() -> Self {
+        let computer = Computer::new();
+        let program = computer.root.path().join("cortana");
+        std::fs::write(&program, format!("{}\nnew", env!("CARGO_PKG_VERSION"))).unwrap();
+        let copy = appimage::ServiceProgram::within(&computer.root.path().join("data"));
+        let target = Target {
+            executable: copy.path().display().to_string(),
+            adopt_missing: true,
+            appimage_program: Some(program.clone()),
+            ..target()
+        };
+        Self {
+            computer,
+            program,
+            copy,
+            target,
+        }
+    }
+
+    fn refresh(&self, answer: impl Fn(&str) -> Ran) -> Result<RefreshReport> {
+        let early = refresh_copy(
+            &self.computer.config,
+            &self.target,
+            &self.computer.units(),
+            &|arguments| Ok(answer(&arguments.join(" "))),
+            (&self.program, &self.copy),
+            &written_version,
+        )?;
+        match early {
+            Some(report) => Ok(report),
+            None => self.computer.systemd(&self.target, answer),
+        }
+    }
+
+    fn copied(&self) -> String {
+        std::fs::read_to_string(self.copy.path()).unwrap()
+    }
+
+    fn install_older_copy(&self, contents: &str) {
+        std::fs::create_dir_all(self.copy.directory()).unwrap();
+        std::fs::write(self.copy.path(), contents).unwrap();
+    }
+}
+
+#[test]
+fn services_that_point_into_a_closed_appimage_move_to_the_copy() {
+    let image = AppImage::new();
+    let mount = "/tmp/.mount_CortanAbc/usr/lib/cortana-desktop";
+    let work = image.computer.work();
+    for name in ["embedding", "server", "sync", "backup", "vault"] {
+        let unit = image
+            .computer
+            .v0_96_service(name)
+            .replace(
+                "/opt/cortana/cortana",
+                &format!("{mount}/Resources/app/sidecars/cortana"),
+            )
+            .replace(&work, &format!("{mount}/bin"));
+        image.computer.write(systemd_service_unit(name), &unit);
+        if is_scheduled(name) {
+            image
+                .computer
+                .write(systemd_timer_unit(name), &v0_96_timer(name));
+        }
+    }
+
+    let report = image.refresh(idle).unwrap();
+
+    assert_eq!(report.refreshed.len(), 5, "{report:?}");
+    assert_eq!(
+        image.copied(),
+        std::fs::read_to_string(&image.program).unwrap()
+    );
+    for (file, body) in image.computer.snapshot() {
+        assert!(!body.contains(".mount_"), "{file}: {body}");
+        if file.ends_with(".service") {
+            let program = format!("ExecStart=\"{}\"", image.copy.path().display());
+            let folder = format!("WorkingDirectory={}\n", image.copy.directory().display());
+            assert!(body.contains(&program) && body.contains(&folder), "{body}");
+        }
+    }
+
+    // The next launch, from another mount, has nothing left to do.
+    assert_eq!(image.refresh(idle).unwrap(), RefreshReport::default());
+}
+
+#[test]
+fn a_newer_appimage_replaces_the_copy_and_an_older_one_does_not() {
+    let image = AppImage::new();
+    image.install_older_copy("0.0.1\nold");
+    // Nothing is installed, so nothing is copied.
+    assert_eq!(image.refresh(idle).unwrap(), RefreshReport::default());
+    assert_eq!(image.copied(), "0.0.1\nold");
+
+    for name in ["server", "sync"] {
+        let unit = image
+            .computer
+            .v0_96_service(name)
+            .replace("/opt/cortana/cortana", &image.target.executable);
+        image.computer.write(systemd_service_unit(name), &unit);
+    }
+    image
+        .computer
+        .write(systemd_timer_unit("sync"), &v0_96_timer("sync"));
+
+    // A running sync still starts processes from the old file.
+    let syncing = |command: &str| {
+        ran(if command.starts_with("show") {
+            "ActiveState=activating\n"
+        } else {
+            ""
+        })
+    };
+    let before = image.computer.snapshot();
+    assert_eq!(image.refresh(syncing).unwrap().postponed, ["sync"]);
+    assert_eq!(image.copied(), "0.0.1\nold");
+    assert_eq!(image.computer.snapshot(), before);
+
+    image.refresh(idle).unwrap();
+    assert!(image.copied().ends_with("new"));
+
+    let newer = "9999.0.0\nnewer";
+    image.install_older_copy(newer);
+    let before = image.computer.snapshot();
+    assert_eq!(image.refresh(idle).unwrap(), RefreshReport::default());
+    assert_eq!(image.copied(), newer);
+    assert_eq!(image.computer.snapshot(), before);
+
+    // The file was lost while its services stayed.
+    std::fs::remove_file(image.copy.path()).unwrap();
+    image.refresh(idle).unwrap();
+    assert!(image.copied().ends_with("new"));
+}
+
+#[test]
+fn an_appimage_leaves_the_services_of_another_installation_alone() {
+    let image = AppImage::new();
+    image.computer.install_v0_96();
+    // The other installation is still there.
+    let image = AppImage {
+        target: Target {
+            adopt_missing: false,
+            executable: image.copy.path().display().to_string(),
+            appimage_program: image.target.appimage_program.clone(),
+            ..target()
+        },
+        ..image
+    };
+    let before = image.computer.snapshot();
+    let report = image.refresh(idle).unwrap();
+    assert_eq!(report.skipped.len(), 5);
+    assert!(!image.copy.directory().exists());
+    assert_eq!(image.computer.snapshot(), before);
+}
+
+#[test]
+fn a_copy_that_does_not_run_changes_nothing() {
+    let image = AppImage::new();
+    image.install_older_copy("0.0.1\nold");
+    let unit = image
+        .computer
+        .v0_96_service("server")
+        .replace("/opt/cortana/cortana", &image.target.executable);
+    image.computer.write("cortana.service", &unit);
+    std::fs::write(&image.program, "damaged").unwrap();
+    let error = format!("{:#}", image.refresh(idle).unwrap_err());
+    assert!(
+        error.contains("copy Cortana out of the AppImage"),
+        "{error}"
+    );
+    assert_eq!(image.copied(), "0.0.1\nold");
+    assert_eq!(image.computer.read("cortana.service"), unit);
+    assert_eq!(
+        std::fs::read_dir(image.copy.directory()).unwrap().count(),
+        1,
+        "no half-written copy stays"
+    );
 }

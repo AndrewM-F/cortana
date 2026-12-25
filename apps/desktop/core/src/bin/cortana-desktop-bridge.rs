@@ -40,6 +40,9 @@ fn main() -> ExitCode {
         Ok(autostart) => autostart,
         Err(error) => return usage_error(&error),
     };
+    if let Err(error) = autostart.repair() {
+        eprintln!("cortana-desktop-bridge: {error}");
+    }
     let config_path = settings::default_config_path();
     // Keep serving without the credential (no keyring, unreadable settings):
     // exiting would only make the host restart the bridge until it gives up,
