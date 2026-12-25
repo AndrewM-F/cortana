@@ -45,8 +45,9 @@ semantic_weight = 1.0
 lexical_weight = 1.2
 idf_weight = 0.08
 recency_weight = 0.1
-# Reserved for an evaluated, bounded reranker; keep disabled until its provider contract lands.
-reranker_enabled = false # deterministic local second pass; no provider calls
+# Runs a deterministic, bounded second ranking pass on this machine; it never calls a provider.
+# The model-backed reranker is separate: it runs when [query.local_reranker] is configured.
+reranker_enabled = false
 context_tokens = 8000
 output_tokens = 1200
 request_timeout_seconds = 45
@@ -174,7 +175,7 @@ root = "/absolute/path/to/code"
 source = "work-code"
 acl = ["work"]
 # Relative paths to omit from this source. Generated directories are always skipped.
-exclude = ["second-brain"]
+exclude = ["archive"]
 # Secret-bearing files and credential directories are excluded by default.
 # Set false only when this source is intentionally allowed to index those paths.
 # exclude_sensitive_files = true
@@ -192,7 +193,7 @@ kind = "apple-notes"
 project = "personal"
 # Apple Notes folder names are exact. Leave `folders` empty to include every
 # folder, or use `exclude_folders` to keep selected folders in another source.
-exclude_folders = ["Nifty League", "The Pink Binder"]
+exclude_folders = ["Work", "Shared Projects"]
 
 [[sources]]
 name = "personal-drive"

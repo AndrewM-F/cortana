@@ -255,18 +255,19 @@ pub(super) async fn context(
     );
     let memory_revision = memory_revision.map_err(internal_error)?;
     let corpus_revision = corpus_revision.map_err(internal_error)?;
+    let max_tokens = request.max_tokens.unwrap_or(state.context_tokens);
     let bundle = context_bundle::build_with_score_floor(
         &request.query,
         &retrieval.evidence,
         &memories,
-        request.max_tokens,
+        max_tokens,
         retrieval.mode.as_str(),
         retrieval.warning.as_deref(),
         state.retrieval_tuning.minimum_fused_score,
     )
     .with_metadata(context_bundle::metadata(
         context_bundle::ContextMetadataInput {
-            token_budget: request.max_tokens,
+            token_budget: max_tokens,
             corpus_revision,
             memory_revision,
             embedding_fingerprint: Some(state.embedder.fingerprint()),

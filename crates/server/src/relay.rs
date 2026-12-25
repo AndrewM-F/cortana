@@ -1,6 +1,6 @@
 //! Local-only synchronization relay (`cortana.relay.v1`).
 //!
-//! Implements ADR 0008: a loopback-by-default HTTP service an owner
+//! Implements ADR-005: a loopback-by-default HTTP service an owner
 //! runs on their own node so their devices can exchange encrypted sync
 //! bundles across networks. The relay stores exclusively opaque ciphertext
 //! and minimal routing metadata in its own bounded store; it cannot read,
@@ -96,7 +96,7 @@ impl RelayServer {
             .with_state(self.state.clone())
     }
 
-    /// Bind and serve; this is the process main loop for `cortana relay serve`.
+    /// Bind and serve; this is the process main loop for `cortana relay`.
     pub async fn serve(&self, listener: tokio::net::TcpListener) -> Result<()> {
         axum::serve(listener, self.router())
             .await

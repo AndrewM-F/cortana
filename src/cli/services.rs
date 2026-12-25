@@ -1,5 +1,25 @@
 use super::*;
 
+/// The workspace build to serve: the directory the caller named, or the build
+/// of the checkout it runs in, or the one `scripts/ops/install-local.sh` put
+/// beside the binary (`bin/cortana`, `share/cortana/web`).
+pub(crate) fn workspace_directory(chosen: Option<&std::path::Path>) -> Result<PathBuf> {
+    if let Some(chosen) = chosen {
+        return Ok(chosen.to_path_buf());
+    }
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let installed = executable
+        .ancestors()
+        .nth(2)
+        .map(|prefix| prefix.join("share/cortana/web"));
+    std::iter::once(PathBuf::from("apps/web/dist"))
+        .chain(installed)
+        .find(|directory| directory.join("index.html").is_file())
+        .context(
+            "no workspace build found: name one with --web-dir, or use --no-web for the API alone",
+        )
+}
+
 pub(crate) fn manage_service(
     config: &Config,
     config_path: &std::path::Path,
@@ -25,6 +45,7 @@ pub(crate) fn manage_service(
             let web_dir = if *no_web {
                 None
             } else {
+                let web_dir = workspace_directory(web_dir.as_deref())?;
                 Some(web_dir.canonicalize().with_context(|| {
                     format!("workspace directory does not exist: {}", web_dir.display())
                 })?)

@@ -1,4 +1,4 @@
-//! Test-only, deterministic model for proposed ADR 0011.
+//! Test-only, deterministic model for the proposed ADR-008.
 //!
 //! This is not Cortana's sync engine. IDs and signatures are symbolic, authentication is modeled
 //! by booleans, and no cryptography, SQLite transaction, relay, OS key store, or backup format is

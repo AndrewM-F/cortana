@@ -1830,6 +1830,40 @@ async fn a_port_in_use_is_reported_with_its_address() {
 }
 
 #[tokio::test]
+async fn context_uses_the_configured_token_budget_unless_the_request_names_one() {
+    let (_directory, state) = test_state();
+    let mut config = Config::default();
+    config.query.context_tokens = 4_096;
+    let app = router(state.with_config(&config, false));
+    for (body, expected) in [
+        (serde_json::json!({"query": "budget"}), 4_096),
+        (
+            serde_json::json!({"query": "budget", "max_tokens": 1_024}),
+            1_024,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                request_builder()
+                    .method("POST")
+                    .uri("/v1/context")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("context body");
+        let bundle: serde_json::Value = serde_json::from_slice(&bytes).expect("context JSON");
+        assert_eq!(bundle["metrics"]["max_tokens"], expected);
+    }
+}
+
+#[tokio::test]
 async fn context_rejects_oversized_bodies() {
     let (_directory, state) = test_state();
     let response = router(state)

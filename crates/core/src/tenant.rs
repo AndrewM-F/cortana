@@ -1,6 +1,6 @@
 //! Tenant control plane (`cortana.tenant.v1`).
 //!
-//! Metadata-only registry for the managed mode of ADR 0006: tenant lifecycle
+//! Metadata-only registry for the parked managed mode: tenant lifecycle
 //! (provision → active ⇄ suspended → purging → purged with retained purge
 //! evidence), placement, quotas, and residency. The control plane never holds
 //! canonical content or credentials, and data planes open only through it
