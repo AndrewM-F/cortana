@@ -21,6 +21,7 @@ import type {
   Evidence,
   SourceSyncSummary,
 } from '../types'
+import { EMPTIED_LABEL } from '../operations'
 import { useClipboardCopy } from '../useClipboardCopy'
 import { ActionButton as Button } from '@adea-ai/ui/components/composites/action-button'
 import { ListGroup, ListRow } from '@adea-ai/ui/components/composites/list-row'
@@ -509,7 +510,9 @@ function IndexView(props: {
                         </TableHead>
                         <TableCell class="wrap-anywhere">
                           {enabled
-                            ? (run?.status.replaceAll('_', ' ') ?? 'No recent sync')
+                            ? run?.status === 'succeeded' && run.emptied_since
+                              ? EMPTIED_LABEL
+                              : (run?.status.replaceAll('_', ' ') ?? 'No recent sync')
                             : 'Disabled'}
                           <Show when={run}>
                             {(latestRun) => (

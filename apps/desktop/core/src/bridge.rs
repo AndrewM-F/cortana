@@ -131,6 +131,7 @@ pub const COMMANDS: &[&str] = &[
     "desktop_source_connection_check_start",
     "desktop_source_authorization_start",
     "desktop_source_trial_sync_start",
+    "desktop_source_emptied_remove_start",
     "desktop_source_setup_open",
     "desktop_github_repositories",
     "desktop_discord_channels",
@@ -1103,6 +1104,15 @@ fn dispatch_blocking(
         "desktop_source_trial_sync_start" => {
             let ApprovedSourceArgs { source, approved } = parse_args(command, args)?;
             to_value(context.source_jobs.start_trial_sync(
+                &context.cli,
+                &context.config_path,
+                &source,
+                approved,
+            )?)
+        }
+        "desktop_source_emptied_remove_start" => {
+            let ApprovedSourceArgs { source, approved } = parse_args(command, args)?;
+            to_value(context.source_jobs.start_emptied_removal(
                 &context.cli,
                 &context.config_path,
                 &source,
@@ -2338,6 +2348,7 @@ mod tests {
                 "{\"id\":8,\"command\":\"desktop_source_authorization_start\",\"args\":{\"source\":\"work-notes\"}}\n",
                 "{\"id\":9,\"command\":\"desktop_source_validation_start\",\"args\":{\"source\":\"work-notes\",\"budget\":\"huge\"}}\n",
                 "{\"id\":10,\"command\":\"desktop_buzz_communities\",\"args\":{\"source\":\"missing\"}}\n",
+                "{\"id\":11,\"command\":\"desktop_source_emptied_remove_start\",\"args\":{\"source\":\"work-notes\",\"approved\":false}}\n",
             )
             .as_bytes(),
         );
@@ -2362,6 +2373,10 @@ mod tests {
         assert!(error(8).starts_with("browser authorization is available only"));
         assert!(error(9).starts_with("invalid arguments for desktop_source_validation_start"));
         assert_eq!(error(10), "configured source `missing` was not found");
+        assert_eq!(
+            error(11),
+            "removing a source's documents requires explicit approval"
+        );
     }
 
     #[test]

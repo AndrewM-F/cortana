@@ -146,6 +146,7 @@ afterEach(() => {
   state.pickedPaths = []
   state.pathPickerCalls = []
   state.authorizationCalls = []
+  state.emptiedRemovalCalls = []
   state.connectionCheckCalls = []
 })
 
@@ -206,6 +207,7 @@ export const state = {
   recoveredSourceJobs: [] as DesktopSourceJob[],
   sourceCancelError: null as Error | null,
   authorizationCalls: [] as string[],
+  emptiedRemovalCalls: [] as string[],
   connectionCheckCalls: [] as string[],
   embeddingMigrationCalls: [] as string[],
   openUrlCalls: [] as string[],
@@ -705,6 +707,28 @@ const apiMock = {
       exit_code: null,
       retryable: false,
       writes_indexed_data: false,
+      budget: null,
+    }
+    state.sourceJob = job
+    return Promise.resolve(job)
+  },
+  startDesktopEmptiedRemoval: (source: string) => {
+    state.emptiedRemovalCalls.push(source)
+    const job: DesktopSourceJob = {
+      id: 'job-document-removal-1',
+      operation: 'document-removal',
+      source,
+      kind: 'filesystem',
+      project: 'work',
+      acl: ['work'],
+      status: 'running',
+      summary: 'Checking the source again.',
+      log: '',
+      started_at_unix_seconds: 1785000000,
+      completed_at_unix_seconds: null,
+      exit_code: null,
+      retryable: false,
+      writes_indexed_data: true,
       budget: null,
     }
     state.sourceJob = job

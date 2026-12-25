@@ -803,3 +803,30 @@ test('an emptied document list stays mounted for the next scope and starts it fr
   expect(screen.queryByText('Loading documents…')).toBeNull()
   expect(screen.getAllByRole('option')).toHaveLength(explorerDocs.length - 1)
 })
+test('a source that came back empty offers to remove its documents', () => {
+  const status = structuredClone(demoStatus)
+  status.sync_runs[0].emptied_since = '2026-07-29T14:38:00Z'
+  const removed: string[][] = []
+  const props = { ...basePanelProps, workspace: 'personal', workspaces: [personalWorkspace] }
+  render(() => (
+    <SourcePanel
+      {...props}
+      status={status}
+      onRemoveEmptied={(source, project) => removed.push([source, project])}
+    />
+  ))
+  expect(screen.getByRole('treeitem', { name: /personal-gmail/ }).getAttribute('title')).toBe(
+    'Found no documents; kept the indexed ones'
+  )
+  fireEvent.click(screen.getByRole('button', { name: /^Remove the documents of/ }))
+  expect(removed).toEqual([['personal-gmail', 'personal']])
+  cleanup()
+
+  // The browser has no source actions: the mark stays, the action does not.
+  render(() => <SourcePanel {...props} status={status} />)
+  expect(screen.queryByRole('button', { name: /^Remove the documents of/ })).toBeNull()
+  cleanup()
+
+  render(() => <SourcePanel {...props} onRemoveEmptied={() => {}} />)
+  expect(screen.queryByRole('button', { name: /^Remove the documents of/ })).toBeNull()
+})

@@ -1,5 +1,10 @@
 import { formatDuration } from './lib/formatDuration'
-import type { BrainStatus, ConfiguredSourceSummary, SourceSyncSummary } from './types'
+import type {
+  BrainStatus,
+  ConfiguredSourceSummary,
+  SourceSyncSummary,
+  SourceWithSync,
+} from './types'
 
 export function isLoopbackUrl(value: string): boolean {
   try {
@@ -103,6 +108,25 @@ export function operationalSources(status: BrainStatus | null): OperationalSourc
     })
   }
   return configured
+}
+
+export const EMPTIED_LABEL = 'Found no documents; kept the indexed ones'
+
+/** Whether syncs of an enabled source find nothing while its indexed documents are kept. */
+export function isEmptied(source: Pick<SourceWithSync, 'enabled' | 'sync'>): boolean {
+  return source.enabled && Boolean(source.sync?.emptied_since)
+}
+
+/** The configured sources, each with its latest sync. */
+export function configuredSources(status: BrainStatus | null): SourceWithSync[] {
+  return (status?.ingestion.configured_sources ?? []).map((source) =>
+    Object.assign({}, source, {
+      sync:
+        status!.sync_runs.find(
+          (run) => run.project === source.project && run.source === source.source
+        ) ?? null,
+    })
+  )
 }
 
 export function validationCoversConfiguredBudget(
@@ -221,6 +245,12 @@ export function sourceHealth(source: OperationalSource, nowMilliseconds = Date.n
     ? new Date(source.sync.completed_at).toLocaleString()
     : 'in progress'
   if (source.sync.status === 'succeeded') {
+    if (isEmptied(source)) {
+      return {
+        state: 'warning',
+        label: EMPTIED_LABEL,
+      }
+    }
     const freshnessHours = source.sync_freshness_hours
     const completedAt = Date.parse(source.sync.completed_at ?? '')
     if (

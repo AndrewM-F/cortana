@@ -71,6 +71,7 @@ export const BRIDGE_COMMANDS = [
   'desktop_source_connection_check_start',
   'desktop_source_authorization_start',
   'desktop_source_trial_sync_start',
+  'desktop_source_emptied_remove_start',
   'desktop_source_setup_open',
   'desktop_github_repositories',
   'desktop_discord_channels',

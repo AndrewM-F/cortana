@@ -698,6 +698,10 @@
             "type": ["integer", "null"],
             "format": "int64"
           },
+          "emptied_since": {
+            "description": "When a sync first found no documents at all while the index still held\nsome of this source. They are kept until a sync finds documents again\nor the person confirms the source is empty.",
+            "type": ["string", "null"]
+          },
           "progress_bytes": {
             "type": "integer",
             "format": "int64"

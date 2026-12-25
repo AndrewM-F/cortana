@@ -20,6 +20,7 @@ const SOURCE_JOB_OPERATION_LABELS: Record<DesktopSourceJob['operation'], string>
   authorization: 'Authorization',
   'trial-sync': 'Trial sync',
   'initial-sync': 'Initial sync',
+  'document-removal': 'Document removal',
 }
 
 /** The readable name of a source job's operation. */

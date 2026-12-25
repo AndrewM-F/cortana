@@ -1,6 +1,15 @@
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@adea-ai/ui/components/ui/input-group'
-import { CircleStop, Database, ExternalLink, KeyRound, Search, Settings, X } from '@lucide/solid'
+import {
+  CircleStop,
+  Database,
+  ExternalLink,
+  KeyRound,
+  Search,
+  Settings,
+  Trash2,
+  X,
+} from '@lucide/solid'
 import {
   createEffect,
   createMemo,
@@ -14,7 +23,7 @@ import {
 
 import { createClock } from '../lib/clock'
 import { activeJobs, describeSourceJobProgress } from '../sourceJobs'
-import { operationalSources, sourceHealth, type OperationalSource } from '../operations'
+import { isEmptied, operationalSources, sourceHealth, type OperationalSource } from '../operations'
 import { SourceIcon } from './sourceIcons'
 import { createMediaQuery, DEFAULT_NARROW_QUERY } from '@adea-ai/app-framework/app-utilities'
 
@@ -83,6 +92,7 @@ export function SourcePanel(props: {
   onOpenSourcesSettings: () => void
   onOpenSourceSetup?: (source: string, project: string) => void
   onAuthorizeSource?: (source: string, project: string) => void
+  onRemoveEmptied?: (source: string, project: string) => void
   onToggleSource?: (source: string, project: string, enabled: boolean) => void
   sourceToggleBusy?: string | null
   sourceToggleDisabled?: boolean
@@ -447,6 +457,30 @@ export function SourcePanel(props: {
                                   }}
                                 >
                                   <KeyRound aria-hidden="true" />
+                                </ActionButton>
+                              </Show>
+                              <Show when={props.onRemoveEmptied && isEmptied(item)}>
+                                <ActionButton
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  type="button"
+                                  aria-label={`Remove the documents of ${item.name}`}
+                                  tooltip={
+                                    sourceJobActive()
+                                      ? 'Wait for the active source job to finish'
+                                      : 'Remove its documents'
+                                  }
+                                  disabled={
+                                    sourceToggleBusy() !== null ||
+                                    sourceToggleDisabled() ||
+                                    sourceJobActive()
+                                  }
+                                  onClick={(event: MouseEvent) => {
+                                    event.stopPropagation()
+                                    props.onRemoveEmptied?.(item.source, item.project)
+                                  }}
+                                >
+                                  <Trash2 aria-hidden="true" />
                                 </ActionButton>
                               </Show>
                               <Show when={props.onToggleSource && item.kind !== 'indexed'}>

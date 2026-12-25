@@ -1,5 +1,13 @@
 use super::*;
 
+fn clear_emptied(connection: &Connection, source: &str, project: &str) -> Result<()> {
+    connection.execute(
+        "DELETE FROM emptied_sources WHERE source=?1 AND project=?2",
+        params![source, project],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn source_evidence_counts(&self, source: &str, project: &str) -> Result<(usize, usize)> {
         self.reader().query_row(
@@ -437,6 +445,64 @@ impl Store {
     ) -> Result<usize> {
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
+        let deleted =
+            Self::reconcile_in_transaction(&transaction, source, project, seen_source_ids)?;
+        transaction.commit()?;
+        Ok(deleted)
+    }
+
+    /// Reconcile a completed source snapshot, but keep the indexed documents
+    /// when it holds none at all: an unmounted drive or a site behind a login
+    /// page looks exactly like an emptied source. The kept state is recorded
+    /// until documents return, or until `remove_emptied` confirms the source
+    /// is empty. The scope is one source in one project.
+    pub fn reconcile_snapshot(
+        &self,
+        source: &str,
+        project: &str,
+        seen_source_ids: &[String],
+        remove_emptied: bool,
+    ) -> Result<SnapshotOutcome> {
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        if seen_source_ids.is_empty() && !remove_emptied {
+            let kept: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM documents WHERE source=?1 AND project=?2",
+                params![source, project],
+                |row| row.get(0),
+            )?;
+            if kept > 0 {
+                // A repeated empty sync is the same occurrence: keep its time.
+                transaction.execute(
+                    "INSERT OR IGNORE INTO emptied_sources(source,project,since)
+                     VALUES(?1,?2,?3)",
+                    params![source, project, Utc::now().to_rfc3339()],
+                )?;
+                transaction.commit()?;
+                return Ok(SnapshotOutcome {
+                    deleted: 0,
+                    kept: usize::try_from(kept).unwrap_or(usize::MAX),
+                });
+            }
+        }
+        let deleted =
+            Self::reconcile_in_transaction(&transaction, source, project, seen_source_ids)?;
+        clear_emptied(&transaction, source, project)?;
+        transaction.commit()?;
+        Ok(SnapshotOutcome { deleted, kept: 0 })
+    }
+
+    /// Forget that a source came back empty, once a sync found documents.
+    pub fn clear_emptied_source(&self, source: &str, project: &str) -> Result<()> {
+        clear_emptied(&self.writer(), source, project)
+    }
+
+    fn reconcile_in_transaction(
+        transaction: &Transaction<'_>,
+        source: &str,
+        project: &str,
+        seen_source_ids: &[String],
+    ) -> Result<usize> {
         transaction.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS reconcile_seen(
                source_id TEXT PRIMARY KEY
@@ -462,16 +528,15 @@ impl Store {
                 .query_map(params![source, project], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        delete_documents_chunk_fts(&transaction, &stale)?;
+        delete_documents_chunk_fts(transaction, &stale)?;
         for id in &stale {
-            Self::release_tenant_bytes(&transaction, id)?;
+            Self::release_tenant_bytes(transaction, id)?;
             transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
-            crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
+            crate::sync_engine::journal_in_transaction(transaction, "document", id)?;
         }
         if !stale.is_empty() {
-            bump_corpus_revision(&transaction)?;
+            bump_corpus_revision(transaction)?;
         }
-        transaction.commit()?;
         Ok(stale.len())
     }
 

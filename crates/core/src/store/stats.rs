@@ -78,7 +78,11 @@ fn latest_sync_runs(connection: &Connection) -> Result<Vec<SourceSyncStats>> {
         "SELECT source,project,status,started_at,completed_at,documents,bytes,deleted,
                 progress_documents,progress_bytes,progress_updated_at,
                 budget_documents,budget_bytes,budget_seconds,
-                secret_documents_redacted,secret_documents_skipped
+                secret_documents_redacted,secret_documents_skipped,
+                (SELECT e.since FROM emptied_sources e
+                 WHERE e.source=latest.source AND e.project=latest.project
+                   AND EXISTS(SELECT 1 FROM documents d
+                              WHERE d.source=e.source AND d.project=e.project))
          FROM (
            SELECT sync_runs.*,
                   ROW_NUMBER() OVER (
@@ -86,7 +90,7 @@ fn latest_sync_runs(connection: &Connection) -> Result<Vec<SourceSyncStats>> {
                     ORDER BY started_at DESC,rowid DESC
                   ) AS rank
            FROM sync_runs
-         )
+         ) latest
          WHERE rank=1
          ORDER BY project,source",
     )?;
@@ -109,6 +113,7 @@ fn latest_sync_runs(connection: &Connection) -> Result<Vec<SourceSyncStats>> {
                 budget_seconds: row.get(13)?,
                 secret_documents_redacted: row.get(14)?,
                 secret_documents_skipped: row.get(15)?,
+                emptied_since: row.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

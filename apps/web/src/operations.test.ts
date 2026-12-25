@@ -56,6 +56,19 @@ describe('operational source visibility', () => {
     expect(health.label).toContain('stale')
     expect(health.label).toContain('run sync')
   })
+  test('marks an enabled source whose sync found nothing while its documents were kept', () => {
+    const status = structuredClone(demoStatus)
+    const run = status.sync_runs.find((item) => item.source === 'personal-gmail')!
+    run.emptied_since = '2026-07-29T14:38:00Z'
+    const gmail = () => operationalSources(status).find((item) => item.name === 'personal-gmail')!
+    expect(sourceHealth(gmail())).toEqual({
+      state: 'warning',
+      label: 'Found no documents; kept the indexed ones',
+    })
+    status.ingestion.configured_sources.find((item) => item.name === 'personal-gmail')!.enabled =
+      false
+    expect(sourceHealth(gmail()).state).toBe('disabled')
+  })
   test('reports elapsed sync time against the persisted safety budget', () => {
     const run = {
       ...demoStatus.sync_runs[0],

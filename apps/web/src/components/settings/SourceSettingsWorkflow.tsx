@@ -58,11 +58,11 @@ import {
   startDesktopSourceTrialSync,
   startDesktopSourceValidation,
 } from '../../api/settingsApi'
+import { EMPTIED_LABEL, isEmptied } from '../../operations'
 import { INITIAL_SYNC_BUDGETS } from '../../types'
 import type {
   BuzzCommunitySummary,
   DesktopInitialSyncPlan,
-  ConfiguredSourceSummary,
   DesktopSettings,
   DesktopSourceJob,
   DiscordGuildChannels,
@@ -72,6 +72,7 @@ import type {
   SlackWorkspaceSummary,
   SourceKind,
   SourceSettings,
+  SourceWithSync,
 } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'
 import { type SettingsSectionProps } from './settingsSectionProps'
@@ -268,7 +269,7 @@ export function SourcesSection(
   incoming: SettingsSectionProps & {
     canValidate: boolean
     /** Per-source authorization and validation state from the brain status. */
-    sourceSummaries?: ConfiguredSourceSummary[]
+    sourceSummaries?: SourceWithSync[]
     secretValues: Record<string, string>
     onSecret: (values: Record<string, string>) => void
     clearedSecrets: Set<string>
@@ -339,6 +340,12 @@ export function SourcesSection(
           tone: 'error' as const,
           text: account ? `Not authorized (${account})` : 'Not authorized — authorize to continue',
         }
+      }
+    }
+    if (isEmptied({ enabled: source.enabled, sync: summary.sync })) {
+      return {
+        tone: 'warning' as const,
+        text: EMPTIED_LABEL,
       }
     }
     const validation = summary.validation
