@@ -202,7 +202,7 @@ def test_discord_connector_honors_document_cap(
     client = tmp_path / "discord-rpc-client.json"
     write_token(token, '{"access_token":"secret","expiry":"2099-01-01T00:00:00Z"}')
     write_token(client, '{"client_id":"client"}')
-    FakeDiscordRpc.messages = [
+    messages = [
         {
             "id": "100",
             "content": "First",
@@ -218,6 +218,7 @@ def test_discord_connector_honors_document_cap(
             "author": {"id": "u2", "username": "Grace"},
         },
     ]
+    monkeypatch.setattr(FakeDiscordRpc, "messages", messages)
     monkeypatch.setattr(chat, "_DiscordRpc", FakeDiscordRpc)
     cache = tmp_path / "cache"
     documents = list(
@@ -435,7 +436,7 @@ def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
     client = tmp_path / "discord-rpc-client.json"
     write_token(token, '{"access_token":"secret","expiry":"2099-01-01T00:00:00Z"}')
     write_token(client, '{"client_id":"client"}')
-    FakeDiscordRpc.messages = [
+    messages = [
         {
             "id": "99",
             "content": "Status",
@@ -444,10 +445,11 @@ def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
             "author": {"id": "u1", "username": "Ada"},
         }
     ]
+    monkeypatch.setattr(FakeDiscordRpc, "messages", messages)
     monkeypatch.setattr(chat, "_DiscordRpc", FakeDiscordRpc)
     cache = tmp_path / "cache"
     first = list(chat.fetch_discord(["D1"], "work", token, client, cache_dir=cache))
-    FakeDiscordRpc.messages = [
+    messages = [
         *FakeDiscordRpc.messages,
         {
             "id": "100",
@@ -457,6 +459,7 @@ def test_discord_cache_upserts_rpc_snapshots_without_pruning_history(
             "author": {"id": "u2", "username": "Grace"},
         },
     ]
+    monkeypatch.setattr(FakeDiscordRpc, "messages", messages)
     second = list(chat.fetch_discord(["D1"], "work", token, client, cache_dir=cache))
 
     assert [document.source_id for document in first] == ["99"]

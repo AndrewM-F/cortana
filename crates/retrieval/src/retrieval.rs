@@ -2104,7 +2104,7 @@ mod model_reranking_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_reranking_deadline_preserves_evidence_and_empty_results_skip_the_model() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();

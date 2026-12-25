@@ -151,7 +151,8 @@ where
 
 fn sweep_expired(connection: &rusqlite::Connection) -> Result<()> {
     connection.execute(
-        "DELETE FROM relay_bundles WHERE created_at < datetime('now', ?1)",
+        // Uploads store RFC 3339 text, which does not compare with SQLite's own format.
+        "DELETE FROM relay_bundles WHERE datetime(created_at) < datetime('now', ?1)",
         params![format!("-{RETENTION_DAYS} days")],
     )?;
     Ok(())
@@ -566,6 +567,34 @@ mod tests {
             .await
             .expect_err("oversized bundle");
         assert!(error.to_string().contains("exceeded"), "{error}");
+    }
+
+    #[test]
+    fn retention_ends_at_fourteen_days_not_at_the_end_of_that_day() {
+        let directory = tempdir().expect("temp dir");
+        let mut connection = open_database(directory.path()).expect("open");
+        let mut upload_aged = |age: chrono::Duration| {
+            let id = store_bundle(&mut connection, "device-b", b"sealed").expect("store");
+            connection
+                .execute(
+                    "UPDATE relay_bundles SET created_at = ?1 WHERE id = ?2",
+                    params![(chrono::Utc::now() - age).to_rfc3339(), id],
+                )
+                .expect("backdate");
+            id
+        };
+        let retention = chrono::Duration::days(RETENTION_DAYS);
+        let kept = upload_aged(retention - chrono::Duration::minutes(1));
+        upload_aged(retention + chrono::Duration::seconds(2));
+
+        sweep_expired(&connection).expect("sweep");
+        let left: Vec<i64> = connection
+            .prepare("SELECT id FROM relay_bundles")
+            .expect("query")
+            .query_map([], |row| row.get(0))
+            .and_then(Iterator::collect)
+            .expect("remaining");
+        assert_eq!(left, vec![kept]);
     }
 
     #[tokio::test]

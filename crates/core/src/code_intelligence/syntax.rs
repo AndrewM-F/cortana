@@ -682,10 +682,19 @@ mod tests {
         }
     }
 
+    /// The default limits without the wall-clock budget: these tests are about what is
+    /// parsed, and a busy machine can use up the budget. The time limit has its own test.
+    fn unhurried() -> ParseLimits {
+        ParseLimits {
+            timeout: Duration::MAX,
+            ..ParseLimits::default()
+        }
+    }
+
     fn tree(path: &str, content: &str) -> ParseOutput {
         TreeSitterParser.parse(
             &document(path, content),
-            &ParseLimits::default(),
+            &unhurried(),
             &AtomicBool::new(false),
         )
     }
@@ -693,7 +702,7 @@ mod tests {
     fn lines(path: &str, content: &str) -> ParseOutput {
         parse_document(
             &document(path, content),
-            &ParseLimits::default(),
+            &unhurried(),
             &AtomicBool::new(false),
         )
     }

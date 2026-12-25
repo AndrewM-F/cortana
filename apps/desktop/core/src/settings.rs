@@ -971,6 +971,8 @@ impl SettingsStore {
         apply_update(&mut root, &update, &secret_path);
 
         let native_backend = secret_storage_backend(&root) == "native";
+        // The settings that name these secrets are written last. If that write
+        // fails, the old settings stay in force, so their secrets must too.
         let native_undo = if native_backend {
             Some(apply_native_secret_updates(
                 &update.secrets,
@@ -979,14 +981,17 @@ impl SettingsStore {
         } else {
             None
         };
+        let mut secret_file_undo = None;
         if !native_backend && (!update.secrets.is_empty() || !removed_auth_tokens.is_empty()) {
             ensure_managed_secret_path(&secret_path, &self.config_path)?;
-            let mut secrets = read_secret_map(&secret_path)?;
+            let previous = read_settings_file(&secret_path, "secret file")?;
+            let mut secrets = parse_secret_map(previous.as_deref().unwrap_or_default())?;
             apply_secret_updates(&mut secrets, &update.secrets)?;
             for name in &removed_secret_names {
                 secrets.remove(name);
             }
             atomic_write(&secret_path, render_secrets(&secrets).as_bytes())?;
+            secret_file_undo = Some(previous);
         } else if !removed_secret_names.is_empty()
             && self
                 .config_path
@@ -996,25 +1001,27 @@ impl SettingsStore {
             // Desktop owns the default secret file, so stale values from a
             // removed source/provider reference can be safely retired. An
             // externally managed runtime.env_file is never modified here.
-            let mut secrets = read_secret_map(&secret_path)?;
+            let previous = read_settings_file(&secret_path, "secret file")?;
+            let mut secrets = parse_secret_map(previous.as_deref().unwrap_or_default())?;
             for name in &removed_secret_names {
                 secrets.remove(name);
             }
             atomic_write(&secret_path, render_secrets(&secrets).as_bytes())?;
+            secret_file_undo = Some(previous);
         }
 
-        let rendered = toml::to_string_pretty(&root)
-            .map_err(|error| format!("serialize settings: {error}"))?;
-        if self.config_path.exists() {
-            let backup = self.config_path.with_extension("toml.backup");
-            reject_symlink(&backup)?;
-            fs::copy(&self.config_path, &backup)
-                .map_err(|error| format!("back up Cortana settings: {error}"))?;
-            set_owner_only(&backup)?;
-        }
-        if let Err(error) = atomic_write(&self.config_path, rendered.as_bytes()) {
-            if native_backend && let Some(previous) = native_undo.as_ref() {
+        if let Err(error) = self.replace_config(&root) {
+            if let Some(previous) = native_undo.as_ref() {
                 let _ = restore_native_values(previous);
+            }
+            match secret_file_undo {
+                Some(Some(previous)) => {
+                    let _ = atomic_write(&secret_path, previous.as_bytes());
+                }
+                Some(None) => {
+                    let _ = fs::remove_file(&secret_path);
+                }
+                None => {}
             }
             return Err(error);
         }
@@ -1023,6 +1030,21 @@ impl SettingsStore {
             state.restart_required = true;
             state
         })
+    }
+
+    /// Back up the settings file and replace it with `root`. After an error the
+    /// previous settings are still in place.
+    fn replace_config(&self, root: &Table) -> Result<(), String> {
+        let rendered =
+            toml::to_string_pretty(root).map_err(|error| format!("serialize settings: {error}"))?;
+        if self.config_path.exists() {
+            let backup = self.config_path.with_extension("toml.backup");
+            reject_symlink(&backup)?;
+            fs::copy(&self.config_path, &backup)
+                .map_err(|error| format!("back up Cortana settings: {error}"))?;
+            set_owner_only(&backup)?;
+        }
+        atomic_write(&self.config_path, rendered.as_bytes())
     }
 
     fn migrate_secrets_to_secure_storage(&self) -> Result<SecretStorageMigration, String> {
@@ -3831,7 +3853,7 @@ pub fn append_audit_event(config_path: &Path, event: &serde_json::Value) -> Resu
         None => count_audit_lines(&path)?,
     };
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -3840,7 +3862,17 @@ pub fn append_audit_event(config_path: &Path, event: &serde_json::Value) -> Resu
     let mut file = options
         .open(&path)
         .map_err(|error| format!("open desktop audit log: {error}"))?;
-    writeln!(file, "{event}").map_err(|error| format!("append desktop audit log: {error}"))?;
+    // A crash or a full disk can leave the last line cut off. Start a new line,
+    // or this event would be lost with it.
+    let separator = if ends_mid_line(&mut file)
+        .map_err(|error| format!("inspect desktop audit log: {error}"))?
+    {
+        "\n"
+    } else {
+        ""
+    };
+    writeln!(file, "{separator}{event}")
+        .map_err(|error| format!("append desktop audit log: {error}"))?;
     file.sync_data()
         .map_err(|error| format!("sync desktop audit log: {error}"))?;
     drop(file);
@@ -3858,6 +3890,16 @@ pub fn append_audit_event(config_path: &Path, event: &serde_json::Value) -> Resu
     set_owner_only(&path)
 }
 
+fn ends_mid_line(file: &mut fs::File) -> std::io::Result<bool> {
+    if file.seek(SeekFrom::End(0))? == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8];
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
 fn count_audit_lines(path: &Path) -> Result<usize, String> {
     let file = match OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
@@ -3865,10 +3907,11 @@ fn count_audit_lines(path: &Path) -> Result<usize, String> {
         Err(error) => return Err(format!("open desktop audit log for retention: {error}")),
     };
     let mut count = 0;
-    for line in BufReader::new(file).lines() {
+    // Bytes, not text: a cut-off line can end inside a character.
+    for line in BufReader::new(file).split(b'\n') {
         let line =
             line.map_err(|error| format!("read desktop audit log for retention: {error}"))?;
-        if !line.trim().is_empty() {
+        if !line.trim_ascii().is_empty() {
             count += 1;
         }
     }
@@ -3885,10 +3928,10 @@ fn trim_audit_log(path: &Path, max_events: usize) -> Result<(), String> {
         .open(path)
         .map_err(|error| format!("open desktop audit log for retention: {error}"))?;
     let mut retained = VecDeque::with_capacity(max_events.min(4096));
-    for line in BufReader::new(file).lines() {
+    for line in BufReader::new(file).split(b'\n') {
         let line =
             line.map_err(|error| format!("read desktop audit log for retention: {error}"))?;
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
         if retained.len() == max_events {
@@ -3916,7 +3959,9 @@ fn trim_audit_log(path: &Path, max_events: usize) -> Result<(), String> {
             .map_err(|error| format!("create desktop audit retention file: {error}"))?;
         created_temporary = true;
         for line in retained {
-            writeln!(output, "{line}")
+            output
+                .write_all(&line)
+                .and_then(|()| output.write_all(b"\n"))
                 .map_err(|error| format!("write desktop audit retention file: {error}"))?;
         }
         output
@@ -4705,6 +4750,73 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn a_save_whose_settings_cannot_be_written_keeps_the_secrets_they_use() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let store = SettingsStore {
+            config_path: temp.path().join("config/config.toml"),
+        };
+        store.save(valid_update(temp.path())).expect("first save");
+        let secret_path = temp.path().join("config/secrets.env");
+        let secrets = fs::read_to_string(&secret_path).expect("secret file");
+        let settings = fs::read_to_string(&store.config_path).expect("settings");
+        // The settings backup cannot be written, as on a full disk.
+        let backup = store.config_path.with_extension("toml.backup");
+        fs::create_dir(&backup).expect("blocked backup");
+
+        let mut removal = valid_update(temp.path());
+        removal.auth_principals.clear();
+        removal.secrets = vec![SecretUpdate {
+            name: "CORTANA_QUERY_API_KEY".into(),
+            value: Some("replacement".into()),
+            clear: false,
+        }];
+        assert!(store.save(removal.clone()).is_err());
+        assert_eq!(
+            fs::read_to_string(&store.config_path).expect("settings"),
+            settings
+        );
+        assert_eq!(
+            fs::read_to_string(&secret_path).expect("secret file"),
+            secrets
+        );
+
+        // Without new secret values, removing a principal takes another path.
+        removal.secrets.clear();
+        assert!(store.save(removal.clone()).is_err());
+        assert_eq!(
+            fs::read_to_string(&secret_path).expect("secret file"),
+            secrets
+        );
+
+        fs::remove_dir(&backup).expect("free backup");
+        store.save(removal).expect("save once the disk has room");
+        let secrets = fs::read_to_string(&secret_path).expect("secret file");
+        assert!(!secrets.contains("CORTANA_WORK_AGENT_TOKEN"));
+    }
+
+    #[test]
+    fn an_audit_line_cut_off_by_a_crash_does_not_take_the_next_events_with_it() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config.toml");
+        let log = temp.path().join("desktop-audit.jsonl");
+        // The write stopped inside a two-byte character.
+        let torn = "{\"id\":0,\"event\":\"test\",\"name\":\"caf\u{e9}";
+        fs::write(&log, &torn.as_bytes()[..torn.len() - 1]).expect("torn audit log");
+
+        for id in 1..=2 {
+            append_audit_event(
+                &config_path,
+                &serde_json::json!({ "id": id, "event": "test", "secret_values_recorded": false }),
+            )
+            .expect("append after the crash");
+        }
+
+        let events = desktop_audit_events_at(&config_path, 10).expect("read audit events");
+        let ids = events.iter().map(|event| &event["id"]).collect::<Vec<_>>();
+        assert_eq!(ids, [2, 1]);
     }
 
     #[test]

@@ -382,11 +382,7 @@ pub fn initialize(
     };
     root_secret.zeroize();
     drop(secrets);
-    save(store, &registry)?;
-    store.meta_set(
-        crate::sync_engine::SYNC_SELF_DEVICE_META,
-        &registry.devices[0].summary.device_id,
-    )?;
+    save_with_local_device(store, &registry, &registry.devices[0].summary.device_id)?;
     audit(store, "identity.initialize", "ok", audit_max);
     let local_device = registry.devices[0].summary.clone();
     Ok(InitializedIdentity {
@@ -408,6 +404,20 @@ pub fn load(store: &Store) -> Result<Option<Registry>> {
 
 /// Persist the registry after a mutation.
 pub fn save(store: &Store, registry: &Registry) -> Result<()> {
+    store.meta_set(META_KEY, &serialize_registry(registry)?)
+}
+
+/// Persist a new registry and which of its devices this store is, together. A
+/// registry stored without that device could neither be used nor created
+/// again, and the recovery key would never have been shown.
+fn save_with_local_device(store: &Store, registry: &Registry, device_id: &str) -> Result<()> {
+    store.meta_set_all(&[
+        (META_KEY, &serialize_registry(registry)?),
+        (crate::sync_engine::SYNC_SELF_DEVICE_META, device_id),
+    ])
+}
+
+fn serialize_registry(registry: &Registry) -> Result<String> {
     if registry.contract_version != CONTRACT_VERSION {
         bail!(
             "registry contract version {} is not supported",
@@ -420,8 +430,7 @@ pub fn save(store: &Store, registry: &Registry) -> Result<()> {
             registry.key_hierarchy_version
         );
     }
-    let serialized = serde_json::to_string(registry)?;
-    store.meta_set(META_KEY, &serialized)
+    Ok(serde_json::to_string(registry)?)
 }
 
 /// Public trust view of every device; secrets never appear.
@@ -868,11 +877,7 @@ pub fn adopt(
         sealed_root_secret: None,
         devices,
     };
-    save(store, &registry)?;
-    store.meta_set(
-        crate::sync_engine::SYNC_SELF_DEVICE_META,
-        &local_summary.device_id,
-    )?;
+    save_with_local_device(store, &registry, &local_summary.device_id)?;
     for entry in &registry.devices {
         if entry.summary.status != DeviceStatus::Active {
             store.sync_forget_peer(&entry.summary.device_id)?;
@@ -1185,6 +1190,43 @@ mod tests {
         let blob = entry.sealed_secrets.as_ref().expect("sealed secrets");
         let secrets = unseal_device_secrets(&seal_key, blob).expect("unseal device");
         secrets.signing.sign(message).to_bytes().to_vec()
+    }
+
+    #[test]
+    fn an_identity_whose_local_device_was_not_stored_can_be_created_again() {
+        let (_guard, primary, registry, recovery) = initialized();
+        let exported = export_device(&registry, &local_device_id(&registry)).expect("export");
+        drop(primary);
+        type Create<'a> = &'a dyn Fn(&Store) -> Result<String>;
+        let create: [(&str, Create); 2] = [
+            ("initialize", &|store| {
+                Ok(initialize(store, "local", 100)?.local_device.device_id)
+            }),
+            ("adopt", &|store| {
+                Ok(adopt(store, &exported, &recovery, 100)?.device_id)
+            }),
+        ];
+        for (name, create) in create {
+            let (_guard, store) = test_store();
+            let run = |sql: &str| {
+                let connection = store.sync_write_connection().lock().expect("connection");
+                connection.execute_batch(sql).expect(sql);
+            };
+            // The disk fills up between the two values.
+            run("CREATE TEMP TRIGGER full_disk BEFORE INSERT ON main.meta
+                 WHEN new.key = 'sync.self_device'
+                 BEGIN SELECT RAISE(FAIL, 'disk is full'); END");
+            assert!(create(&store).is_err(), "{name}");
+            assert!(load(&store).expect("load").is_none(), "{name}");
+
+            run("DROP TRIGGER full_disk");
+            let device_id = create(&store).expect(name);
+            assert_eq!(
+                store.sync_self_device().expect("self device"),
+                Some(device_id),
+                "{name}"
+            );
+        }
     }
 
     #[test]

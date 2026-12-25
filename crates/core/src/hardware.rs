@@ -161,6 +161,14 @@ pub async fn probe(data_directory: &std::path::Path) -> HardwareReport {
 }
 
 async fn probe_command(program: &str, arguments: &[&str]) -> Option<String> {
+    probe_command_within(program, arguments, std::time::Duration::from_secs(2)).await
+}
+
+async fn probe_command_within(
+    program: &str,
+    arguments: &[&str],
+    limit: std::time::Duration,
+) -> Option<String> {
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new(program)
         .args(arguments)
@@ -172,7 +180,7 @@ async fn probe_command(program: &str, arguments: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
     let mut output = child.stdout.take()?.take(64 * 1024 + 1);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let result = tokio::time::timeout(limit, async {
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).await.ok()?;
         if bytes.len() > 64 * 1024 {
@@ -791,9 +799,13 @@ mod tests {
         );
         let started = std::time::Instant::now();
         assert!(
-            probe_command("/bin/sh", &["-c", "while :; do :; done"])
-                .await
-                .is_none()
+            probe_command_within(
+                "/bin/sh",
+                &["-c", "while :; do :; done"],
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .is_none()
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }

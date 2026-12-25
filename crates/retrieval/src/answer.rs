@@ -2797,7 +2797,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retrieval_deadline_reports_incomplete_status() {
         let directory = tempdir().unwrap();
         let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
@@ -2851,7 +2851,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retrieval_respects_the_answer_deadline() {
         let directory = tempdir().expect("temporary directory");
         let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");

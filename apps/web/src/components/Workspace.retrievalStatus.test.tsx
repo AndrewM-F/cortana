@@ -76,11 +76,11 @@ test('lexical fallback still describes exact-term evidence', async () => {
 
 test('reranker fallback preserves the distinction from unavailable semantic search', async () => {
   renderAnswer('rerank-fallback')
+  expect(await screen.findByText('rerank fallback')).toBeTruthy()
   expect(
     screen.queryByText('local model reranking unavailable; using local heuristic reranking')
   ).toBeNull()
   expect(screen.getByText('Planner unavailable; using the original question.')).toBeTruthy()
-  expect(await screen.findByText('rerank fallback')).toBeTruthy()
   expect(
     screen.getByText('Model reranking unavailable. Showing hybrid search results.')
   ).toBeTruthy()

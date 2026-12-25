@@ -847,7 +847,7 @@ async fn run(cli: Cli) -> Result<()> {
                     Ok(())
                 }
                 Err(error) => {
-                    store.finish_sync(&run_id, failure_status(&error), None, None, None)?;
+                    record_failed_sync(&store, &run_id, &error);
                     Err(error)
                 }
             };

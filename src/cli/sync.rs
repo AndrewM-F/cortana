@@ -387,15 +387,18 @@ pub(crate) async fn sync_configured_sources(
             Ok::<_, anyhow::Error>((scope, outcome))
         }
         .await;
+        let result = result.and_then(|(scope, outcome)| {
+            store.finish_sync(
+                &run_id,
+                SyncRunStatus::Succeeded,
+                Some(scope.documents),
+                Some(scope.bytes),
+                Some(outcome.deleted),
+            )?;
+            Ok((scope, outcome))
+        });
         match result {
             Ok((scope, SnapshotOutcome { deleted, kept })) => {
-                store.finish_sync(
-                    &run_id,
-                    SyncRunStatus::Succeeded,
-                    Some(scope.documents),
-                    Some(scope.bytes),
-                    Some(deleted),
-                )?;
                 let kept_field = if kept > 0 {
                     format!(" kept={kept}")
                 } else {
@@ -413,8 +416,7 @@ pub(crate) async fn sync_configured_sources(
                 }
             }
             Err(error) => {
-                let status = failure_status(&error);
-                store.finish_sync(&run_id, status, None, None, None)?;
+                let status = record_failed_sync(store, &run_id, &error);
                 eprintln!(
                     "source sync failed: source={} status={} error={error:#}",
                     source.name,
@@ -477,6 +479,20 @@ async fn read_gitlab_membership(
     let _ = std::fs::remove_file(&spool);
     let _ = std::fs::remove_file(&diagnostics);
     result
+}
+
+/// Record why a run ended. If the store cannot take that either, as on a full
+/// disk, say so and leave the cause of the failure to the caller to report.
+pub(crate) fn record_failed_sync(
+    store: &Store,
+    run_id: &str,
+    error: &anyhow::Error,
+) -> SyncRunStatus {
+    let status = failure_status(error);
+    if let Err(record) = store.finish_sync(run_id, status, None, None, None) {
+        eprintln!("source sync status was not recorded: {record:#}");
+    }
+    status
 }
 
 pub(crate) fn failure_status(error: &anyhow::Error) -> SyncRunStatus {
@@ -726,5 +742,60 @@ mod lock_tests {
         drop(first);
         SyncLock::acquire(&path).expect("the completed operation must release its lock");
         drop(duplicate);
+    }
+}
+
+#[cfg(test)]
+mod configured_source_tests {
+    use super::*;
+    use cortana::embed::DeterministicEmbedder;
+
+    #[tokio::test]
+    async fn a_source_whose_failure_cannot_be_recorded_does_not_stop_the_others() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let notes = directory.path().join("notes");
+        std::fs::create_dir(&notes).expect("source root");
+        std::fs::write(notes.join("guide.md"), "synthetic guidance").expect("source file");
+        let config = Config {
+            data_dir: directory.path().join("data"),
+            sources: vec![
+                ad_hoc_filesystem_source(
+                    directory.path().join("missing"),
+                    "broken".into(),
+                    "work".into(),
+                    &[],
+                ),
+                ad_hoc_filesystem_source(notes, "notes".into(), "work".into(), &[]),
+            ],
+            ..Config::default()
+        };
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).expect("store");
+        rusqlite::Connection::open(&path)
+            .and_then(|connection| {
+                connection.execute_batch(
+                    "CREATE TRIGGER full_disk BEFORE UPDATE OF status ON sync_runs
+                     WHEN new.source = 'broken' AND new.status <> 'running'
+                     BEGIN SELECT RAISE(FAIL, 'disk is full'); END",
+                )
+            })
+            .expect("trigger");
+
+        let error = sync_configured_sources(
+            &config,
+            &store,
+            &DeterministicEmbedder::new(16),
+            None,
+            Reconcile::KeepEmptied,
+            SyncOverrides::default(),
+            &Cancellation::inert(),
+        )
+        .await
+        .expect_err("one source failed");
+
+        assert_eq!(error.to_string(), "source sync failed for: broken");
+        let runs = store.stats().expect("stats").sync_runs;
+        let notes = runs.iter().find(|run| run.source == "notes");
+        assert_eq!(notes.map(|run| run.status.as_str()), Some("succeeded"));
     }
 }

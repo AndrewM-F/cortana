@@ -33,3 +33,5 @@ uuid.workspace = true
 axum.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
+# Paused-clock tests (`start_paused`) advance timers in virtual time.
+tokio = { workspace = true, features = ["test-util"] }

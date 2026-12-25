@@ -4,7 +4,10 @@ import { expect, test } from 'bun:test'
 import { fireEvent, render, screen, waitFor, within } from './test/render'
 import userEvent from '@testing-library/user-event'
 import { shortcutLabel } from './shortcuts'
-import { resolveWorkspaceTheme } from './preferences/workspaceThemePreference'
+import {
+  clearWorkspaceThemePreference,
+  resolveWorkspaceTheme,
+} from './preferences/workspaceThemePreference'
 import { desktopAuditEvents, desktopSettings, runtimeAuditEvents } from './test/fixtures'
 import type { AuditEvent, DesktopSettings, DesktopSettingsUpdate, SourceSettings } from './types'
 import {
@@ -1689,9 +1692,7 @@ test('settings uses the shared catalogue default and exposes theme controls per 
       name: 'Workspaces',
     })
   )
-  const workspaceTheme = await screen.findByRole('combobox', {
-    name: /Theme for Work/,
-  })
+  const workspaceTheme = await themeSelect(/Theme for Work/)
   await user.click(workspaceTheme)
   expect(
     within(workspaceTheme).getByRole('option', {
@@ -1714,6 +1715,12 @@ test('settings uses the shared catalogue default and exposes theme controls per 
     })
   ).toBeTruthy()
 })
+/** A theme selector, once the theme catalogue it offers has loaded. */
+const themeSelect = async (name: string | RegExp) => {
+  const select = (await screen.findByRole('combobox', { name })) as HTMLSelectElement
+  await waitFor(() => expect(select.disabled).toBe(false))
+  return select
+}
 test('workspace theme controls persist and apply per workspace', async () => {
   render(() => <App />)
   await waitFor(() =>
@@ -1736,10 +1743,10 @@ test('workspace theme controls persist and apply per workspace', async () => {
       name: 'Workspaces',
     })
   )
-  fireEvent.change(await screen.findByRole('combobox', { name: /Theme for Work/ }), {
+  fireEvent.change(await themeSelect(/Theme for Work/), {
     target: { value: 'catppuccin-macchiato' },
   })
-  fireEvent.change(await screen.findByRole('combobox', { name: /Theme for Personal/ }), {
+  fireEvent.change(await themeSelect(/Theme for Personal/), {
     target: { value: 'rosepine-moon' },
   })
   expect(JSON.parse(window.localStorage.getItem('cortana.workspace-themes.v1') || '{}')).toEqual({
@@ -1791,15 +1798,9 @@ test('device default theme applies to workspaces without an override and clears 
       name: 'Workspaces',
     })
   )
-  const deviceTheme = await screen.findByRole('combobox', {
-    name: 'Device default theme',
-  })
-  const workTheme = await screen.findByRole('combobox', {
-    name: /Theme for Work/,
-  })
-  const personalTheme = await screen.findByRole('combobox', {
-    name: /Theme for Personal/,
-  })
+  const deviceTheme = await themeSelect('Device default theme')
+  const workTheme = await themeSelect(/Theme for Work/)
+  const personalTheme = await themeSelect(/Theme for Personal/)
   expect((workTheme as HTMLSelectElement).value).toBe('')
   expect(within(workTheme).getByRole('option', { name: 'Device default · Adea' })).toBeTruthy()
   expect(screen.getAllByText('Following the device default.')).toHaveLength(1)
@@ -1852,9 +1853,7 @@ test('a workspace named after an inherited object member shows the device defaul
     await openSidebarDestination('Settings')
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy())
     fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
-    const constructorTheme = (await screen.findByRole('combobox', {
-      name: /Theme for Constructor/,
-    })) as HTMLSelectElement
+    const constructorTheme = await themeSelect(/Theme for Constructor/)
     expect(constructorTheme.value).toBe('')
     expect(screen.getAllByText('Following the device default.')).toHaveLength(2)
     fireEvent.change(constructorTheme, { target: { value: 'dracula' } })
@@ -1893,12 +1892,8 @@ test('device default theme still applies when storage rejects the write, and rec
   await openSidebarDestination('Settings')
   await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy())
   fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
-  const deviceTheme = (await screen.findByRole('combobox', {
-    name: 'Device default theme',
-  })) as HTMLSelectElement
-  const workTheme = (await screen.findByRole('combobox', {
-    name: /Theme for Work/,
-  })) as HTMLSelectElement
+  const deviceTheme = await themeSelect('Device default theme')
+  const workTheme = await themeSelect(/Theme for Work/)
   expect(document.documentElement.getAttribute('data-theme')).toBe('adea-dark')
   const restoreStorage = failStorageWrites()
   try {
@@ -1932,6 +1927,8 @@ test('device default theme still applies when storage rejects the write, and rec
     )
   } finally {
     restoreStorage()
+    // A successful write ends the session copy of the overrides, or later tests would read it.
+    clearWorkspaceThemePreference('personal')
   }
   // Storage works again: the next change persists and the session copy no longer matters.
   fireEvent.change(deviceTheme, { target: { value: 'tokyonight-night' } })

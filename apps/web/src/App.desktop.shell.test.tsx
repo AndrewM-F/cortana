@@ -566,7 +566,7 @@ test('the top bar toggle collapses the Sources sidebar and the rail keeps the ap
     expect(rail.querySelector('img[src="/app-icon.svg"]')).not.toBeNull()
     expect(within(rail).getByRole('button', { name: 'Search knowledge' })).toBeTruthy()
     // The toggle controls the sidebar, not the rail.
-    const collapse = screen.getByRole('button', { name: 'Collapse sidebar' })
+    const collapse = await screen.findByRole('button', { name: 'Collapse sidebar' })
     expect(collapse.getAttribute('aria-expanded')).toBe('true')
     expect(collapse.getAttribute('aria-controls')).toBe('m7-sources-sidebar')
     expect(document.getElementById('m7-sources-sidebar')).not.toBeNull()
@@ -605,7 +605,7 @@ test('mobile About and Updates restore focus to the live navigation trigger', as
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
     )
-    const navigationTrigger = screen.getByRole('button', { name: 'Toggle navigation' })
+    const navigationTrigger = await screen.findByRole('button', { name: 'Toggle navigation' })
     const originalRects = Object.getOwnPropertyDescriptor(navigationTrigger, 'getClientRects')
     Object.defineProperty(navigationTrigger, 'getClientRects', {
       configurable: true,
@@ -665,7 +665,7 @@ test('mobile support launch pending after sheet close is cleared when the app un
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Search and reflect' })).toBeTruthy()
     )
-    const navigationTrigger = screen.getByRole('button', { name: 'Toggle navigation' })
+    const navigationTrigger = await screen.findByRole('button', { name: 'Toggle navigation' })
     fireEvent.click(navigationTrigger)
     await screen.findByRole('dialog', { name: 'Cortana navigation' })
     navigationTrigger.setAttribute('aria-hidden', 'true')
