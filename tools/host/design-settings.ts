@@ -36,7 +36,7 @@ export function captureDesignSettings(options: Options) {
       .update(modelData)
       .digest('hex')
     const inputFiles = [
-      'api/api.ts',
+      'api/settingsApi.ts',
       'components/SettingsView.tsx',
       'components/settings/LocalModelSetup.tsx',
       'demo/demoDesktop.ts',

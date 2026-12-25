@@ -11,16 +11,20 @@ export function settingsFixturePlugin() {
     enforce: 'pre',
     transform(code, id) {
       const path = id.split('?')[0]
-      if (path.endsWith('/apps/web/src/api/api.ts')) {
+      if (path.endsWith('/apps/web/src/api/settingsApi.ts')) {
         const channelsMarker =
           'export async function listDesktopDiscordChannels(source: string): Promise<DiscordChannelList> {'
         const modelsMarker = '): Promise<ProviderModelList> {\n  if (!isDesktopApp)'
+        const importMarker = "} from './api'\n"
+        if (code.split(importMarker).length !== 2)
+          throw new Error('Settings import fixture boundary changed')
         if (code.split(channelsMarker).length !== 2)
           throw new Error('Discord fixture boundary changed')
         if (code.split(modelsMarker).length !== 2)
           throw new Error('Provider fixture boundary changed')
         return {
           code: code
+            .replace(importMarker, `  isDemoMode,\n${importMarker}`)
             .replace(
               channelsMarker,
               `${channelsMarker}\n  if (isDemoMode && ${fixture} === 'sources-discord') return { truncated: false, guilds: [{ id: '100000000000000001', name: 'Synthetic server', truncated: false, channels: [{ id: '100000000000000002', name: 'synthetic-release', kind: 'text' }] }] }`

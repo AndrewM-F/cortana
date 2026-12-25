@@ -38,14 +38,12 @@ test('document fixture is serve-only and fails closed on a changed or ambiguous 
   assert.match(code, /b1KnowledgeFixture === 'context-failure'/)
   assert.match(code, /b1KnowledgeFixture === 'context-warning'/)
   assert.match(code, /b1KnowledgeFixture === 'answer-failure'/)
-  const clickMarker = '              if (!isDesktopApp) return\n'
+  const clickMarker = 'open: () => (isDesktopApp ? openSourceLink : undefined),'
   assert.throws(
-    () => plugin.transform(clickMarker, '/app/apps/web/src/components/Workspace.tsx'),
+    () =>
+      plugin.transform(clickMarker + clickMarker, '/app/apps/web/src/components/DocumentViews.tsx'),
     /Source-link fixture boundary changed/
   )
-  const workspace = plugin.transform(
-    clickMarker + clickMarker,
-    '/app/apps/web/src/components/Workspace.tsx'
-  ).code
-  assert.equal(workspace.split("b1KnowledgeFixture !== 'source-error'").length, 3)
+  const views = plugin.transform(clickMarker, '/app/apps/web/src/components/DocumentViews.tsx').code
+  assert.equal(views.split("b1KnowledgeFixture === 'source-error'").length, 2)
 })
