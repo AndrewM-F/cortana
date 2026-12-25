@@ -42,7 +42,8 @@ export type WorkspaceTab = (typeof tabs)[number]['id'] | 'graph'
 // The Document tab is the default primary view and Graph remains an explicit
 // separate view, so neither is gated.
 const resultGatedTabs = new Set<WorkspaceTab>(['answer', 'sources', 'timeline'])
-const LazyKnowledgeGraphView = lazy(() => import('./KnowledgeGraphView'))
+const loadKnowledgeGraphView = () => import('./KnowledgeGraphView')
+const LazyKnowledgeGraphView = lazy(loadKnowledgeGraphView)
 // An open document and an inspected passage only render once the reader picks one, so the
 // document views (with the accordion, breadcrumb and metadata list they use) load on demand.
 const loadDocumentViews = () => import('./DocumentViews')
@@ -65,8 +66,9 @@ const ReflectionView = lazy(() =>
 const TimelineView = lazy(() =>
   loadWorkspaceResults().then((module) => ({ default: module.TimelineView }))
 )
-/** Fetch both ahead of use, so a runtime that is restarting can fail a request but not the page. */
-export const preloadResultViews = () => Promise.all([loadDocumentViews(), loadWorkspaceResults()])
+/** Fetch them ahead of use, so a runtime that is restarting can fail a request but not the page. */
+export const preloadWorkspaceViews = () =>
+  Promise.all([loadDocumentViews(), loadWorkspaceResults(), loadKnowledgeGraphView()])
 
 // The first opened document can arrive before the document views' chunk does.
 function DocumentLoading() {

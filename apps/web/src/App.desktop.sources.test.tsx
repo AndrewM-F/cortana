@@ -944,6 +944,25 @@ test('a source toggle refused because settings changed elsewhere works the next 
   }
 })
 
+test('a source toggle explains a saved change that the running server has not applied', async () => {
+  const originalSettings = state.settings
+  state.saveSettingsCalls = 0
+  // The server still reports the source as it was before Settings changed it.
+  state.settings = { ...desktopSettings, sources: [{ ...workSource, enabled: true }] }
+  try {
+    render(() => <App />)
+    fireEvent.click(await workCodeToggle())
+    expect(
+      await screen.findByText(
+        'work-code is already enabled in Settings. Restart the Cortana server to apply it.'
+      )
+    ).toBeTruthy()
+    expect(state.saveSettingsCalls).toBe(0)
+  } finally {
+    state.settings = originalSettings
+  }
+})
+
 test('source tree toggle waits for the shared dialog and cancelling saves nothing', async () => {
   const originalSettings = state.settings
   state.applySettingsUpdate = true

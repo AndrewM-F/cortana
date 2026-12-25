@@ -30,6 +30,20 @@ test('global command shortcuts do not hijack editable fields', async () => {
     })
   ).toBeNull()
 })
+test('command shortcuts keep working while a switch or checkbox has the focus', async () => {
+  render(() => <App />)
+  await findSearchField()
+  await flushDesktopBootstrap()
+  const checkbox = document.createElement('input')
+  checkbox.type = 'checkbox'
+  document.body.append(checkbox)
+  try {
+    fireEvent.keyDown(checkbox, { key: ',', ctrlKey: true })
+    expect(await screen.findByRole('heading', { level: 1, name: 'Settings' })).toBeTruthy()
+  } finally {
+    checkbox.remove()
+  }
+})
 test('desktop shell restores workspace and source scope and clears stale selections', async () => {
   window.localStorage.setItem('cortana.workspace-selection.v1', 'work')
   window.localStorage.setItem('cortana.source-selection.v1', 'work-code')

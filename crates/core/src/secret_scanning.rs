@@ -605,6 +605,11 @@ fn add_high_entropy_assignments(
             }
             value_end += 1;
         }
+        if let Some(end) =
+            quoted_password_end(bytes, &bytes[key_start..key_end], value_start..value_end)
+        {
+            value_end = end;
+        }
         let value = &bytes[value_start..value_end];
         if value.len() >= 20
             && !(scheme_value.is_some() && is_worded_placeholder(value))
@@ -686,6 +691,40 @@ fn is_worded_placeholder(value: &[u8]) -> bool {
     words >= 3
 }
 
+fn is_password_key(key: &[u8]) -> bool {
+    [&b"password"[..], b"passwd", b"passphrase", b"pwd"]
+        .iter()
+        .any(|suffix| {
+            key.len() >= suffix.len()
+                && key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        })
+}
+
+/// End of a quoted password whose punctuation, such as `!` or `#`, ends the
+/// opaque text at `value` early. `None` for text without a digit, a sentence,
+/// an address or a template such as `${DB_PASSWORD}`.
+fn quoted_password_end(bytes: &[u8], key: &[u8], value: Range<usize>) -> Option<usize> {
+    let quote = bytes[value.start - 1];
+    if !matches!(quote, b'"' | b'\'') || !is_password_key(key) {
+        return None;
+    }
+    let length = bytes[value.start..]
+        .iter()
+        .take(256)
+        .position(|byte| *byte == quote || !byte.is_ascii_graphic())?;
+    let end = value.start + length;
+    let text = &bytes[value.start..end];
+    (bytes[end] == quote
+        && end > value.end
+        && bytes[end - 1] != b'\\'
+        && text.iter().any(u8::is_ascii_digit)
+        && !text
+            .iter()
+            .any(|byte| matches!(byte, b'{' | b'}' | b'<' | b'>' | b'(' | b')'))
+        && !text.windows(3).any(|part| part == b"://"))
+    .then_some(end)
+}
+
 /// Whether an assigned value names something instead of holding a secret: a
 /// function, type or variable in source code, or an absolute file path.
 fn is_code_reference(bytes: &[u8], key: &[u8], delimiter: usize, value: Range<usize>) -> bool {
@@ -709,13 +748,7 @@ fn is_code_reference(bytes: &[u8], key: &[u8], delimiter: usize, value: Range<us
     let next = bytes.get(value.start + length);
     // People choose passwords made of words, so only a call or a lookup is
     // code there: `password = read_admin_password(..)`.
-    let chosen_words = [&b"password"[..], b"passwd", b"passphrase", b"pwd"]
-        .iter()
-        .any(|suffix| {
-            key.len() >= suffix.len()
-                && key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        });
-    if chosen_words {
+    if is_password_key(key) {
         return matches!(next, Some(b'(' | b'['))
             || (next == Some(&b':') && bytes.get(value.start + length + 1) == Some(&b':'));
     }
@@ -1360,6 +1393,32 @@ mod tests {
         ));
         assert!(contains_secret("token = KvTmRxPqWzAnCbYdHgLs"));
         assert!(contains_secret("token = qwhdjskzmxnbvplrtyfg;"));
+    }
+
+    #[test]
+    fn a_quoted_password_with_punctuation_is_redacted_whole() {
+        for text in [
+            "password = \"hunter2-Zx9!qqLongSecret77\"",
+            "DB_PASSWORD='9f#Tk2$wLq8&Zr5^Bn1@Xc'",
+            "{\"password\":\"Kx7!pQ9.zR2,vB5;nM8tY\"}",
+        ] {
+            let (redacted, count) = redact_text(text);
+            assert_eq!(count, 1, "{text}");
+            assert!(
+                redacted.contains("[REDACTED]\"") || redacted.contains("[REDACTED]'"),
+                "{redacted}"
+            );
+        }
+        for text in [
+            "password: \"errors.validation.password.too_short\"",
+            "password = \"${DATABASE_PASSWORD_FOR_REPLICA_2}\"",
+            "password: \"{{ vault.database.password_2.value }}\"",
+            "password: \"Use at least 12 characters, please!\"",
+            "password: \"https://example.test/reset/v2/password\"",
+            "password = \"a!1\"",
+        ] {
+            assert_eq!(redact_text(text), (text.to_string(), 0));
+        }
     }
 
     #[test]

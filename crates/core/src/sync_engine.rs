@@ -489,6 +489,12 @@ fn apply_payload(
         None
     };
     let payload = settled.as_ref().unwrap_or(payload);
+    // Chunks and code symbols are made from the text and metadata only. When
+    // just the file time changed they stay valid, and without them the document
+    // could not be found until this device indexes it again.
+    let keep_derived = kind == "document"
+        && object_payload(transaction, kind, object_id)?
+            .is_some_and(|local| same_indexed_text(&local, payload));
     let values: Vec<rusqlite::types::Value> = columns
         .iter()
         .map(|column| column_value(payload.get(*column).unwrap_or(&Value::Null)))
@@ -510,7 +516,9 @@ fn apply_payload(
     if kind == "document" {
         // The canonical payload may have changed even though its previously
         // derived symbols and relationship links still exist locally.
-        transaction.execute("DELETE FROM code_indexes WHERE document_id=?1", [object_id])?;
+        if !keep_derived {
+            transaction.execute("DELETE FROM code_indexes WHERE document_id=?1", [object_id])?;
+        }
         let metadata = document_metadata(payload)?;
         transaction.execute(
             "DELETE FROM document_links WHERE document_id=?1",
@@ -524,11 +532,13 @@ fn apply_payload(
         }
         // Derived chunk state is never synchronized; invalidate it so the
         // document re-chunks and re-embeds under local policy on next ingest.
-        fts_deletes.collect(transaction, object_id)?;
-        transaction.execute(
-            "DELETE FROM chunks WHERE document_id=?1",
-            params![object_id],
-        )?;
+        if !keep_derived {
+            fts_deletes.collect(transaction, object_id)?;
+            transaction.execute(
+                "DELETE FROM chunks WHERE document_id=?1",
+                params![object_id],
+            )?;
+        }
         bump_corpus_revision(transaction)?;
     } else if kind == "memory" {
         let title = payload
@@ -1617,7 +1627,10 @@ impl Store {
                                     fence.ack_peer_incarnation.as_deref() == Some(&*own_incarnation)
                                 }),
                             )?));
-                if !forgotten {
+                let same_document = same_document(&entry, local_payload.as_ref());
+                if same_document {
+                    // Both devices indexed the same file: nothing to review.
+                } else if !forgotten {
                     record_conflict(
                         &transaction,
                         peer_device,
@@ -1635,12 +1648,16 @@ impl Store {
                 }
                 if incoming_wins {
                     apply_incoming(&transaction, &entry, local_revision, &mut fts_deletes)?;
-                    report.conflicts_resolved_remote += 1;
+                    if !same_document {
+                        report.conflicts_resolved_remote += 1;
+                    }
                     if entry.tombstone {
                         report.tombstones_applied += 1;
                     } else {
                         report.applied += 1;
                     }
+                } else if same_document {
+                    report.acknowledged += 1;
                 } else {
                     report.conflicts_recorded_local += 1;
                 }
@@ -1660,7 +1677,12 @@ impl Store {
             if incoming_order.is_lt() && !own_lost_history && !next_from_author {
                 let unseen_edit = !entry.tombstone
                     && (local_edited_here || entry.origin_device == peer_device)
-                    && !journal_held_fingerprint(&transaction, &entry)?;
+                    && !journal_held_fingerprint(&transaction, &entry)?
+                    && !same_document(
+                        &entry,
+                        object_payload(&transaction, &entry.object_kind, &entry.object_id)?
+                            .as_ref(),
+                    );
                 if unseen_edit {
                     record_conflict(
                         &transaction,
@@ -2136,6 +2158,27 @@ fn apply_incoming(
     }
     journal_if_settled(transaction, entry)?;
     Ok(())
+}
+
+/// Whether two versions of a document give the same chunks and code symbols.
+/// The hash covers the metadata, but not the file time or the scan time.
+fn same_indexed_text(left: &Value, right: &Value) -> bool {
+    ["content_hash", "title", "content"]
+        .iter()
+        .all(|column| left[*column].is_string() && left[*column] == right[*column])
+}
+
+/// Whether `entry` is the document held here with only another file time, as
+/// when two devices index their own copy of one folder.
+fn same_document(entry: &SyncEntry, local: Option<&Value>) -> bool {
+    entry.object_kind == "document"
+        && entry
+            .payload
+            .as_ref()
+            .zip(local)
+            .is_some_and(|(remote, local)| {
+                same_indexed_text(remote, local) && remote["acl_json"] == local["acl_json"]
+            })
 }
 
 /// The status of a memory payload. Documents have none.
@@ -5664,6 +5707,122 @@ mod tests {
         assert_eq!(report.tombstones_applied, 1);
         assert!(document_content(&store_b, "doc-1").is_none());
         assert!(document_content(&store_b, "doc-keep").is_some());
+    }
+
+    #[test]
+    fn the_same_file_indexed_on_two_devices_stays_searchable_without_a_conflict() {
+        let peers = paired_stores();
+        // Both devices index their own copy of one folder. Only the file time
+        // and the time of the scan differ.
+        let copy = |date: &str| {
+            let mut copy = document("notes.py", "def shared_evidence(): pass");
+            copy.updated_at = date.parse().expect("date");
+            copy.metadata = serde_json::json!({"code": {"observed_at": date}});
+            copy
+        };
+        let chunks = vec![("shared evidence".to_string(), vec![1.0, 0.0])];
+        for (store, date) in [
+            (&peers.store_b, "2026-01-01T00:00:00Z"),
+            (&peers.store_a, "2026-02-01T00:00:00Z"),
+        ] {
+            store.upsert(&copy(date), &chunks).expect("index");
+        }
+
+        for _ in 0..2 {
+            exchange(
+                &peers.store_a,
+                &peers.device_b,
+                &peers.recovery,
+                &peers.store_b,
+            );
+            exchange(
+                &peers.store_b,
+                &peers.device_a,
+                &peers.recovery,
+                &peers.store_a,
+            );
+        }
+
+        for store in [&peers.store_a, &peers.store_b] {
+            let found = store
+                .lexical_ids("evidence", Some("demo"), Some("test"), 10)
+                .expect("search");
+            assert_eq!(found.len(), 1, "the document stays searchable");
+            assert_eq!(
+                open_conflict_count(store),
+                0,
+                "there is nothing to choose between"
+            );
+            store.integrity_check().expect("index");
+        }
+        let updated_at = |store: &Store| -> String {
+            let connection = store.sync_write_connection().lock().expect("lock");
+            connection
+                .query_row("SELECT updated_at FROM documents", [], |row| row.get(0))
+                .expect("date")
+        };
+        assert_eq!(updated_at(&peers.store_a), updated_at(&peers.store_b));
+    }
+
+    #[test]
+    fn a_source_sync_keeps_documents_only_the_paired_device_has() {
+        let peers = paired_stores();
+        // Both devices call a source "test", but read different folders.
+        let chunks = vec![("needle".to_string(), vec![1.0, 0.0])];
+        for (store, name) in [(&peers.store_a, "on-a"), (&peers.store_b, "on-b")] {
+            store.upsert(&document(name, name), &chunks).expect("index");
+        }
+        let both_ways = || {
+            exchange(
+                &peers.store_b,
+                &peers.device_a,
+                &peers.recovery,
+                &peers.store_a,
+            );
+            exchange(
+                &peers.store_a,
+                &peers.device_b,
+                &peers.recovery,
+                &peers.store_b,
+            );
+        };
+        both_ways();
+
+        let outcome = peers
+            .store_a
+            .reconcile_snapshot("test", "demo", &["on-a".into()], false)
+            .expect("source sync on A");
+        assert_eq!(outcome.deleted, 0);
+        both_ways();
+        assert_eq!(
+            document_content(&peers.store_b, "on-b").as_deref(),
+            Some("on-b"),
+            "B still has the file, so its index must too"
+        );
+        assert_eq!(peers.store_b.stats().unwrap().chunks, 1);
+
+        // A file this device indexed itself is still removed everywhere.
+        let outcome = peers
+            .store_a
+            .reconcile_snapshot("test", "demo", &["other".into()], false)
+            .expect("source sync on A");
+        assert_eq!(outcome.deleted, 1);
+        both_ways();
+        assert_eq!(document_content(&peers.store_b, "on-a"), None);
+
+        // Only what this device indexed can make its source look emptied.
+        let outcome = peers
+            .store_a
+            .reconcile_snapshot("test", "demo", &[], false)
+            .expect("empty source on A");
+        assert_eq!((outcome.deleted, outcome.kept), (0, 0));
+        // B deleting its own file removes the copy here.
+        peers
+            .store_b
+            .reconcile_snapshot("test", "demo", &["other".into()], false)
+            .expect("source sync on B");
+        both_ways();
+        assert_eq!(document_content(&peers.store_a, "on-b"), None);
     }
 
     #[test]

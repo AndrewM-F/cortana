@@ -368,6 +368,26 @@ test('reject and redact ask before acting, one candidate or in bulk', async () =
     window.confirm = originalConfirm
   }
 })
+test('approving while consolidation is paused says so and changes nothing', async () => {
+  const api = client()
+  render(() => (
+    <SettingsConfirmProvider>
+      <MemoryReview refreshDelayMs={0} client={api} />
+    </SettingsConfirmProvider>
+  ))
+  const pause = await screen.findByRole('button', { name: 'Pause consolidation' })
+  await waitFor(() => expect(isActionDisabled(pause)).toBe(false))
+  fireEvent.click(pause)
+  await screen.findByText('Consolidation paused.')
+  fireEvent.click(await screen.findByRole('button', { name: 'Keep working' }))
+  expect(
+    await screen.findByText(
+      'Consolidation is paused, so nothing was changed. Resume it and try again.'
+    )
+  ).toBeTruthy()
+  expect(api.actions).toEqual(['pause'])
+})
+
 test('pausing consolidation reports that it paused, and resuming that it resumed', async () => {
   const api = client()
   render(() => <MemoryReview refreshDelayMs={0} client={api} />)

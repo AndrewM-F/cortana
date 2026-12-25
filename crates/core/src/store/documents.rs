@@ -1,5 +1,15 @@
 use super::*;
 
+/// Matches a document `d` that came from a paired device and was never indexed
+/// here: another device made its latest version and it has no chunks. Two
+/// devices can use one source name for different folders, so a source sync
+/// here says nothing about such a document. Its own device deletes it.
+const ONLY_FROM_PEER: &str = "(NOT EXISTS(SELECT 1 FROM chunks c WHERE c.document_id=d.id)
+     AND COALESCE((SELECT j.origin_device FROM sync_journal j
+                   WHERE j.object_kind='document' AND j.object_id=d.id
+                   ORDER BY j.revision DESC LIMIT 1)
+                  <>(SELECT value FROM meta WHERE key='sync.self_device'),0))";
+
 fn clear_emptied(connection: &Connection, source: &str, project: &str) -> Result<()> {
     connection.execute(
         "DELETE FROM emptied_sources WHERE source=?1 AND project=?2",
@@ -446,7 +456,7 @@ impl Store {
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let deleted =
-            Self::reconcile_in_transaction(&transaction, source, project, seen_source_ids)?;
+            Self::reconcile_in_transaction(&transaction, source, project, seen_source_ids, false)?;
         transaction.commit()?;
         Ok(deleted)
     }
@@ -455,7 +465,8 @@ impl Store {
     /// when it holds none at all: an unmounted drive or a site behind a login
     /// page looks exactly like an emptied source. The kept state is recorded
     /// until documents return, or until `remove_emptied` confirms the source
-    /// is empty. The scope is one source in one project.
+    /// is empty. The scope is one source in one project, without the documents
+    /// that only a paired device indexed.
     pub fn reconcile_snapshot(
         &self,
         source: &str,
@@ -467,7 +478,10 @@ impl Store {
         let transaction = connection.transaction()?;
         if seen_source_ids.is_empty() && !remove_emptied {
             let kept: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM documents WHERE source=?1 AND project=?2",
+                &format!(
+                    "SELECT COUNT(*) FROM documents d
+                     WHERE d.source=?1 AND d.project=?2 AND NOT {ONLY_FROM_PEER}"
+                ),
                 params![source, project],
                 |row| row.get(0),
             )?;
@@ -486,7 +500,7 @@ impl Store {
             }
         }
         let deleted =
-            Self::reconcile_in_transaction(&transaction, source, project, seen_source_ids)?;
+            Self::reconcile_in_transaction(&transaction, source, project, seen_source_ids, true)?;
         clear_emptied(&transaction, source, project)?;
         transaction.commit()?;
         Ok(SnapshotOutcome { deleted, kept: 0 })
@@ -502,6 +516,7 @@ impl Store {
         source: &str,
         project: &str,
         seen_source_ids: &[String],
+        keep_only_from_peer: bool,
     ) -> Result<usize> {
         transaction.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS reconcile_seen(
@@ -517,15 +532,18 @@ impl Store {
             }
         }
         let stale = {
-            let mut statement = transaction.prepare(
+            let mut statement = transaction.prepare(&format!(
                 "SELECT d.id FROM documents d
                  WHERE d.source=?1 AND d.project=?2
                    AND NOT EXISTS(
                      SELECT 1 FROM reconcile_seen s WHERE s.source_id=d.source_id
-                   )",
-            )?;
+                   )
+                   AND NOT (?3 AND {ONLY_FROM_PEER})"
+            ))?;
             statement
-                .query_map(params![source, project], |row| row.get::<_, String>(0))?
+                .query_map(params![source, project, keep_only_from_peer], |row| {
+                    row.get::<_, String>(0)
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         delete_documents_chunk_fts(transaction, &stale)?;

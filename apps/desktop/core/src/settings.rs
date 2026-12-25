@@ -967,6 +967,7 @@ impl SettingsStore {
         validate_mutable_sections(&root)?;
         validate_external_sources(&root, &update.sources)?;
         validate_gitlab_bindings(&root, &update.sources)?;
+        validate_new_auth_tokens(&root, &update, &previous_auth_tokens, &secret_path)?;
         apply_update(&mut root, &update, &secret_path);
 
         let native_backend = secret_storage_backend(&root) == "native";
@@ -2278,6 +2279,39 @@ fn retain_principal_expiry(root: &mut Table, next: &[Value]) {
             expiry.entry(renamed).or_insert(expires_at);
         }
     }
+}
+
+/// The server refuses to start when a principal's token is not set, so a save must not add a
+/// principal without one or clear the token of one it keeps. A principal saved earlier whose
+/// token is not stored here is left alone: the server's own environment may hold it.
+fn validate_new_auth_tokens(
+    root: &Table,
+    update: &SettingsUpdate,
+    previous: &BTreeSet<String>,
+    secret_path: &Path,
+) -> Result<(), String> {
+    let native = secret_storage_backend(root) == "native";
+    for principal in &update.auth_principals {
+        let name = &principal.token_env;
+        let change = update
+            .secrets
+            .iter()
+            .rfind(|secret| secret.name == *name && (secret.clear || secret.value.is_some()));
+        let set = match change {
+            Some(secret) if !secret.clear => true,
+            None if previous.contains(name) => true,
+            None if native => secure_storage::get(name)?.is_some(),
+            None => env_or_file_value(&read_secret_map(secret_path)?, name).is_some(),
+            Some(_) => !native && env_or_file_value(&BTreeMap::new(), name).is_some(),
+        };
+        if !set {
+            return Err(format!(
+                "{} has no bearer token, and the Cortana server does not start without it. Enter a token or remove the principal.",
+                principal.principal
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_auth_principals(principals: &mut [AuthPrincipalSettings]) -> Result<(), String> {
@@ -4572,6 +4606,48 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn a_principal_without_a_token_is_refused_because_the_server_would_not_start() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let store = SettingsStore {
+            config_path: temp.path().join("config/config.toml"),
+        };
+        store
+            .save(valid_update(temp.path()))
+            .expect("save settings");
+        let saved = fs::read_to_string(&store.config_path).expect("config");
+
+        let mut added = valid_update(temp.path());
+        added.secrets.clear();
+        added.auth_principals.push(AuthPrincipalSettings {
+            principal: "agent-1".into(),
+            token_env: "CORTANA_AGENT_1_TOKEN".into(),
+            scopes: vec!["query".into()],
+            acl: vec!["work".into()],
+        });
+        let error = store.save(added).expect_err("no token for agent-1");
+        assert!(error.contains("agent-1 has no bearer token"), "{error}");
+
+        let mut cleared = valid_update(temp.path());
+        cleared.secrets = vec![SecretUpdate {
+            name: "CORTANA_WORK_AGENT_TOKEN".into(),
+            value: None,
+            clear: true,
+        }];
+        let error = store.save(cleared).expect_err("token cleared, agent kept");
+        assert!(error.contains("work-agent has no bearer token"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&store.config_path).expect("config"),
+            saved
+        );
+
+        // One that was already saved without a stored token may come from the server's environment.
+        fs::remove_file(temp.path().join("config/secrets.env")).expect("drop the stored tokens");
+        let mut unchanged = valid_update(temp.path());
+        unchanged.secrets.clear();
+        store.save(unchanged).expect("other settings still save");
     }
 
     #[test]
