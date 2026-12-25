@@ -181,7 +181,7 @@ test('pins the exact protected preview job, admission and cohort on any day', ()
       f.admission.previewExpiresAt = '2026-12-11T22:00:00Z'
     },
     (f) => {
-      f.receipt.githubRunAttempt++
+      f.receipt.githubRunAttempt = 3
     },
     (f) => {
       f.receipt.releaseAuthorized = true
@@ -196,6 +196,19 @@ test('pins the exact protected preview job, admission and cohort on any day', ()
     const f = fixture()
     change(f)
     assert.throws(() => admitPreview(f))
+  }
+})
+
+test('signs under the attempt that intake accepted, and only the first or the second', () => {
+  for (const attempt of [1, 2]) {
+    const f = fixture()
+    f.receipt.githubRunAttempt = attempt
+    assert.equal(admitPreview(f).runAttempt, attempt)
+  }
+  for (const attempt of [0, 3, '2', undefined]) {
+    const f = { ...fixture() }
+    f.receipt = { ...f.receipt, githubRunAttempt: attempt as number }
+    assert.throws(() => admitPreview(f), /five-platform cohort/)
   }
 })
 

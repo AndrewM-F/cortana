@@ -1,0 +1,729 @@
+{
+  "run": {
+    "id": 50992114595,
+    "run_attempt": 1,
+    "workflow_id": 444991683,
+    "path": ".github/workflows/desktop-release.yml",
+    "event": "workflow_dispatch",
+    "head_branch": "v0.96.7",
+    "head_sha": "61cdede77fa318db4a8d73107e41b7dab252b8e2",
+    "status": "completed",
+    "conclusion": "failure",
+    "run_started_at": "2026-12-22T06:38:03Z",
+    "updated_at": "2026-12-22T07:23:09Z",
+    "repository": {
+      "id": 1487357367,
+      "full_name": "AndrewM-F/cortana"
+    },
+    "head_repository": {
+      "id": 1487357367,
+      "full_name": "AndrewM-F/cortana"
+    }
+  },
+  "jobs": {
+    "total_count": 5,
+    "jobs": [
+      {
+        "id": 157424909272,
+        "run_id": 50992114595,
+        "run_attempt": 1,
+        "head_sha": "61cdede77fa318db4a8d73107e41b7dab252b8e2",
+        "name": "Build Cortana macos-arm64",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-22T06:38:08Z",
+        "completed_at": "2026-12-22T07:01:23Z",
+        "labels": ["macos-26"],
+        "runner_id": 1000177884,
+        "runner_group_name": "GitHub Actions",
+        "steps": [
+          {
+            "number": 1,
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 2,
+            "name": "Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 3,
+            "name": "Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 4,
+            "name": "Require the successful protected GitLab job before building",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 5,
+            "name": "Verify the production Intel Voice helper asset",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 6,
+            "name": "Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 7,
+            "name": "Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 8,
+            "name": "Install pinned Rust",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 9,
+            "name": "Install Linux WebKit and packaging prerequisites",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 10,
+            "name": "Select reviewed Xcode on macOS",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 11,
+            "name": "Install the locked workspaces",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 12,
+            "name": "Build and measure staged desktop files",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 13,
+            "name": "Install and launch the exact unsigned preview installers",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 14,
+            "name": "Encrypt with the exact admitted public recipient",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 15,
+            "name": "Remove the Intel Voice staging directory",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 16,
+            "name": "Hand off only ciphertext for protected qualification",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 29,
+            "name": "Post Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 30,
+            "name": "Post Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 31,
+            "name": "Post Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 32,
+            "name": "Post Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 33,
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      },
+      {
+        "id": 157424909624,
+        "run_id": 50992114595,
+        "run_attempt": 1,
+        "head_sha": "61cdede77fa318db4a8d73107e41b7dab252b8e2",
+        "name": "Build Cortana windows-x64",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-22T06:38:07Z",
+        "completed_at": "2026-12-22T07:00:19Z",
+        "labels": ["windows-2025"],
+        "runner_id": 1000177886,
+        "runner_group_name": "GitHub Actions",
+        "steps": [
+          {
+            "number": 1,
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 2,
+            "name": "Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 3,
+            "name": "Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 4,
+            "name": "Require the successful protected GitLab job before building",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 5,
+            "name": "Verify the production Intel Voice helper asset",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 6,
+            "name": "Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 7,
+            "name": "Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 8,
+            "name": "Install pinned Rust",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 9,
+            "name": "Install Linux WebKit and packaging prerequisites",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 10,
+            "name": "Select reviewed Xcode on macOS",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 11,
+            "name": "Install the locked workspaces",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 12,
+            "name": "Build and measure staged desktop files",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 13,
+            "name": "Install and launch the exact unsigned preview installers",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 14,
+            "name": "Encrypt with the exact admitted public recipient",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 15,
+            "name": "Remove the Intel Voice staging directory",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 16,
+            "name": "Hand off only ciphertext for protected qualification",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 29,
+            "name": "Post Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 30,
+            "name": "Post Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 31,
+            "name": "Post Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 32,
+            "name": "Post Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 33,
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      },
+      {
+        "id": 157424909738,
+        "run_id": 50992114595,
+        "run_attempt": 1,
+        "head_sha": "61cdede77fa318db4a8d73107e41b7dab252b8e2",
+        "name": "Build Cortana linux-x64",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-22T06:38:07Z",
+        "completed_at": "2026-12-22T06:47:28Z",
+        "labels": ["ubuntu-24.04"],
+        "runner_id": 1000177887,
+        "runner_group_name": "GitHub Actions",
+        "steps": [
+          {
+            "number": 1,
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 2,
+            "name": "Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 3,
+            "name": "Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 4,
+            "name": "Require the successful protected GitLab job before building",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 5,
+            "name": "Verify the production Intel Voice helper asset",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 6,
+            "name": "Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 7,
+            "name": "Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 8,
+            "name": "Install pinned Rust",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 9,
+            "name": "Install Linux WebKit and packaging prerequisites",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 10,
+            "name": "Select reviewed Xcode on macOS",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 11,
+            "name": "Install the locked workspaces",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 12,
+            "name": "Build and measure staged desktop files",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 13,
+            "name": "Install and launch the exact unsigned preview installers",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 14,
+            "name": "Encrypt with the exact admitted public recipient",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 15,
+            "name": "Remove the Intel Voice staging directory",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 16,
+            "name": "Hand off only ciphertext for protected qualification",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 29,
+            "name": "Post Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 30,
+            "name": "Post Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 31,
+            "name": "Post Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 32,
+            "name": "Post Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 33,
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      },
+      {
+        "id": 157424909751,
+        "run_id": 50992114595,
+        "run_attempt": 1,
+        "head_sha": "61cdede77fa318db4a8d73107e41b7dab252b8e2",
+        "name": "Build Cortana linux-arm64",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-22T06:38:09Z",
+        "completed_at": "2026-12-22T06:47:33Z",
+        "labels": ["ubuntu-24.04-arm"],
+        "runner_id": 1000177885,
+        "runner_group_name": "GitHub Actions",
+        "steps": [
+          {
+            "number": 1,
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 2,
+            "name": "Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 3,
+            "name": "Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 4,
+            "name": "Require the successful protected GitLab job before building",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 5,
+            "name": "Verify the production Intel Voice helper asset",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 6,
+            "name": "Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 7,
+            "name": "Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 8,
+            "name": "Install pinned Rust",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 9,
+            "name": "Install Linux WebKit and packaging prerequisites",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 10,
+            "name": "Select reviewed Xcode on macOS",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 11,
+            "name": "Install the locked workspaces",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 12,
+            "name": "Build and measure staged desktop files",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 13,
+            "name": "Install and launch the exact unsigned preview installers",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 14,
+            "name": "Encrypt with the exact admitted public recipient",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 15,
+            "name": "Remove the Intel Voice staging directory",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "number": 16,
+            "name": "Hand off only ciphertext for protected qualification",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 29,
+            "name": "Post Install pinned Bun",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 30,
+            "name": "Post Install pinned Node",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 31,
+            "name": "Post Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 32,
+            "name": "Post Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 33,
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      },
+      {
+        "id": 157424909795,
+        "run_id": 50992114595,
+        "run_attempt": 1,
+        "head_sha": "61cdede77fa318db4a8d73107e41b7dab252b8e2",
+        "name": "Build Cortana macos-x64",
+        "status": "completed",
+        "conclusion": "failure",
+        "started_at": "2026-12-22T06:38:08Z",
+        "completed_at": "2026-12-22T07:23:09Z",
+        "labels": ["macos-26-intel"],
+        "runner_id": 1000177888,
+        "runner_group_name": "GitHub Actions",
+        "steps": [
+          {
+            "number": 1,
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 2,
+            "name": "Checkout admitted tag commit",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 3,
+            "name": "Install Python for exact admission and ciphertext handoff",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "number": 4,
+            "name": "Require the successful protected GitLab job before building",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "number": 5,
+            "name": "Verify the production Intel Voice helper asset",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 6,
+            "name": "Install pinned Node",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 7,
+            "name": "Install pinned Bun",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 8,
+            "name": "Install pinned Rust",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 9,
+            "name": "Install Linux WebKit and packaging prerequisites",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 10,
+            "name": "Select reviewed Xcode on macOS",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 11,
+            "name": "Install the locked workspaces",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 12,
+            "name": "Build and measure staged desktop files",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 13,
+            "name": "Install and launch the exact unsigned preview installers",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 14,
+            "name": "Encrypt with the exact admitted public recipient",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 15,
+            "name": "Remove the Intel Voice staging directory",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 16,
+            "name": "Hand off only ciphertext for protected qualification",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 31,
+            "name": "Post Install Python for exact admission and ciphertext handoff",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "number": 32,
+            "name": "Post Checkout admitted tag commit",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      }
+    ]
+  },
+  "annotations": {
+    "157424909795": [
+      {
+        "annotation_level": "failure",
+        "title": "",
+        "message": "The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error."
+      }
+    ]
+  }
+}

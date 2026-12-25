@@ -1,4 +1,7 @@
-"""Read-only protected gate for one dispatched GitHub desktop build; never stages or publishes."""
+"""Protected gate for one dispatched GitHub desktop build; never stages or publishes.
+
+Its only write starts the second attempt of that build after GitHub lost a hosted runner.
+"""
 
 import argparse
 import os
@@ -94,8 +97,14 @@ def wait_for_release_build(
         admission(candidate, tag, pipeline, job, current)
         guard()
 
+    def rerun(path):
+        verify_admission()
+        # A failed or lost response is never retried: the request may already have been accepted.
+        github("POST", path, expected=201)
+        print("GitHub lost a hosted runner. Started the only second attempt.", flush=True)
+
     verify_admission()
-    wait_for_initial_run(
+    attempt = wait_for_initial_run(
         candidate,
         dispatch["githubRunId"],
         lambda path: github("GET", path),
@@ -104,9 +113,11 @@ def wait_for_release_build(
         clock=clock,
         pause=pause,
         heartbeat=heartbeat,
+        rerun=rerun,
     )
     verify_admission()
     # An exit status is only a dependency gate. Intake independently re-verifies the candidate.
+    return attempt
 
 
 def arguments(argv):
@@ -127,7 +138,8 @@ def main(argv=None):
         candidate = protected_candidate(os.environ)
         gitlab_token = os.environ.get("DESKTOP_GITLAB_ADMISSION_READ_TOKEN")
         # The existing protected dispatch environment already has this credential.
-        # The waiter only calls GitHub GET and never receives a signing key.
+        # Beside GitHub GET, the waiter can only re-run the failed jobs of the dispatched run.
+        # It never receives a signing key.
         github_token = github_action_credential(os.environ, "DESKTOP_GITHUB_DISPATCH_TOKEN")
         require(
             bool(gitlab_token) and bool(github_token), "missing scoped desktop wait credentials"
@@ -145,14 +157,18 @@ def main(argv=None):
                 "X-GitHub-Api-Version": "2026-03-10",
             },
         )
-        wait_for_release_build(candidate, dispatch, proof, gitlab, github, heartbeat=report_waiting)
+        attempt = wait_for_release_build(
+            candidate, dispatch, proof, gitlab, github, heartbeat=report_waiting
+        )
     except Refused as error:
         print(f"Hosted desktop build wait refused: {error}", file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError):
         print("Hosted desktop build wait refused invalid protected input.", file=sys.stderr)
         return 1
-    print("Exact first hosted build completed. Intake must still verify all artifacts.")
+    print(
+        f"Exact hosted build attempt {attempt} completed. Intake must still verify all artifacts."
+    )
     return 0
 
 

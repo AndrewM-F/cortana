@@ -174,7 +174,8 @@ export function admitPreview({
     receipt.gitlabPipelineId === pipeline &&
     receipt.gitlabAdmissionJobId === admission.jobId &&
     positive(receipt.githubRunId) &&
-    receipt.githubRunAttempt === 1 &&
+    // Intake accepts a second attempt only after GitHub lost a hosted runner in the first.
+    (receipt.githubRunAttempt === 1 || receipt.githubRunAttempt === 2) &&
     receipt.releaseAuthorized === false &&
     JSON.stringify(Object.keys(receipt.artifacts ?? {}).toSorted()) ===
       JSON.stringify(launchPlatforms), 'Hosted intake is not the exact five-platform cohort')
@@ -204,7 +205,7 @@ export function admitPreview({
     sourceSha: source as string,
     workflowSha: source as string,
     runId: String(receipt.githubRunId),
-    runAttempt: 1,
+    runAttempt: receipt.githubRunAttempt,
   }
 }
 

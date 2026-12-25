@@ -48,6 +48,12 @@ ARCHIVE_LIMIT = 4 * 1024 ** 3
 COHORT_LIMIT = 12 * 1024 ** 3
 CHUNK = 1024 ** 2
 WAIT_HEARTBEAT_SECONDS = 5 * 60
+# The only two GitHub annotations that prove a job lost its hosted runner. Compared exactly.
+LOST_RUNNER_MESSAGES = frozenset((
+    'The hosted runner lost communication with the server. Anything in your workflow that terminates '
+    'the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.',
+    'The job was not acquired by Runner of type hosted even after multiple attempts',
+))
 ARTIFACT_READ_SECONDS = 600
 TRANSIENT_READ_HTTP = frozenset((408, 502, 503, 504))
 
@@ -110,9 +116,91 @@ def require_bound_run(candidate, evidence, run_id, attempt, workflow_id, repo):
             'hosted workflow run or attempt does not match the accepted release')
 
 
+def hosted_job_names(candidate):
+    names = {f'Build {candidate.app.capitalize()} {platform}': platform for platform in PLATFORMS}
+    if candidate.app == 'adea':
+        names['preflight'] = 'preflight'
+    return names
+
+
+def hosted_run_attempt(candidate, run_id, github):
+    """Name the attempt to ingest. The inventory check still has to accept it."""
+    require(identifier(run_id), 'invalid expected hosted workflow run')
+    run = github(f'/repos/{candidate.repository}/actions/runs/{run_id}')
+    require(isinstance(run, dict) and run.get('id') == run_id
+            and type(run.get('run_attempt')) is int and run['run_attempt'] in (1, 2),
+            'only the first or second hosted workflow attempt can be ingested')
+    return run['run_attempt']
+
+
+def require_lost_runner(job, root, github):
+    steps = job.get('steps')
+    require(job.get('conclusion') in ('failure', 'cancelled') and isinstance(steps, list)
+            and all(isinstance(step, dict) and 'conclusion' in step
+                    and step['conclusion'] in (None, 'success', 'skipped') for step in steps),
+            'a first-attempt hosted job failed for a reason other than a lost runner')
+    notes = github(f"{root}/check-runs/{job['id']}/annotations?per_page=100")
+    # GitHub adds capacity notices beside the runner failure. A full page may hide more failures.
+    require(isinstance(notes, list) and 0 < len(notes) < 100
+            and all(isinstance(note, dict) and note.get('annotation_level') in ('failure', 'notice')
+                    for note in notes), 'missing or unexpected hosted job annotations')
+    failures = [note.get('message') for note in notes if note['annotation_level'] == 'failure']
+    require(len(failures) == 1 and isinstance(failures[0], str) and failures[0] in LOST_RUNNER_MESSAGES,
+            'a first-attempt hosted job was not lost by its runner')
+
+
+def lost_first_attempt(candidate, run_id, github, workflow_id, repo):
+    """Prove that attempt 1 failed only by losing runners; return its times and passed jobs."""
+    root = f'/repos/{candidate.repository}'
+    path = f'{root}/actions/runs/{run_id}/attempts/1'
+    first = github(path)
+    require_bound_run(candidate, first, run_id, 1, workflow_id, repo)
+    require(first.get('status') == 'completed' and first.get('conclusion') in ('failure', 'cancelled'),
+            'the first hosted workflow attempt did not fail')
+    listing = github(f'{path}/jobs?per_page=100')
+    names = hosted_job_names(candidate)
+    items = listing.get('jobs') if isinstance(listing, dict) else None
+    require(isinstance(items, list) and listing.get('total_count') == len(names)
+            and len(items) == len(names) and all(isinstance(job, dict) for job in items)
+            and {job.get('name') for job in items} == set(names)
+            and len({job.get('id') for job in items}) == len(names),
+            'unexpected first-attempt hosted job inventory')
+    passed = {}
+    for job in items:
+        require(identifier(job.get('id')) and job.get('run_id') == run_id
+                and type(job.get('run_attempt')) is int and job['run_attempt'] == 1
+                and job.get('head_sha') == candidate.source and job.get('status') == 'completed',
+                'first-attempt hosted job does not match the accepted release')
+        if successful(job):
+            passed[job['name']] = job
+        else:
+            require_lost_runner(job, root, github)
+    require(len(passed) < len(names), 'the first hosted workflow attempt lost no runner')
+    return timestamp(first.get('run_started_at')), timestamp(first.get('updated_at')), passed
+
+
+def second_attempt_job(job, run_id, source, passed):
+    """Return the job that really ran: the first-attempt original when GitHub carried it over."""
+    require(successful(job) and job.get('run_id') == run_id and job.get('head_sha') == source
+            and type(job.get('run_attempt')) is int, 'invalid second-attempt hosted job')
+    original = passed.get(job.get('name'))
+    if original is None:
+        require(job['run_attempt'] == 2, 'a lost hosted job did not run again')
+        return job
+    require(job['run_attempt'] in (1, 2)
+            and all(isinstance(job.get(key), str) and job[key] == original.get(key)
+                    for key in ('started_at', 'completed_at')),
+            'a passed first-attempt job was run again')
+    return original
+
+
 def wait_for_initial_run(candidate, run_id, github, *, deadline, guard, clock=monotonic,
-                         pause=sleep, heartbeat=None):
-    """Wait by read-only API for the exact first attempt, not for just any green run."""
+                         pause=sleep, heartbeat=None, rerun=None):
+    """Wait for the exact first attempt, or for one second attempt after a lost runner.
+
+    `github` only reads. `rerun` starts GitHub's re-run of the failed jobs; it is called at most
+    once, and without it only the first attempt is accepted. Returns the attempt that passed.
+    """
     require(identifier(run_id), 'invalid expected hosted workflow run')
 
     def check_window():
@@ -129,17 +217,34 @@ def wait_for_initial_run(candidate, run_id, github, *, deadline, guard, clock=mo
     path = f'{root}/actions/runs/{run_id}'
     repository = None
     next_heartbeat = clock()
+    attempt = 1
+    requested = False
     while True:
         run = read(path)
         if repository is None:
             repository = hosted_run_repository(run)
-        require_bound_run(candidate, run, run_id, 1, workflow_id, repository)
+        if rerun is not None and attempt == 1 and isinstance(run, dict) and run.get('run_attempt') == 2:
+            # Also reached when a person started the second attempt; the same proof is required.
+            lost_first_attempt(candidate, run_id, read, workflow_id, repository)
+            attempt = 2
+        require_bound_run(candidate, run, run_id, attempt, workflow_id, repository)
         if run.get('status') == 'completed':
-            require(successful(run), 'the first hosted workflow attempt did not pass')
-            return
-        require(run.get('status') in ('requested', 'queued', 'pending', 'waiting', 'in_progress')
-                and 'conclusion' in run and run['conclusion'] is None,
-                'hosted workflow returned an unexpected pending state')
+            if successful(run):
+                return attempt
+            require(attempt == 1, 'the second hosted workflow attempt did not pass')
+            require(rerun is not None, 'the first hosted workflow attempt did not pass')
+            # After the request, GitHub may still show the finished first attempt for a moment.
+            if not requested:
+                lost_first_attempt(candidate, run_id, read, workflow_id, repository)
+                current = read(path)
+                require_bound_run(candidate, current, run_id, 1, workflow_id, repository)
+                require(current.get('status') == 'completed', 'the hosted workflow is already running again')
+                requested = True
+                rerun(f'{path}/rerun-failed-jobs')
+        else:
+            require(run.get('status') in ('requested', 'queued', 'pending', 'waiting', 'in_progress')
+                    and 'conclusion' in run and run['conclusion'] is None,
+                    'hosted workflow returned an unexpected pending state')
         now = clock()
         if heartbeat is not None and now >= next_heartbeat:
             heartbeat()
@@ -150,9 +255,12 @@ def wait_for_initial_run(candidate, run_id, github, *, deadline, guard, clock=mo
 
 
 def verified_inventory(candidate, run_id, attempt, github, *, now=None):
-    """Accept only a first-attempt exact tagged run; GitHub artifacts are not attempt-scoped."""
-    require(identifier(run_id) and type(attempt) is int and attempt == 1,
-            'only the initial exact hosted workflow attempt can be ingested')
+    """Accept an exact tagged run: its first attempt, or a second one after a lost runner.
+
+    GitHub artifacts are not attempt-scoped, so each is bound to the times of the job that made it.
+    """
+    require(identifier(run_id) and type(attempt) is int and attempt in (1, 2),
+            'only the first or second hosted workflow attempt can be ingested')
     now = now or datetime.now(timezone.utc)
     root, workflow_id = hosted_workflow_scope(candidate, github)
     path = f'{root}/actions/runs/{run_id}'
@@ -165,11 +273,15 @@ def verified_inventory(candidate, run_id, attempt, github, *, now=None):
     started = timestamp(run.get('run_started_at'))
     updated = timestamp(run.get('updated_at'))
     require(started <= updated <= now, 'hosted workflow completion time is inconsistent')
+    first_started, first_updated, passed = started, updated, {}
+    if attempt == 2:
+        first_started, first_updated, passed = lost_first_attempt(
+            candidate, run_id, github, workflow_id, repo)
+        require(first_started <= first_updated <= now and first_started <= started,
+                'hosted workflow attempt times are inconsistent')
     jobs = github(f'{path}/attempts/{attempt}/jobs?per_page=100')
     items = jobs.get('jobs')
-    names = {f'Build {candidate.app.capitalize()} {platform}': platform for platform in PLATFORMS}
-    if candidate.app == 'adea':
-        names['preflight'] = 'preflight'
+    names = hosted_job_names(candidate)
     labels_by_platform = ADEA_RUNNERS if candidate.app == 'adea' else RUNNERS
     require(isinstance(items, list) and jobs.get('total_count') == len(names)
             and len(items) == len(names), 'unexpected hosted build job inventory')
@@ -178,6 +290,11 @@ def verified_inventory(candidate, run_id, attempt, github, *, now=None):
     preflight = False
     for job in items:
         require(isinstance(job, dict), 'invalid hosted build job')
+        opened, closed, ran_in = started, updated, attempt
+        if attempt == 2:
+            job = second_attempt_job(job, run_id, candidate.source, passed)
+            if job['name'] in passed:
+                opened, closed, ran_in = first_started, first_updated, 1
         platform = names.get(job.get('name'))
         label = 'ubuntu-24.04' if platform == 'preflight' else labels_by_platform.get(platform)
         require(label and platform not in completed and successful(job)
@@ -187,7 +304,7 @@ def verified_inventory(candidate, run_id, attempt, github, *, now=None):
                 and job.get('labels') == [label],
                 'hosted build job does not match its fixed platform runner')
         begin, finish = timestamp(job.get('started_at')), timestamp(job.get('completed_at'))
-        require(started <= begin <= finish <= updated, 'hosted build job time does not match the run')
+        require(opened <= begin <= finish <= closed, 'hosted build job time does not match the run')
         job_ids.add(job['id'])
         required_steps = ADEA_PREFLIGHT_STEPS if platform == 'preflight' else REQUIRED_STEPS[candidate.app]
         steps = job.get('steps')
@@ -205,7 +322,7 @@ def verified_inventory(candidate, run_id, attempt, github, *, now=None):
             require(not preflight, 'duplicate hosted preflight')
             preflight = True
             continue
-        completed[platform] = (job['id'], begin, finish)
+        completed[platform] = (job['id'], begin, finish, ran_in)
     require(set(completed) == set(PLATFORMS) and (preflight or candidate.app != 'adea'),
             'hosted build job inventory is incomplete')
 
@@ -230,13 +347,13 @@ def verified_inventory(candidate, run_id, attempt, github, *, now=None):
                 and source.get('repository_id') == repo and source.get('head_repository_id') == repo
                 and source.get('head_sha') == candidate.source and source.get('head_branch') == candidate.tag,
                 'bad hosted artifact provenance, size, or digest')
-        job_id, begin, finish = completed[platform]
+        job_id, begin, finish, ran_in = completed[platform]
         created = timestamp(artifact.get('created_at'))
         require(begin <= created <= finish and created <= now < timestamp(artifact.get('expires_at')),
                 'hosted artifact is expired or outside its exact job execution')
         total += size
         ids.add(artifact['id'])
-        verified[platform] = (artifact['id'], job_id, size, digest)
+        verified[platform] = (artifact['id'], job_id, size, digest, ran_in)
     require(total <= COHORT_LIMIT, 'encrypted hosted cohort exceeds its size limit')
     return verified
 
@@ -405,7 +522,7 @@ def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, dow
         aggregate.mkdir(mode=0o700)
         manifests = []
         for platform in PLATFORMS:
-            artifact_id, _, size, digest = records[platform]
+            artifact_id, _, size, digest, _ = records[platform]
             archive, encrypted, result = scratch / 'artifact.zip', scratch / 'encrypted', scratch / platform
             on_stage(f'download-{platform}')
             receive_zip(active, download, artifact_id, archive, size, digest)
@@ -421,7 +538,8 @@ def intake(candidate, tag, pipeline, job, proof, *, run_id, attempt, github, dow
             archive.unlink()
             shutil.rmtree(encrypted)
         on_stage('cohort-validation')
-        assets = build_cohort(candidate, run_id, attempt, manifests)
+        carried = {platform for platform, record in records.items() if record[4] != attempt}
+        assets = build_cohort(candidate, run_id, attempt, manifests, carried=carried)
         for doc in manifests:
             platform = doc['platform']
             update_assets = {name for name in allowed_build_assets(candidate, platform)
