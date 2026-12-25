@@ -4,7 +4,7 @@ Cortana is the local-first knowledge store and memory for people and their agent
 
 Issues, merge requests, CI and releases live on GitLab at
 [gitlab.com/adea-ai/ade/cortana](https://gitlab.com/adea-ai/ade/cortana). GitHub is a read-only mirror
-with issues and pull requests turned off.
+that also hosts the installers. Don't open issues or pull requests there.
 
 ## Set up
 
@@ -28,7 +28,9 @@ unrelated change.
 3. Give it a Conventional Commits title, such as `fix(scope): ...` or
    `feat: ...`. Merge requests are squashed and release-please builds the
    changelog from the squash commit.
-4. Run the checks for what you touched. The full suites run in CI.
+4. Run the checks for what you touched. Merge request CI runs the static checks and builds; the
+   test suites run separately, in the nightly
+   [test-suite](https://gitlab.com/adea-ai/misc/test-suite) run.
 
    ```sh
    bun run format:check
@@ -51,7 +53,7 @@ changes, and include screenshots for anything a user can see.
 
 ## Releases
 
-Release Please opens a release merge request from Conventional Commits on `main`. GitLab qualifies the exact release commit before dispatching the desktop build and publication workflow on GitHub. Merging the request alone does not publish installers. Stable is promoted from Daily after the soak and the required signing checks.
+Release Please opens a release merge request from Conventional Commits on `main`. For a release tag, GitLab admits the exact commit, starts the desktop build workflow on GitHub, then verifies the builds and publishes them as a Daily. Merging the request alone does not publish installers. A Daily is promoted to Stable after a 96-hour soak and the release checks.
 
 ## Security and conduct
 
