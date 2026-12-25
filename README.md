@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/adea-ai/ade/cortana/-/releases/permalink/latest"><strong>Download</strong></a> ·
+  <a href="https://github.com/AndrewM-F/cortana/releases/latest"><strong>Download</strong></a> ·
   <a href="https://adea.dev/docs/reference/cortana/getting-started/">Get started</a> ·
   <a href="https://adea.dev/docs/reference/cortana/">Docs</a> ·
   <a href="https://gitlab.com/adea-ai/ade/cortana/-/issues">Issues</a>
@@ -116,12 +116,14 @@ Shared agents use a scoped key that you can rotate or revoke. See
 
 ## Install
 
-| Platform                 | How                                                                                                                    |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| macOS (Apple silicon)    | Download the desktop app from the [latest release](https://gitlab.com/adea-ai/ade/cortana/-/releases/permalink/latest) |
-| Arch Linux and Omarchy   | The signed [Pacman repository](https://adea.dev/download/#cortana)                                                     |
-| Linux x64 (Ubuntu 24.04) | The `Setup.tar.gz` archive from the [releases page](https://gitlab.com/adea-ai/ade/cortana/-/releases)                 |
-| From source              | `./scripts/install-local.sh` (needs Rust, Bun and [uv](https://docs.astral.sh/uv/))                                    |
+| Platform                       | How                                                                                                                    |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| macOS (Apple silicon or Intel) | The `.dmg` from the [latest release](https://github.com/AndrewM-F/cortana/releases/latest)                             |
+| Windows (x64)                  | The `Setup.exe` from the [latest release](https://github.com/AndrewM-F/cortana/releases/latest)                        |
+| Linux (x64 or ARM64)           | The `Setup.tar.gz`, AppImage or `.deb` from the [latest release](https://github.com/AndrewM-F/cortana/releases/latest) |
+| From source                    | `./scripts/install-local.sh` (needs Rust, Bun and [uv](https://docs.astral.sh/uv/))                                    |
+
+The macOS and Windows installers are not signed yet, so the system warns you before the first start.
 
 Then follow [getting started](https://adea.dev/docs/reference/cortana/getting-started/): create a
 workspace, connect one source and ask your first cited question.
