@@ -1,8 +1,14 @@
 # Windows x64 release and install check
 
-## Release lane
+## Release lanes
 
-A release tag runs `desktop-daily-windows` (`.gitlab-ci.yml`) on the CI-only Windows build host, the
+Releases are built on GitHub. `.github/workflows/desktop-release.yml` builds the Windows x64 package on a
+hosted `windows-2025` runner, and `scripts/release/hosted-preview-smoke.ts` runs the install check below on
+it with `-HostedNativePreview`. GitLab verifies the build and publishes it to the
+[GitHub release](https://github.com/AndrewM-F/cortana/releases).
+
+The GitLab lane is off while `DESKTOP_GITHUB_UNSIGNED_PREVIEW` is `1`, which tag pipelines require. In that lane
+`desktop-daily-windows` (`.gitlab-ci.yml`) runs on the CI-only Windows build host, the
 self-hosted shell runner tagged `adea-windows` (windows11). Hosted GitLab runners are off for the
 group. The job only calls `scripts/desktop/desktop-release-windows.ps1`, which sets up the pinned tools,
 installs the locked workspace and runs the App Framework's `ci/desktop-release.sh daily` under Git

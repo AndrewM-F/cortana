@@ -15,7 +15,7 @@ capture the supported synthetic demo Graph states into a new directory:
 
 The helper checks that the served HTML matches the checkout's built index,
 records the app HEAD, framework dependency, browser, viewport and image hashes,
-and requires the expected state selectors with no page errors. Its eight captures
+and requires the expected state selectors with no page errors. Its seven captures
 are candidate live references, not canvas renders or visual acceptance. The
 capture set is incomplete: transient states use the separate fixture below,
 and the other board categories are not covered.
@@ -95,7 +95,7 @@ Render one run (a new output directory per run):
 - A board is **incomplete** when a required resource (image, font, stylesheet, script, document, fetch, xhr) fails with HTTP 400 or more, fails outright, or is still pending after the page settles; when an `<img>` with a `src` is not loaded; or when the request goes to the network (http or https). A network request counts even if it succeeds, because the run does not pin it. An incomplete board keeps its PNG as evidence.
 - Exit 0 only when every part reports zero hard errors, every declared board is either rendered or reported incomplete (no board is silently skipped), every declared board has a 1440x900 PNG, there are no extra PNGs, no drift occurred, and no board is incomplete. Or, with `--allow-incomplete`, the manifest is written and lists the incomplete boards with their reasons under `incomplete`.
 - A failed run writes `_FAILED.json` and no manifest. Its PNGs stay in place for diagnosis and are never accepted as evidence.
-- The output directory must be new, or hold only a `_RUN` marker naming the same run id. Earlier PNGs are never reused.
+- The output directory must be new or empty. Earlier PNGs are never reused.
 - The project must be committed. A dirty project is refused unless `--allow-dirty` is given, and the manifest records that.
 
 Compare two runs:
@@ -160,12 +160,12 @@ The public map holds no private asset. A board that needs a `/_blob` image there
 The default paths are local to this environment. Pass the flags to run elsewhere. Changing any of them
 makes the compare refuse until `--allow-input-mismatch` is given.
 
-Manifests from before this repair (`tool: render_run/1`) use the older identity, which hashed only the `*.dc.html`, `support.js` and `canvas.json` files. They do not record incomplete boards and do not record a snapshot. Do not compare them against `render_run/2` manifests.
+Manifests from before this repair (`tool: render_run/1`) use the older identity, which hashed only the `*.dc.html`, `support.js` and `canvas.json` files. They do not record incomplete boards and do not record a snapshot. Do not compare them against `render_run/3` manifests, the version the harness writes now.
 
 ## Legacy files (kept as evidence, do not use)
 
 - `legacy/render-all-02ad20d.mjs` and `legacy/compare-renders-02ad20d.py`: the unfenced renderer and compare. They exit 0 after page errors, leave earlier PNGs in place, and compare only the names both sides share.
-- `legacy/changed-set-post-header49-unfenced.txt`: the output of the unfenced compare for the post-Header49 sources. Its numbers are superseded by the manifested run recorded in `../README.md`.
+- `legacy/changed-set-post-header49-unfenced.txt`: the output of the unfenced compare for the post-Header49 sources.
 - The e8f6 baseline render (`composed/before` in the scratchpad, outside the repository) has no manifest. Its browser, font and settle inputs are not recorded, and its completeness is unknown, so any comparison against it uses `--legacy-baseline` and reports the inputs as unverified.
 - The `render_run/1` manifests and runs made before this repair stay on disk in the scratchpad `composed/runs/` directory. They are kept as evidence and are not used.
 
@@ -175,4 +175,3 @@ Manifests from before this repair (`tool: render_run/1`) use the older identity,
 - Live canvas publishing. The canvas stays unpublished.
 - Images and fonts inside shadow roots are not read directly. Their requests are still tracked, so a failing one still makes its board incomplete.
 - Network resources are answered only from the committed asset map. Any other request makes its board incomplete. The map covers the Google Fonts the boards use. It does not cover the `/_blob` image, so the boards that use it stay incomplete in this public checkout.
-- At 170884c every declared board is incomplete. Nothing in this environment is verified, see `../README.md` ("Harness status at 170884c").

@@ -71,8 +71,8 @@ primitives come from ui-sdk (`@ui-sdk/solid` over `@ui-sdk/core`).
 ## Tools and commands
 
 Use committed `bun.lock`, `uv.lock` and Cargo lockfiles. `package.json` pins
-Node 26.13.1 and Bun 1.5.0; `.mise.toml` selects the same Bun and Rust
-1.100.0 with the same Node version. Report which pins you use when reproducing a
+Node 26.15.0 and Bun 1.5.0; `.mise.toml` selects the same Bun and Rust
+1.100.1 with the same Node version. Report which pins you use when reproducing a
 check.
 
 From the repository root:
@@ -81,8 +81,8 @@ From the repository root:
 bun run format:check       # Oxfmt
 bun run lint               # web UI contract and Oxlint
 bun run release:check      # manifests and release fixtures share one version
-bun run typecheck          # web only
-bun run type-check         # Python mypy, Rust all-target check and web types
+bun run typecheck          # TypeScript: tooling, web app and desktop shell
+bun run type-check         # Python mypy, then typecheck; no Rust check
 bun run test               # isolated JavaScript suites
 bun run test:unit          # lockfile, JS, Python, release versions, Rust eval and web build
 bun run test:integration   # Python integration lane
@@ -100,7 +100,7 @@ parallel groups, bounded by CPU availability, the CI CPU quota in `ADEA_CI_CPUS`
 when set, and group count; `CORTANA_TEST_MAX_PARALLEL=1` helps diagnose flaky runs. The `test:unit` runner
 also validates the Cargo lockfile, runs Rust evaluation and builds the production
 web app alongside JavaScript, non-integration Python and release-version checks. Use the relevant
-lane rather than treating the web-only `typecheck` as full repository validation.
+lane rather than treating the TypeScript-only `typecheck` as full repository validation.
 For README or AGENTS.md edits, run Markdown formatting; code and browser suites apply when their implementation or contract changes.
 
 ## Design ownership and visual evidence

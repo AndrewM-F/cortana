@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-7c3aed" alt="License: Apache 2.0" />
-  <img src="https://img.shields.io/badge/macOS%20%7C%20Linux-7c3aed" alt="Platforms: macOS and Linux" />
+  <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-7c3aed" alt="Platforms: macOS, Windows and Linux" />
   <img src="https://img.shields.io/badge/data-stays%20local-7c3aed" alt="Data stays local" />
 </p>
 
@@ -35,7 +35,7 @@
 - **One knowledge base for all your agents.** Claude Code, Codex, Pi, OpenCode or any MCP client
   asks Cortana for context instead of each keeping its own copy.
 - **Your data stays put.** Cortana runs on your machine or your own server. The index is one local
-  file. Nothing is uploaded unless you choose a cloud model.
+  file. Nothing is uploaded unless you choose a cloud model or a remote vector index.
 - **Nothing happens without you.** A new install can only answer queries. Connecting a source,
   syncing it, scheduling sync, using a model and sharing with an agent are each your call.
 - **Open source.** Apache 2.0.
@@ -95,8 +95,8 @@ cache hits, source health and the model runtime in one place.
 ## Sources
 
 Local folders and code · GitLab repositories, issues and merge requests · GitHub · Google Drive ·
-Gmail · Google Calendar · Apple Notes · Slack · Discord · Buzz · anything that writes Cortana's
-JSONL format
+Gmail · Google Calendar · Apple Notes · Slack · Discord · Buzz · websites ·
+anything that writes Cortana's JSONL format
 
 Each source goes through the same steps: authorize it, run a read-only check, try a small sync,
 then approve the full sync. A failed or partial run never deletes anything. The
@@ -107,7 +107,7 @@ verified against the live service.
 
 ```sh
 cortana mcp           # MCP over stdio for Claude Code, Codex, Pi, OpenCode and others
-cortana serve         # local HTTP API and web UI on 127.0.0.1
+cortana serve         # local HTTP API, MCP over HTTP and web UI on 127.0.0.1
 cortana context "How do releases work?"   # a cited, token-bounded bundle
 ```
 
@@ -121,7 +121,7 @@ Shared agents use a scoped key that you can rotate or revoke. See
 | macOS (Apple silicon or Intel) | The `.dmg` from the [latest release](https://github.com/AndrewM-F/cortana/releases/latest)                             |
 | Windows (x64)                  | The `Setup.exe` from the [latest release](https://github.com/AndrewM-F/cortana/releases/latest)                        |
 | Linux (x64 or ARM64)           | The `Setup.tar.gz`, AppImage or `.deb` from the [latest release](https://github.com/AndrewM-F/cortana/releases/latest) |
-| From source                    | `./scripts/install-local.sh` (needs Rust, Bun and [uv](https://docs.astral.sh/uv/))                                    |
+| From source                    | `./scripts/ops/install-local.sh` (needs Rust, Bun and [uv](https://docs.astral.sh/uv/))                                |
 
 The macOS and Windows installers are not signed yet, so the system warns you before the first start.
 
