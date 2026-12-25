@@ -204,13 +204,8 @@ impl BackendClient {
 
     pub async fn context(&self, request: RetrievalRequest) -> Result<Box<RawValue>, String> {
         validate_retrieval_request(&request)?;
-        let mut value = serde_json::to_value(request).map_err(|error| error.to_string())?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| "invalid context request".to_string())?;
-        object.insert("limit".into(), 20.into());
-        object.insert("max_tokens".into(), 8_000.into());
-        self.request(Method::POST, "/v1/context", Some(value)).await
+        self.request(Method::POST, "/v1/context", Some(context_body(request)?))
+            .await
     }
 
     pub async fn reflect(&self, request: Value) -> Result<Box<RawValue>, String> {
@@ -692,9 +687,32 @@ fn validate_document_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The body of a context request. It names no token budget, so the runtime
+/// applies the configured `[query].context_tokens`.
+fn context_body(request: RetrievalRequest) -> Result<Value, String> {
+    let mut value = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "invalid context request".to_string())?;
+    object.insert("limit".into(), 20.into());
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_requests_leave_the_token_budget_to_the_configuration() {
+        let request = serde_json::from_value(
+            serde_json::json!({"query": "release", "project": null, "source": null}),
+        )
+        .expect("request");
+        assert_eq!(
+            context_body(request).expect("body"),
+            serde_json::json!({"query": "release", "project": null, "source": null, "limit": 20})
+        );
+    }
 
     #[test]
     fn warmup_message_is_stable_and_bounded() {

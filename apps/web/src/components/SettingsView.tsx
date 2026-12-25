@@ -1574,7 +1574,7 @@ function ServicesSection(incoming: {
       <Card size="flush">
         <SettingsRow
           label="Open Cortana Desktop at login"
-          description="The tray and runtime keep running when the window closes."
+          description="Closing the window quits Cortana Desktop. Installed services keep running."
         >
           <Switch
             aria-label="Open Cortana Desktop at login"

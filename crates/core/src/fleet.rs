@@ -1,6 +1,6 @@
 //! Connector fleet task grants and result envelopes (`cortana.fleet.v1`).
 //!
-//! Implements the protocol core of ADR 0005 on top of the device identity
+//! Implements the protocol core of the parked fleet mode on the device identity
 //! layer: the owner node signs bounded, expiring task grants for one worker
 //! device each; workers return observations in result envelopes sealed back
 //! to the owner device. Grants carry credential references, never secrets;

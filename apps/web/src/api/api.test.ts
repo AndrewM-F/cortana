@@ -5,11 +5,23 @@ import type { BrainGraphPage } from '../types'
 // then rebind './api' to it so the fetch doubles below actually apply.
 const realApi = await import('./api?transport-test')
 mock.module('./api', () => realApi)
-const { authorizedFetch, getGraph, getReflection, getStatus } = realApi
+const { authorizedFetch, getContext, getGraph, getReflection, getStatus } = realApi
 const { listCanonicalMemories } = await import('./memoryApi')
 const originalFetch = globalThis.fetch
 afterEach(() => {
   globalThis.fetch = originalFetch
+})
+describe('context transport', () => {
+  test('leaves the token budget to the server configuration', async () => {
+    const request = mock((_input: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(new Response(null, { status: 503 }))
+    )
+    globalThis.fetch = request as unknown as typeof fetch
+    await expect(getContext('release process')).rejects.toThrow('Context retrieval failed (503)')
+    const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body))
+    expect(body.query).toBe('release process')
+    expect(body).not.toHaveProperty('max_tokens')
+  })
 })
 describe('status transport', () => {
   test('preserves the bounded warm-up message for a retryable status response', async () => {

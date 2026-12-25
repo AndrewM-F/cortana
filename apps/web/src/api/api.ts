@@ -271,7 +271,6 @@ export async function getContext(
       project: project || null,
       source: source || null,
       limit: 20,
-      max_tokens: 8000,
     }),
     signal,
   })

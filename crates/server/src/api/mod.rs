@@ -95,6 +95,7 @@ pub struct AppState {
     graph_edge_kinds: Arc<BTreeSet<EdgeKind>>,
     answer: AnswerEngine,
     retrieval_tuning: retrieval::RetrievalTuning,
+    context_tokens: usize,
     memory_defaults: crate::memory::MemoryDefaults,
     mcp: Option<cortana_mcp::mcp::BrainServer>,
     audit_max_events: usize,
@@ -161,6 +162,7 @@ impl AppState {
             ),
             answer,
             retrieval_tuning: retrieval::RetrievalTuning::default(),
+            context_tokens: crate::config::QueryConfig::default().context_tokens,
             memory_defaults: crate::memory::MemoryDefaults::default(),
             mcp: None,
             audit_max_events: crate::config::AuthConfig::default().audit_max_events,
@@ -189,6 +191,7 @@ impl AppState {
         };
         self.audit_max_events = config.auth.audit_max_events;
         self.retrieval_tuning = config.query.retrieval_tuning();
+        self.context_tokens = config.query.context_tokens;
         self
     }
 
@@ -494,8 +497,8 @@ struct ContextRequest {
     source: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
-    #[serde(default = "default_context_tokens")]
-    max_tokens: usize,
+    /// Omitted: the configured `[query].context_tokens`.
+    max_tokens: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -940,6 +943,7 @@ pub fn router(state: AppState) -> Router {
         cortana_mcp::mcp::BrainServer::new(state.store.clone(), state.embedder.clone())
             .with_audit_limit(state.audit_max_events)
             .with_retrieval_tuning(state.retrieval_tuning)
+            .with_context_tokens(state.context_tokens)
             .with_reranker(state.reranker.clone())
             .with_memory_defaults(
                 state.memory_defaults.confidence,
@@ -1454,10 +1458,6 @@ fn default_memory_limit() -> usize {
 
 fn default_memory_export_limit() -> usize {
     10_000
-}
-
-fn default_context_tokens() -> usize {
-    8_000
 }
 
 fn default_audit_limit() -> usize {

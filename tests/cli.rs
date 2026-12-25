@@ -984,6 +984,91 @@ fn embedding_generation_migration_requires_confirmation_and_preserves_documents(
 }
 
 #[test]
+fn mcp_context_uses_the_configured_token_budget() {
+    use std::io::{BufRead as _, Write as _};
+
+    let directory = tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[query]\ncontext_tokens = 4096\n"),
+    )
+    .expect("write config");
+    let mut server = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cortana"))
+        .args(["--offline", "--config"])
+        .arg(&config)
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start the MCP server");
+    let mut input = server.stdin.take().expect("server input");
+    for message in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"context","arguments":{"query":"budget"}}}"#,
+    ] {
+        writeln!(input, "{message}").expect("send an MCP message");
+    }
+    let output = std::io::BufReader::new(server.stdout.take().expect("server output"));
+    let reply = output
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(&line.expect("MCP line")).expect("MCP JSON")
+        })
+        .find(|message| message["id"] == 2)
+        .expect("a reply to the context call");
+    drop(input);
+    server.wait().expect("the server stops with its input");
+    let bundle: serde_json::Value = serde_json::from_str(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("context text"),
+    )
+    .expect("context JSON");
+    assert_eq!(bundle["metrics"]["max_tokens"], 4096);
+}
+
+/// The vault output is refused right after the workspace build is found, so
+/// this never reaches the machine's service manager.
+#[cfg(unix)]
+#[test]
+fn service_install_finds_the_installed_workspace_from_any_directory() {
+    let directory = tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    let data = directory.path().join("data");
+    fs::write(&config, format!("data_dir = {data:?}\n")).expect("write config");
+    let binary = directory.path().join("bin/cortana");
+    fs::create_dir(directory.path().join("bin")).expect("binary directory");
+    fs::copy(assert_cmd::cargo::cargo_bin!("cortana"), &binary).expect("install the binary");
+    let install = || {
+        let mut command = Command::new(&binary);
+        command
+            .current_dir(directory.path())
+            .args(["--offline", "--config"])
+            .arg(&config)
+            .args(["service", "install", "--enable-vault-service"])
+            .args(["--vault-output", "/nonexistent/vault"])
+            .args(["--vault-workspace", "work"]);
+        command
+    };
+    install()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--no-web"));
+
+    let web = directory.path().join("share/cortana/web");
+    fs::create_dir_all(&web).expect("workspace directory");
+    fs::write(web.join("index.html"), "<!doctype html>").expect("workspace build");
+    install()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("vault output parent"));
+}
+
+#[test]
 fn offline_context_emits_cited_bundle_and_enforces_bounds() {
     let directory = tempdir().expect("temporary directory");
     let config = directory.path().join("config.toml");

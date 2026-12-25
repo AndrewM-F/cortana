@@ -95,6 +95,7 @@ fn configured_mcp(
             config.memory.default_importance,
         )
         .with_retrieval_tuning(config.query.retrieval_tuning())
+        .with_context_tokens(config.query.context_tokens)
         .with_reranker(reranker)
         .with_source_groups(code_sources, message_sources)
         .with_configured_sources(configured_sources)
@@ -1025,7 +1026,9 @@ async fn run(cli: Cli) -> Result<()> {
                 !allow_remote || auth.requires_token(),
                 "--allow-remote requires configured [[auth.tokens]]"
             );
-            let web_dir = (!no_web).then_some(web_dir);
+            let web_dir = (!no_web)
+                .then(|| workspace_directory(web_dir.as_deref()))
+                .transpose()?;
             let query_api_key = config
                 .query
                 .api_key_env

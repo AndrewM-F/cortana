@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 **Do not open a public issue or merge request for a vulnerability report.**
-Email [team@adea.dev](mailto:team@adea.dev) with `SECURITY` in the subject line
+Email [security@adea.dev](mailto:security@adea.dev) with `SECURITY` in the subject line
 and name the affected project. Do not include credentials, tokens, database
 URLs, customer data, or other secrets; describe the type and location instead.
 

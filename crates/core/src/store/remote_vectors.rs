@@ -1,11 +1,11 @@
 //! Vector search through a remote index while metadata and ACLs stay local.
 //!
 //! A [`RemoteVectorSearch`] (Cloudflare Vectorize, pgvector) holds a copy of
-//! each chunk's vector under the chunk id, in one namespace per workspace
-//! (project). A semantic search asks it for the nearest chunk ids, then this
-//! store keeps only the ids that are in scope and visible to the principal
-//! and rescores them exactly from their local `f32` vectors, as the local
-//! scan does. The remote index never sees a document, an ACL or a query
+//! each chunk's vector under an opaque remote id, in one namespace per
+//! workspace (project). A semantic search asks it for the nearest remote ids,
+//! then this store maps them to chunks, keeps only those that are in scope and
+//! visible to the principal and rescores them exactly from their local `f32`
+//! vectors, as the local scan does. The remote index never sees a document, an ACL or a query
 //! other than its vector, and it can only propose candidates: an id it
 //! returns for a deleted, out-of-scope or hidden chunk is dropped here.
 //!

@@ -404,8 +404,12 @@ pub(crate) enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7331")]
         address: String,
-        #[arg(long, default_value = "apps/web/dist")]
-        web_dir: PathBuf,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Workspace build to serve [default: apps/web/dist, or the one installed with this binary]"
+        )]
+        web_dir: Option<PathBuf>,
         #[arg(long, help = "Serve only the JSON API")]
         no_web: bool,
         #[arg(
@@ -636,8 +640,12 @@ pub(crate) enum ProviderModelsKind {
 pub(crate) enum ServiceAction {
     /// Install and immediately bootstrap per-user macOS launchd, Linux systemd, or Windows Task Scheduler jobs.
     Install {
-        #[arg(long, default_value = "apps/web/dist")]
-        web_dir: PathBuf,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Workspace build to serve [default: apps/web/dist, or the one installed with this binary]"
+        )]
+        web_dir: Option<PathBuf>,
         #[arg(
             long,
             help = "Install the API service without serving the workspace assets"

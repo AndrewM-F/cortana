@@ -279,6 +279,7 @@ pub struct BrainServer {
     retrieval_fallbacks: Arc<AtomicU64>,
     memory_defaults: crate::memory::MemoryDefaults,
     retrieval_tuning: RetrievalTuning,
+    context_tokens: usize,
     rate_limiter: PrincipalRateLimiter,
 }
 
@@ -445,6 +446,7 @@ impl BrainServer {
             retrieval_fallbacks: Arc::new(AtomicU64::new(0)),
             memory_defaults: crate::memory::MemoryDefaults::default(),
             retrieval_tuning: RetrievalTuning::default(),
+            context_tokens: crate::config::QueryConfig::default().context_tokens,
             rate_limiter: PrincipalRateLimiter::new(crate::config::AuthRateLimitConfig::default())
                 .expect("default auth rate-limit config is valid"),
         }
@@ -476,6 +478,12 @@ impl BrainServer {
 
     pub fn with_retrieval_tuning(mut self, tuning: RetrievalTuning) -> Self {
         self.retrieval_tuning = tuning.bounded();
+        self
+    }
+
+    /// The token budget of a `context` call that names none.
+    pub fn with_context_tokens(mut self, context_tokens: usize) -> Self {
+        self.context_tokens = context_tokens;
         self
     }
 
@@ -786,7 +794,7 @@ impl BrainServer {
                     Some(retrieval.evidence.len().saturating_add(memories.len())),
                     started,
                 );
-                let max_tokens = params.max_tokens.unwrap_or(8_000);
+                let max_tokens = params.max_tokens.unwrap_or(self.context_tokens);
                 let corpus_revision =
                     corpus_revision.map_err(|error| format!("context contract error: {error}"))?;
                 let memory_revision =

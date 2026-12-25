@@ -1,6 +1,6 @@
 # Strict comparison of two render runs of the same declared board set. Fail-closed:
 #   - a run without manifest.json is refused, unless it is the legacy baseline and --legacy-baseline is given
-#   - a manifest must be the current tool (render_run/2) and record its incomplete boards. An old or unversioned
+#   - a manifest must be the current tool (render_run/3) and record its incomplete boards. An old or unversioned
 #     manifest is refused, unless it is the baseline and --legacy-baseline is given; then the baseline is marked
 #     LEGACY with completeness UNVERIFIED. A candidate is never legacy
 #   - any error report (_part-*.json with errors, _errors-*.json, _FAILED.json) fails the comparison
