@@ -40,6 +40,21 @@ test('release-config names no GitHub release workflows; the local release mode r
   assert.match(read('.gitlab-ci.yml'), /adea-desktop-release daily/)
 })
 
+test('Stable moves by itself on a release merge to protected main, and holds when asked', () => {
+  const stable = /^desktop-github-stable:\n((?:[ \t]+[^\n]*\n)+)/m.exec(read('.gitlab-ci.yml'))?.[1]
+  assert.ok(stable)
+  assert.match(stable, /name: github-public-installers/)
+  assert.match(stable, /\$STABLE_PROMOTION_HELD == "true"\n\s+when: never/)
+  const main =
+    /if: [^\n]*\$CI_COMMIT_REF_PROTECTED == "true" && \$CI_COMMIT_BRANCH == \$CI_DEFAULT_BRANCH([^\n]*)\n\s+when: (\w+)/g
+  const rules = [...stable.matchAll(main)]
+  assert.deepEqual(
+    rules.map((rule) => rule[2]),
+    ['on_success', 'manual']
+  )
+  assert.ok(rules[0][1].includes("$CI_COMMIT_MESSAGE =~ /^Merge branch 'release-please--/"))
+})
+
 test('the packaged release driver guards Cortana’s full download cohort before going live', () => {
   assert.deepEqual(releaseConfig.dailyRequiredDownloadAssets, [
     'Cortana-{tag}-macos-arm64.dmg',

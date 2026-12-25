@@ -39,23 +39,29 @@ desktop-github-publish:
     action: prepare
   before_script: *desktop-qualification-guard
 
-# Stage the owner-approved Stable metadata only; publishing and channel pointers are separate.
-desktop-github-stable-stage:
+# Moves Stable to the newest GitHub-hosted Daily that has soaked 96 h and passes every check, or finishes
+# an interrupted promotion. It runs by itself on every release merge; any other main pipeline offers it as a
+# manual retry.
+desktop-github-stable:
   extends: .adea-linux
   stage: static
   interruptible: false
   tags: [linux-x64, size-small]
   timeout: 15m
-  resource_group: cortana-github-stable-stage
+  resource_group: cortana-github-stable
   environment:
     name: github-public-installers
     action: prepare
   variables:
     MISE_DISABLE_TOOLS: java
     ADEA_RUNNER_SIZE: size-small
+  needs: []
   rules:
     - if: $SHADOW_EXPECTED_SHA || $ADEA_QUALIFICATION == "1" || $STABLE_PROMOTION_HELD == "true"
       when: never
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null && $CI_COMMIT_MESSAGE =~ /^Merge branch 'release-please--/
+      when: on_success
+      allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null
       when: manual
       allow_failure: true
@@ -64,10 +70,13 @@ desktop-github-stable-stage:
     - !reference [.adea-qualification-guard, script]
     - mise install --yes bun
     - mise exec -- bun install --frozen-lockfile --ignore-scripts
-    - mise exec -- bun scripts/release/stage-github-stable.ts
-  artifacts:
-    expire_in: 7 days
-    paths: [stable-descriptor-stage/]
+    - |
+      set -euo pipefail
+      ADEA_RELEASE_SIGNING_KEY="$(printf %s "$DESKTOP_UPDATE_SIGNING_KEY_B64" | base64 -d)"
+      export ADEA_RELEASE_SIGNING_KEY
+      cd apps/desktop-electrobun
+      mise exec -- bunx --no-install --bun adea-release promote-hosted release-config.json \
+        --bucket adea-releases --github AndrewM-F/cortana
 
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
 # Ready merge requests run verification without merge trains.
