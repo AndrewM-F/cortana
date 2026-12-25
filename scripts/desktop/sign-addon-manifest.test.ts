@@ -8,10 +8,19 @@ import { zstdCompressSync } from 'node:zlib'
 import {
   SIGNING_KEY_CONFIG,
   addonAssetNames,
-  assertSigningConfigured,
-  stageAddon,
+  assertAddonSigningConfiguredEffect,
+  stageAddonManifestEffect,
   tarEntries,
 } from './sign-addon-manifest.ts'
+import { hostSync, runHostOperation } from '../../tools/host/operation-effect.ts'
+
+const assertSigningConfigured = (root, env) =>
+  runHostOperation(assertAddonSigningConfiguredEffect(root, env))
+/** Stage with a synchronous fake in place of the cargo signer. */
+const stageAddon = ({ sign, ...options }) =>
+  runHostOperation(
+    stageAddonManifestEffect({ ...options, signEffect: (...args) => hostSync(() => sign(...args)) })
+  )
 
 /** A minimal ustar archive of `[name, contents]` files; names over 100 bytes use a pax header. */
 function tar(files) {
@@ -114,34 +123,35 @@ test('add-on asset names follow the release tag and platform', () => {
   assert.throws(() => addonAssetNames('v1.2.0', 'linux-arm64'), /invalid release platform/)
 })
 
-test('signing refuses without a published public key or the private key', (t) => {
+test('signing refuses without a published public key or the private key', async (t) => {
   const unset = fixture(t, '')
-  assert.throws(
+  await assert.rejects(
     () => assertSigningConfigured(unset.root, { CORTANA_ADDON_SIGNING_KEY: 'pem' }),
     /has no public key for cortana-addon-2026/
   )
   const { root } = fixture(t)
-  assert.throws(() => assertSigningConfigured(root, {}), /CORTANA_ADDON_SIGNING_KEY is not set/)
-  assertSigningConfigured(root, { CORTANA_ADDON_SIGNING_KEY: 'pem' })
+  await assert.rejects(
+    () => assertSigningConfigured(root, {}),
+    /CORTANA_ADDON_SIGNING_KEY is not set/
+  )
+  await assertSigningConfigured(root, { CORTANA_ADDON_SIGNING_KEY: 'pem' })
 })
 
-test('the artifact and its signed manifest upload after the assets and before release.json', (t) => {
+test('the artifact and its signed manifest upload after the assets and before release.json', async (t) => {
   const { root, out } = fixture(t)
   const calls = []
-  const objects = stageAddon({
+  const objects = await stageAddon({
     root,
     tag: 'v1.2.0',
     platform: 'linux-x64',
     out,
     sign: (signRoot, artifact, version, manifest) => {
-      calls.push({ signRoot, artifact, version, manifest })
+      calls.push({ signRoot, version, bytes: readFileSync(artifact, 'utf8') })
+      assert.equal(manifest, `${artifact}.addon.json`)
       writeFileSync(manifest, '{"signed":true}\n')
     },
   })
-  const artifact = join(out, 'cortana/v1.2.0/cortana-addon-v1.2.0-linux-x64')
-  assert.deepEqual(calls, [
-    { signRoot: root, artifact, version: '1.2.0', manifest: `${artifact}.addon.json` },
-  ])
+  assert.deepEqual(calls, [{ signRoot: root, version: '1.2.0', bytes: 'cortana runtime' }])
   assert.deepEqual(objects, [
     {
       key: 'cortana/v1.2.0/cortana-addon-v1.2.0-linux-x64',
@@ -173,10 +183,10 @@ test('the artifact and its signed manifest upload after the assets and before re
   )
 })
 
-test('release.json and the channel pointers for the tag list the add-on assets', (t) => {
+test('release.json and the channel pointers for the tag list the add-on assets', async (t) => {
   const { root, out } = fixture(t)
   const devBefore = readFileSync(join(out, 'cortana/channels/dev.json'), 'utf8')
-  stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed })
+  await stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed })
   const plan = JSON.parse(readFileSync(join(out, 'upload-plan.json'), 'utf8'))
   const expected = [
     archive,
@@ -199,28 +209,29 @@ test('release.json and the channel pointers for the tag list the add-on assets',
   assert.equal(plan.objects.find((item) => item.key === 'cortana/channels/dev.json').sha256, 'x')
 })
 
-test('an add-on asset the feed already lists with other bytes is refused', (t) => {
+test('an add-on asset the feed already lists with other bytes is refused', async (t) => {
   const { root, out } = fixture(t)
   const path = join(out, 'cortana/v1.2.0/release.json')
   const release = JSON.parse(readFileSync(path, 'utf8'))
   release.assets.push({ name: 'cortana-addon-v1.2.0-linux-x64', size: 15, sha256: 'other' })
   writeFileSync(path, JSON.stringify(release))
-  assert.throws(
+  await assert.rejects(
     () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
     /immutable asset conflict: cortana-addon-v1\.2\.0-linux-x64/
   )
 })
 
-test('a failed signature leaves the upload plan unchanged and a staged artifact is never replaced', (t) => {
+test('a failed signature leaves the upload plan unchanged and a staged artifact is never replaced', async (t) => {
   const { root, out } = fixture(t)
   const before = readFileSync(join(out, 'upload-plan.json'), 'utf8')
-  assert.throws(
+  await assert.rejects(
     () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: refuse }),
     /signing the add-on manifest failed/
   )
   assert.equal(readFileSync(join(out, 'upload-plan.json'), 'utf8'), before)
-  assert.throws(
-    () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: () => {} }),
+  writeFileSync(join(out, 'cortana/v1.2.0/cortana-addon-v1.2.0-linux-x64'), 'published')
+  await assert.rejects(
+    () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
     /EEXIST/
   )
 })
@@ -244,11 +255,11 @@ test('tar entries resolve ustar prefixes and pax long names', () => {
   )
 })
 
-test('a runtime that is not the one in the staged app payload is never signed', (t) => {
+test('a runtime that is not the one in the staged app payload is never signed', async (t) => {
   const { root, out } = fixture(t)
   writeFileSync(join(root, 'apps/desktop-electrobun/build/sidecars/cortana'), 'stale runtime')
   const before = readFileSync(join(out, 'upload-plan.json'), 'utf8')
-  assert.throws(
+  await assert.rejects(
     () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
     /is not the runtime packaged in the staged app payload/
   )
@@ -259,13 +270,13 @@ test('a runtime that is not the one in the staged app payload is never signed', 
   )
 })
 
-test('signing refuses when no staged app archive packages a runtime', (t) => {
+test('signing refuses when no staged app archive packages a runtime', async (t) => {
   const { root, out } = fixture(t)
   writeFileSync(
     join(out, 'cortana/v1.2.0/Cortana-v1.2.0-linux-x64.tar.zst'),
     zstdCompressSync(tar([['Cortana/Resources/version.json', '{}']]))
   )
-  assert.throws(
+  await assert.rejects(
     () => stageAddon({ root, tag: 'v1.2.0', platform: 'linux-x64', out, sign: signed }),
     /no staged cortana\/v1\.2\.0 app archive packages a cortana runtime/
   )

@@ -8,9 +8,8 @@ import { runHostCli } from '../../tools/host/operation-effect.ts'
 export {
   SIGNING_KEY_CONFIG,
   addonAssetNames,
-  assertPackagedRuntime,
-  assertSigningConfigured,
-  stageAddon,
+  assertAddonSigningConfiguredEffect,
+  stageAddonManifestEffect,
   tarEntries,
 } from '../../tools/host/sign-addon-manifest.ts'
 

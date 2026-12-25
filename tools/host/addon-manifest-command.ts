@@ -3,7 +3,7 @@ import { hostSync, runHostOperation } from './operation-effect.ts'
 import {
   assertAddonSigningConfiguredEffect,
   stageAddonManifestEffect,
-} from './sign-addon-manifest-async.ts'
+} from './sign-addon-manifest.ts'
 
 export function runAddonManifestCommand(
   root: string,

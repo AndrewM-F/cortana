@@ -9,7 +9,17 @@ import {
   verifySignedModelCatalog,
   verifySignedModelCatalogFile,
 } from './check-model-catalog.ts'
-import { stageModelCatalog } from '../desktop/sign-model-catalog.ts'
+import { stageModelCatalogEffect } from '../desktop/sign-model-catalog.ts'
+import { hostSync, runHostOperation } from '../../tools/host/operation-effect.ts'
+
+/** Stage with a synchronous fake in place of the cargo signer. */
+const stageModelCatalog = ({ sign: signer, ...options }) =>
+  runHostOperation(
+    stageModelCatalogEffect({
+      ...options,
+      signEffect: (...args) => hostSync(() => signer(...args)),
+    })
+  )
 
 const DOMAIN = 'cortana.model-catalog.signature.v1'
 const syntheticBytes = Buffer.from('synthetic model bytes')
@@ -167,9 +177,9 @@ test('Node verifier accepts the golden envelope produced by the Rust release sig
   assert.equal(digest, '53dfd02ab126e9991b4a39a19ce0dbd1b8999888790278ffbae58b898a0d61aa')
 })
 
-test('release staging packages a real signed model-domain artifact in its release metadata', (t) => {
+test('release staging packages a real signed model-domain artifact in its release metadata', async (t) => {
   const fixture = stageFixture(t)
-  const object = stageModelCatalog({
+  const object = await stageModelCatalog({
     root: fixture.root,
     tag: fixture.tag,
     out: fixture.out,
@@ -192,7 +202,7 @@ test('release staging packages a real signed model-domain artifact in its releas
     assert.ok(release.assets.some((asset) => asset.name === 'model-catalog-v1.json'))
   }
 
-  const repeated = stageModelCatalog({
+  const repeated = await stageModelCatalog({
     root: fixture.root,
     tag: fixture.tag,
     out: fixture.out,
@@ -213,7 +223,7 @@ test('release staging packages a real signed model-domain artifact in its releas
     /model_catalog_signature_invalid/
   )
   const beforeTamperedStage = readFileSync(fixture.planPath, 'utf8')
-  assert.throws(
+  await assert.rejects(
     () =>
       stageModelCatalog({
         root: fixture.root,
@@ -226,11 +236,11 @@ test('release staging packages a real signed model-domain artifact in its releas
   assert.equal(readFileSync(fixture.planPath, 'utf8'), beforeTamperedStage)
 })
 
-test('release staging rejects signatures from a key other than the configured trusted key', (t) => {
+test('release staging rejects signatures from a key other than the configured trusted key', async (t) => {
   const fixture = stageFixture(t)
   const before = readFileSync(fixture.planPath, 'utf8')
   const wrongKey = generateKeyPairSync('ed25519')
-  assert.throws(
+  await assert.rejects(
     () =>
       stageModelCatalog({
         root: fixture.root,
