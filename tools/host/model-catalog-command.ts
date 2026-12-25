@@ -3,7 +3,7 @@ import { hostSync, runHostOperation } from './operation-effect.ts'
 import {
   assertModelCatalogSigningConfiguredEffect,
   stageModelCatalogEffect,
-} from './sign-model-catalog-async.ts'
+} from './sign-model-catalog.ts'
 
 export function runModelCatalogCommand(
   root: string,
