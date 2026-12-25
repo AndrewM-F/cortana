@@ -48,6 +48,15 @@ pub fn refresh(config: &Config, options: &RefreshOptions<'_>) -> Result<RefreshR
         let directory = systemd_unit_directory()?;
         let run =
             |arguments: &[&str]| Ran::command("systemctl", &[&["--user"], arguments].concat());
+        if let Some(running) = &target.appimage_program {
+            let copy = appimage::ServiceProgram::locate()?;
+            let version = &appimage::reported_version;
+            if let Some(report) =
+                refresh_copy(config, &target, &directory, &run, (running, &copy), version)?
+            {
+                return Ok(report);
+            }
+        }
         let mut report = refresh_systemd(config, &target, &directory, &run)?;
         restart_replaced_programs(&directory, &mut report, &run, &|pid| {
             runs_another_program(pid, Path::new(&target.executable))
@@ -100,6 +109,9 @@ struct Target {
     config: PathBuf,
     /// Whether definitions of an installation that is gone may move to this one.
     adopt_missing: bool,
+    /// The running program when it is inside an AppImage; `executable` is then
+    /// the copy its services run.
+    appimage_program: Option<PathBuf>,
     sync_seconds: Option<u64>,
     backup_seconds: Option<u64>,
 }
@@ -110,12 +122,20 @@ impl Target {
         if !options.config.is_file() {
             return Ok(None);
         }
-        let executable = std::env::current_exe()?.canonicalize()?;
+        let running = std::env::current_exe()?.canonicalize()?;
+        let appimage_program =
+            appimage::is_inside_running_appimage(&running).then(|| running.clone());
+        let executable = if appimage_program.is_some() {
+            appimage::ServiceProgram::locate()?.path().to_path_buf()
+        } else {
+            running
+        };
         Ok(Some(Self {
             // A development build must not take over the services of an app
             // that is only being replaced or moved right now.
             adopt_missing: !cfg!(debug_assertions) && !is_temporary_location(&executable),
             executable: executable.display().to_string(),
+            appimage_program,
             config: options.config.canonicalize()?,
             sync_seconds: options.sync_seconds,
             backup_seconds: options.backup_seconds,
@@ -519,6 +539,40 @@ fn refresh_systemd(
         failures.join("; ")
     );
     Ok(report)
+}
+
+/// Bring the copy that an AppImage's services run up to the running AppImage,
+/// when this installation has services. A report means that the services must
+/// stay as they are for now.
+fn refresh_copy(
+    config: &Config,
+    target: &Target,
+    directory: &Path,
+    run: Run<'_>,
+    (running, copy): (&Path, &appimage::ServiceProgram),
+    version: appimage::ReadVersion<'_>,
+) -> Result<Option<RefreshReport>> {
+    let mut report = RefreshReport::default();
+    plan_systemd(config, target, directory, &mut report)?;
+    let has_services = managed_services().any(|(name, _)| {
+        directory.join(systemd_service_unit(name)).is_file() && !report.skipped.contains(&name)
+    });
+    if !has_services {
+        return Ok(None);
+    }
+    match copy.state(running, version)? {
+        appimage::CopyState::Current => return Ok(None),
+        // An older AppImage may not read what the newer one already stored.
+        appimage::CopyState::Newer => return Ok(Some(report)),
+        // A running sync starts more processes from this file.
+        appimage::CopyState::Outdated if is_syncing(run)? => {
+            report.postponed.push("sync");
+            return Ok(Some(report));
+        }
+        appimage::CopyState::Outdated | appimage::CopyState::Missing => {}
+    }
+    copy.replace(running, version)?;
+    Ok(None)
 }
 
 fn is_syncing(run: Run<'_>) -> Result<bool> {

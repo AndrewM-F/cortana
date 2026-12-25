@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::config::Config;
 
+mod appimage;
 mod refresh;
 pub use refresh::{RefreshOptions, RefreshReport, outdated, refresh};
 
@@ -1254,7 +1255,14 @@ const SYSTEMD_TIMER_UNITS: [&str; 3] = [
 ];
 
 fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
-    let working_directory = systemd_working_directory(options.working_directory)?;
+    let running = std::env::current_exe()?.canonicalize()?;
+    let copy = appimage::is_inside_running_appimage(&running)
+        .then(appimage::ServiceProgram::locate)
+        .transpose()?;
+    let working_directory = systemd_working_directory(&match &copy {
+        Some(copy) => appimage_working_directory(&options, copy)?,
+        None => options.working_directory.to_path_buf(),
+    })?;
     ensure_systemd_available()?;
     anyhow::ensure!(
         options.config.is_file(),
@@ -1270,7 +1278,6 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
             web_dir.display()
         );
     }
-    let executable = std::env::current_exe()?.canonicalize()?;
     let unit_directory = systemd_unit_directory()?;
     let logs = config.data_dir.join("logs");
     std::fs::create_dir_all(&unit_directory)?;
@@ -1278,6 +1285,14 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
     if options.install_embedding {
         create_model_cache()?;
     }
+    // Before any unit changes, so a failure leaves the installed services alone.
+    let executable = match &copy {
+        Some(copy) => {
+            copy.replace(&running, &appimage::reported_version)?;
+            copy.path().to_path_buf()
+        }
+        None => running,
+    };
 
     let common = vec![
         executable.display().to_string(),
@@ -1324,7 +1339,37 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
         };
         systemd_run(&["enable", "--now", unit])?;
     }
+    // Left by an AppImage whose services this installation just replaced.
+    if let Ok(unused) = appimage::ServiceProgram::locate()
+        && unused.path() != executable
+    {
+        unused.remove()?;
+    }
     Ok(())
+}
+
+/// Where services installed from an AppImage start. Nothing they are given may
+/// be inside the image, which is gone when they run.
+fn appimage_working_directory(
+    options: &InstallOptions<'_>,
+    copy: &appimage::ServiceProgram,
+) -> Result<PathBuf> {
+    if let Some(web_dir) = options.web_dir.filter(|_| !options.no_web) {
+        anyhow::ensure!(
+            !appimage::is_inside_running_appimage(web_dir),
+            "background services cannot serve the workspace from inside an AppImage, which is \
+             gone when the app quits; use --no-web or a --web-dir outside it"
+        );
+    }
+    // Desktop runs in the image's own folder.
+    Ok(
+        if appimage::is_inside_running_appimage(options.working_directory) {
+            copy.directory()
+        } else {
+            options.working_directory
+        }
+        .to_path_buf(),
+    )
 }
 
 /// The embedding unit can write to this cache but not create it in a
@@ -1352,6 +1397,9 @@ fn uninstall_systemd() -> Result<()> {
     }
     if systemd_user_available() {
         systemd_run(&["daemon-reload"])?;
+    }
+    if let Ok(copy) = appimage::ServiceProgram::locate() {
+        copy.remove()?;
     }
     Ok(())
 }

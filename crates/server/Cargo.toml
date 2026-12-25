@@ -21,6 +21,7 @@ reqwest.workspace = true
 rmcp = { workspace = true, features = ["transport-streamable-http-server"] }
 rusqlite.workspace = true
 schemars.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
