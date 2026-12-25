@@ -32,7 +32,7 @@ export function captureDesignKnowledge(options: Options) {
     const fixtureHash = fixtureBytes
       ? createHash('sha256').update(fixtureBytes).digest('hex')
       : null
-    const inputFiles = ['api/api.ts', 'components/Workspace.tsx']
+    const inputFiles = ['api/api.ts', 'components/DocumentViews.tsx']
     const fixtureInputs = fixtureMode
       ? Object.fromEntries(
           yield* Effect.forEach(inputFiles, (file) =>

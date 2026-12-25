@@ -6,13 +6,13 @@ export function knowledgeFixturePlugin() {
     apply: 'serve',
     enforce: 'pre',
     transform(code, id) {
-      if (id.split('?')[0].endsWith('/apps/web/src/components/Workspace.tsx')) {
-        const clickMarker = '              if (!isDesktopApp) return\n'
-        if (code.split(clickMarker).length !== 3)
+      if (id.split('?')[0].endsWith('/apps/web/src/components/DocumentViews.tsx')) {
+        const clickMarker = 'open: () => (isDesktopApp ? openSourceLink : undefined),'
+        if (code.split(clickMarker).length !== 2)
           throw new Error('Source-link fixture boundary changed')
         const replacement =
-          "              if (!isDesktopApp && (globalThis as typeof globalThis & { b1KnowledgeFixture?: string }).b1KnowledgeFixture !== 'source-error') return\n"
-        return { code: code.replaceAll(clickMarker, replacement), map: null }
+          "open: () => (isDesktopApp || (globalThis as typeof globalThis & { b1KnowledgeFixture?: string }).b1KnowledgeFixture === 'source-error' ? openSourceLink : undefined),"
+        return { code: code.replace(clickMarker, replacement), map: null }
       }
       if (!id.split('?')[0].endsWith('/apps/web/src/api/api.ts')) return null
       if (code.split(marker).length !== 2)

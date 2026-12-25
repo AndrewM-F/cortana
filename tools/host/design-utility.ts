@@ -121,7 +121,11 @@ export function captureDesignUtility(options: Options) {
                 else {
                   await page.getByText('Current conversation').waitFor()
                   if (state === 'conversations-warning')
-                    await page.getByText('Synthetic retrieval warning').waitFor()
+                    await page
+                      .getByText('Synthetic retrieval warning')
+                      .filter({ visible: true })
+                      .first()
+                      .waitFor()
                 }
               } else {
                 await open('Agent tools')
@@ -132,12 +136,20 @@ export function captureDesignUtility(options: Options) {
                   if (state === 'context-delay')
                     await page.getByText('Retrieving context', { exact: true }).waitFor()
                   else if (state === 'context-failure')
-                    await page.getByText('Synthetic context retrieval failure').waitFor()
+                    await page
+                      .getByText('Synthetic context retrieval failure')
+                      .filter({ visible: true })
+                      .first()
+                      .waitFor()
                   else {
                     const copy = page.getByRole('button', { name: 'Copy MCP-equivalent context' })
                     await copy.waitFor()
                     if (state === 'context-warning')
-                      await page.getByText('Synthetic retrieval warning').waitFor()
+                      await page
+                        .getByText('Synthetic retrieval warning')
+                        .filter({ visible: true })
+                        .first()
+                        .waitFor()
                     if (state === 'context-copy') {
                       await copy.click()
                       await page.getByText('Context copied', { exact: true }).waitFor()

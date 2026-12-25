@@ -1,6 +1,6 @@
 // Opt-in development-only transform. No production source or bundle is changed.
 export function graphFixturePlugin() {
-  const marker = '): Promise<BrainGraphPage> {\n  if (isDemoMode) {'
+  const marker = '): Promise<BrainGraphPage> {\n  if (isGraphScaleDemoMode) {'
   return {
     name: 'b1-live-graph-fixture',
     apply: 'serve',
@@ -14,7 +14,7 @@ export function graphFixturePlugin() {
     if (fixture === 'delay') await new Promise<void>(() => {})
     if (fixture === 'failure') throw new Error('Synthetic graph page failure')
   }
-  if (isDemoMode) {`
+  if (isGraphScaleDemoMode) {`
       return { code: code.replace(marker, replacement), map: null }
     },
   }

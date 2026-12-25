@@ -10,6 +10,7 @@ test('settings fixtures are serve-only and reject changed injection boundaries',
   const channels =
     'export async function listDesktopDiscordChannels(source: string): Promise<DiscordChannelList> {'
   const models = '): Promise<ProviderModelList> {\n  if (!isDesktopApp)'
+  const imports = "} from './api'\n"
   assert.equal(plugin.apply, 'serve')
   assert.equal(plugin.transform(settings, '/app/unrelated.ts'), null)
   assert.throws(
@@ -29,19 +30,19 @@ test('settings fixtures are serve-only and reject changed injection boundaries',
     /Synthetic validation running/
   )
   assert.throws(
-    () => plugin.transform(channels + channels, '/app/apps/web/src/api/api.ts'),
+    () => plugin.transform(imports + channels + channels, '/app/apps/web/src/api/settingsApi.ts'),
     /boundary changed/
   )
   assert.match(
-    plugin.transform(channels + models, '/app/apps/web/src/api/api.ts').code,
+    plugin.transform(imports + channels + models, '/app/apps/web/src/api/settingsApi.ts').code,
     /isDemoMode/
   )
   assert.match(
-    plugin.transform(channels + models, '/app/apps/web/src/api/api.ts').code,
+    plugin.transform(imports + channels + models, '/app/apps/web/src/api/settingsApi.ts').code,
     /embedding-models/
   )
   assert.match(
-    plugin.transform(channels + models, '/app/apps/web/src/api/api.ts').code,
+    plugin.transform(imports + channels + models, '/app/apps/web/src/api/settingsApi.ts').code,
     /query-refresh/
   )
 })

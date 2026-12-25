@@ -49,6 +49,9 @@ desktop bridge. Reflection uses a synthetic intercepted response. Each
 capture checks state-specific selectors and records failures rather than
 claiming coverage. Other states still need appropriate fixtures and review.
 
+Four boards are reported as `not-captured` because their checks no longer match the app:
+`GraphPinned`, `PhoneDocument`, `KnowledgeAnswerExtractive` and `KnowledgeAnswerDegraded`.
+
 Agent Tools and Conversations candidates use the same fixture development server:
 
     node design/b1-canvas/harness/live-reference/utility.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
