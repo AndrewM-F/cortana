@@ -205,11 +205,11 @@ export function captureDesignKnowledge(options: Options) {
                       throw new Error('Answer tab not selected')
                     await page.getByText('Evidence brief', { exact: false }).first().waitFor()
                     if (state === 'extractive')
-                      await page.getByText(/Extractive mode keeps citations stable/).waitFor()
+                      await page.getByText('Extracted from the cited passages.').waitFor()
                     if (state === 'degraded') {
                       await page.getByText('Synthetic retrieval warning').waitFor()
                       await page
-                        .getByText(/Embedding retrieval is temporarily unavailable/)
+                        .getByText('Semantic search unavailable. Showing exact-term matches.')
                         .waitFor()
                     }
                     if (state === 'memories')
@@ -259,9 +259,7 @@ export function captureDesignKnowledge(options: Options) {
                       if (state !== 'timeline') {
                         if (width < 800) {
                           await page.getByRole('button', { name: 'Actions' }).click()
-                          await page
-                            .getByRole('menuitem', { name: 'Open sources' })
-                            .dispatchEvent('keydown', { key: 'Enter' })
+                          await page.getByRole('menuitem', { name: 'Open sources' }).click()
                           await page
                             .getByRole('dialog', { name: 'Sources and documents' })
                             .getByRole('option')
