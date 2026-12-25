@@ -22,6 +22,24 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "xml", "yaml", "yml", "zsh",
 ];
 
+/// Why a source run stopped before it was finished. A run's recorded status is
+/// taken from this type, never from the text of an error: source names and
+/// paths are part of that text, and one can well be called "budget".
+#[derive(Debug)]
+pub enum SourceStop {
+    Cancelled(String),
+    BudgetExceeded(String),
+}
+
+impl std::fmt::Display for SourceStop {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Cancelled(message) | Self::BudgetExceeded(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for SourceStop {}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct FilesystemPlan {
     pub documents: usize,
@@ -116,8 +134,10 @@ pub fn filesystem_plan_with_options(
     {
         anyhow::ensure!(
             started.elapsed() <= max_duration,
-            "filesystem planning exceeded the {} second source budget",
-            max_duration.as_secs()
+            SourceStop::BudgetExceeded(format!(
+                "filesystem planning exceeded the {} second source budget",
+                max_duration.as_secs()
+            ))
         );
         let entry = entry?;
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -146,11 +166,15 @@ pub fn filesystem_plan_with_options(
         } else {
             anyhow::ensure!(
                 plan.documents < max_documents,
-                "filesystem source exceeds the {max_documents} document budget"
+                SourceStop::BudgetExceeded(format!(
+                    "filesystem source exceeds the {max_documents} document budget"
+                ))
             );
             anyhow::ensure!(
                 plan.bytes.saturating_add(bytes) <= max_bytes,
-                "filesystem source exceeds the {max_bytes} byte budget"
+                SourceStop::BudgetExceeded(format!(
+                    "filesystem source exceeds the {max_bytes} byte budget"
+                ))
             );
         }
         plan.documents = plan.documents.saturating_add(1);

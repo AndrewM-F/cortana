@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -11,10 +12,10 @@ use super::{
     AclAction, Cancellation, Cli, Command, DEFAULT_CONTEXT_LIMIT, FleetAction, IdentityAction,
     MemoryAction, Reconcile, ServiceAction, SourceControl, SourceLimits, SyncBundleAction,
     SyncLock, SyncOverrides, SyncProgress, SyncRunStatus, cleanup_connector_spools,
-    command_requires_sync_lock, configured_connector_command, context_bundle,
+    command_requires_sync_lock, configured_connector_command, connector_ran_out, context_bundle,
     ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings, ingest,
-    ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory,
-    normalize_documents, require_sync_validation, sync_configured_sources, sync_source_documents,
+    ingest_documents, ingest_documents_controlled, manage_memory, normalize_documents,
+    publish_private_file, require_sync_validation, sync_configured_sources, sync_source_documents,
     validate_configured_source, validate_connector_spool, validation_overrides,
     write_bounded_candidate_json,
 };
@@ -90,40 +91,85 @@ fn validate_source_defaults_to_safe_read_only_bounds() {
 
 #[test]
 fn failure_status_categorizes_sync_errors_by_retry_profile() {
-    use anyhow::anyhow;
+    use anyhow::{Context, anyhow};
+    use cortana::connectors::SourceStop;
 
-    match failure_status(&anyhow!("operation cancelled by operator")) {
-        status @ SyncRunStatus::Cancelled => assert_eq!(status.as_str(), "cancelled"),
-        _ => panic!("expected cancelled classification"),
-    }
-    match failure_status(&anyhow!("connector upstream timed out after 300 seconds")) {
-        status @ SyncRunStatus::BudgetExceeded => {
-            assert_eq!(status.as_str(), "budget_exceeded")
-        }
-        _ => panic!("expected budget_exceeded classification"),
-    }
-    match failure_status(&anyhow!("source work-doc exceeded the 60 second budget")) {
-        status @ SyncRunStatus::BudgetExceeded => {
-            assert_eq!(status.as_str(), "budget_exceeded")
-        }
-        _ => panic!("expected budget_exceeded classification"),
-    };
-    match failure_status(&anyhow!("unexpected ingestion pipeline failure")) {
-        status @ SyncRunStatus::Failed => assert_eq!(status.as_str(), "failed"),
-        _ => panic!("expected failed classification"),
-    };
+    let cancelled = anyhow!(SourceStop::Cancelled("operation stopped".into()));
+    assert_eq!(failure_status(&cancelled).as_str(), "cancelled");
+
+    let ran_out = Err::<(), _>(anyhow!(SourceStop::BudgetExceeded("took too long".into())))
+        .context("source work-doc was not synced")
+        .unwrap_err();
+    assert_eq!(failure_status(&ran_out).as_str(), "budget_exceeded");
+    assert_eq!(
+        format!("{ran_out:#}"),
+        "source work-doc was not synced: took too long"
+    );
+
+    let failed = anyhow!("unexpected ingestion pipeline failure");
+    assert_eq!(failure_status(&failed).as_str(), "failed");
 }
 
 #[test]
-fn budget_exceeded_markers_are_narrow_and_stable() {
-    assert!(is_budget_exceeded(
-        "connector sync timed out after 120 seconds"
-    ));
-    assert!(is_budget_exceeded(
-        "source-work budget exceeded during reconcile"
-    ));
-    assert!(!is_budget_exceeded("source-work was cancelled by user"));
-    assert!(!is_budget_exceeded("network retryable connection reset"));
+fn a_source_name_never_decides_the_failure_status() {
+    use anyhow::anyhow;
+
+    for name in ["cancelled-orders", "budget-2027", "safety bounds"] {
+        let error = anyhow!("connector {name} failed: connection reset");
+        assert_eq!(failure_status(&error).as_str(), "failed", "{name}");
+    }
+}
+
+#[test]
+fn a_connector_that_reached_its_own_limit_is_recognized_by_its_last_line() {
+    for message in [
+        "RuntimeError: GitLab activity page budget exceeded",
+        "Traceback (most recent call last):\nRuntimeError: GitLab API retry budget exhausted",
+        "CrawlIncomplete: crawl exceeds its byte budget of 100",
+        "request timed out after 120 seconds",
+    ] {
+        assert!(connector_ran_out(message), "{message}");
+    }
+    for message in [
+        "",
+        "HTTP 404: project team/budget was not found",
+        "page budget exceeded, continuing\nRuntimeError: HTTP 401",
+    ] {
+        assert!(!connector_ran_out(message), "{message}");
+    }
+}
+
+#[test]
+fn a_failed_export_keeps_the_file_it_would_have_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("export.json");
+    let entries = || std::fs::read_dir(directory.path()).unwrap().count();
+    let half = |writer: &mut dyn Write| -> anyhow::Result<()> {
+        writer.write_all(b"half")?;
+        writer.flush()?;
+        anyhow::bail!("no space left on device")
+    };
+
+    assert!(publish_private_file(&path, false, "export", half).is_err());
+    assert_eq!(entries(), 0, "an unfinished new export is removed");
+
+    std::fs::write(&path, "old").unwrap();
+    assert!(publish_private_file(&path, true, "export", half).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    assert_eq!(entries(), 1);
+
+    let whole = |writer: &mut dyn Write| Ok(writer.write_all(b"new")?);
+    assert!(publish_private_file(&path, false, "export", whole).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    publish_private_file(&path, true, "export", whole).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    assert_eq!(entries(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[test]

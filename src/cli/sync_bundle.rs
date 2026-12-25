@@ -34,23 +34,10 @@ pub(crate) async fn manage_sync(
                 device_id,
                 payload.to_string().as_bytes(),
             )?;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            configure_no_follow(&mut options);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(output)
-                .with_context(|| format!("failed to create sync bundle {}", output.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            file.write_all(&bundle)?;
+            publish_private_file(output, *force, "sync bundle", |writer| {
+                writer.write_all(&bundle)?;
+                Ok(())
+            })?;
             println!(
                 "sync bundle wrote {} entries up to journal {} for {}: {}",
                 entries.len(),

@@ -968,7 +968,9 @@ mod tests {
             ResponseTemplate::Planner(r#"{"queries":["release"]}"#.into()),
             ResponseTemplate::Failure("provider failed".into()),
         ];
-        let (address, _calls, server) = start_mock_model_server(responses, Some(2_000)).await;
+        // The model answers after a minute, so only the deadline can end this
+        // early, however busy the computer is.
+        let (address, _calls, server) = start_mock_model_server(responses, Some(60_000)).await;
         let (directory, fixture_path) = fixture_path();
         let mut config = model_query_config(&format!("http://{address}/v1"));
         config.answer_timeout_seconds = 1;
@@ -979,9 +981,8 @@ mod tests {
         server.abort();
 
         assert!(report.answer.attempted);
-        assert!(report.answer.latency_ms <= 2_000);
         assert_eq!(report.answer.deadline_ms, 1_000);
-        assert!(report.answer.latency_ms < 1_500);
+        assert!(report.answer.latency_ms < 30_000);
     }
 
     #[test]

@@ -557,18 +557,16 @@ pub fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result
                 if values.iter().any(|value| !value.is_str()) {
                     return Err("existing connector command must contain only strings".into());
                 }
-                return append_audit_event(
+                note_missing_audit(append_audit_event(
                     config_path,
                     &serde_json::json!({
-                        "at_unix_seconds": SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_err(|error| error.to_string())?
-                            .as_secs(),
+                        "at_unix_seconds": crate::unix_now(),
                         "event": "connectors.command_preserved",
                         "command_configured": false,
                         "secret_values_recorded": false,
                     }),
-                );
+                ));
+                return Ok(());
             }
             Value::Array(_) => {}
             _ => return Err("existing connector command must be a TOML array".into()),
@@ -588,18 +586,16 @@ pub fn configure_connector_command_at(config_path: &Path, path: &Path) -> Result
         set_owner_only(&backup)?;
     }
     atomic_write(config_path, rendered.as_bytes())?;
-    append_audit_event(
+    note_missing_audit(append_audit_event(
         config_path,
         &serde_json::json!({
-            "at_unix_seconds": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| error.to_string())?
-                .as_secs(),
+            "at_unix_seconds": crate::unix_now(),
             "event": "connectors.command_configured",
             "command_configured": true,
             "secret_values_recorded": false,
         }),
-    )
+    ));
+    Ok(())
 }
 
 /// Returns whether a connector command was previously configured, which
@@ -1025,7 +1021,7 @@ impl SettingsStore {
             }
             return Err(error);
         }
-        append_audit(&self.config_path, &update)?;
+        note_missing_audit(append_audit(&self.config_path, &update));
         self.load().map(|mut state| {
             state.restart_required = true;
             state
@@ -1142,7 +1138,7 @@ impl SettingsStore {
             "file_values_removed": !names.is_empty(),
             "secret_values_recorded": false,
         });
-        append_audit_event(&self.config_path, &event)?;
+        note_missing_audit(append_audit_event(&self.config_path, &event));
         Ok(SecretStorageMigration {
             backend: "native",
             migrated: names.len(),
@@ -1188,11 +1184,11 @@ pub fn export_portable_at(config_path: &Path, path: &Path) -> Result<PortableExp
         return Err("portable settings exceed the 2 MiB export limit".into());
     }
     write_portable_file(path, &rendered)?;
-    append_portable_audit(
+    note_missing_audit(append_portable_audit(
         config_path,
         "settings.exported",
         omitted_external_sources.len(),
-    )?;
+    ));
     Ok(PortableExport {
         path: path.display().to_string(),
         format_version: PORTABLE_SETTINGS_VERSION,
@@ -3736,52 +3732,21 @@ fn write_portable_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if !parent.is_dir() {
         return Err("portable settings parent directory does not exist".into());
     }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let temp = parent.join(format!(
-        ".cortana-portable-{}-{nonce}.tmp",
-        std::process::id()
-    ));
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    if path.exists() {
+        let backup = path.with_extension("json.backup");
+        reject_symlink(&backup)?;
+        fs::copy(path, &backup).map_err(|error| format!("back up portable settings: {error}"))?;
+        set_owner_only(&backup)?;
     }
-    let write_result = (|| {
-        let mut file = options
-            .open(&temp)
-            .map_err(|error| format!("create portable settings: {error}"))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("write portable settings: {error}"))?;
-        let backup = if path.exists() {
-            let backup = path.with_extension("json.backup");
-            reject_symlink(&backup)?;
-            fs::copy(path, &backup)
-                .map_err(|error| format!("back up portable settings: {error}"))?;
-            set_owner_only(&backup)?;
-            fs::remove_file(path).map_err(|error| format!("replace portable settings: {error}"))?;
-            Some(backup)
-        } else {
-            None
-        };
-        if let Err(error) = fs::rename(&temp, path) {
-            if let Some(backup) = backup {
-                let _ = fs::copy(backup, path);
-                let _ = set_owner_only(path);
-            }
-            return Err(format!("install portable settings: {error}"));
-        }
-        set_owner_only(path)
-    })();
-    if write_result.is_err() && temp.exists() {
-        let _ = fs::remove_file(&temp);
+    replace_file_atomically(path, bytes, "portable-settings")
+}
+
+/// The change itself is already in place, so a missing audit entry is noted in
+/// the log and never reported as a failed change.
+pub(crate) fn note_missing_audit(recorded: Result<(), String>) {
+    if let Err(error) = recorded {
+        eprintln!("a settings change was made but not added to the audit log: {error}");
     }
-    write_result
 }
 
 fn append_portable_audit(
@@ -5842,6 +5807,57 @@ api_key_env = "CORTANA_SHARED_RERANKER_TOKEN"
         );
         assert!(!format!("{imported:?}").contains("private-bearer"));
         assert!(!format!("{imported:?}").contains("not-returned"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_portable_settings_never_leaves_the_path_without_a_file() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let path = temp.path().join("cortana-settings.json");
+        fs::write(&path, "old").expect("old export");
+        let watched = path.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut missing = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                missing += usize::from(!watched.exists());
+            }
+            missing
+        });
+        for _ in 0..200 {
+            write_portable_file(&path, b"new").expect("replace export");
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(watcher.join().expect("watcher"), 0);
+        assert_eq!(fs::read(&path).expect("new export"), b"new");
+    }
+
+    #[test]
+    fn a_change_that_was_made_is_not_reported_as_failed_without_its_audit_entry() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        // A directory where the audit log belongs: no entry can be written.
+        fs::create_dir_all(temp.path().join("config/desktop-audit.jsonl")).expect("blocked log");
+        let store = SettingsStore {
+            config_path: config_path.clone(),
+        };
+        let mut update = valid_update(temp.path());
+        update.query.model = "saved-model".into();
+        let saved = store.save(update).expect("settings are saved");
+        assert_eq!(saved.query.model, "saved-model");
+
+        let portable_path = temp.path().join("cortana-settings.json");
+        export_portable_at(&config_path, &portable_path).expect("settings are exported");
+        assert!(portable_path.is_file());
+
+        let connector = temp.path().join("cortana-connectors");
+        fs::write(&connector, "").expect("connector command");
+        configure_connector_command_at(&config_path, &connector).expect("command is configured");
+        assert!(connector_command_configured_at(&config_path));
+
+        crate::schedule::save(&config_path, crate::schedule::ScheduleSettings::default())
+            .expect("schedule is saved");
     }
 
     #[test]
