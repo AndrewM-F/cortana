@@ -284,6 +284,18 @@ describe('canonical memory transport', () => {
       truncated: false,
     })
   })
+
+  test('forgotten memories, whose text is erased, stay readable', async () => {
+    const forgotten = { ...memory, id: 'memory-2', content: '', status: 'retracted' }
+    globalThis.fetch = mock(() =>
+      Promise.resolve(Response.json([forgotten, memory]))
+    ) as unknown as typeof fetch
+
+    await expect(listCanonicalMemories('work')).resolves.toEqual({
+      memories: [forgotten, memory] as never,
+      truncated: false,
+    })
+  })
 })
 const readStatusAs = async (background: boolean) =>
   (await authorizedFetch('/v1/status', {}, { background })).status

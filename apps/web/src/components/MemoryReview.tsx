@@ -561,6 +561,12 @@ export function MemoryReview(props: {
     const canonicalWrite = ['approve', 'edit-approve', 'working', 'supersede', 'retry'].includes(
       action
     )
+    // The runtime refuses these while consolidation is paused, some of them half way.
+    if (canonicalWrite && paused()) {
+      setNotice('')
+      setError('Consolidation is paused, so nothing was changed. Resume it and try again.')
+      return
+    }
     const destructive = action === 'reject' || action === 'redact'
     const subject = `${boundedIds.length} candidate${boundedIds.length === 1 ? '' : 's'}`
     if (

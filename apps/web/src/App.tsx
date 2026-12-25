@@ -118,7 +118,7 @@ import {
 import { SettingsConfirmProvider, useSettingsConfirm } from './components/settings/SettingsConfirm'
 import { SourcePanel } from './components/SourcePanel'
 import { isUtilityKind, type UtilityKind } from './utilityKinds'
-import { preloadResultViews, Workspace, type WorkspaceTab } from './components/Workspace'
+import { preloadWorkspaceViews, Workspace, type WorkspaceTab } from './components/Workspace'
 import { ActionButton as Button } from '@adea-ai/ui/components/composites/action-button'
 import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
 import { StatusBarItem } from '@adea-ai/ui/components/layout/status-bar'
@@ -187,13 +187,15 @@ const loadGraphPages = () =>
       throw error
     }
   ))
+const loadActivityInbox = () => import('./components/shell/ActivityInbox')
 const ActivityInbox = lazy(() =>
-  import('./components/shell/ActivityInbox').then((module) => ({
+  loadActivityInbox().then((module) => ({
     default: module.ActivityInbox,
   }))
 )
+const loadUtilityView = () => import('./components/UtilityView')
 const UtilityView = lazy(() =>
-  import('./components/UtilityView').then((module) => ({
+  loadUtilityView().then((module) => ({
     default: module.UtilityView,
   }))
 )
@@ -233,13 +235,18 @@ const CommandPalette = lazy(() =>
 )
 // Settings, the command palette and results are reached on essentially every session,
 // so warm their chunks once the browser is idle instead of paying the fetch
-// when the operator first opens them.
+// when the operator first opens them. The other views follow, because a view whose
+// chunk cannot be fetched (the runtime stopped or was updated) takes the page down.
 const prefetchDeferredSurfaces = () => {
   const idle = window.requestIdleCallback ?? ((work: () => void) => window.setTimeout(work, 1200))
   idle(() => {
     void loadSettingsView()
     void loadCommandPalette()
-    void preloadResultViews()
+    void preloadWorkspaceViews()
+    void loadActivityInbox()
+    void loadUtilityView()
+    void loadHelpCenterDialog()
+    void loadAboutDialog()
   })
 }
 const STATUS_REFRESH_MS = 15_000
@@ -1162,7 +1169,8 @@ function CortanaApplication() {
       const target = event.target as HTMLElement | null
       const editing =
         target?.isContentEditable === true ||
-        target?.tagName === 'INPUT' ||
+        (target?.tagName === 'INPUT' &&
+          !['checkbox', 'radio', 'range'].includes((target as HTMLInputElement).type)) ||
         target?.tagName === 'TEXTAREA' ||
         target?.tagName === 'SELECT'
       const key = event.key.toLowerCase()
@@ -1650,8 +1658,15 @@ function CortanaApplication() {
       return null
     }
     const current = configuredSourceFor(nextSource, project)
-    if (!current || current.enabled === enabled) {
-      setSourceToggleError(current ? '' : missingSource(nextSource, project))
+    if (!current) {
+      setSourceToggleError(missingSource(nextSource, project))
+      return null
+    }
+    // The switch shows what the server runs with, which a saved change reaches with its restart.
+    if (current.enabled === enabled) {
+      setSourceToggleError(
+        `${current.name} is already ${enabled ? 'enabled' : 'disabled'} in Settings. Restart the Cortana server to apply it.`
+      )
       return null
     }
     return current

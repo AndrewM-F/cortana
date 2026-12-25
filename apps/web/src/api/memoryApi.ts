@@ -320,7 +320,8 @@ function parseAgentMemories(value: unknown): AgentMemory[] {
     const record = assertRecord(entry, 'Memory entry')
     requireString(record, 'id', 'Memory entry')
     requireString(record, 'project', 'Memory entry')
-    requireString(record, 'content', 'Memory entry')
+    // A forgotten memory stays in the export with its text erased.
+    if (record['content'] !== '') requireString(record, 'content', 'Memory entry')
   }
   return value as AgentMemory[]
 }
