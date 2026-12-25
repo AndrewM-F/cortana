@@ -1,5 +1,69 @@
 use super::*;
 
+/// The fields of a derived representation or relation that its memory nodes
+/// and edges inherit.
+struct DerivedSupport<'a> {
+    project: &'a str,
+    freshness: &'a str,
+    acl: &'a [String],
+    memory_revision: u64,
+    confidence: f32,
+}
+
+impl DerivedSupport<'_> {
+    /// Adds the edge from a memory to the derived node, and the memory's node
+    /// the first time it appears.
+    fn link(
+        &self,
+        memory_id: &str,
+        derived_id: &GraphNodeId,
+        kind: EdgeKind,
+        memory_nodes: &mut BTreeSet<GraphNodeId>,
+        nodes: &mut Vec<GraphNode>,
+        edges: &mut Vec<GraphEdge>,
+    ) -> Result<(), ApiError> {
+        let node_id = GraphNodeId::new(NodeKind::Memory, memory_id).map_err(internal_error)?;
+        if memory_nodes.insert(node_id.clone()) {
+            nodes.push(GraphNode {
+                contract_version: GraphContract::VERSION,
+                id: node_id.clone(),
+                kind: NodeKind::Memory,
+                label: memory_id.to_owned(),
+                project: self.project.to_owned(),
+                source: None,
+                canonical_record_id: Some(memory_id.to_owned()),
+                document_id: None,
+                updated_at: self.freshness.to_owned(),
+                acl: self.acl.to_vec(),
+                content_revision: self.memory_revision.to_string(),
+                lifecycle_status: "active",
+                derived: None,
+            });
+        }
+        edges.push(
+            GraphEdge::new(
+                node_id,
+                derived_id.clone(),
+                kind,
+                EdgeOrigin::Derived,
+                self.freshness,
+                self.project,
+                self.acl.to_vec(),
+                RelationshipSupport {
+                    record_ids: vec![memory_id.to_owned()],
+                    invalidation_keys: vec![format!(
+                        "memory:{memory_id}@revision:{}",
+                        self.memory_revision
+                    )],
+                },
+            )
+            .and_then(|edge| edge.with_confidence(self.confidence))
+            .map_err(internal_error)?,
+        );
+        Ok(())
+    }
+}
+
 /// Runs on the blocking pool: the store calls below are synchronous SQLite
 /// reads and an audit write that must not stall Tokio's async workers.
 pub(super) async fn graph(
@@ -522,87 +586,32 @@ fn graph_blocking(
                             citation_authority: representation.citation_authority,
                         }),
                     });
-                    for memory_id in representation.supporting_memory_ids {
-                        let node_id = GraphNodeId::new(NodeKind::Memory, &memory_id)
-                            .map_err(internal_error)?;
-                        if memory_nodes.insert(node_id.clone()) {
-                            nodes.push(GraphNode {
-                                contract_version: GraphContract::VERSION,
-                                id: node_id.clone(),
-                                kind: NodeKind::Memory,
-                                label: memory_id.clone(),
-                                project: representation.project.clone(),
-                                source: None,
-                                canonical_record_id: Some(memory_id.clone()),
-                                document_id: None,
-                                updated_at: representation.freshness.clone(),
-                                acl: representation.acl.clone(),
-                                content_revision: representation.memory_revision.to_string(),
-                                lifecycle_status: "active",
-                                derived: None,
-                            });
-                        }
-                        edges.push(
-                            GraphEdge::new(
-                                node_id,
-                                derived_id.clone(),
-                                EdgeKind::Supports,
-                                EdgeOrigin::Derived,
-                                &representation.freshness,
-                                &representation.project,
-                                representation.acl.clone(),
-                                RelationshipSupport {
-                                    record_ids: vec![memory_id.clone()],
-                                    invalidation_keys: vec![format!(
-                                        "memory:{memory_id}@revision:{}",
-                                        representation.memory_revision
-                                    )],
-                                },
-                            )
-                            .and_then(|edge| edge.with_confidence(representation.confidence))
-                            .map_err(internal_error)?,
-                        );
+                    let support = DerivedSupport {
+                        project: &representation.project,
+                        freshness: &representation.freshness,
+                        acl: &representation.acl,
+                        memory_revision: representation.memory_revision,
+                        confidence: representation.confidence,
+                    };
+                    for memory_id in &representation.supporting_memory_ids {
+                        support.link(
+                            memory_id,
+                            &derived_id,
+                            EdgeKind::Supports,
+                            &mut memory_nodes,
+                            &mut nodes,
+                            &mut edges,
+                        )?;
                     }
-                    for memory_id in representation.contradicting_memory_ids {
-                        let node_id = GraphNodeId::new(NodeKind::Memory, &memory_id)
-                            .map_err(internal_error)?;
-                        if memory_nodes.insert(node_id.clone()) {
-                            nodes.push(GraphNode {
-                                contract_version: GraphContract::VERSION,
-                                id: node_id.clone(),
-                                kind: NodeKind::Memory,
-                                label: memory_id.clone(),
-                                project: representation.project.clone(),
-                                source: None,
-                                canonical_record_id: Some(memory_id.clone()),
-                                document_id: None,
-                                updated_at: representation.freshness.clone(),
-                                acl: representation.acl.clone(),
-                                content_revision: representation.memory_revision.to_string(),
-                                lifecycle_status: "active",
-                                derived: None,
-                            });
-                        }
-                        edges.push(
-                            GraphEdge::new(
-                                node_id,
-                                derived_id.clone(),
-                                EdgeKind::Contradicts,
-                                EdgeOrigin::Derived,
-                                &representation.freshness,
-                                &representation.project,
-                                representation.acl.clone(),
-                                RelationshipSupport {
-                                    record_ids: vec![memory_id.clone()],
-                                    invalidation_keys: vec![format!(
-                                        "memory:{memory_id}@revision:{}",
-                                        representation.memory_revision
-                                    )],
-                                },
-                            )
-                            .and_then(|edge| edge.with_confidence(representation.confidence))
-                            .map_err(internal_error)?,
-                        );
+                    for memory_id in &representation.contradicting_memory_ids {
+                        support.link(
+                            memory_id,
+                            &derived_id,
+                            EdgeKind::Contradicts,
+                            &mut memory_nodes,
+                            &mut nodes,
+                            &mut edges,
+                        )?;
                     }
                 }
                 for relation in derived.relations {
@@ -634,46 +643,22 @@ fn graph_blocking(
                             citation_authority: relation.citation_authority,
                         }),
                     });
-                    for memory_id in relation.supporting_memory_ids {
-                        let node_id = GraphNodeId::new(NodeKind::Memory, &memory_id)
-                            .map_err(internal_error)?;
-                        if memory_nodes.insert(node_id.clone()) {
-                            nodes.push(GraphNode {
-                                contract_version: GraphContract::VERSION,
-                                id: node_id.clone(),
-                                kind: NodeKind::Memory,
-                                label: memory_id.clone(),
-                                project: relation.project.clone(),
-                                source: None,
-                                canonical_record_id: Some(memory_id.clone()),
-                                document_id: None,
-                                updated_at: relation.freshness.clone(),
-                                acl: relation.acl.clone(),
-                                content_revision: relation.memory_revision.to_string(),
-                                lifecycle_status: "active",
-                                derived: None,
-                            });
-                        }
-                        edges.push(
-                            GraphEdge::new(
-                                node_id,
-                                relation_id.clone(),
-                                EdgeKind::Derives,
-                                EdgeOrigin::Derived,
-                                &relation.freshness,
-                                &relation.project,
-                                relation.acl.clone(),
-                                RelationshipSupport {
-                                    record_ids: vec![memory_id.clone()],
-                                    invalidation_keys: vec![format!(
-                                        "memory:{memory_id}@revision:{}",
-                                        relation.memory_revision
-                                    )],
-                                },
-                            )
-                            .and_then(|edge| edge.with_confidence(relation.confidence))
-                            .map_err(internal_error)?,
-                        );
+                    let support = DerivedSupport {
+                        project: &relation.project,
+                        freshness: &relation.freshness,
+                        acl: &relation.acl,
+                        memory_revision: relation.memory_revision,
+                        confidence: relation.confidence,
+                    };
+                    for memory_id in &relation.supporting_memory_ids {
+                        support.link(
+                            memory_id,
+                            &relation_id,
+                            EdgeKind::Derives,
+                            &mut memory_nodes,
+                            &mut nodes,
+                            &mut edges,
+                        )?;
                     }
                 }
             }

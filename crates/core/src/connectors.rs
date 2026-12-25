@@ -180,15 +180,6 @@ pub fn filesystem_documents_with_options(
         .collect()
 }
 
-pub fn filesystem_document_iter(
-    root: &Path,
-    source: &str,
-    project: &str,
-    excludes: &[String],
-) -> Result<Box<dyn Iterator<Item = Result<Document>>>> {
-    filesystem_document_iter_with_options(root, source, project, excludes, true)
-}
-
 pub fn filesystem_document_iter_with_options(
     root: &Path,
     source: &str,

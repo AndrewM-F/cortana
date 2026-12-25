@@ -528,20 +528,8 @@ fn memory_export_reply(
     .map_err(|error| format!("encode canonical memory reply: {error}"))
 }
 
-fn validate_retrieval_request(request: &RetrievalRequest) -> Result<(), String> {
-    let query = request.query.trim();
-    if query.is_empty() {
-        return Err("query must not be empty".into());
-    }
-    if query.len() > MAX_QUERY_LENGTH {
-        return Err(format!(
-            "query exceeds the {MAX_QUERY_LENGTH} byte desktop safety limit"
-        ));
-    }
-    for (name, value) in [
-        ("project", request.project.as_deref()),
-        ("source", request.source.as_deref()),
-    ] {
+fn validate_scopes(project: Option<&str>, source: Option<&str>) -> Result<(), String> {
+    for (name, value) in [("project", project), ("source", source)] {
         if value.is_some_and(|value| {
             value.is_empty()
                 || value.len() > MAX_SCOPE_LENGTH
@@ -553,22 +541,25 @@ fn validate_retrieval_request(request: &RetrievalRequest) -> Result<(), String> 
     Ok(())
 }
 
+fn validate_retrieval_request(request: &RetrievalRequest) -> Result<(), String> {
+    let query = request.query.trim();
+    if query.is_empty() {
+        return Err("query must not be empty".into());
+    }
+    if query.len() > MAX_QUERY_LENGTH {
+        return Err(format!(
+            "query exceeds the {MAX_QUERY_LENGTH} byte desktop safety limit"
+        ));
+    }
+    validate_scopes(request.project.as_deref(), request.source.as_deref())?;
+    Ok(())
+}
+
 fn validate_document_list_request(request: &DocumentListRequest) -> Result<(), String> {
     if !(1..=100).contains(&request.limit) {
         return Err("document page limit must be between 1 and 100".into());
     }
-    for (name, value) in [
-        ("project", request.project.as_deref()),
-        ("source", request.source.as_deref()),
-    ] {
-        if value.is_some_and(|value| {
-            value.is_empty()
-                || value.len() > MAX_SCOPE_LENGTH
-                || value.chars().any(|character| character.is_control())
-        }) {
-            return Err(format!("{name} must contain 1 to {MAX_SCOPE_LENGTH} bytes"));
-        }
-    }
+    validate_scopes(request.project.as_deref(), request.source.as_deref())?;
     if request.query.as_ref().is_some_and(|query| {
         query.len() > MAX_SCOPE_LENGTH
             || query.trim().is_empty()

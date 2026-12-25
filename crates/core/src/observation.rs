@@ -10,7 +10,10 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::memory::{MemoryContentType, MemoryRetentionTier, MemoryScope, normalize_acl};
+use crate::memory::{
+    MemoryContentType, MemoryRetentionTier, MemoryScope, normalize_acl, validate_multiline_text,
+    validate_text,
+};
 
 pub const MAX_CANDIDATE_TITLE_BYTES: usize = 256;
 pub const MAX_CANDIDATE_CONTENT_BYTES: usize = 8 * 1024;
@@ -196,34 +199,6 @@ pub fn validate_input(input: &ObservationCandidateInput) -> Result<ValidatedCand
         provenance: input.provenance.clone(),
         expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Millis, true),
     })
-}
-
-/// Single-line fields (titles, ids, labels) reject every control character.
-fn validate_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
-    validate_text_allowing(name, value, max_bytes, &[])
-}
-
-/// Free-form content keeps line breaks and tabs but no other control
-/// characters.
-fn validate_multiline_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
-    validate_text_allowing(name, value, max_bytes, &['\n', '\r', '\t'])
-}
-
-fn validate_text_allowing(
-    name: &str,
-    value: &str,
-    max_bytes: usize,
-    allowed: &[char],
-) -> Result<()> {
-    anyhow::ensure!(!value.trim().is_empty(), "{name} must not be empty");
-    anyhow::ensure!(value.len() <= max_bytes, "{name} exceeds {max_bytes} bytes");
-    anyhow::ensure!(
-        !value
-            .chars()
-            .any(|character| character.is_control() && !allowed.contains(&character)),
-        "{name} must not contain control characters"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

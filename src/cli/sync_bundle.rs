@@ -68,26 +68,7 @@ pub(crate) async fn manage_sync(
             let recovery = recovery_key_from_env(recovery_key_env)?;
             let bundle = std::fs::read(input)
                 .with_context(|| format!("failed to read sync bundle {}", input.display()))?;
-            let (header, payload_bytes) =
-                device_identity::open_sync_bundle(store, &registry, &recovery, &bundle)?;
-            let sender_device = header
-                .get("sender_device")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("bundle header is missing the sender"))?
-                .to_string();
-            let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
-            let (entries, up_to, fence) = cortana::sync_engine::parse_sync_payload(&payload)?;
-            let report =
-                store.sync_import_bundle(&sender_device, fence.as_ref(), entries, up_to)?;
-            if fence.is_none()
-                && let Some(ack) = header
-                    .get("ack_for_peer")
-                    .and_then(serde_json::Value::as_i64)
-            {
-                // Bundles from binaries that predate restore fencing carry the
-                // ack only in the header.
-                store.sync_acknowledge_peer(&sender_device, ack)?;
-            }
+            let (_, report) = import_bundle(store, &registry, &recovery, &bundle)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report)
@@ -205,20 +186,16 @@ pub(crate) async fn manage_sync(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn pull_one_bundle(
+/// Opens a sealed bundle and applies it, returning the sending device and what
+/// the import did.
+fn import_bundle(
     store: &Store,
     registry: &cortana::device_identity::Registry,
     recovery: &str,
-    relay_url: &str,
-    self_device: &str,
-    token: Option<&str>,
-    bundle_id: i64,
-) -> Result<()> {
-    let ciphertext =
-        cortana::relay::fetch_remote_bundle(relay_url, self_device, bundle_id, token).await?;
+    bundle: &[u8],
+) -> Result<(String, cortana::sync_engine::ApplyReport)> {
     let (header, payload_bytes) =
-        cortana::device_identity::open_sync_bundle(store, registry, recovery, &ciphertext)?;
+        cortana::device_identity::open_sync_bundle(store, registry, recovery, bundle)?;
     let sender_device = header
         .get("sender_device")
         .and_then(serde_json::Value::as_str)
@@ -232,8 +209,26 @@ async fn pull_one_bundle(
             .get("ack_for_peer")
             .and_then(serde_json::Value::as_i64)
     {
+        // Bundles from binaries that predate restore fencing carry the ack only
+        // in the header.
         store.sync_acknowledge_peer(&sender_device, ack)?;
     }
+    Ok((sender_device, report))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_one_bundle(
+    store: &Store,
+    registry: &cortana::device_identity::Registry,
+    recovery: &str,
+    relay_url: &str,
+    self_device: &str,
+    token: Option<&str>,
+    bundle_id: i64,
+) -> Result<()> {
+    let ciphertext =
+        cortana::relay::fetch_remote_bundle(relay_url, self_device, bundle_id, token).await?;
+    let (sender_device, report) = import_bundle(store, registry, recovery, &ciphertext)?;
     cortana::relay::delete_remote_bundle(relay_url, self_device, bundle_id, token).await?;
     println!(
         "applied bundle {}: applied {} acknowledged {} conflicts recorded {}",

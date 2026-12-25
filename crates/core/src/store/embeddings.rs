@@ -81,37 +81,10 @@ impl Store {
     /// old generation, while leaving documents and their stored vectors in
     /// place for an explicit operator-approved migration.
     pub fn migrate_embedding_fingerprint(&self, from: &str, to: &str) -> Result<()> {
-        anyhow::ensure!(
-            !from.trim().is_empty(),
-            "source embedding fingerprint is empty"
-        );
-        anyhow::ensure!(
-            !to.trim().is_empty(),
-            "target embedding fingerprint is empty"
-        );
-        anyhow::ensure!(
-            from != to,
-            "source and target embedding generations are identical"
-        );
-
+        ensure_distinct_generations(from, to)?;
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
-        let current: Option<String> = transaction
-            .query_row(
-                "SELECT value FROM meta WHERE key='embedding_fingerprint'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(current) = current else {
-            bail!(
-                "the index has no embedding generation; initialize it with the configured provider first"
-            );
-        };
-        anyhow::ensure!(
-            current == from,
-            "embedding generation changed while preparing migration (expected: {from}; actual: {current})"
-        );
+        ensure_current_generation(&transaction, from, "migration")?;
         let changed = transaction.execute(
             "UPDATE meta SET value=?1 WHERE key='embedding_fingerprint' AND value=?2",
             params![to, from],
@@ -133,37 +106,10 @@ impl Store {
     /// verifies that every chunk has a replacement vector, so an interrupted
     /// provider call leaves the old index usable.
     pub fn begin_embedding_rebuild(&self, from: &str, to: &str) -> Result<usize> {
-        anyhow::ensure!(
-            !from.trim().is_empty(),
-            "source embedding fingerprint is empty"
-        );
-        anyhow::ensure!(
-            !to.trim().is_empty(),
-            "target embedding fingerprint is empty"
-        );
-        anyhow::ensure!(
-            from != to,
-            "source and target embedding generations are identical"
-        );
-
+        ensure_distinct_generations(from, to)?;
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
-        let current: Option<String> = transaction
-            .query_row(
-                "SELECT value FROM meta WHERE key='embedding_fingerprint'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(current) = current else {
-            bail!(
-                "the index has no embedding generation; initialize it with the configured provider first"
-            );
-        };
-        anyhow::ensure!(
-            current == from,
-            "embedding generation changed while preparing rebuild (expected: {from}; actual: {current})"
-        );
+        ensure_current_generation(&transaction, from, "rebuild")?;
         let chunks = self.vector_index.begin_rebuild(&transaction)?;
         transaction.commit()?;
         Ok(chunks)
@@ -455,4 +401,41 @@ pub(super) fn embedding_generation_id(connection: &Connection) -> Result<Option<
         .query_row([], |row| row.get(0))
         .optional()?;
     Ok(fingerprint.map(|value| hex_digest(value.as_bytes())))
+}
+
+fn ensure_distinct_generations(from: &str, to: &str) -> Result<()> {
+    anyhow::ensure!(
+        !from.trim().is_empty(),
+        "source embedding fingerprint is empty"
+    );
+    anyhow::ensure!(
+        !to.trim().is_empty(),
+        "target embedding fingerprint is empty"
+    );
+    anyhow::ensure!(
+        from != to,
+        "source and target embedding generations are identical"
+    );
+    Ok(())
+}
+
+/// Fails unless `from` is the embedding generation stored in the index.
+fn ensure_current_generation(connection: &Connection, from: &str, operation: &str) -> Result<()> {
+    let current: Option<String> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key='embedding_fingerprint'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(current) = current else {
+        bail!(
+            "the index has no embedding generation; initialize it with the configured provider first"
+        );
+    };
+    anyhow::ensure!(
+        current == from,
+        "embedding generation changed while preparing {operation} (expected: {from}; actual: {current})"
+    );
+    Ok(())
 }

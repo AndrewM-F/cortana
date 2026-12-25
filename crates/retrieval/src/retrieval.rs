@@ -70,26 +70,6 @@ impl RetrievalOutcome {
     }
 }
 
-pub async fn retrieve(
-    store: &Store,
-    embedder: &Arc<dyn Embedder>,
-    query: &str,
-    project: Option<&str>,
-    source: Option<&str>,
-    limit: usize,
-) -> Result<Vec<Evidence>> {
-    retrieve_scoped(
-        store,
-        embedder,
-        query,
-        project,
-        source,
-        limit,
-        &["*".into()],
-    )
-    .await
-}
-
 pub async fn retrieve_scoped(
     store: &Store,
     embedder: &Arc<dyn Embedder>,
@@ -532,38 +512,6 @@ async fn finish_model_reranking(
     outcome.evidence.truncate(limit);
     outcome.diagnostics.returned = outcome.evidence.len();
     Ok(outcome)
-}
-
-/// Like [`retrieve_scoped_with_status_tuned`], but the query embedding gets
-/// at most `embedding_budget`. A caller with a hard deadline (the add-on
-/// local lane) passes part of its remaining time so a missing or slow
-/// embedding service degrades to lexical retrieval instead of using up the
-/// whole deadline.
-#[allow(clippy::too_many_arguments)]
-pub async fn retrieve_scoped_within(
-    store: &Store,
-    embedder: &Arc<dyn Embedder>,
-    query: &str,
-    project: Option<&str>,
-    source: Option<&str>,
-    limit: usize,
-    principal_acl: &[String],
-    tuning: RetrievalTuning,
-    embedding_budget: Duration,
-) -> Result<RetrievalOutcome> {
-    retrieve_with_timeout_status(
-        store,
-        embedder,
-        query,
-        project,
-        source,
-        limit,
-        embedding_budget.min(INTERACTIVE_EMBEDDING_TIMEOUT),
-        principal_acl,
-        tuning,
-        false,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
