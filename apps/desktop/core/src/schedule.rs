@@ -33,11 +33,16 @@ impl Default for ScheduleSettings {
 
 /// Read the service schedule kept next to `config_path`; defaults when absent.
 pub fn load(config_path: &Path) -> Result<ScheduleSettings, String> {
+    Ok(load_saved(config_path)?.unwrap_or_default())
+}
+
+/// The service schedule the owner saved, if there is one.
+pub fn load_saved(config_path: &Path) -> Result<Option<ScheduleSettings>, String> {
     let path = schedule_path(config_path)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ScheduleSettings::default());
+            return Ok(None);
         }
         Err(error) => return Err(format!("inspect service schedule: {error}")),
     };
@@ -58,7 +63,7 @@ pub fn load(config_path: &Path) -> Result<ScheduleSettings, String> {
     let settings: ScheduleSettings =
         toml::from_str(&body).map_err(|error| format!("parse service schedule: {error}"))?;
     validate(&settings)?;
-    Ok(settings)
+    Ok(Some(settings))
 }
 
 pub fn save(config_path: &Path, settings: ScheduleSettings) -> Result<ScheduleSettings, String> {

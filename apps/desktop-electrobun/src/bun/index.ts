@@ -39,6 +39,7 @@ import {
   connectorWorkspace,
   createBridge,
   reconcileConnectors,
+  refreshServices,
 } from './bridge'
 import { packagedChangelog } from './changelog'
 import { registerPickerServices } from './desktop-pickers'
@@ -297,6 +298,12 @@ try {
   throw error
 }
 host.window.on('close', () => void stopBackground())
+// After the window is up, so a service that restarts never delays it. A smoke
+// run must leave the computer's services alone. Linux only: the definitions of
+// macOS and Windows are the same as in 0.96, and replacing them there has not
+// been tried on a real computer yet.
+if (!smoke && process.platform === 'linux')
+  void refreshServices(bridge, (line) => console.error(line))
 
 if (smoke) {
   console.log(`${SMOKE_STAGE_PREFIX}window`)

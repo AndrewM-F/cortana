@@ -150,9 +150,12 @@ fn launch() -> Result<()> {
     // stop services and status polls stay cheap. They need no async runtime
     // either, so a polled status never starts its worker threads.
     if let Some(Command::Service { action }) = cli.command.as_ref()
-        && !matches!(action, ServiceAction::Install { .. })
+        && !matches!(
+            action,
+            ServiceAction::Install { .. } | ServiceAction::Refresh { .. }
+        )
     {
-        return manage_installed_service(action);
+        return manage_installed_service(action, cli.config.as_deref());
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
