@@ -162,7 +162,9 @@ export function BrainDocumentView(props: {
           </div>
           <div class="document-labels" aria-label="Document security and provenance">
             <Badge variant="outline">Workspace: {props.document.project}</Badge>
-            <Badge variant="outline">Source ID: {props.document.source_id}</Badge>
+            <Badge variant="outline" class="max-w-full">
+              <span class="truncate">Source ID: {props.document.source_id}</span>
+            </Badge>
             <For each={props.document.acl.length ? props.document.acl : ['public']}>
               {(label) => <Badge variant="outline">ACL: {label}</Badge>}
             </For>
@@ -198,7 +200,7 @@ export function BrainDocumentView(props: {
           <Separator class="my-6" />
           <div class="canonical-content">
             <For each={props.document.content.split(/\n{2,}/)}>
-              {(paragraph) => <Text>{paragraph}</Text>}
+              {(paragraph) => <Text dir="auto">{paragraph}</Text>}
             </For>
           </div>
           <Show when={props.document.truncated}>
@@ -377,7 +379,7 @@ export function DocumentView(props: {
           <Separator class="my-6" />
           <div id="passage" class="canonical-content">
             <For each={props.active.content.split(/\n{2,}/)}>
-              {(paragraph) => <Text>{paragraph}</Text>}
+              {(paragraph) => <Text dir="auto">{paragraph}</Text>}
             </For>
           </div>
           <Show when={evidenceDocumentId(props.active)}>

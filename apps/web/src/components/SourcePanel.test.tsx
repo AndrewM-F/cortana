@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, jest, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, within } from '../test/render'
 import { createSignal, flush } from 'solid-js'
 import { Bot, Code2, Cloud, Database, GitBranch, MessageCircle } from '@lucide/solid'
@@ -350,6 +350,8 @@ test('source metadata covers every configured kind and keeps legacy fallbacks', 
     'gmail',
     'google-calendar',
     'github',
+    'gitlab',
+    'gitlab-activity',
     'slack',
     'discord',
     'website',
@@ -614,6 +616,37 @@ test('active source jobs expose a cancellation control in the source panel', () 
     })
   )
   expect(cancelled).toBe('source-1-1')
+})
+test('the elapsed time of an active source job keeps counting', () => {
+  jest.useFakeTimers()
+  try {
+    jest.setSystemTime(new Date('2026-10-23T00:00:10Z'))
+    const job: DesktopSourceJob = {
+      id: 'source-1-1',
+      operation: 'validation',
+      source: 'work-code',
+      kind: 'filesystem',
+      project: 'work',
+      acl: ['work'],
+      status: 'running',
+      summary: '',
+      log: '',
+      started_at_unix_seconds: Date.parse('2026-10-23T00:00:00Z') / 1000,
+      completed_at_unix_seconds: null,
+      exit_code: null,
+      retryable: false,
+      writes_indexed_data: false,
+      budget: null,
+    }
+    render(() => <SourcePanel {...basePanelProps} jobs={[job]} />)
+    expect(screen.getByText(/running · 10s \//)).toBeTruthy()
+    jest.advanceTimersByTime(5000)
+    flush()
+    expect(screen.getByText(/running · 15s \//)).toBeTruthy()
+  } finally {
+    cleanup()
+    jest.useRealTimers()
+  }
 })
 const explorerDocs: BrainDocumentSummary[] = [
   {

@@ -2,7 +2,9 @@ import hashlib
 import io
 import json
 import shutil
+import socket
 import tarfile
+import threading
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -149,10 +151,32 @@ def test_download_reuses_only_hash_verified_cache(tmp_path: Path) -> None:
     assert path.read_bytes() == body
     assert _download(pin, tmp_path / "cache", fetch=fetch) == path
     assert len(calls) == 1
-    path.write_bytes(b"damaged cache")
-    with pytest.raises(ValueError):
-        _download(pin, tmp_path / "cache", fetch=fetch)
-    assert len(calls) == 1
+    # A copy damaged after it was stored (power loss, disk error) is never used
+    # and must not block every later install: it is downloaded again.
+    for damaged in [b"", b"damaged cache", body[::-1], body + b"longer than its pin"]:
+        path.write_bytes(damaged)
+        calls.clear()
+        assert _download(pin, tmp_path / "cache", fetch=fetch) == path
+        assert path.read_bytes() == body
+        assert len(calls) == 1
+
+
+def test_download_refuses_a_cached_archive_that_is_not_a_regular_file(tmp_path: Path) -> None:
+    body = b"synthetic publisher archive"
+    pin = Archive(
+        "runtime.tar.gz",
+        "https://example.invalid/runtime",
+        len(body),
+        hashlib.sha256(body).hexdigest(),
+    )
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    target = tmp_path / "elsewhere"
+    target.write_bytes(b"not the archive")
+    (cache / f"{pin.sha256}-{pin.name}").symlink_to(target)
+    with pytest.raises(ValueError, match="regular file"):
+        _download(pin, cache, fetch=lambda *a, **kw: io.BytesIO(body))
+    assert target.read_bytes() == b"not the archive"
 
 
 @pytest.mark.parametrize("body", [b"short", b"wrong hash", b"oversized archive"])
@@ -235,6 +259,14 @@ def test_install_publishes_only_after_frozen_wheel_sync_and_health_check(
     monkeypatch.setenv("UV_INDEX_URL", "https://example.invalid/simple")
     monkeypatch.setenv("UV_EXCLUDE_NEWER", "0 days")
     monkeypatch.setenv("HF_TOKEN", "synthetic-user-credential")
+    monkeypatch.setenv("UV_INSECURE_HOST", "example.invalid")
+    monkeypatch.setenv("SSL_CERT_FILE", "/synthetic/company-ca.pem")
+    proxies = {
+        "HTTPS_PROXY": "http://person:synthetic-password@proxy.test:3128",
+        "no_proxy": "intranet.test",
+    }
+    for name, value in proxies.items():
+        monkeypatch.setenv(name, value)
     plan, execute, fetch, calls = install_fixture(tmp_path, monkeypatch)
     result = runtime.install_environment(
         plan,
@@ -252,9 +284,44 @@ def test_install_publishes_only_after_frozen_wheel_sync_and_health_check(
     sync = next(args for args, options in calls if "sync" in args)
     assert {"--frozen", "--no-build", "--no-python-downloads", "--no-install-project"} <= set(sync)
     assert all(
-        not {"PYTHONPATH", "UV_INDEX_URL", "HF_TOKEN"}.intersection(options["env"])
+        not {"PYTHONPATH", "UV_INDEX_URL", "HF_TOKEN", "UV_INSECURE_HOST"}.intersection(
+            options["env"]
+        )
         for args, options in calls
     )
+    # uv must trust the certificates this computer trusts, or a network that
+    # inspects TLS stops the install.
+    assert all(options["env"].get("UV_SYSTEM_CERTS") == "1" for _, options in calls)
+    assert all(
+        options["env"].get("SSL_CERT_FILE") == "/synthetic/company-ca.pem" for _, options in calls
+    )
+    # Only the step that downloads needs the proxy, whose address can hold a password.
+    for args, options in calls:
+        assert (proxies.items() <= options["env"].items()) == ("sync" in args)
+        assert ("HTTPS_PROXY" in options["env"]) == ("sync" in args)
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "ALL_PROXY"])
+def test_archives_are_downloaded_through_the_configured_proxy(name: str, monkeypatch) -> None:
+    for scheme in ("https", "http", "all", "no"):
+        monkeypatch.delenv(f"{scheme}_proxy", raising=False)
+        monkeypatch.delenv(f"{scheme}_proxy".upper(), raising=False)
+    asked = []
+    with socket.create_server(("127.0.0.1", 0)) as proxy:
+
+        def refuse() -> None:
+            connection, _ = proxy.accept()
+            with connection:
+                asked.append(connection.recv(4096).split(b"\r\n")[0])
+                connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+
+        thread = threading.Thread(target=refuse, daemon=True)
+        thread.start()
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.getsockname()[1]}")
+        with pytest.raises(OSError):
+            runtime._open_archive("https://archives.invalid/uv.tar.gz", timeout=5)
+        thread.join(timeout=5)
+    assert [line.rsplit(b" ", 1)[0] for line in asked] == [b"CONNECT archives.invalid:443"]
 
 
 def test_failed_wheel_install_leaves_no_activatable_environment(
@@ -652,3 +719,67 @@ def test_managed_cache_refuses_to_claim_an_existing_unmarked_directory(tmp_path,
     assert sentinel.read_text() == "preserve unowned cache data"
     assert not (cache / ".cortana-cache.json").exists()
     assert not (root / plan.approval_digest).exists()
+
+
+def test_install_removes_what_a_killed_install_of_another_version_left(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan, execute, fetch, _calls = install_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "managed"
+
+    def pending(name: str, digest: str) -> Path:
+        directory = root / name
+        directory.mkdir(parents=True)
+        (directory / ".install-pending.json").write_text(
+            json.dumps(
+                {"contract_version": "cortana.python-runtime-pending.v1", "plan_digest": digest}
+            )
+        )
+        (directory / "half-installed-wheel").write_text("gigabytes of it")
+        return directory
+
+    abandoned = pending("a" * 64, "a" * 64)
+    unpublished = pending(f".runtime-pending-{'b' * 32}-x1y2z3a4", "c" * 64)
+    unmarked = root / ".runtime-pending-x1y2z3a4"
+    unmarked.mkdir()
+    # Not left by an install, or finished by one: none of these may go.
+    renamed = pending("d" * 64, "e" * 64)
+    installed = pending("f" * 64, "f" * 64)
+    (installed / ".cortana-runtime.json").write_text("{}")
+    unknown = root / ("0" * 64)
+    unknown.mkdir()
+    notes = root / ".runtime-pending-notes.txt"
+    notes.write_text("someone's file")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = root / f".runtime-pending-{'9' * 32}-x1y2z3a4"
+    link.symlink_to(elsewhere)
+
+    runtime.install_environment(
+        plan, root, accepted_digest=plan.approval_digest, execute=execute, fetch=fetch
+    )
+    assert not abandoned.exists()
+    assert not unpublished.exists()
+    assert not unmarked.exists()
+    for kept in [renamed, installed, unknown, notes, elsewhere]:
+        assert kept.exists(), kept.name
+    assert link.is_symlink()
+
+
+def test_large_downloads_get_hours_not_minutes(tmp_path: Path, monkeypatch) -> None:
+    plan, execute, fetch, calls = install_fixture(tmp_path, monkeypatch)
+    runtime.install_environment(
+        plan,
+        tmp_path / "managed",
+        accepted_digest=plan.approval_digest,
+        execute=execute,
+        fetch=fetch,
+    )
+    timeouts = {
+        "sync" if "sync" in arguments else "other": options["timeout"]
+        for arguments, options in calls
+        if "sync" in arguments or "venv" in arguments
+    }
+    # The CUDA wheels are over 3 GB: two hours at 4 Mbit/s.
+    assert timeouts["sync"] >= 2 * 60 * 60
+    assert timeouts["other"] <= 600

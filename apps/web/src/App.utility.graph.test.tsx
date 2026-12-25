@@ -1098,3 +1098,38 @@ test('timeline order controls navigate to the selected evidence entry', async ()
     })
   ).toBeTruthy()
 })
+
+const focusWorkCodeSource = async () => {
+  fireEvent.click(railButton('Graph'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Focus source: work-code' }))
+  await screen.findByText('Choose a document')
+}
+test('focusing the source already in scope from the graph reloads its document list', async () => {
+  let listReads = 0
+  state.getDocuments = () => {
+    listReads += 1
+    return Promise.reject(new Error('Document list failed (502)'))
+  }
+  state.graph = {
+    nodes: [
+      {
+        id: 'source:work-code',
+        kind: 'source',
+        label: 'work-code',
+        project: 'work',
+        source: 'work-code',
+        document_id: null,
+      },
+    ],
+    edges: [],
+    next_cursor: null,
+  }
+  await renderApp()
+  await focusWorkCodeSource()
+  await screen.findByText('Document list failed (502)')
+  const before = listReads
+  await focusWorkCodeSource()
+  await waitFor(() => expect(listReads).toBe(before + 1))
+  await screen.findByText('Document list failed (502)')
+  expect(screen.queryByText('Loading documents…')).toBeNull()
+})

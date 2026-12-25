@@ -9573,3 +9573,360 @@ fn vector_cache_is_released_after_the_idle_period() {
         .expect("search");
     assert!(store.vector_cache.is_loaded());
 }
+
+#[test]
+fn memory_recall_finds_punctuated_words() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let cases = [
+        ("docker-compose", "Start the stack with docker-compose up"),
+        ("node.js", "The gateway runs on Node.js"),
+        ("ops@example.com", "Send alerts to ops@example.com"),
+        ("v1.2.3", "Pinned at v1.2.3 until spring"),
+        ("don't", "Please don't restart the queue"),
+        ("src/main.rs", "Entry point is src/main.rs"),
+    ];
+    for (index, (_, content)) in cases.iter().enumerate() {
+        store
+            .remember(&fts_memory_input(
+                &format!("Fact {index}"),
+                content,
+                &format!("fact-{index}"),
+            ))
+            .expect("remember");
+    }
+    for (query, content) in cases {
+        let results = store
+            .recall_memories(query, None, None, 10, &["*".into()])
+            .expect("recall");
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.memory.content.as_str())
+                .collect::<Vec<_>>(),
+            [content],
+            "query {query}"
+        );
+        assert!(
+            results[0].relevance_score > 0.55,
+            "query {query} scored {}",
+            results[0].relevance_score
+        );
+    }
+}
+
+#[test]
+fn memory_recall_scores_do_not_depend_on_query_case() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store
+        .remember(&fts_memory_input("Gateway", "The Gateway uses Redis", "gw"))
+        .expect("remember");
+    let score = |query: &str| {
+        store
+            .recall_memories(query, None, None, 1, &["*".into()])
+            .expect("recall")[0]
+            .relevance_score
+    };
+    assert!((score("Gateway Redis") - score("gateway redis")).abs() < 0.001);
+}
+
+#[test]
+fn writes_wait_for_another_process_holding_the_write_lock() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    let store = Store::open(&path).expect("open store");
+    let other = Connection::open(&path).expect("second process connection");
+    other
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO meta(key,value) VALUES('other','1');")
+        .expect("hold the write lock");
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").expect("release the lock");
+    });
+    store
+        .remember(&fts_memory_input("Busy", "Waits for the lock", "busy"))
+        .expect("remember waits for the writer");
+    holder.join().expect("lock holder");
+}
+
+#[test]
+fn document_and_candidate_filters_ignore_case_beyond_ascii() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut accented = document("uber", "body");
+    accented.title = "Über ÉTÉ".into();
+    store
+        .upsert(&accented, &[("body".into(), vec![1.0])])
+        .expect("insert document");
+    let mut candidate = candidate_input("work", Some("uber"));
+    candidate.title = "Über ÉTÉ".into();
+    store
+        .propose_memory_candidate(&candidate, "agent-a", &["work".into()], false)
+        .expect("candidate");
+    for query in ["über", "Über", "été"] {
+        let page = store
+            .list_documents_scoped(None, None, Some(query), None, 10, &["*".into()])
+            .expect("browse");
+        assert_eq!(page.documents.len(), 1, "documents for {query}");
+        let reviews = store
+            .list_memory_candidate_reviews(
+                None,
+                None,
+                None,
+                10,
+                "agent-a",
+                &["work".into()],
+                false,
+                Some(query),
+                None,
+            )
+            .expect("candidate reviews");
+        assert_eq!(reviews.candidates.len(), 1, "candidates for {query}");
+    }
+}
+
+#[test]
+fn lexical_search_ignores_standalone_punctuation() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    for (id, content) in [
+        ("weak", "alpha alpha alpha"),
+        (
+            "exact",
+            "alpha then a much longer body that also mentions omega once",
+        ),
+    ] {
+        store
+            .upsert(&document(id, content), &[(content.into(), vec![1.0])])
+            .expect("insert document");
+    }
+    let ids = |query: &str| {
+        store
+            .lexical_ids_scoped(query, None, None, 10, &["*".into()])
+            .expect("lexical search")
+    };
+    let expected = ids("alpha omega");
+    assert_eq!(ids("alpha - omega"), expected);
+    assert_eq!(ids("alpha ... omega"), expected);
+    assert_eq!(ids("- alpha omega"), expected);
+    assert_eq!(ids("alpha omega al\0pha"), expected);
+    assert!(ids("-").is_empty());
+}
+
+/// Every table that still holds `text`, search tables included.
+fn tables_holding(store: &Store, text: &str) -> Vec<String> {
+    let connection = store.connection.lock().expect("store lock");
+    let tables = connection
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+        .expect("schema")
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("tables")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("table names");
+    tables
+        .into_iter()
+        .filter(|table| {
+            let mut statement = connection
+                .prepare(&format!("SELECT * FROM \"{table}\""))
+                .expect("read table");
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).expect("rows");
+            while let Some(row) = rows.next().expect("row") {
+                for column in 0..columns {
+                    use rusqlite::types::ValueRef;
+                    if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) =
+                        row.get_ref(column).expect("value")
+                        && bytes
+                            .windows(text.len())
+                            .any(|part| part.eq_ignore_ascii_case(text.as_bytes()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+#[test]
+fn forgetting_a_memory_removes_its_text_everywhere_even_after_it_was_replaced() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let owner_acl = ["*".to_string()];
+    let mut input = candidate_input("work", None);
+    input.title = "Door code".into();
+    input.content = "The side entrance opens with quokkaword".into();
+    input.provenance = serde_json::json!({"quote": "quokkaword"});
+    let candidate = store
+        .propose_memory_candidate(&input, "owner", &owner_acl, true)
+        .expect("candidate");
+    let policy = crate::consolidation::ConsolidationPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let id = store
+        .consolidate_memory_candidate(&candidate.id, &policy, "owner", &owner_acl, true, true)
+        .expect("approve")
+        .memory_id
+        .expect("memory");
+    store
+        .remember(&crate::memory::MemoryInput {
+            kind: "semantic".into(),
+            project: "work".into(),
+            title: "Door code".into(),
+            content: "The side entrance is closed".into(),
+            source: "test".into(),
+            source_id: String::new(),
+            dedupe_key: None,
+            confidence: 0.8,
+            importance: 0.5,
+            acl: vec!["work".into()],
+            provenance: serde_json::json!({}),
+            supersedes_id: Some(id.clone()),
+            valid_until: None,
+        })
+        .expect("replacement");
+    assert_eq!(
+        store.memory(&id).expect("read").expect("old").status,
+        "superseded"
+    );
+
+    assert!(store.forget_memory(&id).expect("forget"));
+
+    let forgotten = store.memory(&id).expect("read").expect("tombstone");
+    assert_eq!(forgotten.status, "retracted");
+    assert_eq!(tables_holding(&store, "quokkaword"), Vec::<String>::new());
+    // The decision stays on record, without the text it was about.
+    let kept = store
+        .memory_candidate(&candidate.id)
+        .expect("read")
+        .expect("candidate");
+    assert_eq!(
+        (kept.status.as_str(), kept.content.as_str()),
+        ("accepted", "")
+    );
+    assert!(!store.forget_memory(&id).expect("repeat"));
+}
+
+#[test]
+fn an_answer_cached_before_the_clock_went_back_is_not_fresh() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    store.cache_query("key", "answer", 10).expect("cache");
+    assert_eq!(
+        store.cached_query("key", 60).expect("fresh").as_deref(),
+        Some("answer")
+    );
+    store
+        .connection
+        .lock()
+        .expect("store lock")
+        .execute(
+            "UPDATE query_cache SET created_at=?1",
+            [(Utc::now() + Duration::days(30)).to_rfc3339()],
+        )
+        .expect("move the clock");
+    assert_eq!(store.cached_query("key", 60).expect("lookup"), None);
+}
+
+#[test]
+fn a_file_whose_parse_ran_out_of_time_gets_its_symbols_at_the_next_sync() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut code = document("src/lib.rs", "pub fn slow_to_parse() {}\n");
+    code.metadata = serde_json::json!({"code": {"repository_id": "repo"}});
+    store
+        .upsert(&code, &[("pub fn slow_to_parse() {}".into(), vec![1.0])])
+        .expect("ingest");
+    // What a busy machine leaves behind: no symbols, for this very content.
+    store
+        .connection
+        .lock()
+        .expect("store lock")
+        .execute(
+            "UPDATE code_indexes SET status='timedout',
+               output_json=json_set(output_json,'$.status','timed_out','$.symbols',json('[]'))",
+            [],
+        )
+        .expect("time out");
+    let symbols = || {
+        store
+            .search_code_symbols(
+                "slow_to_parse",
+                Some("demo"),
+                None,
+                &Default::default(),
+                &["*".into()],
+                5,
+            )
+            .expect("symbols")
+            .len()
+    };
+    assert_eq!(symbols(), 0);
+
+    store.refresh_timestamp(&code).expect("next sync");
+
+    assert_eq!(symbols(), 1);
+}
+
+#[test]
+fn an_edit_made_while_a_candidate_is_approved_is_what_gets_remembered() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let owner_acl = ["*".to_string()];
+    let read = store
+        .propose_memory_candidate(&candidate_input("work", None), "owner", &owner_acl, true)
+        .expect("candidate");
+    let policy = crate::consolidation::ConsolidationPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    store
+        .edit_memory_candidate_scoped(
+            &read.id,
+            "Corrected",
+            "The corrected statement",
+            "owner",
+            &owner_acl,
+            true,
+        )
+        .expect("edit")
+        .expect("pending");
+    // The approval had read the candidate just before that edit.
+    let stale = store
+        .consolidate_loaded_memory_candidate(&read, &policy, "owner", &owner_acl, true, true, false)
+        .expect("approve");
+    assert!(stale.is_none());
+    assert_eq!(store.memory_stats().expect("stats").total, 0);
+
+    let memory = store
+        .consolidate_memory_candidate(&read.id, &policy, "owner", &owner_acl, true, true)
+        .expect("approve")
+        .memory_id
+        .expect("memory");
+    assert_eq!(
+        store
+            .memory(&memory)
+            .expect("read")
+            .expect("memory")
+            .content,
+        "The corrected statement"
+    );
+}
+
+#[test]
+fn an_integrity_check_does_not_mistake_a_new_write_for_damage() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let write = |name: &str| {
+        store
+            .upsert(&document(name, "body"), &[("body".into(), vec![1.0])])
+            .expect("write");
+    };
+    write("one");
+    store.integrity_check().expect("an intact database");
+    write("two");
+    store.integrity_check().expect("an intact database");
+}

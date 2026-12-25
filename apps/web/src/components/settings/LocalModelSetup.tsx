@@ -1,8 +1,9 @@
+import { errorMessage } from '../../lib/errorMessage'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { SettingsSection } from '@adea-ai/ui/components/composites/settings'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
-import { For, Show, createSignal, onCleanup } from 'solid-js'
+import { For, Show, createSignal, onCleanup, onSettled } from 'solid-js'
 import {
   getDesktopInstaller,
   invokeDesktop,
@@ -10,6 +11,7 @@ import {
   openDesktopUrl,
 } from '../../api/api'
 import { cancelDesktopInstaller } from '../../api/settingsApi'
+import { retryDelay } from '../../pollIntervals'
 import type { DesktopInstallJob } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'
 
@@ -37,6 +39,12 @@ const supported = ({ embedding, reranker }: Stack) =>
   ['cpu', 'metal'].includes(embedding.backend) &&
   reranker.runtime === 'sentence-transformers' &&
   reranker.backend === 'cpu'
+
+/**
+ * The installation this section last saw running. The desktop finishes it even when the
+ * section closes, and refuses another one until then.
+ */
+let unfinished: DesktopInstallJob | null = null
 
 export default function LocalModelSetup(props: {
   dirty: boolean
@@ -66,8 +74,8 @@ export default function LocalModelSetup(props: {
     return stacks.length ? stacks : fallback && supported(fallback) ? [fallback] : []
   }
 
-  async function run(work: () => Promise<void>) {
-    if (active || props.dirty) return
+  async function run(work: () => Promise<void>, evenWhileDirty = false) {
+    if (active || (props.dirty && !evenWhileDirty)) return
     active = true
     setBusy(true)
     setError('')
@@ -75,7 +83,10 @@ export default function LocalModelSetup(props: {
     try {
       await work()
     } catch (caught) {
-      if (alive) setError(caught instanceof Error ? caught.message : 'Local model setup failed.')
+      if (alive) {
+        setMessage('')
+        setError(errorMessage(caught, 'Local model setup failed.'))
+      }
     } finally {
       active = false
       if (alive) {
@@ -87,18 +98,49 @@ export default function LocalModelSetup(props: {
 
   async function installer(command: string, args: Record<string, unknown>) {
     if (!alive) throw new Error('Setup closed.')
-    let current = await invokeDesktopInstallerJob(command, { ...args, approved: true })
+    await follow(await invokeDesktopInstallerJob(command, { ...args, approved: true }))
+  }
+
+  async function follow(started: DesktopInstallJob) {
+    let current = started
+    let failedReads = 0
+    unfinished = current
     while (current.status === 'running' || current.status === 'cancelling') {
       if (!alive) throw new Error('Setup closed.')
       setJob(current)
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      await new Promise((resolve) => setTimeout(resolve, retryDelay(500, failedReads)))
       if (!alive) throw new Error('Setup closed.')
-      current = await getDesktopInstaller(current.id)
+      try {
+        current = await getDesktopInstaller(current.id)
+        if (failedReads) setError('')
+        failedReads = 0
+      } catch (caught) {
+        // One failed read does not end the installation, and it can still be cancelled.
+        // Only a job the desktop no longer holds has nothing left to follow.
+        const failure = errorMessage(caught, 'Installation status unavailable')
+        if (failure.includes('was not found')) {
+          unfinished = null
+          throw caught
+        }
+        failedReads += 1
+        if (alive) setError(failure)
+      }
     }
+    unfinished = null
     if (!alive) throw new Error('Setup closed.')
     setJob(null)
     if (current.status !== 'succeeded') throw new Error(current.log || current.summary)
   }
+
+  onSettled(() => {
+    const left = unfinished
+    if (!left) return
+    void run(async () => {
+      setMessage('Finishing the installation that was already running…')
+      await follow(left)
+      setMessage('That installation finished. Check recommended models to continue.')
+    }, true)
+  })
 
   function choose(stack: Stack | null) {
     setPair(stack)
@@ -199,22 +241,28 @@ export default function LocalModelSetup(props: {
       }
       setMessage('Checking the installed pair and the local index…')
       const plan = await invokeDesktop<ApprovalPlan>('desktop_model_activation_plan', { selection })
-      if (
-        !alive ||
-        !(await confirm('Activate these verified local models for embedding and reranking?'))
+      if (!alive) return
+      const approved = await confirm(
+        'Activate these verified local models for embedding and reranking?'
       )
+      if (!alive) return
+      if (!approved || props.dirty) {
+        setMessage('')
         return
-      if (!alive || props.dirty) return
+      }
       await invokeDesktop('desktop_model_activate', {
         selection,
         accept_plan: plan.plan_digest,
         approved: true,
       })
-      if (!alive) return
-      setStage('configured')
-      setMessage(
-        'Local models are configured. Open Services to install or restart Cortana, then add your first source.'
-      )
+      if (alive) {
+        setStage('configured')
+        setMessage(
+          'Local models are configured. Open Services to install or restart Cortana, then add your first source.'
+        )
+      }
+      // Also after the section closed: a later save would otherwise write the
+      // previous models back.
       await props.onActivated()
     })
   }

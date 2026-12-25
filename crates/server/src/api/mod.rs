@@ -6,7 +6,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -1103,7 +1103,11 @@ async fn authorize(
                 started,
             );
         }
-        return ApiError::new(StatusCode::FORBIDDEN, "query scope required".into()).into_response();
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("{required_scope} scope required"),
+        )
+        .into_response();
     }
     // Only the code routes audit here after the handler runs; every other
     // request hands its principal over without a copy.
@@ -1506,7 +1510,9 @@ pub async fn serve(
     if mode == ServeMode::PlaintextRemote && !socket.ip().is_loopback() {
         tracing::warn!(%socket, "serving unencrypted HTTP on a non-loopback address by explicit override");
     }
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address}"))?;
     // Audit rows are buffered in memory; background tasks can keep a store
     // handle alive past shutdown, so flush explicitly once serving stops.
     let store = state.store.clone();

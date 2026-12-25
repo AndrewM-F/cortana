@@ -384,27 +384,22 @@ pub(crate) fn manage_memory(config: &Config, store: &Store, action: &MemoryActio
                 limit,
             } => {
                 let export = matches!(action, MemoryCandidateAction::Export { .. });
-                let result = if export {
-                    store.export_memory_candidates(
-                        project.as_deref(),
-                        observation_kind.as_deref(),
-                        scope.as_deref(),
-                        *limit,
-                        "owner",
-                        &["*".into()],
-                        true,
-                    )
+                let ceiling = if export {
+                    cortana::observation::MAX_CANDIDATE_EXPORT_LIMIT
                 } else {
-                    store.list_memory_candidates(
+                    cortana::observation::MAX_CANDIDATE_LIST_LIMIT
+                };
+                let result = store
+                    .export_memory_candidates_page(
                         project.as_deref(),
                         observation_kind.as_deref(),
                         scope.as_deref(),
-                        *limit,
+                        limit.unwrap_or(ceiling).min(ceiling),
                         "owner",
                         &["*".into()],
                         true,
                     )
-                };
+                    .and_then(|page| requested_candidates(page, *limit));
                 match result {
                     Ok(candidates) => {
                         record_cli_memory_audit(
@@ -605,6 +600,20 @@ fn record_cli_memory_audit(
     ) {
         tracing::warn!(%error, "CLI memory audit write failed");
     }
+}
+
+/// The rows of a candidate page. A page that holds as many rows as the person
+/// asked for is complete; any other page cut short by the row or byte ceiling
+/// is an error, because the printed array cannot say that rows are missing.
+fn requested_candidates(
+    page: cortana::store::BoundedMemoryCandidates<cortana::observation::ObservationCandidate>,
+    requested: Option<usize>,
+) -> Result<Vec<cortana::observation::ObservationCandidate>> {
+    anyhow::ensure!(
+        !page.truncated || requested.is_some_and(|limit| page.candidates.len() >= limit),
+        "more memory candidates match than one command can print; pass a smaller --limit or narrow the project or scope filter"
+    );
+    Ok(page.candidates)
 }
 
 pub(super) fn write_bounded_candidate_json<W: Write, T: serde::Serialize>(

@@ -5,6 +5,12 @@ import { type SettingsSectionProps } from './settingsSectionProps'
 import { FieldGroup, NumberField } from '@adea-ai/ui/components/ui/field'
 import { SettingsSection } from '@adea-ai/ui/components/composites/settings'
 
+/**
+ * The desktop keeps scores in single precision, so 0.7 arrives as 0.699999988079071. That
+ * reads oddly and is off the field's 0.05 grid, which makes the browser refuse to save.
+ */
+const score = (value: number) => Number(value.toPrecision(7))
+
 export function NativeMemorySection(
   incoming: SettingsSectionProps & {
     settings: DesktopSettings
@@ -45,7 +51,7 @@ export function NativeMemorySection(
           min={0}
           max={1}
           step={0.05}
-          value={props.settings.memory.default_confidence}
+          value={score(props.settings.memory.default_confidence)}
           onChange={(default_confidence) => change({ default_confidence })}
         />
         <NumberField
@@ -54,7 +60,7 @@ export function NativeMemorySection(
           min={0}
           max={1}
           step={0.05}
-          value={props.settings.memory.default_importance}
+          value={score(props.settings.memory.default_importance)}
           onChange={(default_importance) => change({ default_importance })}
         />
       </FieldGroup>

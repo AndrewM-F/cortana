@@ -27,7 +27,7 @@ pub const CODE_INDEX_CONTRACT_VERSION: &str = "cortana.code-index.v1";
 pub const BOUNDED_PARSER_VERSION: &str = "cortana.bounded-parser.v2";
 /// Symbols from tree-sitter syntax trees for Rust, Python, TypeScript, JavaScript and Go, with
 /// the bounded line rules for other languages and for files no tree fits the budgets of.
-pub const TREE_SITTER_PARSER_VERSION: &str = "cortana.tree-sitter-parser.v1";
+pub const TREE_SITTER_PARSER_VERSION: &str = "cortana.tree-sitter-parser.v2";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct RepositoryIdentity {
@@ -133,7 +133,14 @@ pub fn inspect_repository(root: &Path) -> Result<RepositoryIdentity> {
     let branch = git(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let commit_sha = git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
     let shallow = probe_lines[1] == "true";
-    let worktree = probe_lines[2] != probe_lines[3];
+    // Git may print one of the two as absolute and the other as relative.
+    let resolved = |line: &str| {
+        repo_root
+            .join(line)
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.join(line))
+    };
+    let worktree = resolved(&probe_lines[2]) != resolved(&probe_lines[3]);
     let default_branch = default_branch(repo_root);
     let local_identity = repo_root
         .canonicalize()
@@ -156,7 +163,8 @@ pub fn inspect_repository(root: &Path) -> Result<RepositoryIdentity> {
         detached: branch.is_none(),
         shallow,
         worktree,
-        submodule: repo_root.join(".git").is_file(),
+        // A linked worktree has a `.git` file too.
+        submodule: !worktree && repo_root.join(".git").is_file(),
         git_available: true,
         observed_at: Utc::now(),
     })
@@ -913,7 +921,7 @@ fn parse_with(
         let bare = line.trim_end_matches(['\r', '\n']);
         let trimmed = bare.trim_start();
         let indent = bare.len() - trimmed.len();
-        while containers.last().is_some_and(|(level, _)| *level >= indent) {
+        while !trimmed.is_empty() && containers.last().is_some_and(|(level, _)| *level >= indent) {
             containers.pop();
         }
         if is_doc_comment(trimmed, language) {
@@ -1048,6 +1056,7 @@ fn parse_with(
         }
         offset += line.len();
     }
+    let exact_spans = tree_symbols.is_some();
     if let Some(tree_symbols) = tree_symbols {
         for symbol in tree_symbols {
             if output.symbols.len() >= max_symbols {
@@ -1215,15 +1224,41 @@ fn parse_with(
         }
     }
     // Resolve only exact, unique identifier calls. Unknown and duplicate targets stay explicit.
-    // Symbols are emitted in source order, so the owner of a line (the last
-    // symbol starting at or before it) is found by binary search instead of
-    // a reverse scan of every symbol per line.
+    // Symbols are emitted in source order, so the owner of a position (the innermost symbol
+    // around it) is found by binary search and a climb through the enclosing symbols. Line rules
+    // know only where a symbol starts, so there the last one started owns the position.
     let symbol_starts = output
         .symbols
         .iter()
         .map(|symbol| symbol.span.start_byte)
         .collect::<Vec<_>>();
     debug_assert!(symbol_starts.is_sorted());
+    let enclosing = exact_spans.then(|| {
+        let mut parents = Vec::with_capacity(output.symbols.len());
+        let mut open = Vec::<usize>::new();
+        for (index, symbol) in output.symbols.iter().enumerate() {
+            while open
+                .last()
+                .is_some_and(|last| output.symbols[*last].span.end_byte <= symbol.span.start_byte)
+            {
+                open.pop();
+            }
+            parents.push((open.last().copied().unwrap_or(0), symbol.span.end_byte));
+            open.push(index);
+        }
+        parents
+    });
+    let owner_at = |position: usize| {
+        let mut index = symbol_starts
+            .partition_point(|start| *start <= position)
+            .saturating_sub(1);
+        if let Some(enclosing) = &enclosing {
+            while index != 0 && enclosing[index].1 <= position {
+                index = enclosing[index].0;
+            }
+        }
+        index
+    };
     let mut line_offset = 0usize;
     'relation_lines: for (line_index, line) in document.content.split_inclusive('\n').enumerate() {
         if output.relations.len() >= max_relations {
@@ -1244,22 +1279,28 @@ fn parse_with(
             }
             break 'relation_lines;
         }
-        let owner = symbol_starts
-            .partition_point(|start| *start <= line_offset)
-            .checked_sub(1)
-            .map(|index| &output.symbols[index]);
-        for token in call_tokens(line) {
+        let mut declared = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (name_offset, token) in call_sites(line, language) {
             if output.relations.len() >= max_relations {
                 output.status = ParseStatus::Partial;
                 output.diagnostics.push("relation budget exhausted".into());
                 break 'relation_lines;
             }
-            if owner.is_some_and(|symbol| {
-                symbol.name == token && symbol.span.start_line == line_index + 1
-            }) {
+            let owner_index = owner_at(line_offset + name_offset);
+            let owner = &output.symbols[owner_index];
+            // The name in a declaration is followed by its parameters, not called.
+            if owner_index != 0
+                && owner.name == token
+                && owner.span.start_line == line_index + 1
+                && declared.insert(owner_index)
+            {
                 continue;
             }
-            let candidates = declarations.get(&token);
+            if !seen.insert((owner_index, token)) {
+                continue;
+            }
+            let candidates = declarations.get(token);
             let target = candidates
                 .filter(|values| values.len() == 1)
                 .map(|values| values[0].clone());
@@ -1270,16 +1311,16 @@ fn parse_with(
                 start_line: line_index + 1,
                 end_line: line_index + 1,
             };
-            let dynamic = is_dynamic_call(line, &token);
+            let dynamic = is_dynamic_call(line, token);
             output.relations.push(relation(
                 document,
                 repo.clone(),
                 revision.clone(),
                 RelationKind::Call,
-                owner.map(|symbol| symbol.id.clone()),
-                owner.map_or(document.source_id.as_str(), |symbol| symbol.name.as_str()),
+                Some(owner.id.clone()),
+                &owner.name,
                 target.clone(),
-                token,
+                token.to_string(),
                 span,
                 if target.is_some() { 0.95 } else { 0.5 },
                 if dynamic {
@@ -1294,7 +1335,13 @@ fn parse_with(
                 dynamic,
             ));
         }
-        for (kind, target_name) in inheritance_targets(line, language) {
+        for InheritanceTarget {
+            kind,
+            name: target_name,
+            offset,
+            subject,
+        } in inheritance_targets(line, language)
+        {
             if output.relations.len() >= max_relations {
                 output.status = ParseStatus::Partial;
                 output.diagnostics.push("relation budget exhausted".into());
@@ -1305,6 +1352,11 @@ fn parse_with(
                 .filter(|values| values.len() == 1)
                 .map(|values| values[0].clone());
             let resolved = target.is_some();
+            let owner = subject
+                .and_then(|name| declarations.get(&name))
+                .filter(|values| values.len() == 1)
+                .and_then(|values| output.symbols.iter().find(|symbol| symbol.id == values[0]))
+                .unwrap_or_else(|| &output.symbols[owner_at(line_offset + offset)]);
             let span = SourceSpan {
                 start_byte: line_offset,
                 end_byte: line_offset + line.trim_end_matches(['\r', '\n']).len(),
@@ -1316,8 +1368,8 @@ fn parse_with(
                 repo.clone(),
                 revision.clone(),
                 kind,
-                owner.map(|symbol| symbol.id.clone()),
-                owner.map_or(document.source_id.as_str(), |symbol| symbol.name.as_str()),
+                Some(owner.id.clone()),
+                &owner.name,
                 target,
                 target_name,
                 span,
@@ -1718,24 +1770,136 @@ fn delimiters_balanced(content: &str, language: Language) -> bool {
     stack.is_empty()
 }
 
-fn call_tokens(line: &str) -> BTreeSet<String> {
-    let mut calls = BTreeSet::new();
+/// Keywords that can stand directly before an opening parenthesis.
+fn is_call_like_keyword(name: &str, language: Language) -> bool {
+    if matches!(name, "if" | "for" | "while" | "return" | "else" | "in") {
+        return true;
+    }
+    match language {
+        Language::Rust => matches!(
+            name,
+            "as" | "async"
+                | "break"
+                | "dyn"
+                | "fn"
+                | "impl"
+                | "let"
+                | "match"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "where"
+        ),
+        Language::Python => matches!(
+            name,
+            "and"
+                | "as"
+                | "assert"
+                | "await"
+                | "case"
+                | "def"
+                | "del"
+                | "elif"
+                | "except"
+                | "from"
+                | "import"
+                | "is"
+                | "lambda"
+                | "match"
+                | "not"
+                | "or"
+                | "raise"
+                | "with"
+                | "yield"
+        ),
+        Language::TypeScript | Language::JavaScript => matches!(
+            name,
+            "async"
+                | "await"
+                | "case"
+                | "catch"
+                | "delete"
+                | "do"
+                | "function"
+                | "keyof"
+                | "new"
+                | "of"
+                | "switch"
+                | "throw"
+                | "typeof"
+                | "void"
+                | "with"
+                | "yield"
+        ),
+        Language::Go => matches!(
+            name,
+            "case"
+                | "chan"
+                | "const"
+                | "defer"
+                | "func"
+                | "go"
+                | "import"
+                | "range"
+                | "switch"
+                | "type"
+                | "var"
+        ),
+        Language::Java | Language::Cpp | Language::Swift | Language::Ruby => matches!(
+            name,
+            "and"
+                | "case"
+                | "catch"
+                | "def"
+                | "elsif"
+                | "fun"
+                | "func"
+                | "guard"
+                | "let"
+                | "not"
+                | "or"
+                | "switch"
+                | "synchronized"
+                | "throw"
+                | "try"
+                | "unless"
+                | "until"
+                | "var"
+                | "when"
+        ),
+        Language::Unknown => false,
+    }
+}
+
+/// Every `name(` of a line, as the byte offset of the name and the name.
+fn call_sites(line: &str, language: Language) -> Vec<(usize, &str)> {
+    let mut calls = Vec::new();
+    let comment = match language {
+        Language::Python | Language::Ruby => "#",
+        _ => "//",
+    };
+    if line.trim_start().starts_with(comment) {
+        return calls;
+    }
     for (offset, character) in line.char_indices() {
         if character != '(' {
             continue;
         }
         let prefix = line[..offset].trim_end();
-        let name = prefix
-            .rsplit(|value: char| !(value.is_alphanumeric() || value == '_'))
-            .next()
-            .unwrap_or_default();
-        if !name.is_empty()
-            && !matches!(
-                name,
-                "if" | "for" | "while" | "match" | "fn" | "function" | "def"
-            )
-        {
-            calls.insert(name.to_string());
+        let Some((start, _)) = prefix
+            .char_indices()
+            .rev()
+            .take_while(|(_, value)| value.is_alphanumeric() || *value == '_')
+            .last()
+        else {
+            continue;
+        };
+        let name = &prefix[start..];
+        // `work.catch(` calls a method; `catch (` is syntax.
+        let method = prefix[..start].ends_with('.');
+        if method || !is_call_like_keyword(name, language) {
+            calls.push((start, name));
         }
     }
     calls
@@ -1748,13 +1912,22 @@ fn is_dynamic_call(line: &str, token: &str) -> bool {
     ) || line.contains(&format!("[{token}]"))
 }
 
-fn inheritance_targets(line: &str, language: Language) -> Vec<(RelationKind, String)> {
+struct InheritanceTarget {
+    kind: RelationKind,
+    name: String,
+    /// Where in the line the relation is stated; the symbol there inherits.
+    offset: usize,
+    /// The implementing type when the line names it (`impl Trait for Type`).
+    subject: Option<String>,
+}
+
+fn inheritance_targets(line: &str, language: Language) -> Vec<InheritanceTarget> {
     let mut targets = Vec::new();
     for (keyword, kind) in [
         (" extends ", RelationKind::Inheritance),
         (" implements ", RelationKind::Implementation),
     ] {
-        if let Some((_, rest)) = line.split_once(keyword) {
+        if let Some((before, rest)) = line.split_once(keyword) {
             for target in rest
                 .split([',', '{', ':'])
                 .map(str::trim)
@@ -1762,7 +1935,12 @@ fn inheritance_targets(line: &str, language: Language) -> Vec<(RelationKind, Str
             {
                 let name = target.split_whitespace().next().unwrap_or_default();
                 if !name.is_empty() {
-                    targets.push((kind.clone(), name.to_string()));
+                    targets.push(InheritanceTarget {
+                        kind: kind.clone(),
+                        name: name.to_string(),
+                        offset: before.len(),
+                        subject: None,
+                    });
                 }
             }
         }
@@ -1770,14 +1948,27 @@ fn inheritance_targets(line: &str, language: Language) -> Vec<(RelationKind, Str
     if language == Language::Rust && line.trim_start().starts_with("impl ") {
         let rest = line.trim_start().trim_start_matches("impl ");
         if let Some((interface, target)) = rest.split_once(" for ") {
-            targets.push((RelationKind::Implementation, interface.trim().to_string()));
             let target = target
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
                 .trim_matches('{');
+            targets.push(InheritanceTarget {
+                kind: RelationKind::Implementation,
+                name: interface.trim().to_string(),
+                offset: 0,
+                subject: target
+                    .split(|value: char| !(value.is_alphanumeric() || value == '_'))
+                    .next()
+                    .map(str::to_string),
+            });
             if !target.is_empty() {
-                targets.push((RelationKind::Reference, target.to_string()));
+                targets.push(InheritanceTarget {
+                    kind: RelationKind::Reference,
+                    name: target.to_string(),
+                    offset: 0,
+                    subject: None,
+                });
             }
         }
     }
@@ -2562,5 +2753,162 @@ mod tests {
                 && relation.origin == RelationOrigin::Dynamic
                 && !relation.resolved
         }));
+    }
+
+    fn tree(path: &str, content: &str) -> ParseOutput {
+        TreeSitterParser.parse(
+            &document(path, content),
+            &ParseLimits::default(),
+            &AtomicBool::new(false),
+        )
+    }
+
+    /// `(caller, callee)` names of every call relation.
+    fn calls(output: &ParseOutput) -> Vec<(&str, &str)> {
+        output
+            .relations
+            .iter()
+            .filter(|relation| relation.kind == RelationKind::Call)
+            .map(|relation| (relation.from_name.as_str(), relation.to_name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_declaration_is_not_a_call_from_the_symbol_above_it() {
+        let output = tree(
+            "src/job.rs",
+            "struct Job;\nimpl Job {\n    fn first(&self) {}\n    pub fn second(&self) {\n        self.first();\n    }\n}\n",
+        );
+        assert_eq!(calls(&output), [("second", "first")]);
+        let output = tree(
+            "src/job.ts",
+            "export function first() {}\nexport function second() { first(); }\n",
+        );
+        assert_eq!(calls(&output), [("second", "first")]);
+        let output = tree(
+            "src/Job.swift",
+            "class Job {\n  func first() {}\n  func second() {\n    first()\n  }\n}\n",
+        );
+        assert_eq!(calls(&output), [("second", "first")]);
+        // A one-line recursion is still a call.
+        let output = tree("src/lib.rs", "fn spin() { spin(); }\n");
+        assert_eq!(calls(&output), [("spin", "spin")]);
+    }
+
+    #[test]
+    fn calls_belong_to_the_symbol_that_encloses_them() {
+        let output = tree(
+            "app/run.py",
+            "def main():\n    pass\n\nif __name__ == \"__main__\":\n    main()\n",
+        );
+        assert_eq!(calls(&output), [("run", "main")]);
+        let output = tree(
+            "src/lib.rs",
+            "fn helper() {}\nfn caller() {\n    const LIMIT: usize = 3;\n    helper();\n}\n",
+        );
+        assert_eq!(calls(&output), [("caller", "helper")]);
+    }
+
+    #[test]
+    fn inheritance_starts_at_the_declared_type() {
+        let output = tree(
+            "src/shape.ts",
+            "class Base {}\nfunction other() {}\nexport class Child extends Base {}\n",
+        );
+        let relation = output
+            .relations
+            .iter()
+            .find(|relation| relation.kind == RelationKind::Inheritance)
+            .expect("inheritance");
+        assert_eq!(relation.from_name, "Child");
+        let output = tree(
+            "src/lib.rs",
+            "trait Runner {}\nstruct Job;\nfn other() {}\nimpl Runner for Job {}\n",
+        );
+        let relation = output
+            .relations
+            .iter()
+            .find(|relation| relation.kind == RelationKind::Implementation)
+            .expect("implementation");
+        assert_eq!(relation.from_name, "Job");
+    }
+
+    #[test]
+    fn keywords_and_comments_are_not_calls() {
+        let output = tree(
+            "src/view.tsx",
+            "function step() {}\nfunction view() {\n  // step() runs later\n  if (ready) return (\n    step()\n  )\n  try { work.catch(step) } catch (error) {}\n}\n",
+        );
+        assert_eq!(calls(&output), [("view", "step"), ("view", "catch")]);
+        let output = tree(
+            "src/lib.rs",
+            "pub(crate) struct Job;\npub(super) fn pair() {\n    let (a, b) = (1, 2);\n    return (a);\n}\n",
+        );
+        assert_eq!(calls(&output), []);
+        let output = tree(
+            "main.go",
+            "package main\n\nimport (\n\t\"fmt\"\n)\n\nfunc (q *Queue) Push() {\n\tfmt.Println(1)\n}\n",
+        );
+        assert_eq!(calls(&output), [("Push", "Println")]);
+        let output = tree(
+            "app/match.py",
+            "def find(value):\n    # find(value) is slow\n    return re.match(value) and (value)\n",
+        );
+        assert_eq!(calls(&output), [("find", "match")]);
+    }
+
+    #[test]
+    fn a_blank_line_does_not_end_a_line_rule_container() {
+        for newline in ["\n", "\r\n"] {
+            let source = [
+                "class Job",
+                "  def first",
+                "  end",
+                "",
+                "  def second",
+                "  end",
+                "end",
+                "",
+            ]
+            .join(newline);
+            let output = tree("lib/job.rb", &source);
+            let names = output
+                .symbols
+                .iter()
+                .skip(1)
+                .map(|symbol| symbol.qualified_name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["Job", "Job::first", "Job::second"]);
+        }
+    }
+
+    #[test]
+    fn linked_worktrees_and_subdirectories_are_told_apart() {
+        let directory = tempdir().expect("repository");
+        let root = directory.path().join("main");
+        std::fs::create_dir_all(root.join("crates/core")).expect("directories");
+        std::fs::write(root.join("crates/core/lib.rs"), "fn one() {}\n").expect("source");
+        let run = |arguments: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=Fixture"])
+                .args(["-c", "user.email=fixture@example.invalid"])
+                .args(arguments)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {arguments:?}");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["add", "."]);
+        run(&["commit", "-m", "fixture"]);
+        run(&["worktree", "add", "../linked"]);
+        let nested = inspect_repository(&root.join("crates/core")).expect("subdirectory");
+        assert!(!nested.worktree, "a subdirectory is not a linked worktree");
+        let linked = inspect_repository(&directory.path().join("linked")).expect("worktree");
+        assert!(linked.worktree);
+        assert!(!linked.submodule, "a linked worktree is not a submodule");
     }
 }

@@ -203,11 +203,13 @@ function systemStatusAnchor(trigger: HTMLElement | undefined): HTMLElement | und
   return anchor as unknown as HTMLElement
 }
 
-// Dictation loads on demand, so the framework voice layer stays out of the startup chunk.
+// Dictation loads on demand, so the framework voice layer stays out of the startup chunk. When it
+// cannot be fetched (the runtime is restarting or was updated), search goes on without it.
 const DictationButton = lazy(() =>
-  import('@/voice/SearchDictationButton').then((module) => ({
-    default: module.SearchDictationButton,
-  }))
+  import('@/voice/SearchDictationButton').then(
+    (module) => ({ default: module.SearchDictationButton }),
+    () => ({ default: () => null })
+  )
 )
 
 /** The toolbar slots Cortana fills in the shared shell. */
@@ -224,6 +226,13 @@ function headerSlots(props: HeaderProps) {
   // The final dictation text, handed to the next submit so it never reads a query write that
   // has not settled yet.
   const dictatedQuery = { current: null as string | null }
+  // The search text being written. A past search stays in the box and is not a draft: dictation
+  // goes after a draft and replaces anything else.
+  const [draftQuery, setDraftQuery] = createSignal<string | null>(null)
+  const writeQuery = (text: string) => {
+    setDraftQuery(text)
+    props.onQueryChange(text)
+  }
   // Mapped once per workspace object, so the switcher's rows keep their
   // identity. The mark is a render function: the switcher draws it only where
   // it is shown (the trigger and the open menu's row), and each draw is live.
@@ -324,6 +333,7 @@ function headerSlots(props: HeaderProps) {
               onSubmit={(event) => {
                 const dictated = dictatedQuery.current
                 dictatedQuery.current = null
+                setDraftQuery(null)
                 props.onSubmit(event, dictated ?? undefined)
                 props.onSearchOpenChange(false)
               }}
@@ -338,18 +348,24 @@ function headerSlots(props: HeaderProps) {
                   }}
                   aria-label="Search your knowledge"
                   value={props.query}
-                  onInput={(event) => props.onQueryChange(event.target.value)}
+                  onInput={(event) => writeQuery(event.target.value)}
                 />
                 <InputGroupAddon align="end">
                   <Loading>
                     <DictationButton
                       size="icon-xs"
                       disabled={props.loading}
-                      onText={(text) => props.onQueryChange(text)}
+                      query={props.query}
+                      draft={draftQuery() === props.query}
+                      onText={writeQuery}
+                      onRestore={(text, draft) => {
+                        setDraftQuery(draft ? text : null)
+                        props.onQueryChange(text)
+                      }}
                       onFinal={(text) => {
-                        if (!text.trim()) return
                         dictatedQuery.current = text
                         searchForm.current?.requestSubmit()
+                        dictatedQuery.current = null
                       }}
                     />
                   </Loading>
@@ -365,6 +381,7 @@ function headerSlots(props: HeaderProps) {
                 class="self-end"
                 aria-label="Reflect on this objective"
                 onClick={() => {
+                  setDraftQuery(null)
                   props.onReflect()
                   props.onSearchOpenChange(false)
                 }}

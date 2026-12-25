@@ -243,6 +243,29 @@ pub(crate) async fn capture(
     cancel_file: Option<&Path>,
     cancellation_grace_seconds: u64,
 ) -> Result<Vec<u8>, String> {
+    capture_or(
+        cli,
+        args,
+        cancelled,
+        seconds,
+        cancel_file,
+        cancellation_grace_seconds,
+        |_| "runtime command failed".into(),
+    )
+    .await
+}
+
+/// [`capture`], with `failure` turning the command's stderr into the message
+/// the person sees.
+pub(crate) async fn capture_or(
+    cli: &CortanaCli,
+    args: Vec<OsString>,
+    cancelled: &Cancellation,
+    seconds: u64,
+    cancel_file: Option<&Path>,
+    cancellation_grace_seconds: u64,
+    failure: impl FnOnce(&[u8]) -> String,
+) -> Result<Vec<u8>, String> {
     if cancelled.is_cancelled() {
         return Err("runtime command cancelled".into());
     }
@@ -282,7 +305,12 @@ pub(crate) async fn capture(
     }
     let output = result?;
     if !output.success {
-        return Err("runtime command failed".into());
+        // A cancelled command also ends with an error, once it has cleaned up.
+        return Err(if cancelled.is_cancelled() {
+            "runtime command cancelled".into()
+        } else {
+            failure(&output.stderr)
+        });
     }
     if output.stdout.len() > MAX_RESPONSE_BYTES || output.stderr.len() > MAX_RESPONSE_BYTES {
         return Err("runtime response exceeds its limit".into());
@@ -573,6 +601,34 @@ mod tests {
             "bootstrap installation requires approval for this exact plan"
         );
         assert!(!data.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_rolls_back_after_a_cancel_reports_the_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("cancel");
+        let script = format!(
+            "while [ ! -e '{}' ]; do sleep 0.01; done; exit 1",
+            marker.display()
+        );
+        let cancellation = Cancellation::default();
+        let cli = CortanaCli::new("/bin/sh");
+        let (result, ()) = tokio::join!(
+            capture(
+                &cli,
+                vec!["-c".into(), script.into()],
+                &cancellation,
+                10,
+                Some(&marker),
+                5
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancellation.cancel();
+            }
+        );
+        assert_eq!(result.unwrap_err(), "runtime command cancelled");
     }
 
     #[cfg(unix)]

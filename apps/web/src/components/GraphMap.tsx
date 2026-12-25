@@ -34,6 +34,14 @@ function startLayoutWorker(): Worker | undefined {
   }
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
 function kindCode(kind: BrainGraphNode['kind'] | undefined): number {
   if (kind === 'workspace' || kind === 'repository') return 2
   return kind === 'source' ? 1 : 0
@@ -163,13 +171,18 @@ export default function GraphMap(props: {
   let dirty = false
   let interacted = false
   let moves = 0
+  // With reduced motion the nodes jump once to where they settle.
+  const layoutMoved = () => {
+    if (!layout.settled && prefersReducedMotion()) return
+    if (followLayout) fit()
+    dirty = true
+  }
   const loop = () => {
     frame = 0
     const local = worker === undefined && !layout.settled
     if (local) {
       layout.run(FRAME_BUDGET_MS)
-      if (followLayout) fit()
-      dirty = true
+      layoutMoved()
     }
     // A large moving graph redraws on every third frame at most, so canvas
     // raster (on the main thread where it is not GPU backed) leaves room in
@@ -194,10 +207,6 @@ export default function GraphMap(props: {
     interacted = true
     schedule()
   }
-  const moved = () => {
-    dirty = true
-    schedule()
-  }
 
   const fallBackToMainThread = () => {
     worker?.terminate()
@@ -208,8 +217,8 @@ export default function GraphMap(props: {
     worker.addEventListener('message', (event: MessageEvent<LayoutUpdate>) => {
       const update = event.data
       if (update.version !== version || !layout.adopt(update.x, update.y, update.alpha)) return
-      if (followLayout) fit()
-      moved()
+      layoutMoved()
+      if (dirty) schedule()
     })
     worker.addEventListener('error', fallBackToMainThread)
   }
@@ -226,7 +235,13 @@ export default function GraphMap(props: {
     ([nodes, edges]) => {
       byId.clear()
       for (const node of nodes) byId.set(node.id, node)
-      layout.sync(nodes, edges)
+      const { added } = layout.sync(nodes, edges)
+      // Nothing the viewer had panned or zoomed to is left: frame the new set
+      // instead of showing the empty spot where the old one was.
+      if (added > 0 && added === layout.size) {
+        followLayout = true
+        fit()
+      }
       kinds = new Uint8Array(layout.size)
       layout.ids.forEach((id, index) => {
         kinds[index] = kindCode(byId.get(id)?.kind)
@@ -307,6 +322,10 @@ export default function GraphMap(props: {
       const node = hit >= 0 ? byId.get(layout.ids[hit]!) : undefined
       if (node) props.onSelect(node)
     }
+    // The system took the pointer over (a gesture, a dropped touch): not a click.
+    const cancel = (event: PointerEvent) => {
+      if (pointer?.id === event.pointerId) pointer = null
+    }
     const wheel = (event: WheelEvent) => {
       event.preventDefault()
       const rect = element.getBoundingClientRect()
@@ -315,14 +334,14 @@ export default function GraphMap(props: {
     element.addEventListener('pointerdown', down)
     element.addEventListener('pointermove', move)
     element.addEventListener('pointerup', up)
-    element.addEventListener('pointercancel', up)
+    element.addEventListener('pointercancel', cancel)
     element.addEventListener('wheel', wheel, { passive: false })
     return () => {
       observer?.disconnect()
       element.removeEventListener('pointerdown', down)
       element.removeEventListener('pointermove', move)
       element.removeEventListener('pointerup', up)
-      element.removeEventListener('pointercancel', up)
+      element.removeEventListener('pointercancel', cancel)
       element.removeEventListener('wheel', wheel)
     }
   })

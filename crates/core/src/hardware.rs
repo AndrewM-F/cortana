@@ -243,6 +243,25 @@ fn apply_memory_limit(memory: &mut MemoryInfo, limit: Option<u64>, used: Option<
         .map(|(available, used)| available.min(limit.saturating_sub(used)));
 }
 
+/// Cgroup usage counts the page cache, which the kernel gives back as soon as
+/// a process needs the memory. Leave it out, as `MemAvailable` does for the
+/// host, or a container that has read one large file looks full.
+fn cgroup_unreclaimable(used: u64, stat: &str) -> u64 {
+    let field = |name: &str| {
+        stat.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.trim().parse::<u64>().ok())?
+        })
+    };
+    // cgroup v1 reports the whole subtree under `total_` names; its plain
+    // names, like all of v2's subtree-wide ones, must not be mixed with them.
+    let file = |name: &str| field(&format!("total_{name}")).or_else(|| field(name));
+    let reclaimable = file("inactive_file")
+        .unwrap_or_default()
+        .saturating_add(file("active_file").unwrap_or_default());
+    used.saturating_sub(reclaimable)
+}
+
 fn apply_linux_memory_limits(memory: &mut MemoryInfo) {
     let groups = read_small("/proc/self/cgroup").unwrap_or_default();
     for (base, controller, limit_file, usage_file) in [
@@ -278,6 +297,8 @@ fn apply_linux_memory_limits(memory: &mut MemoryInfo) {
         for _ in 0..64 {
             let limit = read_small(path.join(limit_file)).and_then(|s| s.trim().parse().ok());
             let used = read_small(path.join(usage_file)).and_then(|s| s.trim().parse().ok());
+            let stat = read_small(path.join("memory.stat")).unwrap_or_default();
+            let used = used.map(|used| cgroup_unreclaimable(used, &stat));
             apply_memory_limit(memory, limit, used);
             if path == base || !path.pop() || !path.starts_with(base) {
                 break;
@@ -811,6 +832,25 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn page_cache_does_not_make_a_container_look_full() {
+        const GIB: u64 = 1024_u64.pow(3);
+        let v2 = format!(
+            "anon {GIB}\nfile {}\ninactive_file {}\nactive_file {GIB}\n",
+            10 * GIB,
+            9 * GIB
+        );
+        assert_eq!(cgroup_unreclaimable(12 * GIB, &v2), 2 * GIB);
+        // cgroup v1: the plain counters cover only the group itself.
+        let v1 = format!(
+            "inactive_file 4096\nactive_file 0\ntotal_inactive_file {}\ntotal_active_file {GIB}\n",
+            7 * GIB
+        );
+        assert_eq!(cgroup_unreclaimable(12 * GIB, &v1), 4 * GIB);
+        assert_eq!(cgroup_unreclaimable(12 * GIB, ""), 12 * GIB);
+        assert_eq!(cgroup_unreclaimable(GIB, &v2), 0);
+    }
+
     #[test]
     fn container_memory_cannot_exceed_cgroup_headroom() {
         let mut memory = MemoryInfo {

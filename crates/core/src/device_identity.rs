@@ -36,6 +36,7 @@ const DEVICE_LIMIT: usize = 16;
 const RETIRED_KEY_HISTORY_LIMIT: usize = 8;
 const PURPOSE_ROOT_SIGNING: &str = "root-signing";
 const AT_REST_SEAL_INFO: &str = "at-rest-seal";
+const EXPORT_PROOF_INFO: &str = "device-export-proof";
 
 /// Freshly generated owner-held recovery secret, displayed exactly once.
 #[derive(Clone)]
@@ -135,6 +136,10 @@ pub struct DeviceExport {
     pub device_id: String,
     pub devices: Vec<DeviceSummary>,
     pub credential: SealedBlob,
+    /// Seals a digest of everything above under the recovery key (see
+    /// [`prove_export`]). Exports made without the recovery key have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<SealedBlob>,
 }
 
 /// Returned once by [`initialize`]; the recovery key is never persisted.
@@ -200,6 +205,10 @@ fn unseal(key: &[u8; 32], blob: &SealedBlob) -> Result<Vec<u8>> {
 
 /// Derive the at-rest sealing key from the owner recovery key and registry salt.
 pub(crate) fn storage_seal_key(recovery_key: &str, salt: &[u8]) -> Result<[u8; 32]> {
+    recovery_purpose_key(recovery_key, salt, AT_REST_SEAL_INFO)
+}
+
+fn recovery_purpose_key(recovery_key: &str, salt: &[u8], purpose: &str) -> Result<[u8; 32]> {
     let recovery_bytes = BASE64
         .decode(recovery_key.trim())
         .context("recovery key is not valid base64")?;
@@ -209,7 +218,7 @@ pub(crate) fn storage_seal_key(recovery_key: &str, salt: &[u8]) -> Result<[u8; 3
             recovery_bytes.len()
         );
     }
-    derive_key(&recovery_bytes, salt, AT_REST_SEAL_INFO)
+    derive_key(&recovery_bytes, salt, purpose)
 }
 
 /// HKDF-SHA256 with domain-separated, version-bound info per ADR 0004.
@@ -428,7 +437,14 @@ pub fn enroll(
     device_name: &str,
     audit_max: usize,
 ) -> Result<DeviceSummary> {
-    if registry.devices.len() >= DEVICE_LIMIT {
+    // Revoked and wiped devices stay listed for the trust view; they can never
+    // become active again, so they do not use up a place.
+    let active = registry
+        .devices
+        .iter()
+        .filter(|entry| entry.summary.status == DeviceStatus::Active)
+        .count();
+    if active >= DEVICE_LIMIT {
         bail!("device limit of {DEVICE_LIMIT} reached; revoke or wipe a device first");
     }
     if device_name.trim().is_empty() {
@@ -515,6 +531,7 @@ pub fn revoke_device(
     entry.summary.status = DeviceStatus::Revoked { at: now_rfc3339() };
     let summary = entry.summary.clone();
     save(store, registry)?;
+    store.sync_forget_peer(device_id)?;
     audit(store, "identity.revoke_device", "ok", audit_max);
     Ok(summary)
 }
@@ -534,6 +551,7 @@ pub fn wipe_device(
     entry.sealed_secrets = None;
     let summary = entry.summary.clone();
     save(store, registry)?;
+    store.sync_forget_peer(device_id)?;
     audit(store, "identity.wipe_device", "ok", audit_max);
     Ok(summary)
 }
@@ -686,7 +704,83 @@ pub fn export_device(registry: &Registry, device_id: &str) -> Result<DeviceExpor
         device_id: device_id.to_string(),
         devices: trust_view(registry),
         credential,
+        proof: None,
     })
+}
+
+/// Prove that the holder of the recovery key made this export. The sealed
+/// credential alone does not: whoever carries the file could replace the
+/// public keys of the other devices in it.
+pub fn prove_export(exported: &mut DeviceExport, recovery_key: &str) -> Result<()> {
+    let salt = BASE64
+        .decode(&exported.salt)
+        .context("device export salt is not valid base64")?;
+    unseal_device_secrets(
+        &storage_seal_key(recovery_key, &salt)?,
+        &exported.credential,
+    )
+    .map_err(|_| anyhow::anyhow!("recovery key does not open this device credential"))?;
+    exported.proof = Some(seal(
+        &recovery_purpose_key(recovery_key, &salt, EXPORT_PROOF_INFO)?,
+        &export_digest(exported)?,
+    )?);
+    Ok(())
+}
+
+/// Whether the export carries a proof. A proof that does not match is an error.
+fn verify_export_proof(exported: &DeviceExport, recovery_key: &str) -> Result<bool> {
+    let Some(proof) = &exported.proof else {
+        return Ok(false);
+    };
+    let salt = BASE64
+        .decode(&exported.salt)
+        .context("device export salt is not valid base64")?;
+    let key = recovery_purpose_key(recovery_key, &salt, EXPORT_PROOF_INFO)?;
+    let matches = unseal(&key, proof).is_ok_and(|digest| {
+        export_digest(exported).is_ok_and(|expected| digest.as_slice() == expected.as_slice())
+    });
+    if !matches {
+        bail!(
+            "this device export was changed after it was made, or the recovery key is wrong; \
+             nothing was adopted"
+        );
+    }
+    Ok(true)
+}
+
+/// Digest of every field of an export, listed one by one so that a field
+/// added later does not change what this version computes.
+fn export_digest(exported: &DeviceExport) -> Result<Vec<u8>> {
+    let devices = exported
+        .devices
+        .iter()
+        .map(|device| {
+            json!([
+                device.device_id,
+                device.name,
+                device.fingerprint,
+                device.signing_public,
+                device.agreement_public,
+                device.key_version,
+                device.status,
+                device.created_at,
+                device.rotated_at,
+                device.last_seen,
+            ])
+        })
+        .collect::<Vec<_>>();
+    let fields = serde_json::to_vec(&json!([
+        exported.contract_version,
+        exported.key_hierarchy_version,
+        exported.account_id,
+        exported.root_generation,
+        exported.root_signing_public,
+        exported.salt,
+        exported.device_id,
+        devices,
+        exported.credential,
+    ]))?;
+    Ok(Sha256::digest(&fields).to_vec())
 }
 
 /// Adopt an exported device credential into this store.
@@ -695,14 +789,21 @@ pub fn export_device(registry: &Registry, device_id: &str) -> Result<DeviceExpor
 /// re-sealed under this store's own random salt; account root material is
 /// never transferred. Recovery-key possession is proven by opening the
 /// credential before anything is persisted.
+///
+/// A device that already adopted takes a newer export of its own credential
+/// the same way. That is how it learns about devices the account rotated,
+/// enrolled or revoked since; see [`check_refresh`] for what is refused. Such
+/// an export must carry a proof ([`prove_export`]); a first adoption also
+/// takes one without, from versions that did not write it.
 pub fn adopt(
     store: &Store,
     exported: &DeviceExport,
     recovery_key: &str,
     audit_max: usize,
 ) -> Result<DeviceSummary> {
-    if load(store)?.is_some() {
-        bail!("device identity already initialized for this store");
+    let current = load(store)?;
+    if let Some(current) = &current {
+        check_refresh(current, sync_self_device(store)?.as_deref(), exported)?;
     }
     if exported.contract_version != CONTRACT_VERSION {
         bail!(
@@ -723,6 +824,13 @@ pub fn adopt(
     let secrets = unseal_device_secrets(&account_seal_key, &exported.credential)
         .map_err(|_| anyhow::anyhow!("recovery key does not open this device credential"))?;
 
+    if !verify_export_proof(exported, recovery_key)? && current.is_some() {
+        bail!(
+            "this device export does not prove who made it, so it cannot replace the identity \
+             adopted here; export it again with the recovery key set, using this version of Cortana"
+        );
+    }
+
     let salt = random_bytes(RECOVERY_SALT_BYTES)?;
     let local_seal_key = storage_seal_key(recovery_key, &salt)?;
     let sealed_secrets = seal_device_secrets(&local_seal_key, &secrets)?;
@@ -734,7 +842,12 @@ pub fn adopt(
         .map(|summary| DeviceEntry {
             summary: summary.clone(),
             sealed_secrets: None,
-            retired_public_keys: Vec::new(),
+            retired_public_keys: current
+                .iter()
+                .flat_map(|registry| &registry.devices)
+                .find(|entry| entry.summary.device_id == summary.device_id)
+                .map(|entry| entry.retired_public_keys.clone())
+                .unwrap_or_default(),
         })
         .collect();
     let summary = devices
@@ -760,8 +873,47 @@ pub fn adopt(
         crate::sync_engine::SYNC_SELF_DEVICE_META,
         &local_summary.device_id,
     )?;
+    for entry in &registry.devices {
+        if entry.summary.status != DeviceStatus::Active {
+            store.sync_forget_peer(&entry.summary.device_id)?;
+        }
+    }
     audit(store, "identity.adopt", "ok", audit_max);
     Ok(local_summary)
+}
+
+/// Whether `exported` may replace the identity this store already adopted: it
+/// must be this same device's credential in the same account, this store must
+/// not hold the account root, and nothing may move backwards. An older export
+/// would bring retired keys or revoked devices back into the trust view.
+fn check_refresh(
+    current: &Registry,
+    self_device: Option<&str>,
+    exported: &DeviceExport,
+) -> Result<()> {
+    if current.sealed_root_secret.is_some()
+        || current.account_id != exported.account_id
+        || self_device.is_some_and(|device| device != exported.device_id)
+    {
+        bail!("device identity already initialized for this store");
+    }
+    let outdated = exported.root_generation < current.root_generation
+        || current.devices.iter().any(|known| {
+            let known = &known.summary;
+            !exported.devices.iter().any(|device| {
+                device.device_id == known.device_id
+                    && device.key_version >= known.key_version
+                    && (known.status == DeviceStatus::Active
+                        || device.status != DeviceStatus::Active)
+            })
+        });
+    if outdated {
+        bail!(
+            "this device export is older than the identity already adopted here; export it \
+             again from the device that holds the account root"
+        );
+    }
+    Ok(())
 }
 
 /// Seal a synchronization bundle for one target device.
@@ -888,7 +1040,13 @@ pub fn open_sync_bundle(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("bundle header is missing the sender signing key"))?;
     if sender_signing != sender.summary.signing_public {
-        bail!("bundle sender signing key does not match the trust view");
+        bail!(
+            "bundle sender signing key does not match the trust view: device {sender_device} \
+             was probably given new keys. With the recovery key set, run `cortana identity export \
+             --device-id {local}` on the device that holds the account root, then run `cortana \
+             identity adopt --from <file>` here and try again",
+            local = self_device
+        );
     }
 
     let nonce_bytes = BASE64
@@ -1262,5 +1420,20 @@ mod tests {
             agreement_key_from_slice(&[1u8; 32], "agreement key").expect("32 bytes"),
             [1u8; 32]
         );
+    }
+
+    #[test]
+    fn revoked_and_wiped_devices_do_not_use_up_the_device_limit() {
+        let (_guard, store, mut registry, recovery) = initialized();
+        while registry.devices.len() < DEVICE_LIMIT {
+            let mut clone = registry.devices[0].clone();
+            clone.summary.device_id = uuid::Uuid::new_v4().to_string();
+            registry.devices.push(clone);
+        }
+        let retired = registry.devices[1].summary.device_id.clone();
+        revoke_device(&store, &mut registry, &retired, 100).expect("revoke");
+        enroll(&store, &mut registry, &recovery, "replacement", 100)
+            .expect("revoking a device makes room, as the limit message says");
+        assert!(enroll(&store, &mut registry, &recovery, "overflow", 100).is_err());
     }
 }

@@ -27,6 +27,8 @@ pub mod model_catalog;
 pub mod model_download;
 pub mod model_recommendation;
 pub mod model_runtime;
+#[cfg(test)]
+mod model_tests;
 pub mod oauth_common;
 pub mod observation;
 pub mod provider;

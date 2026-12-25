@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -302,18 +303,25 @@ pub async fn rerank_evidence(
         evidence.len() <= MAX_DOCUMENTS,
         "reranking candidate count exceeds its limit"
     );
+    // A long code symbol or a full window of long passages can pass the
+    // request limits. Rank the start of each instead of failing them all.
+    let document_bytes =
+        MAX_TEXT_BYTES.min(MAX_TOTAL_BYTES.saturating_sub(query.len()) / evidence.len());
     let documents = evidence
         .iter()
-        .map(|item| item.content.clone())
+        .map(|item| text_prefix(&item.content, document_bytes).to_owned())
         .collect::<Vec<_>>();
     let ranked = validated_model_ranks(reranker, query, &documents).await?;
     reorder_evidence(evidence, ranked.into_iter().map(|item| item.index), limit);
     Ok(())
 }
 
+/// `passages` holds, by chunk ID, the text that matched. Evidence shows it with
+/// the text around it, which the model would otherwise read first.
 pub(crate) async fn rerank_interactive_evidence(
     reranker: &dyn Reranker,
     query: &str,
+    passages: &HashMap<String, String>,
     evidence: &mut Vec<crate::model::Evidence>,
     limit: usize,
 ) -> Result<()> {
@@ -326,10 +334,15 @@ pub(crate) async fn rerank_interactive_evidence(
         .take(MODEL_CANDIDATE_LIMIT)
         .map(|item| {
             let title = item.title.rsplit('/').next().unwrap_or(&item.title);
+            let start = passages
+                .get(&item.chunk_id)
+                .filter(|_| item.metadata["code_evidence"].is_null())
+                .and_then(|passage| item.content.find(passage.as_str()))
+                .unwrap_or_default();
             format!(
                 "{}\n{}",
                 text_prefix(title, MODEL_TITLE_BYTES),
-                text_prefix(&item.content, MODEL_SNIPPET_BYTES)
+                text_prefix(&item.content[start..], MODEL_SNIPPET_BYTES)
             )
         })
         .collect::<Vec<_>>();
@@ -470,13 +483,25 @@ mod tests {
         let mut with_definition = evidence.clone();
         with_definition[1].score = crate::retrieval::EXACT_CODE_SCORE_BONUS;
         with_definition[1].metadata = json!({"code_evidence": {"exact": true, "ambiguous": false}});
-        rerank_interactive_evidence(&FixtureReranker, "query", &mut with_definition, 10)
-            .await
-            .unwrap();
+        rerank_interactive_evidence(
+            &FixtureReranker,
+            "query",
+            &HashMap::new(),
+            &mut with_definition,
+            10,
+        )
+        .await
+        .unwrap();
         assert_eq!(with_definition[0].source_id, "1");
-        rerank_interactive_evidence(&FixtureReranker, "query", &mut evidence, 10)
-            .await
-            .unwrap();
+        rerank_interactive_evidence(
+            &FixtureReranker,
+            "query",
+            &HashMap::new(),
+            &mut evidence,
+            10,
+        )
+        .await
+        .unwrap();
         assert_eq!(evidence[0].source_id, "7");
         assert_eq!(evidence[1].source_id, "0");
         assert_eq!(evidence[8].source_id, "8");
@@ -771,5 +796,54 @@ mod tests {
         let serialized = serde_json::to_string(&config).unwrap();
         assert!(serialized.contains("CORTANA_RERANKER_TOKEN"));
         assert!(!serialized.contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn oversized_evidence_is_shortened_instead_of_disabling_the_reranker() {
+        let app = Router::new().route(
+            "/rerank",
+            post(|Json(body): Json<Value>| async move {
+                let count = body["texts"].as_array().unwrap().len();
+                Json(
+                    (0..count)
+                        .map(|index| json!({"index": index, "score": index as f32}))
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reranker = LocalReranker::new(
+            &format!("http://{address}/rerank"),
+            "fixture",
+            REVISION,
+            TOKEN.into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        for (count, bytes) in [(2, MAX_TEXT_BYTES + 3), (50, MAX_TEXT_BYTES)] {
+            let content = "é".repeat(bytes / 2);
+            let mut evidence = (0..count)
+                .map(|index| crate::model::Evidence {
+                    chunk_id: index.to_string(),
+                    source: "fixture".into(),
+                    source_id: index.to_string(),
+                    title: "Synthetic".into(),
+                    uri: None,
+                    content: content.clone(),
+                    score: 1.0,
+                    semantic_rank: None,
+                    lexical_rank: None,
+                    updated_at: chrono::Utc::now(),
+                    metadata: Value::Null,
+                })
+                .collect::<Vec<_>>();
+            rerank_evidence(&reranker, "query", &mut evidence, count)
+                .await
+                .unwrap();
+            assert_eq!(evidence[0].source_id, (count - 1).to_string());
+            assert!(evidence.iter().all(|row| row.content == content));
+        }
     }
 }

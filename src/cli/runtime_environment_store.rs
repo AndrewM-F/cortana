@@ -53,6 +53,15 @@ pub(super) async fn lock(data: &Path, exclusive: bool) -> Result<StoreLease> {
     }
 }
 
+/// Fail with `runtime_environment_in_use` while a running model holds the lock,
+/// which an install needs for itself. Nothing holds a lock that does not exist.
+pub(super) async fn ensure_unused(data: &Path) -> Result<()> {
+    match fs::symlink_metadata(data.join(LOCK_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => lock(data, true).await.map(drop),
+    }
+}
+
 pub(super) fn ensure_idle(root: &Path) -> Result<()> {
     match fs::symlink_metadata(root.join(".cortana-runtime.lock")) {
         Ok(_) => anyhow::bail!("runtime_environment_legacy_layout"),
@@ -105,6 +114,21 @@ pub(super) fn cache_hash(root: &Path, kind: &str) -> Result<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_running_model_is_named_as_the_reason_an_install_cannot_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        ensure_unused(&data).await.unwrap();
+        assert!(!data.join(LOCK_FILE).exists());
+        fs::write(data.join(LOCK_FILE), b"").unwrap();
+        ensure_unused(&data).await.unwrap();
+        let running_model = lock(&data, false).await.unwrap();
+        let error = ensure_unused(&data).await.unwrap_err();
+        assert_eq!(error.to_string(), "runtime_environment_in_use");
+        drop(running_model);
+        ensure_unused(&data).await.unwrap();
+    }
 
     #[tokio::test]
     async fn ending_a_store_lease_releases_its_lock_despite_a_duplicate_descriptor() {

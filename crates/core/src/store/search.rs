@@ -654,6 +654,25 @@ pub(super) fn register_lexical_scope_function(connection: &Connection) -> Result
     Ok(())
 }
 
+/// `cortana_lower(text)`: lowercase in every script. SQLite's own `lower()`
+/// changes ASCII only, so a filter for "über" missed "Über".
+pub(super) fn register_lower_function(connection: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    connection.create_scalar_function(
+        "cortana_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |context| {
+            Ok(context
+                .get::<Option<String>>(0)?
+                .map(|text| text.to_lowercase()))
+        },
+    )?;
+    Ok(())
+}
+
 /// Keep `(id, score)` if it belongs in the best `limit` seen so far. The
 /// id is allocated only when the row is kept.
 pub(super) fn offer_semantic_candidate(

@@ -194,3 +194,64 @@ def test_connector_entrypoint_reports_malformed_payload_errors(
 
     assert connector_cli.entrypoint() == 1
     assert capsys.readouterr().err.startswith("connector error: ")
+
+
+def test_connector_output_is_utf8_whatever_the_locale(tmp_path: Path) -> None:
+    # On Windows a redirected stdout uses the ANSI code page. The host reads
+    # UTF-8, and one unpaired surrogate must not lose the other documents.
+    logs = tmp_path / "agents" / "logs"
+    logs.mkdir(parents=True)
+    with sqlite3.connect(logs.parent / "retention.db") as connection:
+        connection.execute(
+            "CREATE TABLE persona_events (kind, pubkey, d_tag, content, created_at, raw_event)"
+        )
+        connection.execute(
+            "INSERT INTO persona_events VALUES(1,'key','tag','persona',0,?)",
+            ('{"note":"cut \\ud83d"}',),
+        )
+    (logs / "agent.log").write_text("Größe → 日本", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "cortana.connectors", "buzz", "--root", str(tmp_path)],
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    documents = [json.loads(line) for line in result.stdout.decode("utf-8").splitlines()]
+    assert [document["content"] for document in documents] == ["persona", "Größe → 日本"]
+
+
+def test_query_may_start_with_a_dash(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    token.write_text("{}", encoding="utf-8")
+    token.chmod(0o600)
+    queries: list[str] = []
+
+    def fetch(
+        _token: Path, _project: str, query: str, *_args: object, **_kwargs: object
+    ) -> list[Document]:
+        queries.append(query)
+        return []
+
+    monkeypatch.setattr(connector_cli, "fetch_gmail", fetch, raising=False)
+    # The host passes the option and its value as two arguments.
+    argv = ["gmail", "--token", str(token), "--query", "-category:promotions"]
+    assert connector_cli.main(argv) == 0
+    assert queries == ["-category:promotions"]
+
+    folders = ["apple-notes", "--exclude-folder", "-Old", "--folder", "Work"]
+    monkeypatch.setattr(sys, "argv", ["connectors", *folders])
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(
+        connector_cli,
+        "fetch_apple_notes",
+        lambda *_args, **kwargs: seen.update(kwargs) or [],
+        raising=False,
+    )
+    assert connector_cli.main() == 0
+    assert (seen["exclude_folders"], seen["folders"]) == (["-Old"], ["Work"])
+
+    with pytest.raises(SystemExit):
+        connector_cli.main(["gmail", "--query", "--token", str(token)])

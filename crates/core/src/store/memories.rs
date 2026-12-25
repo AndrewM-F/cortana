@@ -225,6 +225,8 @@ impl Store {
                 changed == 1,
                 "supersedes_id does not identify an active memory"
             );
+            // Paired devices retire the old fact only if its own row travels.
+            crate::sync_engine::journal_in_transaction(transaction, "memory", previous_id)?;
         }
         transaction.execute(
             "INSERT INTO memories(
@@ -442,7 +444,7 @@ impl Store {
                    AND (?5 IS NULL OR m.retention_tier=?5)
                    AND (?6 IS NULL OR m.scope=?6)
                    AND (?7 OR m.scope<>'owner-global')
-                   AND m.valid_from<=?8
+                   AND (m.valid_from<=?8 OR m.valid_from<=m.observed_at)
                    AND (m.valid_until IS NULL OR julianday(m.valid_until)>julianday(?8))
                    AND json_valid(m.acl_json)
                    AND json_type(m.acl_json)='array'
@@ -587,6 +589,8 @@ impl Store {
     }
 
     /// Redact memory content while retaining a tombstone for auditability.
+    /// A replaced memory can be forgotten too, and the text also goes from the
+    /// candidate it was approved from and from versions kept for sync review.
     pub fn forget_memory(&self, id: &str) -> Result<bool> {
         self.forget_memory_scoped(id, &["*".into()], true)
     }
@@ -606,7 +610,8 @@ impl Store {
         let transaction = connection.transaction()?;
         let access: Option<(String, String)> = transaction
             .query_row(
-                "SELECT scope,acl_json FROM memories WHERE id=?1 AND status='active'",
+                "SELECT scope,acl_json FROM memories
+                 WHERE id=?1 AND status IN ('active','superseded')",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -626,11 +631,15 @@ impl Store {
         );
         let changed = transaction.execute(
             "UPDATE memories SET status='retracted',content='',provenance_json='{}',
-             valid_until=COALESCE(valid_until,?2),updated_at=?2 WHERE id=?1 AND status='active'",
+             valid_until=COALESCE(valid_until,?2),updated_at=?2
+             WHERE id=?1 AND status IN ('active','superseded')",
             params![id, now],
         )?;
         if changed == 1 {
             delete_memory_fts(&transaction, id)?;
+            redact_memory_candidates(&transaction, id)?;
+            redact_memory_conflicts(&transaction, id)?;
+            purge_memory_fts_words(&transaction)?;
             crate::sync_engine::journal_in_transaction(&transaction, "memory", id)?;
             bump_memory_revision(&transaction)?;
         }
@@ -930,7 +939,11 @@ fn memory_relevance_score(
     let haystack = format!("{} {}", result.memory.title, result.memory.content).to_lowercase();
     let matched = query_terms
         .iter()
-        .filter(|term| memory_contains_prefix_token(&haystack, term))
+        .filter(|term| {
+            let term = term.to_lowercase();
+            memory_contains_prefix_token(&haystack, &term)
+                || memory_contains_prefix_token(&haystack, &memory::joined_term(&term))
+        })
         .count();
     let coverage = if query_terms.is_empty() {
         0.0
@@ -949,11 +962,22 @@ fn memory_relevance_score(
     ((0.55 * coverage) + (0.25 * lexical) + (0.12 * salience) + (0.08 * freshness)) * mode_bonus
 }
 
+/// Whether `haystack` holds the words of `term` in a row, the last one as a
+/// prefix: the FTS5 phrase-prefix match the recall query uses.
 pub(super) fn memory_contains_prefix_token(haystack: &str, term: &str) -> bool {
-    haystack
-        .split(|character: char| !character.is_alphanumeric() && character != '_')
-        .filter(|token| !token.is_empty())
-        .any(|token| token.starts_with(term))
+    fn words(value: &str) -> Vec<&str> {
+        value
+            .split(|character: char| !character.is_alphanumeric() && character != '_')
+            .filter(|token| !token.is_empty())
+            .collect()
+    }
+    let term = words(term);
+    let Some((last, leading)) = term.split_last() else {
+        return false;
+    };
+    words(haystack).windows(term.len()).any(|window| {
+        window[..leading.len()] == *leading && window[leading.len()].starts_with(last)
+    })
 }
 
 fn memory_freshness_score(updated_at: &str, now: &str) -> f64 {
@@ -1036,6 +1060,30 @@ pub(super) fn active_memories_at_least(
     Ok(active >= ceiling)
 }
 
+/// Drop the text of the candidates a forgotten memory was approved from. The
+/// review decisions stay on record.
+pub(crate) fn redact_memory_candidates(connection: &Connection, memory_id: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE memory_candidates SET content='',provenance_json='{}',updated_at=?2
+         WHERE status='accepted' AND content<>'' AND id IN (
+           SELECT candidate_id FROM memory_consolidation_jobs WHERE memory_id=?1)",
+        params![memory_id, memory::now()],
+    )?;
+    Ok(())
+}
+
+/// Drop the versions of a forgotten memory that sync kept for review, and
+/// close those reviews: either answer would bring the text back or do nothing.
+pub(crate) fn redact_memory_conflicts(connection: &Connection, memory_id: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE sync_conflicts
+         SET payload_json='null',local_payload_json=NULL,resolved_at=COALESCE(resolved_at,?2)
+         WHERE object_kind='memory' AND object_id=?1",
+        params![memory_id, memory::now()],
+    )?;
+    Ok(())
+}
+
 /// Remove one memory's FTS row. `memories_fts` rows are stored under their
 /// memory's rowid, so this is a rowid lookup rather than a scan of the
 /// UNINDEXED `memory_id` column. `memories` keeps a primary-key index, so its
@@ -1046,6 +1094,17 @@ pub(crate) fn delete_memory_fts(connection: &Connection, memory_id: &str) -> Res
             "DELETE FROM memories_fts WHERE rowid=(SELECT rowid FROM memories WHERE id=?1) AND memory_id=?1",
         )?
         .execute([memory_id])?;
+    Ok(())
+}
+
+/// Rewrite the memory search index without what was deleted from it. FTS5
+/// only marks a deleted row, so the words of a forgotten memory would stay in
+/// the index until some later merge reaches them.
+pub(crate) fn purge_memory_fts_words(connection: &Connection) -> Result<()> {
+    connection.execute(
+        "INSERT INTO memories_fts(memories_fts) VALUES('optimize')",
+        [],
+    )?;
     Ok(())
 }
 

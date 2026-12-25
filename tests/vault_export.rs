@@ -552,3 +552,150 @@ fn vault_export_bounds_the_machine_readable_file_preview() {
     assert_eq!(report.files.len(), 100);
     assert!(report.files_truncated);
 }
+
+#[test]
+fn notes_added_to_the_vault_are_never_discarded() {
+    let (directory, store) = open_store();
+    insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
+    let options = work_options(directory.path());
+    export_vault(&store, &options).unwrap();
+    let own_note = options.output.join("work").join("My own note.md");
+    let attachment = options.output.join("Files").join("plan.bin");
+    std::fs::write(&own_note, "written by hand").unwrap();
+    std::fs::create_dir(attachment.parent().unwrap()).unwrap();
+    std::fs::write(&attachment, [0_u8, 159, 146]).unwrap();
+    std::fs::write(options.output.join(".DS_Store"), "junk").unwrap();
+    // A scheduled export runs again and again; none may lose the note or stop.
+    for revision in 0..3 {
+        let content = format!("revision {revision}");
+        insert_document(&store, "work", "one", &content, vec!["work".into()]);
+        let report = export_vault(&store, &options).expect("the export still finishes");
+        assert_eq!(report.documents, 1);
+        assert!(
+            std::fs::read_to_string(&report.files[0])
+                .unwrap()
+                .contains(&content)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&own_note).unwrap(),
+            "written by hand"
+        );
+        assert_eq!(std::fs::read(&attachment).unwrap(), [0_u8, 159, 146]);
+    }
+    assert!(!options.output.join(".DS_Store").exists());
+}
+
+#[test]
+fn a_new_document_does_not_take_the_place_of_a_note_added_to_the_vault() {
+    let (directory, store) = open_store();
+    insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
+    let options = work_options(directory.path());
+    let first = export_vault(&store, &options).unwrap();
+    let own_note = first.files[0].with_file_name("Two.md");
+    std::fs::write(&own_note, "written by hand").unwrap();
+    for revision in 0..2 {
+        insert_document(
+            &store,
+            "work",
+            "two",
+            &format!("from the source {revision}"),
+            vec!["work".into()],
+        );
+        let report = export_vault(&store, &options).expect("both fit");
+        assert_eq!(report.documents, 2);
+        assert_eq!(
+            std::fs::read_to_string(&own_note).unwrap(),
+            "written by hand"
+        );
+        let markdown = report
+            .files
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect::<String>();
+        assert!(markdown.contains(&format!("from the source {revision}")));
+        assert!(markdown.contains("canonical"));
+    }
+}
+
+#[test]
+fn a_note_edited_while_the_vault_is_exported_is_not_replaced_by_its_old_text() {
+    let (directory, store) = open_store();
+    insert_document(&store, "work", "one", "canonical", vec!["work".into()]);
+    let mut options = work_options(directory.path());
+    export_vault(&store, &options).unwrap();
+    let own_note = options.output.join("My own note.md");
+    std::fs::write(&own_note, "draft").unwrap();
+    insert_document(&store, "work", "one", "changed", vec!["work".into()]);
+    let edited = own_note.clone();
+    options.progress = Some(Arc::new(move |progress| {
+        if progress.phase == "writing" {
+            std::fs::write(&edited, "draft, now finished").unwrap();
+        }
+    }));
+    let error = export_vault(&store, &options).expect_err("the note changed underneath");
+    assert!(
+        error.to_string().contains("while it was exported"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&own_note).unwrap(),
+        "draft, now finished"
+    );
+    options.progress = None;
+    export_vault(&store, &options).expect("the next export finishes");
+    assert_eq!(
+        std::fs::read_to_string(&own_note).unwrap(),
+        "draft, now finished"
+    );
+}
+
+#[test]
+fn documents_changed_during_the_scan_are_exported_exactly_once() {
+    let (directory, store) = open_store();
+    let started = Utc::now() - chrono::Duration::days(1);
+    let entry = |index: i64, updated_at| Document {
+        source: "notes".into(),
+        source_id: format!("doc-{index:03}"),
+        title: format!("Note {index}"),
+        content: format!("body {index}"),
+        uri: None,
+        updated_at,
+        project: "work".into(),
+        acl: vec!["work".into()],
+        metadata: serde_json::json!({}),
+    };
+    for index in 0..150 {
+        store
+            .upsert(
+                &entry(index, started - chrono::Duration::minutes(index)),
+                &[(format!("body {index}"), vec![1.0; 16])],
+            )
+            .unwrap();
+    }
+    let mut options = work_options(directory.path());
+    let writer = Mutex::new(Store::open(&directory.path().join("store.sqlite3")).unwrap());
+    options.progress = Some(Arc::new(move |progress| {
+        if progress.phase == "scanning" && progress.documents_completed == 50 {
+            let writer = writer.lock().unwrap();
+            // Not yet read: moves ahead of the scan position.
+            writer.refresh_timestamp(&entry(140, Utc::now())).unwrap();
+            // Already read: moves behind the scan position.
+            writer
+                .refresh_timestamp(&entry(3, started - chrono::Duration::days(9)))
+                .unwrap();
+        }
+    }));
+    let report = export_vault(&store, &options).unwrap();
+    assert_eq!(report.documents, 150);
+    let mut names = std::fs::read_dir(options.output.join("work/notes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        (0..150)
+            .map(|index| format!("doc-{index:03}.md"))
+            .collect::<Vec<_>>()
+    );
+}

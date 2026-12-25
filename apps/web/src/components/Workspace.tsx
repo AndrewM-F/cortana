@@ -65,6 +65,8 @@ const ReflectionView = lazy(() =>
 const TimelineView = lazy(() =>
   loadWorkspaceResults().then((module) => ({ default: module.TimelineView }))
 )
+/** Fetch both ahead of use, so a runtime that is restarting can fail a request but not the page. */
+export const preloadResultViews = () => Promise.all([loadDocumentViews(), loadWorkspaceResults()])
 
 // The first opened document can arrive before the document views' chunk does.
 function DocumentLoading() {
@@ -105,6 +107,26 @@ function ResultsLoading() {
   )
 }
 
+// A failed request reported above a surface that is still worth showing.
+function RequestRecovery(props: { message: string; onRetry: () => void }) {
+  return (
+    <div class="m-3 flex flex-wrap items-center gap-2" role="group" aria-label="Request recovery">
+      <Text as="p" role="status">
+        {props.message}
+      </Text>
+      <ActionButton
+        tooltip="Retry the failed request"
+        variant="outline"
+        size="sm"
+        type="button"
+        onClick={props.onRetry}
+      >
+        Try again
+      </ActionButton>
+    </div>
+  )
+}
+
 export function Workspace(props: {
   query: string
   answer: AnswerResponse | null
@@ -117,6 +139,9 @@ export function Workspace(props: {
   error: string
   document: BrainDocument | null
   documentLoading: boolean
+  /** Why the last chosen document could not be opened. */
+  documentError?: string
+  onRetryDocument?: () => void
   /** The host handles document-selection navigation when false. */
   selectDocumentOnChange?: boolean
   graph: BrainGraphPage | null
@@ -247,27 +272,16 @@ export function Workspace(props: {
         when={
           error() &&
           (props.tab === 'graph' ||
-            (props.tab === 'document' && (props.document || props.documentLoading)))
+            (props.tab === 'document' &&
+              (props.document || props.documentLoading || props.documentError)))
         }
       >
-        <div
-          class="m-3 flex flex-wrap items-center gap-2"
-          role="group"
-          aria-label="Request recovery"
-        >
-          <Text as="p" role="status">
-            {error()}
-          </Text>
-          <ActionButton
-            tooltip="Retry the failed request"
-            variant="outline"
-            size="sm"
-            type="button"
-            onClick={props.onRetry}
-          >
-            Try again
-          </ActionButton>
-        </div>
+        <RequestRecovery message={error()} onRetry={props.onRetry} />
+      </Show>
+      <Show when={props.tab === 'document' && props.document && props.documentError}>
+        {(message) => (
+          <RequestRecovery message={message()} onRetry={() => props.onRetryDocument?.()} />
+        )}
       </Show>
       {/* The graph view is built once, on its first visit, and then only hidden,
           so returning to the graph does not rebuild every node, control and
@@ -341,6 +355,17 @@ export function Workspace(props: {
             busy
           />
         </Match>
+        <Match when={props.tab === 'document' && props.documentError}>
+          {(message) => (
+            <EmptyState
+              class="self-stretch"
+              title="Document unavailable"
+              detail={message()}
+              action={() => props.onRetryDocument?.()}
+              announceAs="alert"
+            />
+          )}
+        </Match>
         {/* Rendered by the kept-alive graph pane above. */}
         <Match when={props.tab === 'graph'}>{null}</Match>
         <Match when={error()}>
@@ -368,6 +393,17 @@ export function Workspace(props: {
             detail="Fusing semantic and exact-term evidence…"
             announceAs="status"
             busy
+          />
+        </Match>
+        <Match
+          when={
+            (props.tab === 'sources' || props.tab === 'timeline') && props.evidence.length === 0
+          }
+        >
+          <EmptyState
+            class="self-stretch"
+            title="No cited passages"
+            detail="This result does not cite any indexed passage."
           />
         </Match>
         <Match when={props.tab === 'timeline'}>

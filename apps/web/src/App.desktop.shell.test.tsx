@@ -1,9 +1,11 @@
 import { act } from './test/act'
-import { findSearchField } from './test/searchMenu'
+import { findSearchField, submitSearch } from './test/searchMenu'
 import { expect, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor, within } from './test/render'
 import { shortcutLabel } from './shortcuts'
-import { desktopInfo, desktopSettings } from './test/fixtures'
+import { demoStatus } from './demo/demo'
+import { answerResponse, desktopInfo, desktopSettings } from './test/fixtures'
+import type { AnswerResponse } from './types'
 import {
   App,
   flushDesktopBootstrap,
@@ -670,7 +672,6 @@ test('mobile support launch pending after sheet close is cleared when the app un
 test('a completed recovered source job does not leave the boot state loading', async () => {
   // Launch recovers finished jobs, whose completion triggers its own status
   // read. That read must not strand the first poll's end of the boot state.
-  const { demoStatus } = await import('./demo/demo')
   const first = Promise.withResolvers<typeof demoStatus>()
   const originalStatus = state.status
   let reads = 0
@@ -763,5 +764,31 @@ test('an Escape a nested popover already handled leaves the sources drawer open'
     )
   } finally {
     window.innerWidth = width
+  }
+})
+
+test('a search running when its source is dropped from the scope does not spin forever', async () => {
+  window.localStorage.setItem('cortana.workspace-selection.v1', 'work')
+  window.localStorage.setItem('cortana.source-selection.v1', 'missing')
+  let reportStatus!: (status: typeof demoStatus) => void
+  state.status = () => new Promise((resolve) => (reportStatus = resolve))
+  let finishAnswer!: (answer: AnswerResponse) => void
+  state.answer = () => new Promise((resolve) => (finishAnswer = resolve))
+  try {
+    render(() => <App />)
+    await waitFor(() => expect(state.getDocumentsCalls.at(-1)?.source).toBe('missing'))
+    await findSearchField()
+    submitSearch('release cadence')
+    await screen.findByText('Searching your brain')
+    // The first status names the configured sources; the remembered one is gone.
+    await act(async () => reportStatus(demoStatus))
+    await waitFor(() =>
+      expect(window.localStorage.getItem('cortana.source-selection.v1')).toBeNull()
+    )
+    await act(async () => finishAnswer(answerResponse))
+    await waitFor(() => expect(screen.queryByText('Searching your brain')).toBeNull())
+    expect(screen.queryByLabelText('Searching')).toBeNull()
+  } finally {
+    state.status = null
   }
 })

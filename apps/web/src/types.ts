@@ -17,6 +17,7 @@ export type Evidence = {
       branch?: string | null
       commit_sha?: string | null
       dirty?: boolean
+      git_available?: boolean
       revision?: string
     }
     [key: string]: unknown
@@ -324,6 +325,8 @@ export type SourceKind =
   | 'gmail'
   | 'google-calendar'
   | 'github'
+  | 'gitlab'
+  | 'gitlab-activity'
   | 'slack'
   | 'discord'
   | 'website'
@@ -484,6 +487,8 @@ export type DesktopSettings = {
   secret_file_path: string
   secret_file_managed: boolean
   embedding_service_program: string | null
+  /** Name of the activated local model, whose `embedding.model` is an opaque alias. */
+  managed_embedding_model?: string | null
   needs_setup: boolean
   restart_required: boolean
   workspaces: WorkspaceSettings[]
@@ -510,6 +515,8 @@ export type DesktopSettings = {
     configured: boolean
     source: 'secret-file' | 'environment' | 'unset'
   }>
+  /** Identifies the saved values as they were read; an older desktop core sends none. */
+  revision?: string
 }
 
 export type DesktopSettingsUpdate = Pick<
@@ -522,6 +529,7 @@ export type DesktopSettingsUpdate = Pick<
   | 'memory'
   | 'ingestion'
   | 'runtime'
+  | 'revision'
 > & {
   secrets: Array<{ name: string; value?: string; clear?: boolean }>
 }
@@ -532,7 +540,7 @@ export type DesktopSecretStorageMigration = {
   file_values_removed: boolean
 }
 
-export type DesktopPortableSettings = Omit<DesktopSettingsUpdate, 'secrets'>
+export type DesktopPortableSettings = Omit<DesktopSettingsUpdate, 'secrets' | 'revision'>
 
 export type DesktopSettingsExport = {
   path: string

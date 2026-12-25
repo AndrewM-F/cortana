@@ -42,6 +42,10 @@ pub const MAX_REFLECTION_RECOMMENDATIONS: usize = 16;
 pub const MAX_REFLECTION_CANDIDATES: usize = 8;
 pub const MAX_PROVIDER_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_REFLECTION_REFERENCE_BYTES: usize = 256;
+/// Part of the reflection deadline kept for ranking after the objective is
+/// embedded, so an unavailable provider degrades evidence to lexical matches
+/// instead of using up the deadline.
+const EVIDENCE_RANKING_RESERVE: Duration = Duration::from_secs(1);
 const MIN_PRIVATE_EVIDENCE_FINGERPRINT_CHARS: usize = 12;
 
 static ACTIVE_PROVIDERS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
@@ -311,7 +315,7 @@ pub async fn reflect_authorized(
         })?;
         match tokio::time::timeout(
             remaining,
-            crate::retrieval::retrieve_scoped(
+            crate::retrieval::retrieve_scoped_with_reranker_within(
                 store,
                 embedder,
                 &request.objective,
@@ -319,11 +323,15 @@ pub async fn reflect_authorized(
                 request.source.as_deref(),
                 MAX_REFLECTION_EVIDENCE_LIMIT,
                 principal_acl,
+                crate::retrieval::RetrievalTuning::default(),
+                None,
+                remaining - EVIDENCE_RANKING_RESERVE.min(remaining / 2),
+                Duration::ZERO,
             ),
         )
         .await
         {
-            Ok(result) => result?,
+            Ok(result) => result?.evidence,
             Err(_) => {
                 return Ok(deadline_exceeded_response(
                     request,
@@ -793,9 +801,7 @@ fn memory_is_active(memory: &MemoryRecord) -> bool {
         return false;
     }
     let now = Utc::now();
-    let started = DateTime::parse_from_rfc3339(&memory.valid_from)
-        .map(|value| value.with_timezone(&Utc) <= now)
-        .unwrap_or(false);
+    let started = cortana_core::memory::has_started(memory, now);
     let unexpired = memory.valid_until.as_deref().is_none_or(|value| {
         DateTime::parse_from_rfc3339(value)
             .map(|expires| expires.with_timezone(&Utc) > now)
@@ -854,7 +860,6 @@ fn select_evidence(
             "reflection evidence contains duplicate IDs"
         );
         validate_text("evidence.chunk_id", &item.chunk_id, 256)?;
-        validate_text("evidence.title", &item.title, MAX_REFLECTION_TEXT_BYTES)?;
         evidence.push(item.clone());
     }
     Ok(evidence)
@@ -1957,5 +1962,74 @@ mod tests {
         assert!(
             validate_provider_output(&request(), &oversized_aggregate, &memories, &[]).is_err()
         );
+    }
+
+    async fn reflect_over_document(
+        title: &str,
+        query_embedder: Arc<dyn Embedder>,
+        deadline_ms: u64,
+    ) -> ReflectResponse {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        store
+            .upsert(
+                &crate::model::Document {
+                    source: "test".into(),
+                    source_id: "release".into(),
+                    title: title.into(),
+                    content: "Durable work patterns need a release owner.".into(),
+                    uri: None,
+                    updated_at: Utc::now(),
+                    project: "work".into(),
+                    acl: Vec::new(),
+                    metadata: json!({}),
+                },
+                &[(
+                    "Durable work patterns need a release owner.".into(),
+                    vec![1.0, 0.0],
+                )],
+            )
+            .unwrap();
+        let mut request = request();
+        request.include_evidence = true;
+        request.deadline_ms = deadline_ms;
+        reflect_authorized(&store, &query_embedder, &request, &["*".into()], true)
+            .await
+            .expect("reflection")
+    }
+
+    struct HungEmbedder;
+
+    #[async_trait::async_trait]
+    impl Embedder for HungEmbedder {
+        async fn embed(&self, _input: &[String]) -> Result<Vec<Vec<f32>>> {
+            std::future::pending().await
+        }
+
+        fn fingerprint(&self) -> String {
+            "hung:2".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn reflection_uses_lexical_evidence_when_the_embedding_provider_is_down() {
+        let response =
+            reflect_over_document("Release playbook", Arc::new(HungEmbedder), 1_000).await;
+        assert_eq!(response.status, ReflectStatus::Completed);
+        assert_eq!(response.evidence_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unusual_document_title_does_not_fail_the_reflection() {
+        for title in ["Release\tplaybook".to_string(), "日本".repeat(200)] {
+            let response = reflect_over_document(
+                &title,
+                Arc::new(crate::embed::DeterministicEmbedder::new(2)),
+                5_000,
+            )
+            .await;
+            assert_eq!(response.status, ReflectStatus::Completed);
+            assert_eq!(response.evidence_ids.len(), 1);
+        }
     }
 }

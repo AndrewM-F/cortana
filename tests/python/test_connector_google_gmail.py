@@ -451,6 +451,8 @@ def test_google_gmail_reuses_private_message_cache(tmp_path: Path) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal detail_requests
+        if request.url.path.endswith("/profile"):
+            return response({}, request=request)
         if request.url.path.endswith("/messages"):
             return response({"messages": [{"id": "m1"}]}, request=request)
         detail_requests += 1
@@ -557,6 +559,8 @@ def test_google_gmail_applies_history_delta_to_persisted_snapshot(tmp_path: Path
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal list_requests
         path = request.url.path
+        if path.endswith("/profile"):
+            return response({"historyId": "105"}, request=request)
         if path.endswith("/messages"):
             list_requests += 1
             return response({"messages": [{"id": "m1"}, {"id": "m2"}]}, request=request)
@@ -600,7 +604,7 @@ def test_google_gmail_applies_history_delta_to_persisted_snapshot(tmp_path: Path
     assert [document.source_id for document in second] == ["m2", "m3"]
     assert second[0].content.endswith("two updated")
     assert list_requests == 1, "the delta run must not relist the mailbox"
-    assert history_requests == ["100"], "the cursor must start at the oldest cached history id"
+    assert history_requests == ["105"], "the cursor must start where the listing started"
     connection = sqlite3.connect(cache / "gmail.sqlite3")
     try:
         cursor = connection.execute("SELECT history_id FROM sync_state").fetchone()
@@ -632,6 +636,8 @@ def test_gmail_history_treats_trash_and_spam_as_deletions(tmp_path: Path) -> Non
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path.endswith("/profile"):
+            return response({"historyId": "105"}, request=request)
         if path.endswith("/messages"):
             assert phase == "full"
             return response(
@@ -780,6 +786,8 @@ def test_google_gmail_capped_run_does_not_prune_cached_messages(tmp_path: Path) 
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal detail_requests
+        if request.url.path.endswith("/profile"):
+            return response({}, request=request)
         if request.url.path.endswith("/messages"):
             maximum = int(request.url.params.get("maxResults") or 500)
             return response(
@@ -1419,6 +1427,8 @@ def test_gmail_cache_without_cursor_does_not_cross_accounts(
     details: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/profile"):
+            return response({}, request=request)
         if request.url.path.endswith("/messages"):
             return response({"messages": [{"id": "shared"}]}, request=request)
         details.append(account)
@@ -1906,6 +1916,8 @@ def test_google_gmail_skips_a_message_repeated_by_a_shifted_page(
     details: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/profile"):
+            return response({}, request=request)
         if request.url.path.endswith("/messages"):
             if request.url.params.get("pageToken") == "page-2":
                 # New mail pushed m2 onto the next page as well.
@@ -1942,3 +1954,195 @@ def test_google_gmail_skips_a_message_repeated_by_a_shifted_page(
 
     assert [document.source_id for document in documents] == ["m1", "m2", "m3"]
     assert sorted(details) == ["m1", "m2", "m3"]
+
+
+def _gmail_message(message_id: str, history_id: str) -> dict[str, Any]:
+    return {
+        "id": message_id,
+        "historyId": history_id,
+        "payload": {
+            "headers": [{"name": "Subject", "value": message_id}],
+            "mimeType": "text/plain",
+            "body": {"data": base64.urlsafe_b64encode(message_id.encode()).decode()},
+        },
+    }
+
+
+def test_gmail_cursor_starts_at_the_mailbox_history_id_not_the_oldest_message(
+    tmp_path: Path,
+) -> None:
+    # Gmail keeps history for about a week. The oldest message's own history id
+    # is far older, so a cursor taken from it always expired and every other
+    # run downloaded the whole mailbox again.
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    oldest_retained = 900
+    messages = {"old": "5", "new": "990"}
+    listings = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal listings
+        path = request.url.path
+        if path.endswith("/profile"):
+            return response({"emailAddress": "a@example.test", "historyId": "1000"})
+        if path.endswith("/history"):
+            if int(request.url.params["startHistoryId"]) < oldest_retained:
+                return response({"error": {"code": 404}}, status=404, request=request)
+            return response({"historyId": "1010"}, request=request)
+        if path.endswith("/messages"):
+            listings += 1
+            return response({"messages": [{"id": item} for item in messages]}, request=request)
+        message_id = path.rsplit("/", 1)[-1]
+        return response(_gmail_message(message_id, messages[message_id]), request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    for _ in range(3):
+        documents = list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+        assert sorted(document.source_id for document in documents) == ["new", "old"]
+    assert listings == 1
+
+
+def test_gmail_resumed_listing_keeps_the_history_id_of_the_first_attempt(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    mailbox = "1000"
+    fail = True
+    starts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/profile"):
+            return response({"historyId": mailbox}, request=request)
+        if path.endswith("/history"):
+            starts.append(request.url.params["startHistoryId"])
+            return response({"historyId": "2010"}, request=request)
+        if path.endswith("/messages"):
+            if request.url.params.get("pageToken") is None:
+                return response(
+                    {"messages": [{"id": "m1"}], "nextPageToken": "two"}, request=request
+                )
+            if fail:
+                return response({"error": {"code": 400}}, status=400, request=request)
+            return response({"messages": [{"id": "m2"}]}, request=request)
+        return response(_gmail_message(path.rsplit("/", 1)[-1], "7"), request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.HTTPStatusError):
+        list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    mailbox, fail = "2000", False
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+    assert starts == ["1000"]
+
+
+def test_gmail_full_listing_reads_messages_cached_by_a_trial_run_again(tmp_path: Path) -> None:
+    # The cursor of the full listing is the mailbox's id at that moment, so a
+    # change between the trial and the listing is never reported again.
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    cache = tmp_path / "cache"
+    mailbox, labels = "1000", ["INBOX", "UNREAD"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/profile"):
+            return response({"historyId": mailbox}, request=request)
+        if path.endswith("/history"):
+            assert int(request.url.params["startHistoryId"]) >= 1100
+            return response({"historyId": "1200"}, request=request)
+        if path.endswith("/messages"):
+            return response({"messages": [{"id": "m1"}]}, request=request)
+        return response({**_gmail_message("m1", mailbox), "labelIds": labels}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    trial = list(fetch_gmail(token, "work", client=client, cache_dir=cache, max_documents=1))
+    assert trial[0].metadata["labels"] == ["INBOX", "UNREAD"]
+    mailbox, labels = "1100", ["INBOX"]
+    for _ in range(2):
+        documents = list(fetch_gmail(token, "work", client=client, cache_dir=cache))
+        assert documents[0].metadata["labels"] == ["INBOX"]
+
+
+def _gmail_part(mime_type: str, text: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "mimeType": mime_type,
+        "body": {"data": base64.urlsafe_b64encode(text.encode()).decode()},
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "main_part",
+    [
+        _gmail_part("text/html", "<p>The actual announcement</p>"),
+        {
+            "mimeType": "multipart/related",
+            "parts": [_gmail_part("text/html", "<p>The actual announcement</p>")],
+        },
+    ],
+)
+def test_gmail_keeps_the_html_message_above_a_plain_text_footer(main_part: dict[str, Any]) -> None:
+    # Mailing lists append a text/plain footer to an HTML message.
+    document = _gmail_document(
+        {
+            "id": "m1",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "parts": [main_part, _gmail_part("text/plain", "Unsubscribe from the list")],
+            },
+        },
+        "work",
+    )
+    assert "The actual announcement" in document.content
+    assert "Unsubscribe from the list" in document.content
+
+
+def test_gmail_alternative_uses_the_plain_text_once_and_skips_attachments() -> None:
+    alternative = {
+        "mimeType": "multipart/alternative",
+        "parts": [
+            _gmail_part("text/plain", "Lunch at noon"),
+            _gmail_part("text/html", "<b>Lunch at noon</b>"),
+        ],
+    }
+    document = _gmail_document(
+        {
+            "id": "m1",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "parts": [
+                    alternative,
+                    _gmail_part("text/calendar", "BEGIN:VCALENDAR", filename="invite.ics"),
+                    _gmail_part("image/png", "not text"),
+                ],
+            },
+        },
+        "work",
+    )
+    assert document.content.endswith("Lunch at noon")
+    assert document.content.count("Lunch at noon") == 1
+    assert "VCALENDAR" not in document.content and "not text" not in document.content
+
+
+def test_gmail_body_in_a_legacy_charset_keeps_its_letters() -> None:
+    def document(raw: bytes, charset: str) -> Document:
+        return _gmail_document(
+            {
+                "id": "m1",
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [
+                        {"name": "Content-Type", "value": f'text/plain; charset="{charset}"'}
+                    ],
+                    "body": {"data": base64.urlsafe_b64encode(raw).decode()},
+                },
+            },
+            "work",
+        )
+
+    assert document("Größe: 5 €".encode("cp1252"), "windows-1252").content.endswith("Größe: 5 €")
+    # A body that is already UTF-8 wins over a stale header.
+    assert document("Größe".encode(), "iso-8859-1").content.endswith("Größe")
+    assert document(b"caf\xe9", "no-such-charset").content.endswith("caf\ufffd")

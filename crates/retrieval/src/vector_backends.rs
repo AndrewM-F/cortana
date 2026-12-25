@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::config::VectorBackendConfig;
+use crate::config::{Config, VectorBackendConfig, provider_client_builder};
 use crate::store::{RemoteVectorRecord, RemoteVectorSearch, Store};
 
 /// Longest provider error message kept in an error.
@@ -73,14 +73,27 @@ pub async fn push_vectors(store: &Store, backend: &dyn VectorBackend) -> Result<
     Ok(report)
 }
 
-/// Build the backend a configuration names, reading its secret from the
-/// environment.
+/// The backend's secret, from where the provider credentials are stored (the
+/// OS keychain or the private env file). A value set for this process still
+/// works when the keychain has none.
+fn backend_secret(config: &Config, name: &str) -> Result<String> {
+    let stored = crate::auth::provider_secret(config, name);
+    if let Ok(Some(value)) = stored {
+        return Ok(value);
+    }
+    if let Ok(value) = std::env::var(name) {
+        return Ok(value);
+    }
+    stored?.with_context(|| format!("vector backend credential {name} is not configured"))
+}
+
+/// Build the backend a configuration names.
 pub async fn connect(
-    config: &VectorBackendConfig,
-    dimension: usize,
+    config: &Config,
+    backend: &VectorBackendConfig,
 ) -> Result<Arc<dyn VectorBackend>> {
-    config.validate()?;
-    match config {
+    backend.validate()?;
+    match backend {
         VectorBackendConfig::Vectorize {
             account_id,
             index,
@@ -88,8 +101,7 @@ pub async fn connect(
             api_base,
             timeout_seconds,
         } => {
-            let token = std::env::var(api_token_env)
-                .with_context(|| format!("{api_token_env} is not set"))?;
+            let token = backend_secret(config, api_token_env)?;
             Ok(Arc::new(VectorizeBackend::new(
                 api_base,
                 account_id,
@@ -103,12 +115,12 @@ pub async fn connect(
             table,
             timeout_seconds,
         } => {
-            let url = std::env::var(url_env).with_context(|| format!("{url_env} is not set"))?;
+            let url = backend_secret(config, url_env)?;
             Ok(Arc::new(
                 PgVectorBackend::connect(
                     &url,
                     table,
-                    dimension,
+                    config.embedding.dimension,
                     Duration::from_secs(*timeout_seconds),
                 )
                 .await?,
@@ -122,10 +134,10 @@ pub async fn connect(
 /// searches report themselves degraded instead of quietly scanning locally.
 pub async fn configure_store(
     store: &Store,
-    config: &VectorBackendConfig,
-    dimension: usize,
+    config: &Config,
+    settings: &VectorBackendConfig,
 ) -> Result<()> {
-    let timeout = match config {
+    let timeout = match settings {
         VectorBackendConfig::Vectorize {
             timeout_seconds, ..
         }
@@ -133,12 +145,12 @@ pub async fn configure_store(
             timeout_seconds, ..
         } => Duration::from_secs(*timeout_seconds),
     };
-    let backend = match connect(config, dimension).await {
+    let backend = match connect(config, settings).await {
         Ok(backend) => backend,
         Err(error) => {
             tracing::warn!(%error, "the vector backend is unavailable; searches are lexical");
             Arc::new(Unavailable {
-                name: match config {
+                name: match settings {
                     VectorBackendConfig::Vectorize { .. } => "vectorize",
                     VectorBackendConfig::Pgvector { .. } => "pgvector",
                 },
@@ -267,7 +279,7 @@ impl VectorizeBackend {
     ) -> Result<Self> {
         anyhow::ensure!(!token.trim().is_empty(), "Vectorize API token is empty");
         Ok(Self {
-            client: reqwest::Client::builder()
+            client: provider_client_builder(api_base)
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
@@ -592,6 +604,32 @@ impl VectorBackend for PgVectorBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_backend_uses_the_credential_stored_in_the_private_env_file() {
+        let backend: VectorBackendConfig = serde_json::from_value(json!({
+            "kind": "vectorize",
+            "account_id": "account",
+            "index": "index",
+            "api_token_env": "CORTANA_TEST_STORED_VECTOR_TOKEN",
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        let error = connect(&config, &backend).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("CORTANA_TEST_STORED_VECTOR_TOKEN")
+        );
+        config.environment.insert(
+            "CORTANA_TEST_STORED_VECTOR_TOKEN".into(),
+            "synthetic".into(),
+        );
+        assert_eq!(
+            connect(&config, &backend).await.unwrap().name(),
+            "vectorize"
+        );
+    }
 
     #[test]
     fn vector_literals_are_pgvector_text_and_refuse_non_finite_values() {

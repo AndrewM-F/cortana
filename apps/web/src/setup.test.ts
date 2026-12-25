@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { buildSetupSteps } from './setup'
+import { desktopSettings } from './test/fixtures'
 describe('guided setup progress', () => {
   test('requires a verified runtime and at least one source', () => {
     const steps = buildSetupSteps(
@@ -49,5 +50,17 @@ describe('guided setup progress', () => {
       'embedding',
     ])
     expect(steps.find((step) => step.section === 'sources')?.detail).toBe('Add at least one source')
+  })
+
+  test('names an activated local model instead of its alias', () => {
+    const embedding = {
+      ...desktopSettings.embedding,
+      model: `cortana-managed/${'a'.repeat(64)}`,
+    }
+    const steps = buildSetupSteps(
+      { ...desktopSettings, embedding, managed_embedding_model: 'example/embed-small' },
+      null
+    )
+    expect(steps[2]).toMatchObject({ detail: 'example/embed-small', complete: true })
   })
 })

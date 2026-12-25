@@ -1,6 +1,23 @@
 use super::*;
 
-/// Maps a memory store failure that is not an authorization denial.
+/// Whether the store refused because the caller lacks the right, including
+/// core's "... requires owner authorization" refusals.
+fn is_memory_denied(error: &anyhow::Error) -> bool {
+    crate::memory::is_authorization_error(error)
+        || error.to_string().ends_with("requires owner authorization")
+}
+
+/// The audit outcome of a refused or failed memory operation.
+fn memory_failure_outcome(error: &anyhow::Error, otherwise: &'static str) -> &'static str {
+    if is_memory_denied(error) {
+        "forbidden"
+    } else {
+        otherwise
+    }
+}
+
+/// Maps a memory store failure to its response: a denial is a 403 and an
+/// unknown candidate a 404.
 ///
 /// Core reports validation failures as plain `anyhow` messages and does not
 /// expose a typed validation error yet, so storage and transport failures are
@@ -15,6 +32,10 @@ pub(super) fn memory_store_error(error: anyhow::Error) -> ApiError {
     });
     if operational {
         internal_error(error).into()
+    } else if is_memory_denied(&error) {
+        ApiError::new(StatusCode::FORBIDDEN, error.to_string())
+    } else if error.to_string() == "memory candidate not found" {
+        ApiError::new(StatusCode::NOT_FOUND, "pending candidate not found".into())
     } else {
         ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
     }
@@ -138,7 +159,7 @@ fn remember_memory_blocking(
                 "memory.remember",
                 Some(&input.project),
                 Some(&input.source),
-                "invalid",
+                memory_failure_outcome(&error, "invalid"),
                 None,
                 started,
             );
@@ -210,11 +231,11 @@ fn recall_memories_blocking(
                 "memory.recall",
                 request.project.as_deref(),
                 None,
-                "failed",
+                memory_failure_outcome(&error, "failed"),
                 None,
                 started,
             );
-            Err(internal_error(error).into())
+            Err(memory_store_error(error))
         }
     }
 }
@@ -305,7 +326,7 @@ fn propose_memory_candidate_blocking(
                 "memory.candidate.create",
                 Some(&input.project),
                 Some(&input.source),
-                "rejected",
+                memory_failure_outcome(&error, "rejected"),
                 None,
                 started,
             );
@@ -365,7 +386,7 @@ fn list_memory_candidates_blocking(
                 "memory.candidate.list",
                 params.project.as_deref(),
                 None,
-                "failed",
+                memory_failure_outcome(&error, "failed"),
                 None,
                 started,
             );
@@ -416,7 +437,19 @@ fn export_memory_candidates_blocking(
             );
             Ok(Json(page))
         }
-        Err(error) => Err(memory_store_error(error)),
+        Err(error) => {
+            record_audit(
+                state,
+                principal,
+                "memory.candidate.export",
+                params.project.as_deref(),
+                None,
+                memory_failure_outcome(&error, "failed"),
+                None,
+                started,
+            );
+            Err(memory_store_error(error))
+        }
     }
 }
 
@@ -426,6 +459,23 @@ pub(super) async fn reflect_memory(
     Json(request): Json<crate::reflection::ReflectRequest>,
 ) -> Result<Json<crate::reflection::ReflectResponse>, ApiError> {
     let started = Instant::now();
+    // The memory scope covers memories only; evidence comes from the corpus.
+    if request.include_evidence && !principal.has_scope(QUERY_SCOPE) {
+        record_audit(
+            &state,
+            &principal,
+            "memory.reflect",
+            request.project.as_deref(),
+            request.source.as_deref(),
+            "forbidden",
+            None,
+            started,
+        );
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "query scope required to include evidence".into(),
+        ));
+    }
     match crate::reflection::reflect_authorized(
         &state.store,
         &state.embedder,
@@ -1062,7 +1112,7 @@ fn forget_memory_blocking(
             Ok(_) => ("not_found", Err(memory_not_found())),
             Err(error) => ("failed", Err(internal_error(error).into())),
         },
-        Err(error) if is_forget_denied(&error) => ("forbidden", Err(memory_not_found())),
+        Err(error) if is_memory_denied(&error) => ("forbidden", Err(memory_not_found())),
         Err(error) => ("failed", Err(internal_error(error).into())),
     };
     record_audit(
@@ -1085,13 +1135,6 @@ fn forget_memory_blocking(
 
 fn memory_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "memory not found".into())
-}
-
-/// Core's forget refuses with an ACL denial or, for an owner-global memory,
-/// "... requires owner authorization"; both mean "not yours".
-fn is_forget_denied(error: &anyhow::Error) -> bool {
-    crate::memory::is_authorization_error(error)
-        || error.to_string().ends_with("requires owner authorization")
 }
 
 pub(super) async fn export_memories(
@@ -1156,11 +1199,11 @@ fn export_memories_blocking(
                 "memory.export",
                 params.project.as_deref(),
                 None,
-                "failed",
+                memory_failure_outcome(&error, "failed"),
                 None,
                 started,
             );
-            Err(internal_error(error).into())
+            Err(memory_store_error(error))
         }
     }
 }

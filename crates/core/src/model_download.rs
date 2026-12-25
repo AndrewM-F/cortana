@@ -936,7 +936,7 @@ impl ModelDownloadStore {
                 _file: file,
                 unlock_on_drop: true,
             }),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) if is_lock_contention(&error) => {
                 anyhow::bail!("model_download_store_busy")
             }
             Err(_) => anyhow::bail!("model_download_store_io"),
@@ -983,6 +983,13 @@ impl ModelDownloadStore {
                 Ok(guard)
             }
             Err(error) if is_lock_contention(&error) => {
+                // Running models share the lock for as long as they run; an
+                // operation that will finish holds it alone.
+                let shared = fs2::FileExt::try_lock_shared(&file).is_ok();
+                if shared {
+                    let _ = fs2::FileExt::unlock(&file);
+                    anyhow::bail!("model_download_store_in_use")
+                }
                 anyhow::bail!("model_download_store_busy")
             }
             Err(_) => anyhow::bail!("model_download_store_io"),
@@ -1710,6 +1717,9 @@ impl ModelDownloadStore {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| anyhow::anyhow!("model_download_unsafe_origin"))?;
+        if let Some(proxy) = configured_proxy_host() {
+            return Ok((client_with_proxy(url, proxy)?, url.clone()));
+        }
         let addresses = if let Ok(address) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(address, port)]
         } else {
@@ -1738,6 +1748,64 @@ impl ModelDownloadStore {
     fn with_test_origin(mut self, origin: reqwest::Url) -> Self {
         self.test_origin = Some(origin);
         self
+    }
+}
+
+/// The host of the proxy that HTTPS requests are configured to use, if any. The
+/// address can hold a password, so only its host leaves this function.
+fn configured_proxy_host() -> Option<String> {
+    let value = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
+    let url = if value.contains("://") {
+        Url::parse(&value)
+    } else {
+        Url::parse(&format!("http://{value}"))
+    };
+    Some(url.ok()?.host_str()?.to_owned())
+}
+
+/// A client that reaches `url` through the configured proxy, or directly when
+/// `NO_PROXY` names its host. The proxy looks the host up itself, so only an
+/// address written in the URL can be checked for it. Every host reached
+/// directly must still be public.
+fn client_with_proxy(url: &Url, proxy: String) -> Result<Client> {
+    let host = url.host_str().unwrap_or_default();
+    let public = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .map_or(host != "localhost", is_public_ip);
+    anyhow::ensure!(
+        public && !host.eq_ignore_ascii_case(&proxy),
+        "model_download_unsafe_origin"
+    );
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(DOWNLOAD_DEADLINE)
+        .dns_resolver(PublicHosts { proxy })
+        .build()
+        .map_err(|_| anyhow::anyhow!("model_download_transport"))
+}
+
+/// Finds only public addresses, except for the proxy, which is usually inside
+/// the person's own network.
+struct PublicHosts {
+    proxy: String,
+}
+
+impl reqwest::dns::Resolve for PublicHosts {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let is_proxy = name.as_str().eq_ignore_ascii_case(&self.proxy);
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .collect::<Vec<_>>();
+            if !is_proxy && !addresses.iter().all(|address| is_public_ip(address.ip())) {
+                return Err("model_download_unsafe_origin".into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -3594,7 +3662,7 @@ mod tests {
                 .accept_license(&catalog, MODEL_ID)
                 .unwrap_err()
                 .to_string(),
-            "model_download_store_busy"
+            "model_download_store_in_use"
         );
         let second = resolve(
             &store,
@@ -3799,7 +3867,7 @@ mod tests {
                 .accept_license(&catalog, MODEL_ID)
                 .unwrap_err()
                 .to_string(),
-            "model_download_store_busy"
+            "model_download_store_in_use"
         );
         drop(inherited);
         // Parallel forks can retain a close-on-exec copy until their exec completes.
@@ -3808,7 +3876,7 @@ mod tests {
             match store.accept_license(&catalog, MODEL_ID) {
                 Ok(_) => break,
                 Err(error) => {
-                    assert_eq!(error.to_string(), "model_download_store_busy");
+                    assert_eq!(error.to_string(), "model_download_store_in_use");
                     assert!(
                         std::time::Instant::now() < deadline,
                         "model lease did not release: {error}"
@@ -3917,7 +3985,7 @@ mod tests {
             match store.accept_license(&catalog, MODEL_ID) {
                 Ok(_) => break,
                 Err(error) => {
-                    assert_eq!(error.to_string(), "model_download_store_busy");
+                    assert_eq!(error.to_string(), "model_download_store_in_use");
                     assert!(
                         tokio::time::Instant::now() < deadline,
                         "model lease did not release after reaping its child: {error}"
@@ -3929,7 +3997,7 @@ mod tests {
         recorded.unwrap();
         assert_eq!(reaped.unwrap().signal(), Some(libc::SIGKILL));
         assert!(ready);
-        assert_eq!(blocked.as_deref(), Some("model_download_store_busy"));
+        assert_eq!(blocked.as_deref(), Some("model_download_store_in_use"));
     }
 
     #[cfg(unix)]
@@ -3965,7 +4033,7 @@ mod tests {
                 .accept_license(&catalog, MODEL_ID)
                 .unwrap_err()
                 .to_string(),
-            "model_download_store_busy"
+            "model_download_store_in_use"
         );
         for path in &directories {
             assert_eq!(
@@ -4455,6 +4523,90 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn downloads_use_the_configured_proxy_and_still_refuse_private_hosts() {
+        const MARK: &str = "CORTANA_TEST_DOWNLOAD_PROXY";
+        let Ok(address) = std::env::var(MARK) else {
+            // The proxy variables are process-wide: check them in a child.
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = proxy.local_addr().unwrap().to_string();
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            for name in [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "no_proxy",
+            ] {
+                child.env_remove(name);
+            }
+            child
+                .args([
+                    "--exact",
+                    "model_download::tests::downloads_use_the_configured_proxy_and_still_refuse_private_hosts",
+                ])
+                .env(MARK, &address)
+                .env(
+                    "HTTPS_PROXY",
+                    format!("http://person:synthetic-password@{address}"),
+                )
+                .env("NO_PROXY", "localhost")
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let child = child.spawn().unwrap();
+            let asked = tokio::spawn(async move {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut head = [0_u8; 1024];
+                let read = stream.read(&mut head).await.unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&head[..read]).into_owned()
+            });
+            let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{shown}");
+            assert!(shown.contains("1 passed"), "{shown}");
+            let asked = tokio::time::timeout(Duration::from_secs(5), asked)
+                .await
+                .expect("the proxy is asked")
+                .unwrap();
+            assert!(asked.starts_with("CONNECT models.invalid:443 "), "{asked}");
+            return;
+        };
+        let directory = tempdir().unwrap();
+        let store = ModelDownloadStore::open(directory.path(), 0).unwrap();
+        let get = async |url: &str| {
+            let (client, url) = store
+                .client_for_url(&reqwest::Url::parse(url).unwrap())
+                .await?;
+            client.get(url).send().await.map_err(anyhow::Error::from)
+        };
+        assert!(get("https://models.invalid/model").await.is_err());
+        for private in [
+            format!("https://{address}/model"),
+            "https://10.0.0.1/model".into(),
+            "https://[::1]/model".into(),
+            "https://localhost/model".into(),
+        ] {
+            let error = get(&private).await.unwrap_err();
+            assert_eq!(error.to_string(), "model_download_unsafe_origin");
+        }
+        // A host that `NO_PROXY` names is looked up here, and so is the proxy.
+        for (proxy, found) in [("proxy.test", false), ("localhost", true)] {
+            let hosts = super::PublicHosts {
+                proxy: proxy.into(),
+            };
+            let name = "localhost".parse().unwrap();
+            let result = reqwest::dns::Resolve::resolve(&hosts, name).await;
+            assert_eq!(result.is_ok(), found, "{proxy}");
+        }
     }
 
     #[tokio::test]

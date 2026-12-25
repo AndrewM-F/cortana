@@ -105,7 +105,11 @@ fn configured_mcp(
         )
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
+    cli::output::ending_with_its_reader(launch)
+}
+
+fn launch() -> Result<()> {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CONNECTOR_SUPERVISOR_ARG))
     {
@@ -597,15 +601,13 @@ async fn run(cli: Cli) -> Result<()> {
             .vector_backend
             .as_ref()
             .context("configure query.vector_backend before pushing vectors")?;
-        let backend =
-            cortana::vector_backends::connect(backend, config.embedding.dimension).await?;
+        let backend = cortana::vector_backends::connect(&config, backend).await?;
         let report = cortana::vector_backends::push_vectors(&store, backend.as_ref()).await?;
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
     if let Some(backend) = &config.query.vector_backend {
-        cortana::vector_backends::configure_store(&store, backend, config.embedding.dimension)
-            .await?;
+        cortana::vector_backends::configure_store(&store, &config, backend).await?;
     }
     if let Some(Command::Memory { action }) = cli.command.as_ref() {
         return manage_memory(&config, &store, action);
@@ -1117,8 +1119,12 @@ async fn run(cli: Cli) -> Result<()> {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("cortana=info,tower_http=info"));
+    // Colour codes are noise in the logs of services and of Desktop's jobs.
+    let color = std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(color)
         .with_writer(std::io::stderr)
         .try_init();
 }

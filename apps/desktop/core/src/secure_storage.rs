@@ -18,12 +18,20 @@ const OWNER_STORAGE_ENV: &str = "CORTANA_DESKTOP_OWNER_TOKEN_STORAGE";
 /// How long [`get_cached`] reuses a credential-store read.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
-type Cache = Mutex<HashMap<String, (Instant, Option<String>)>>;
+#[derive(Default)]
+struct CachedReads {
+    entries: HashMap<String, (Instant, Option<String>)>,
+    /// How often an entry was dropped for a write. A read that a write
+    /// overlapped may hold the old value and must not be kept.
+    writes: u64,
+}
+
+type Cache = Mutex<CachedReads>;
 
 /// Recent reads for [`get_cached`]. Writes through this module drop their
 /// entry, so only a change made outside this process can be served stale,
 /// and then for at most [`CACHE_TTL`].
-fn cache() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Option<String>)>> {
+fn cache() -> std::sync::MutexGuard<'static, CachedReads> {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE
         .get_or_init(Cache::default)
@@ -36,18 +44,52 @@ fn cache() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Option<St
 /// macOS it can take milliseconds), so a recent answer is reused for up to
 /// [`CACHE_TTL`]. Errors are not cached.
 pub fn get_cached(name: &str) -> Result<Option<String>, String> {
-    if let Some((read_at, value)) = cache().get(name)
-        && read_at.elapsed() < CACHE_TTL
-    {
-        return Ok(value.clone());
+    cached_or(name, || get(name))
+}
+
+fn cached_or(
+    name: &str,
+    read: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let writes = {
+        let cache = cache();
+        if let Some((read_at, value)) = cache.entries.get(name)
+            && read_at.elapsed() < CACHE_TTL
+        {
+            return Ok(value.clone());
+        }
+        cache.writes
+    };
+    let value = read()?;
+    let mut cache = cache();
+    if cache.writes == writes {
+        cache
+            .entries
+            .insert(name.to_string(), (Instant::now(), value.clone()));
     }
-    let value = get(name)?;
-    cache().insert(name.to_string(), (Instant::now(), value.clone()));
     Ok(value)
 }
 
 fn forget_cached(name: &str) {
-    cache().remove(name);
+    let mut cache = cache();
+    cache.entries.remove(name);
+    cache.writes += 1;
+}
+
+/// Held for the length of a write: drops the cached entry before and after it.
+struct Write(String);
+
+impl Write {
+    fn begin(name: &str) -> Self {
+        forget_cached(name);
+        Self(name.to_owned())
+    }
+}
+
+impl Drop for Write {
+    fn drop(&mut self) {
+        forget_cached(&self.0);
+    }
 }
 
 /// The native credential-store adapter used only after an explicit Desktop
@@ -61,29 +103,29 @@ pub fn get(name: &str) -> Result<Option<String>, String> {
             Ok(value) if !value.is_empty() => Ok(Some(value)),
             Ok(_) => Ok(None),
             Err(KeyringError::NoEntry) => Ok(None),
-            Err(error) => Err(format!("read secure storage entry: {error}")),
+            Err(error) => Err(describe("read", &error)),
         }
     })
 }
 
 pub fn set(name: &str, value: &str) -> Result<(), String> {
-    forget_cached(name);
+    let _write = Write::begin(name);
     let name = name.to_owned();
     let value = Zeroizing::new(value.to_owned());
     bounded("write", timeout(), move || {
         entry(&name)?
             .set_password(&value)
-            .map_err(|error| format!("write secure storage entry: {error}"))
+            .map_err(|error| describe("write", &error))
     })
 }
 
 pub fn clear(name: &str) -> Result<(), String> {
-    forget_cached(name);
+    let _write = Write::begin(name);
     let name = name.to_owned();
     bounded("remove", timeout(), move || {
         match entry(&name)?.delete_credential() {
             Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-            Err(error) => Err(format!("remove secure storage entry: {error}")),
+            Err(error) => Err(describe("remove", &error)),
         }
     })
 }
@@ -184,8 +226,30 @@ pub fn entry_name(name: &str) -> String {
     format!("{SERVICE_NAME}:{name}")
 }
 
+/// Whether this computer has a credential store at all. Reads no secret.
+pub fn check_available() -> Result<(), String> {
+    bounded("open", timeout(), || entry("availability").map(drop))
+}
+
 fn entry(name: &str) -> Result<Entry, String> {
-    Entry::new(SERVICE_NAME, name).map_err(|error| format!("open secure storage entry: {error}"))
+    Entry::new(SERVICE_NAME, name).map_err(|error| describe("open", &error))
+}
+
+/// The message people see for a failed call. A computer without a credential
+/// store needs an action from the person, not the library's own wording. The
+/// store is only looked for once per process, hence the restart.
+fn describe(action: &str, error: &KeyringError) -> String {
+    match error {
+        KeyringError::NoDefaultStore if cfg!(target_os = "linux") => "This computer has no \
+            running keyring, so Cortana cannot use secure storage. Install or start one that \
+            provides the Secret Service, such as GNOME Keyring or KWallet, then quit and reopen \
+            Cortana."
+            .into(),
+        KeyringError::NoDefaultStore => {
+            "The secure storage of this computer is unavailable. Quit and reopen Cortana.".into()
+        }
+        error => format!("{action} secure storage entry: {error}"),
+    }
 }
 
 #[cfg(test)]
@@ -195,18 +259,51 @@ mod tests {
     #[test]
     fn cached_reads_expire_and_writes_drop_them() {
         let name = "CORTANA_TEST_CACHED_SECRET";
-        cache().insert(name.into(), (Instant::now(), Some("cached".into())));
+        cache()
+            .entries
+            .insert(name.into(), (Instant::now(), Some("cached".into())));
         assert_eq!(get_cached(name), Ok(Some("cached".into())));
         forget_cached(name);
-        assert!(!cache().contains_key(name));
+        assert!(!cache().entries.contains_key(name));
         // An expired entry is not served; a fresh read replaces it (or, with
         // no credential store in the test environment, fails uncached).
-        cache().insert(
+        cache().entries.insert(
             name.into(),
             (Instant::now() - CACHE_TTL, Some("expired".into())),
         );
         assert_ne!(get_cached(name), Ok(Some("expired".into())));
         forget_cached(name);
+    }
+
+    #[test]
+    fn a_read_that_a_write_overlaps_is_not_kept() {
+        let name = "CORTANA_TEST_OVERLAPPED_SECRET";
+        let old = || Ok(Some("old".to_string()));
+        // The store is read just before the write reaches it.
+        let write = Write::begin(name);
+        assert_eq!(cached_or(name, old), old());
+        drop(write);
+        let new = || Ok(Some("new".to_string()));
+        assert_eq!(cached_or(name, new), new());
+        // The whole write happens while a slow read is on its way back.
+        forget_cached(name);
+        let overlapped = cached_or(name, || {
+            drop(Write::begin(name));
+            old()
+        });
+        assert_eq!(overlapped, old());
+        assert_eq!(cached_or(name, new), new());
+        forget_cached(name);
+    }
+
+    #[test]
+    fn a_missing_keyring_is_explained_in_plain_words() {
+        let message = describe("open", &KeyringError::NoDefaultStore);
+        assert!(!message.contains("default store"), "{message}");
+        assert!(message.contains("reopen Cortana"), "{message}");
+        #[cfg(target_os = "linux")]
+        assert!(message.contains("keyring"), "{message}");
+        assert!(describe("read", &KeyringError::NoEntry).starts_with("read secure storage"));
     }
 
     #[test]

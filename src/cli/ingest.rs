@@ -31,7 +31,12 @@ pub(crate) async fn ingest(store: &Store, embedder: &dyn Embedder, input: &str) 
         if line.trim_ascii().is_empty() {
             continue;
         }
-        let document: Document = serde_json::from_slice(&line).context("invalid Document JSONL")?;
+        let mut document: Document =
+            serde_json::from_slice(&line).context("invalid Document JSONL")?;
+        // The web app and API cannot list documents without a project.
+        if document.project.is_empty() {
+            document.project = "default".into();
+        }
         document_count = document_count.saturating_add(1);
         anyhow::ensure!(
             document_count <= DIRECT_INGEST_MAX_DOCUMENTS,
@@ -304,12 +309,18 @@ pub(super) async fn ingest_documents_controlled(
                 }
             };
         if report.findings > 0 {
-            identities_to_delete.push((
-                document.source.clone(),
-                document.project.clone(),
-                document.source_id.clone(),
-            ));
-            if report.unsafe_identity || secret_policy == cortana::config::SecretPolicy::Skip {
+            let skipped =
+                report.unsafe_identity || secret_policy == cortana::config::SecretPolicy::Skip;
+            // Removing a copy also clears the caches of every source, so
+            // leave one that was stored after redaction in place.
+            if skipped || store.stored_copy_holds_secret(&document.source, &document.source_id)? {
+                identities_to_delete.push((
+                    document.source.clone(),
+                    document.project.clone(),
+                    document.source_id.clone(),
+                ));
+            }
+            if skipped {
                 secret_documents_skipped = secret_documents_skipped.saturating_add(1);
                 continue;
             }
@@ -318,7 +329,9 @@ pub(super) async fn ingest_documents_controlled(
         documents_to_ingest.push(document);
     }
     if secret_documents_redacted > 0 || secret_documents_skipped > 0 {
-        store.apply_secret_scan_cleanup(&identities_to_delete)?;
+        if !identities_to_delete.is_empty() {
+            store.apply_secret_scan_cleanup(&identities_to_delete)?;
+        }
         store.record_secret_scan_audit(secret_documents_redacted, secret_documents_skipped)?;
         if let Some(progress) = &control.progress {
             progress.store.record_sync_secret_scan(

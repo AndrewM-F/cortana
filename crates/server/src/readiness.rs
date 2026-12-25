@@ -61,7 +61,12 @@ pub async fn run(
     let (database, backup, embedding, api, query) = tokio::join!(
         database_check(store, storage_timeout),
         backup_check(&backup_directory, max_backup_age_hours, storage_timeout),
-        embedding_check(embedder, embedding_timeout),
+        async {
+            match missing_local_embedding(config).await {
+                Some(check) => check,
+                None => embedding_check(embedder, embedding_timeout).await,
+            }
+        },
         api_check(api_url),
         query_check(config),
     );
@@ -98,9 +103,18 @@ async fn query_check(config: &Config) -> ReadinessCheck {
         };
     }
     let api_key = match config.query.api_key_env.as_deref() {
-        Some(name) => match config.environment_value(name) {
-            Some(value) => Some(value),
-            None => {
+        // Read the credential the way the server does, so a key kept in the
+        // system keychain is found.
+        Some(name) => match cortana_core::auth::provider_secret(config, name) {
+            Ok(Some(value)) => Some(value),
+            Err(error) => {
+                return ReadinessCheck {
+                    name: "query-model".into(),
+                    passed: false,
+                    detail: error.to_string(),
+                };
+            }
+            Ok(None) => {
                 return ReadinessCheck {
                     name: "query-model".into(),
                     passed: false,
@@ -287,6 +301,43 @@ where
     }
 }
 
+/// A failed check when the local model server is absent rather than starting:
+/// nothing listens at its address and no loaded service is about to. Waiting
+/// for its startup time then only delays the report, by minutes on a computer
+/// where nothing is installed yet.
+async fn missing_local_embedding(config: &Config) -> Option<ReadinessCheck> {
+    let address = &config.embedding.base_url;
+    let url = reqwest::Url::parse(address).ok()?;
+    if !targets_this_machine(address) {
+        return None;
+    }
+    let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+    let connection = tokio::net::TcpStream::connect((host, url.port_or_known_default()?));
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(2), connection).await,
+        Ok(Ok(_))
+    ) {
+        return None;
+    }
+    let starting = tokio::task::spawn_blocking(|| {
+        service::status().is_ok_and(|report| {
+            report
+                .services
+                .iter()
+                .any(|service| service.name == "embedding" && service.loaded)
+        })
+    })
+    .await
+    .unwrap_or(false);
+    (!starting).then(|| ReadinessCheck {
+        name: "embedding-provider".into(),
+        passed: false,
+        detail: format!(
+            "nothing answers at {address} and the embedding service is not running; install or start it in Services"
+        ),
+    })
+}
+
 async fn embedding_check(embedder: &dyn Embedder, startup_timeout: Duration) -> ReadinessCheck {
     let deadline = tokio::time::Instant::now() + startup_timeout;
     let mut transient_attempts = 0usize;
@@ -359,13 +410,28 @@ fn is_transient_embedding_error(error: &anyhow::Error) -> bool {
     })
 }
 
+fn targets_this_machine(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
+    })
+}
+
 async fn api_check(api_url: &str) -> ReadinessCheck {
     let endpoint = format!("{}/healthz", api_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+        .timeout(Duration::from_secs(5));
+    if targets_this_machine(&endpoint) {
+        // A proxy cannot reach this machine's loopback interface.
+        client = client.no_proxy();
+    }
+    let client = match client.build() {
         Ok(client) => client,
         Err(error) => {
             return ReadinessCheck {
@@ -512,7 +578,8 @@ fn sync_service_is_active(service: &service::ServiceStatus) -> bool {
     }
     matches!(
         service.state.as_deref(),
-        Some("active" | "queued" | "ready" | "running" | "waiting")
+        // launchd reports a loaded interval job as "not running" between runs.
+        Some("active" | "not running" | "queued" | "ready" | "running" | "waiting")
     )
 }
 
@@ -709,6 +776,85 @@ mod tests {
         assert!(check.detail.contains("2 transient retries"));
     }
 
+    #[tokio::test]
+    async fn api_check_reaches_a_local_server_past_a_configured_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if std::env::var_os("CORTANA_TEST_READINESS_PROXY").is_none() {
+            // The proxy variables are process-wide: check them in a child.
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "readiness::tests::api_check_reaches_a_local_server_past_a_configured_proxy",
+                ])
+                .env("CORTANA_TEST_READINESS_PROXY", "1")
+                .env("HTTP_PROXY", "http://127.0.0.1:9")
+                .env("http_proxy", "http://127.0.0.1:9")
+                .env("NO_PROXY", "")
+                .env("no_proxy", "")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0_u8; 1024]).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let check = api_check(&url).await;
+        assert!(check.passed, "{}", check.detail);
+        server.await.unwrap();
+        assert!(!targets_this_machine("https://cortana.example.test"));
+    }
+
+    #[tokio::test]
+    async fn query_check_reads_the_credential_from_the_configured_secret_store() {
+        let mut config = Config::default();
+        config.query.synthesis_enabled = true;
+        config.query.base_url = "http://127.0.0.1:9/v1".into();
+        config.query.api_key_env = Some("CORTANA_SYNTHETIC_QUERY_KEY".into());
+        config.environment.insert(
+            "CORTANA_SYNTHETIC_QUERY_KEY".into(),
+            "synthetic-stale-plaintext".into(),
+        );
+        config.desktop.secret_storage = "unsupported-storage".into();
+        let check = query_check(&config).await;
+        assert!(!check.passed);
+        assert_eq!(
+            check.detail,
+            "provider secret storage must be file or native"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_local_model_server_is_reported_without_waiting_for_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.embedding.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        // Something listens: it may still be loading its model.
+        assert!(missing_local_embedding(&config).await.is_none());
+        drop(listener);
+        let started = std::time::Instant::now();
+        if let Some(check) = missing_local_embedding(&config).await {
+            assert!(!check.passed);
+            assert!(check.detail.contains("not running"), "{}", check.detail);
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        config.embedding.base_url = "https://provider.example.test/v1".into();
+        assert!(missing_local_embedding(&config).await.is_none());
+    }
+
     #[test]
     fn embedding_probe_timeout_is_bounded_by_readiness_defaults() {
         let mut config = Config::default();
@@ -808,6 +954,11 @@ mod tests {
             last_exit_status: None,
         };
         assert!(sync_service_is_active(&active));
+        let idle_on_macos = service::ServiceStatus {
+            state: Some("not running".into()),
+            ..active
+        };
+        assert!(sync_service_is_active(&idle_on_macos));
 
         for state in ["dead", "failed", "inactive", "unknown", "not loaded"] {
             let status = service::ServiceStatus {

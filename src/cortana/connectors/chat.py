@@ -210,6 +210,12 @@ def _slack_thread_messages(
     ]
 
 
+def _slack_text(value: Any) -> str:
+    """The text as written: Slack escapes these three characters and no others."""
+    text = str(value or "")
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
 def _slack_document_from_thread(
     channel_id: str,
     project: str,
@@ -223,7 +229,7 @@ def _slack_document_from_thread(
     # long thread at a message boundary (it prefers "\n\n") instead of at a
     # fixed byte offset in the middle of someone's message.
     text = "\n\n".join(
-        f"{message.get('user', 'unknown')}: {message.get('text', '')}"
+        f"{message.get('user', 'unknown')}: {_slack_text(message.get('text', ''))}"
         for message in thread
         if message.get("text")
     )
@@ -238,7 +244,7 @@ def _slack_document_from_thread(
     return Document(
         source="slack",
         source_id=f"{channel_id}:{parent['ts']}",
-        title=_title(parent.get("text", ""), f"Slack {channel_id}"),
+        title=_title(_slack_text(parent.get("text", "")), f"Slack {channel_id}"),
         content=text,
         uri=f"slack://channel?team=&id={channel_id}&message={parent['ts']}",
         updated_at=dt.datetime.fromtimestamp(updated, dt.UTC),

@@ -654,6 +654,7 @@ pub fn install_runtime(
 
     let _mutation = runtime_mutation_lock(data_dir)?;
     let runtime_root = ensure_runtime_root(data_dir)?;
+    remove_abandoned_staging(&runtime_root)?;
     let staging = runtime_root.join(format!(".staging-{}", Uuid::new_v4()));
     create_private_dir(&staging)?;
     let mut cleanup = StagingDirectory::new(staging.clone());
@@ -1102,6 +1103,24 @@ fn ensure_runtime_root(data_dir: &Path) -> Result<PathBuf> {
     create_private_dir(&root)?;
     ensure_real_directory(&root)?;
     Ok(root)
+}
+
+/// Delete what an install killed part-way left behind: up to the archives plus
+/// the whole expanded runtime. Requires the mutation lock, which proves that no
+/// other install is still using its staging directory.
+fn remove_abandoned_staging(runtime_root: &Path) -> Result<()> {
+    for entry in fs::read_dir(runtime_root)? {
+        let entry = entry?;
+        let abandoned = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(".staging-"))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok());
+        if abandoned && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path()).context("failed to remove abandoned staging")?;
+        }
+    }
+    Ok(())
 }
 
 fn create_private_dir(path: &Path) -> Result<()> {
@@ -1933,6 +1952,26 @@ mod tests {
         );
         uninstall_runtime(&data, &installed.id, &installed.version).unwrap();
         assert!(!data.join("runtimes").exists());
+    }
+
+    #[test]
+    fn install_removes_staging_left_by_a_killed_install() {
+        let bytes = tar_fixture(&[("bin/server", b"synthetic")]);
+        let plan = synthetic_plan(ArchiveFormat::TarGz, &bytes);
+        let directory = tempfile::tempdir().unwrap();
+        let archive = write_archive(directory.path(), "fixture.tar.gz", &bytes);
+        let data = directory.path().join("data");
+        let root = data.join("runtimes");
+        let abandoned = root.join(format!(".staging-{}", Uuid::new_v4()));
+        let unrelated = root.join(".staging-notes");
+        fs::create_dir_all(abandoned.join("payload")).unwrap();
+        fs::write(abandoned.join("payload/server"), b"half extracted").unwrap();
+        fs::create_dir(&unrelated).unwrap();
+
+        let installed = install_runtime(&plan, &[archive], &data, || false).unwrap();
+        assert!(installed.path.exists());
+        assert!(!abandoned.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

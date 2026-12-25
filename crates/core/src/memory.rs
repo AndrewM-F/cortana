@@ -467,6 +467,16 @@ pub fn is_authorization_error(error: &anyhow::Error) -> bool {
         || message.contains("ACL exceeds principal visibility")
 }
 
+/// Whether `memory` has started to apply at `now`. A memory applies from the
+/// moment it was observed, so a start in the future that is no later than the
+/// observation only says that the device that wrote it has a fast clock.
+pub fn has_started(memory: &MemoryRecord, now: DateTime<Utc>) -> bool {
+    let parse = |value: &str| DateTime::parse_from_rfc3339(value).ok();
+    parse(&memory.valid_from).is_some_and(|start| {
+        start <= now || parse(&memory.observed_at).is_some_and(|observed| start <= observed)
+    })
+}
+
 /// Whether a principal may forget `memory`: the scope and ACL rule
 /// `Store::forget_memory_scoped` enforces. Interfaces use it on a forget that
 /// changed nothing to tell a retraction the caller could see (an idempotent
@@ -493,10 +503,10 @@ pub(crate) fn fts_query_or(query: &str) -> Result<String> {
     Ok(query_terms(query)?.join(" OR "))
 }
 
-/// Return normalized, bounded terms shared by FTS construction and the
-/// salience scorer. Keeping one tokenizer prevents the scorer from claiming
-/// coverage for words that the FTS query discarded as stopwords or unsafe
-/// punctuation.
+/// Return bounded terms shared by FTS construction and the salience scorer.
+/// Keeping one tokenizer prevents the scorer from claiming coverage for words
+/// that the FTS query discarded as stopwords. Punctuation around a word is
+/// dropped; punctuation inside one ("docker-compose") stays.
 pub(crate) fn term_tokens(query: &str) -> Result<Vec<String>> {
     anyhow::ensure!(
         query.len() <= MAX_MEMORY_CONTENT_BYTES,
@@ -505,11 +515,10 @@ pub(crate) fn term_tokens(query: &str) -> Result<Vec<String>> {
     let terms = query
         .split_whitespace()
         .map(|term| {
-            term.chars()
-                .filter(|character| character.is_alphanumeric() || *character == '_')
-                .collect::<String>()
+            term.trim_matches(|character: char| !is_word_character(character))
+                .to_string()
         })
-        .filter(|term| !term.is_empty() && !is_stopword(term))
+        .filter(|term| !term.is_empty() && !is_stopword(&joined_term(term)))
         .take(16)
         .collect::<Vec<_>>();
     anyhow::ensure!(
@@ -521,13 +530,33 @@ pub(crate) fn term_tokens(query: &str) -> Result<Vec<String>> {
 
 fn query_terms(query: &str) -> Result<Vec<String>> {
     // FTS5 prefix terms preserve exact token boundaries while allowing normal
-    // inflections ("deploy" matches "deployment"). The input has already
-    // been reduced to alphanumeric/underscore tokens, so this expression
-    // cannot inject FTS operators.
+    // inflections ("deploy" matches "deployment"). The index splits words at
+    // punctuation, so "docker-compose" is searched as the phrase it was
+    // indexed as, and also joined ("dockercompose") for text written that way.
+    // Quotes and NUL, the characters that could end the quoted phrase, become
+    // spaces, so this expression cannot inject FTS operators.
     Ok(term_tokens(query)?
         .into_iter()
-        .map(|term| format!("\"{term}\"*"))
+        .map(|term| {
+            let joined = joined_term(&term);
+            if joined == term {
+                return format!("\"{term}\"*");
+            }
+            let phrase = term.replace(['"', '\0'], " ");
+            format!("(\"{phrase}\"* OR \"{joined}\"*)")
+        })
         .collect::<Vec<_>>())
+}
+
+fn is_word_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// `term` without the punctuation inside it.
+pub(crate) fn joined_term(term: &str) -> String {
+    term.chars()
+        .filter(|character| is_word_character(*character))
+        .collect()
 }
 
 fn is_stopword(term: &str) -> bool {

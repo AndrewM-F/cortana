@@ -71,7 +71,10 @@ use self::code_index::{
 pub(crate) use self::documents::PendingChunkFtsDeletes;
 use self::documents::backfill_document_links;
 use self::locking::{ReadPool, read_pool_size};
-pub(crate) use self::memories::{delete_memory_fts, index_memory_fts};
+pub(crate) use self::memories::{
+    delete_memory_fts, index_memory_fts, purge_memory_fts_words, redact_memory_candidates,
+    redact_memory_conflicts,
+};
 use self::migrations::{
     column_exists, ensure_column, ensure_document_content_column, migrate_blob_only_chunks,
     migrate_chunk_vectors, migrate_embedding_blobs, migrate_fts_rowids, migrate_memory_axes,
@@ -704,6 +707,11 @@ impl Store {
         }
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+        // Every write transaction takes the write lock when it begins, where
+        // SQLite waits for another process (a running sync, the server) up to
+        // the busy timeout. A deferred one that reads first cannot wait at its
+        // first write: SQLite fails it at once with "database is locked".
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         configure_durability(&connection)?;
         connection.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -1065,6 +1073,7 @@ impl Store {
                 // rotation once several features are in use.
                 reader.set_prepared_statement_cache_capacity(READER_STATEMENT_CACHE_CAPACITY);
                 search::register_lexical_scope_function(&reader)?;
+                search::register_lower_function(&reader)?;
                 Ok(reader)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1231,7 +1240,10 @@ impl Store {
             return Ok(None);
         };
         let fresh = DateTime::parse_from_rfc3339(&created_at).is_ok_and(|created_at| {
-            (Utc::now() - created_at.with_timezone(&Utc)).num_seconds() <= ttl_seconds as i64
+            // An age below zero means the clock was set back since: how old
+            // the answer really is cannot be told.
+            let age = (Utc::now() - created_at.with_timezone(&Utc)).num_seconds();
+            u64::try_from(age).is_ok_and(|age| age <= ttl_seconds)
         });
         if !fresh {
             // Delete only the row read here: another request may have cached
@@ -1957,6 +1969,10 @@ fn lexical_query_terms(query: &str) -> Vec<String> {
     ];
     let raw = query
         .split_whitespace()
+        // The index holds no word for bare punctuation ("a - b"); an empty
+        // phrase would make every all-terms search match nothing. NUL would
+        // end the MATCH expression early.
+        .filter(|token| token.chars().any(char::is_alphanumeric))
         .map(|token| {
             token
                 .trim_matches(|character: char| {
@@ -1966,6 +1982,7 @@ fn lexical_query_terms(query: &str) -> Vec<String> {
                         && character != '.'
                 })
                 .replace('"', "")
+                .replace('\0', " ")
                 .to_lowercase()
         })
         .filter(|token| !token.is_empty())

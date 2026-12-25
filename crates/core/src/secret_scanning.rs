@@ -256,6 +256,23 @@ fn add_fixed_tokens(
         (b"sk-", 32),
         (b"ya29.", 20),
     ];
+    /// Prefix, shortest body, and the bytes the body may hold besides
+    /// letters and digits. The body must hold a digit.
+    const PROVIDER_PREFIXES: &[(&[u8], usize, &[u8])] = &[
+        (b"xoxb-", 20, b"-"),
+        (b"xoxp-", 20, b"-"),
+        (b"xoxa-", 20, b"-"),
+        (b"xoxr-", 20, b"-"),
+        (b"xoxs-", 20, b"-"),
+        (b"xoxe-", 20, b"-"),
+        (b"xapp-", 20, b"-"),
+        (b"sk_live_", 20, b""),
+        (b"rk_live_", 20, b""),
+        (b"npm_", 36, b""),
+        (b"hf_", 30, b""),
+        (b"GOCSPX-", 24, b"-_"),
+        (b"SG.", 50, b".-_"),
+    ];
     let mut start = 0_usize;
     let mut next_check = 0_usize;
     while start < bytes.len() {
@@ -311,6 +328,37 @@ fn add_fixed_tokens(
                     spans.push(start..end);
                     matched_end = end;
                 }
+            }
+        }
+        if matched_end == start && has_token_boundary_before(bytes, start) {
+            for (prefix, minimum, punctuation) in PROVIDER_PREFIXES {
+                if !bytes[start..].starts_with(prefix) {
+                    continue;
+                }
+                let value_start = start + prefix.len();
+                let mut end = value_start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || punctuation.contains(&bytes[end]))
+                {
+                    if end >= next_check {
+                        if is_cancelled() {
+                            return None;
+                        }
+                        next_check = end.saturating_add(4_096);
+                    }
+                    end += 1;
+                }
+                // A full stop after the token ends the sentence.
+                while end > value_start && bytes[end - 1] == b'.' {
+                    end -= 1;
+                }
+                if end - value_start >= *minimum
+                    && bytes[value_start..end].iter().any(u8::is_ascii_digit)
+                {
+                    spans.push(start..end);
+                    matched_end = end;
+                }
+                break;
             }
         }
         start = if matched_end > start {
@@ -503,7 +551,7 @@ fn add_high_entropy_assignments(
         while key_end > 0
             && matches!(
                 bytes[key_end - 1],
-                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\'
             )
         {
             if key_end & 0x0fff == 0 && is_cancelled() {
@@ -528,7 +576,7 @@ fn add_high_entropy_assignments(
         while value_start < bytes.len()
             && matches!(
                 bytes[value_start],
-                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\'
             )
         {
             if value_start & 0x0fff == 0 && is_cancelled() {
@@ -536,9 +584,21 @@ fn add_high_entropy_assignments(
             }
             value_start += 1;
         }
+        // `API_KEY=` with nothing after it: the next line is another entry.
+        if bytes[delimiter] == b'='
+            && bytes[value_start - 1] == b'\n'
+            && starts_another_entry(&bytes[value_start..])
+        {
+            delimiter += 1;
+            continue;
+        }
+        let scheme_value = value_after_authorization_scheme(bytes, value_start);
+        let value_start = scheme_value.unwrap_or(value_start);
         let mut value_end = value_start;
         while value_end < bytes.len()
-            && (is_opaque_token_byte(bytes[value_end]) || bytes[value_end] == b'+')
+            && (is_opaque_token_byte(bytes[value_end])
+                || bytes[value_end] == b'+'
+                || (scheme_value.is_some() && matches!(bytes[value_end], b'.' | b'~')))
         {
             if value_end & 0x0fff == 0 && is_cancelled() {
                 return None;
@@ -546,12 +606,165 @@ fn add_high_entropy_assignments(
             value_end += 1;
         }
         let value = &bytes[value_start..value_end];
-        if value.len() >= 20 && shannon_entropy_with_cancellation(value, is_cancelled)? >= 3.5 {
+        if value.len() >= 20
+            && !(scheme_value.is_some() && is_worded_placeholder(value))
+            && !is_code_reference(
+                bytes,
+                &bytes[key_start..key_end],
+                delimiter,
+                value_start..value_end,
+            )
+            && shannon_entropy_with_cancellation(value, is_cancelled)? >= 3.5
+        {
+            // A token such as `<id>.<time>.<signature>` is one credential.
+            while bytes.get(value_end) == Some(&b'.')
+                && bytes
+                    .get(value_end + 1)
+                    .is_some_and(|byte| is_opaque_token_byte(*byte))
+            {
+                value_end += 1;
+                while value_end < bytes.len() && is_opaque_token_byte(bytes[value_end]) {
+                    if value_end & 0x0fff == 0 && is_cancelled() {
+                        return None;
+                    }
+                    value_end += 1;
+                }
+            }
             spans.push(value_start..value_end);
         }
         delimiter = value_end.max(delimiter + 1);
     }
     Some(())
+}
+
+/// Whether a line holds its own `name = value` entry, or only a name made of
+/// words, rather than the value of an assignment on the line before it.
+fn starts_another_entry(text: &[u8]) -> bool {
+    let line = text.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    let length = line
+        .iter()
+        .take_while(|byte| is_assignment_key_byte(**byte) || **byte == b'.')
+        .count();
+    let (name, rest) = line.split_at(length);
+    let rest = rest.trim_ascii();
+    // `==` with nothing after it is the padding of a base64 value.
+    is_worded_identifier(name)
+        || (rest.starts_with(b"=") || rest.starts_with(b":"))
+            && rest.iter().any(|byte| !matches!(byte, b'=' | b':'))
+}
+
+/// Start of the credential in `Bearer <credential>` or `Basic <credential>`.
+fn value_after_authorization_scheme(bytes: &[u8], start: usize) -> Option<usize> {
+    let word = bytes[start..]
+        .iter()
+        .take(6)
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    let scheme = &bytes[start..start + word];
+    if !scheme.eq_ignore_ascii_case(b"bearer") && !scheme.eq_ignore_ascii_case(b"basic") {
+        return None;
+    }
+    let spaces = bytes[start + word..]
+        .iter()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    (spaces > 0).then_some(start + word + spaces)
+}
+
+/// Placeholder text such as `your-access-token-goes-here`: several words of
+/// one letter case joined by punctuation.
+fn is_worded_placeholder(value: &[u8]) -> bool {
+    let mut words = 0_usize;
+    for word in value.split(|byte| matches!(byte, b'-' | b'_' | b'.')) {
+        if word.is_empty()
+            || !(word.iter().all(u8::is_ascii_lowercase) || word.iter().all(u8::is_ascii_uppercase))
+        {
+            return false;
+        }
+        words += 1;
+    }
+    words >= 3
+}
+
+/// Whether an assigned value names something instead of holding a secret: a
+/// function, type or variable in source code, or an absolute file path.
+fn is_code_reference(bytes: &[u8], key: &[u8], delimiter: usize, value: Range<usize>) -> bool {
+    let text = &bytes[value.clone()];
+    if let Some(path) = text.strip_prefix(b"/") {
+        let components = path.split(|byte| *byte == b'/').collect::<Vec<_>>();
+        return components.len() >= 2
+            && components.iter().all(|component| {
+                component
+                    .split(|byte| matches!(byte, b'-' | b'_'))
+                    .all(|word| word.len() >= 2 && is_cased_word(word))
+            });
+    }
+    if matches!(bytes[value.start - 1], b'"' | b'\'') {
+        return false;
+    }
+    let length = text
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+        .count();
+    let next = bytes.get(value.start + length);
+    // People choose passwords made of words, so only a call or a lookup is
+    // code there: `password = read_admin_password(..)`.
+    let chosen_words = [&b"password"[..], b"passwd", b"passphrase", b"pwd"]
+        .iter()
+        .any(|suffix| {
+            key.len() >= suffix.len()
+                && key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        });
+    if chosen_words {
+        return matches!(next, Some(b'(' | b'['))
+            || (next == Some(&b':') && bytes.get(value.start + length + 1) == Some(&b':'));
+    }
+    // `name(`, `name.`, `name::`, `name;` and so on, or a spaced ` = `
+    // assignment, which `.env` files do not use.
+    let in_code = matches!(
+        next,
+        Some(b'(' | b'.' | b':' | b';' | b',' | b')' | b'?' | b'[' | b'<' | b'{' | b'+')
+    ) || (next.is_none_or(u8::is_ascii_whitespace)
+        && bytes[delimiter] == b'='
+        && bytes[delimiter - 1] == b' '
+        && bytes.get(delimiter + 1) == Some(&b' '));
+    in_code && is_worded_identifier(&text[..length])
+}
+
+/// `snake_case`, `SCREAMING_CASE` or `CamelCase` made of real words. Random
+/// text switches case or adds digits too often to pass.
+fn is_worded_identifier(name: &[u8]) -> bool {
+    let words = name
+        .split(|byte| *byte == b'_')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    if words.len() >= 2 {
+        let mut numbered = 0_usize;
+        let mut letters = 0_usize;
+        for word in &words {
+            let digits = word
+                .iter()
+                .rev()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let stem = &word[..word.len() - digits];
+            if digits > 3 || !is_cased_word(stem) {
+                return false;
+            }
+            numbered += usize::from(digits > 0);
+            letters += stem.len();
+        }
+        return numbered <= 1 && letters >= 3 * words.len();
+    }
+    let capitals = name.iter().filter(|byte| byte.is_ascii_uppercase()).count();
+    let words = capitals + usize::from(name.first().is_some_and(u8::is_ascii_lowercase));
+    name.iter().all(u8::is_ascii_alphabetic) && words >= 2 && name.len() >= 4 * words
+}
+
+/// Letters only, in lower case, upper case, or with one leading capital.
+fn is_cased_word(word: &[u8]) -> bool {
+    word.first().is_some_and(u8::is_ascii_alphabetic)
+        && (word[1..].iter().all(u8::is_ascii_lowercase) || word.iter().all(u8::is_ascii_uppercase))
 }
 
 fn is_secret_assignment_key(key: &[u8], is_cancelled: &mut impl FnMut() -> bool) -> Option<bool> {
@@ -637,7 +850,8 @@ fn pem_body_end(bytes: &[u8], is_cancelled: &mut impl FnMut() -> bool) -> Option
         if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=') {
             base64_bytes += 1;
             last_valid_end = payload_start + index + 1;
-        } else if !matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+        } else if !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\\') {
+            // A backslash starts an escaped line break in a key on one line.
             complete = false;
             break;
         }
@@ -1044,6 +1258,149 @@ mod tests {
         assert!(!contains_secret("API_KEY=ordinary-value"));
         assert!(!contains_secret(&format!(
             "NOTES={}",
+            high_entropy_fixture()
+        )));
+    }
+
+    #[test]
+    fn private_keys_with_escaped_line_breaks_are_redacted() {
+        // A cloud service-account file keeps its key on one JSON line.
+        let text = format!(
+            "{{\"private_key\": \"{}\\n{}\\n{}\\n{}\\n\", \"kind\": \"service\"}}",
+            pem_boundary_fixture("BEGIN", "PRIVATE KEY"),
+            "A".repeat(64),
+            "B".repeat(40),
+            pem_boundary_fixture("END", "PRIVATE KEY"),
+        );
+        assert_eq!(
+            redact_text(&text).0,
+            format!("{{\"private_key\": \"{REDACTION_MARKER}\\n\", \"kind\": \"service\"}}")
+        );
+    }
+
+    #[test]
+    fn authorization_headers_lose_their_bearer_and_basic_credentials() {
+        let opaque = high_entropy_fixture();
+        for text in [
+            format!("Authorization: Bearer {opaque}"),
+            format!("curl -H \"Authorization: Bearer {opaque}.part~two\" https://example.test"),
+            format!("{{\"authorization\": \"Basic {opaque}==\"}}"),
+        ] {
+            let (redacted, count) = redact_text(&text);
+            assert_eq!(count, 1, "{text}");
+            assert!(!redacted.contains(&opaque), "{redacted}");
+            assert!(!redacted.contains("part~two"), "{redacted}");
+        }
+        assert!(!contains_secret(
+            "Authorization: Bearer your-access-token-goes-here"
+        ));
+        assert!(!contains_secret("Authorization: Bearer YOUR_ACCESS_TOKEN"));
+    }
+
+    #[test]
+    fn dotted_tokens_are_redacted_to_their_end() {
+        let first = high_entropy_fixture();
+        let text = format!("DISCORD_BOT_TOKEN={first}.Cl2FMQ.{first}Zz\nnext");
+        assert_eq!(
+            redact_text(&text).0,
+            format!("DISCORD_BOT_TOKEN={REDACTION_MARKER}\nnext")
+        );
+    }
+
+    #[test]
+    fn common_provider_tokens_are_found_without_an_assignment() {
+        let body = high_entropy_fixture();
+        let long = format!("{body}{body}");
+        for token in [
+            format!("xoxb-123456789012-{body}"),
+            format!("xoxp-123456789012-{body}"),
+            format!("xapp-1-A0123-{body}"),
+            format!("sk_live_{body}"),
+            format!("npm_{long}"),
+            format!("hf_{long}"),
+            format!("GOCSPX-{long}"),
+            format!("SG.{body}.{long}"),
+        ] {
+            let text = format!("we used {token} last week");
+            assert_eq!(redact_text(&text).0, "we used [REDACTED] last week");
+        }
+        for text in [
+            "npm_config_ignore_scripts_for_workspace_packages_everywhere",
+            "hf_tokenizer_from_pretrained_model_with_local_cache_dir",
+            "xoxb-your-bot-token-from-the-app-page",
+        ] {
+            assert!(!contains_secret(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn source_code_naming_credentials_is_not_a_credential() {
+        for text in [
+            "let token_path = configured_token_path(config, source)?;",
+            "    output_tokens: default_query_output_tokens(),",
+            "authorization: SourceAuthorizationSummary,",
+            "client_secret = _read_discord_oauth_client",
+            "let password = read_administrator_password(&config)?;",
+            "context_tokens = MAX_MANAGED_CONTEXT_TOKENS;",
+            "let signing_key = signing_key_from_pkcs8_pem(&body)?;",
+            "token = \"/secure/path/google-token.json\"",
+        ] {
+            assert_eq!(redact_text(text), (text.to_string(), 0));
+        }
+        // Values that are not references in code stay covered.
+        assert!(contains_secret("PASSWORD=purple_monkey_dishwasher_flight"));
+        assert!(contains_secret(
+            "password: \"purple-monkey-dishwasher-flight\""
+        ));
+        assert!(contains_secret(
+            "password = correct_horse_battery_staple_lamp"
+        ));
+        assert!(contains_secret(
+            "db_password: purple_monkey_dishwasher_flight.lamp"
+        ));
+        assert!(contains_secret("token = KvTmRxPqWzAnCbYdHgLs"));
+        assert!(contains_secret("token = qwhdjskzmxnbvplrtyfg;"));
+    }
+
+    #[test]
+    fn credentials_in_escaped_json_are_redacted() {
+        let text = format!(
+            "body=\"{{\\\"api_key\\\": \\\"{}\\\"}}\"",
+            high_entropy_fixture()
+        );
+        assert_eq!(
+            redact_text(&text).0,
+            text.replace(&high_entropy_fixture(), REDACTION_MARKER)
+        );
+    }
+
+    #[test]
+    fn a_credential_on_the_line_after_its_name_is_redacted() {
+        let opaque = high_entropy_fixture();
+        for text in [
+            format!("password=\n{opaque}\n"),
+            format!("API_KEY=\r\n{opaque}=="),
+            format!("API_KEY=\"\n{opaque}\n\""),
+        ] {
+            let (redacted, count) = redact_text(&text);
+            assert_eq!(count, 1, "{text}");
+            assert!(!redacted.contains(&opaque), "{redacted}");
+        }
+        for text in [
+            "API_KEY=\nDATABASE_REPLICA_HOSTNAME=\n",
+            "API_KEY=\nDATABASE_REPLICA_HOSTNAME_EU1 = db.example.test\n",
+            "API_KEY=\ndatabase.replica-2.hostname.eu1: db.example.test\n",
+        ] {
+            assert_eq!(redact_text(text), (text.to_string(), 0));
+        }
+    }
+
+    #[test]
+    fn an_empty_assignment_does_not_take_the_next_line() {
+        let text = "QUERY_API_KEY=\nDATABASE_REPLICA_HOSTNAME=db.example.test\n";
+        assert_eq!(redact_text(text), (text.to_string(), 0));
+        assert!(contains_secret(&format!(
+            "let api_key =\n    \"{}\";",
             high_entropy_fixture()
         )));
     }

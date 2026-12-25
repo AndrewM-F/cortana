@@ -26,6 +26,27 @@ const frameworkFailures: Record<string, string> = {
   service_failed: 'failed',
 }
 
+/** What the shell's window preload throws once its host refuses this window a new session. */
+const WINDOW_GRANT_ENDED = 'Window bootstrap unavailable'
+
+/**
+ * The host grants a window sessions for 12 hours. After that no call or reload can reconnect it,
+ * only a new window, so say that instead of the framework's internal message.
+ */
+function withReopenHint(client: FrameworkServiceClient): FrameworkServiceClient {
+  return {
+    invoke: (name, input) =>
+      client.invoke(name, input).catch((error: unknown) => {
+        if (error instanceof Error && error.message === WINDOW_GRANT_ENDED)
+          throw new Error(
+            'This window lost its connection to Cortana Desktop. Quit and reopen Cortana to continue.',
+            { cause: error }
+          )
+        throw error
+      }),
+  }
+}
+
 /**
  * One lazily loaded framework desktop client shared by every caller in this renderer (the
  * desktop commands and the voice client); a failed connection is retried on the next call.
@@ -37,7 +58,7 @@ function sharedFrameworkConnection(
 ): () => Promise<FrameworkServiceClient> {
   let framework: Promise<FrameworkServiceClient> | undefined
   return () =>
-    (framework ??= connect().catch((error: unknown) => {
+    (framework ??= connect().then(withReopenHint, (error: unknown) => {
       framework = undefined
       throw error
     }))

@@ -777,3 +777,53 @@ def test_github_does_not_retry_permission_403_or_wait_out_long_reset(
     ):
         github._get_json(client, "/limited", "test-token")
     assert sleeps == []
+
+
+def test_github_does_not_index_a_symlink_as_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The blob of a symlink is only its target path, such as "AGENTS.md".
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+    files = {"AGENTS.md": b"# Rules\n", "CLAUDE.md": b"AGENTS.md"}
+    serve = _cache_repository(files, [])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reply = serve(request)
+        if not request.url.path.endswith("/git/trees/main"):
+            return reply
+        tree = reply.json()
+        for entry in tree["tree"]:
+            entry["mode"] = "120000" if entry["path"] == "CLAUDE.md" else "100644"
+        return _response(request, tree)
+
+    documents = list(
+        github.fetch(
+            ["acme/project"], "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+        )
+    )
+    assert [document.metadata["path"] for document in documents] == ["AGENTS.md"]
+
+
+def test_github_skips_an_empty_repository_but_not_other_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_TEST_TOKEN", "secret")
+    serve = _cache_repository({"README.md": b"hello\n"}, [])
+    message = "Git Repository is empty."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/new":
+            return _response(request, {"default_branch": "main"})
+        if request.url.path == "/repos/acme/new/git/trees/main":
+            return _response(request, {"message": message}, status=409)
+        return serve(request)
+
+    def fetch() -> list[str]:
+        repositories = ["acme/new", "acme/project"]
+        documents = github.fetch(
+            repositories, "work", token_env="GITHUB_TEST_TOKEN", client=_client(handler)
+        )
+        return [document.metadata["path"] for document in documents]
+
+    assert fetch() == ["README.md"]
+    message = "Repository is locked."
+    with pytest.raises(RuntimeError, match="409"):
+        fetch()

@@ -190,8 +190,16 @@ impl AuthPolicy {
         } else {
             None
         };
+        // Revoked managed principals stay on record but hold no credential, so
+        // they do not use up a place.
+        let active_managed = config
+            .auth
+            .managed_principals
+            .values()
+            .filter(|record| record.digest.is_some())
+            .count();
         anyhow::ensure!(
-            config.auth.tokens.len() + config.auth.managed_principals.len() <= MAX_AUTH_PRINCIPALS,
+            config.auth.tokens.len() + active_managed <= MAX_AUTH_PRINCIPALS,
             "auth tokens exceed the {MAX_AUTH_PRINCIPALS} principal safety limit"
         );
         let mut credentials = Vec::new();
@@ -666,10 +674,20 @@ fn ensure_default_owner_auth_with(
         return Ok(false);
     }
 
+    let mut root = read_config_table(config_path)?;
+    if !native && config.runtime.env_file.is_none() {
+        // Another configuration in this folder may already keep its token in
+        // the default file. A second entry would make the file unreadable.
+        let path = default_env_file_path(config_path)?;
+        if path.exists() {
+            ensure_table(&mut root, "runtime")?
+                .insert("env_file".into(), Value::String("secrets.env".into()));
+            config.runtime.env_file = Some(path);
+        }
+    }
     if !native && config.runtime.env_file.as_deref().is_some_and(Path::exists) {
         config.load_environment()?;
     }
-    let mut root = read_config_table(config_path)?;
     let mut env_file_path = None;
     let mut previous_env_body = None;
     let mut native_entry_to_clear = None;
@@ -1786,6 +1804,27 @@ mod tests {
     }
 
     #[test]
+    fn a_second_config_in_the_folder_shares_the_owner_token_already_there() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let first = directory.path().join("config.toml");
+        let second = directory.path().join("work.toml");
+        let env = directory.path().join("secrets.env");
+        for path in [&first, &second] {
+            std::fs::write(path, toml::to_string(&Config::default()).expect("config"))
+                .expect("write config");
+            ensure_default_owner_auth(path, &Config::default()).expect("owner bootstrap");
+        }
+
+        let body = std::fs::read_to_string(&env).expect("environment file");
+        assert_eq!(body.matches(OWNER_TOKEN_ENV).count(), 1, "one owner token");
+        for path in [&first, &second] {
+            let mut config = Config::load(Some(path)).expect("config");
+            config.load_environment().expect("environment file loads");
+            assert!(config.environment.contains_key(OWNER_TOKEN_ENV));
+        }
+    }
+
+    #[test]
     fn owner_bootstrap_rechecks_current_config_under_the_desktop_lock() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -2029,5 +2068,38 @@ mod tests {
         assert!(
             provider_secret_with_reader(&config, &name, |_| panic!("invalid backend")).is_err()
         );
+    }
+
+    #[test]
+    fn revoked_managed_principals_do_not_use_up_the_principal_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let mint = |principal: String| {
+            edit_managed_principal(
+                &path,
+                ManagedPrincipalEdit::Mint {
+                    principal,
+                    user: None,
+                    gitlab_user: None,
+                    scopes: vec![QUERY_SCOPE.into()],
+                    acl: Vec::new(),
+                },
+                |_| Ok(()),
+            )
+        };
+        for index in 0..MAX_AUTH_PRINCIPALS {
+            mint(format!("agent-{index}")).unwrap();
+        }
+        assert!(mint("one-too-many".into()).is_err());
+        edit_managed_principal(
+            &path,
+            ManagedPrincipalEdit::Revoke {
+                principal: "agent-0".into(),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        mint("replacement".into()).expect("a revoked principal frees its place");
     }
 }

@@ -41,6 +41,8 @@ const SOURCE_KINDS: &[&str] = &[
     "gmail",
     "google-calendar",
     "github",
+    "gitlab",
+    "gitlab-activity",
     "slack",
     "discord",
     "website",
@@ -97,8 +99,8 @@ pub struct QuerySettings {
 #[serde(deny_unknown_fields)]
 pub struct MemorySettings {
     pub max_active: usize,
-    pub default_confidence: f32,
-    pub default_importance: f32,
+    pub default_confidence: f64,
+    pub default_importance: f64,
 }
 
 impl Default for MemorySettings {
@@ -227,6 +229,10 @@ pub struct SettingsUpdate {
     pub runtime: RuntimeSettings,
     #[serde(default)]
     pub secrets: Vec<SecretUpdate>,
+    /// `SettingsSnapshot::revision` of the settings this update was made from.
+    /// The save is refused when they have changed since. Older clients omit it.
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -242,6 +248,9 @@ pub struct SettingsSnapshot {
     pub secret_file_path: String,
     pub secret_file_managed: bool,
     pub embedding_service_program: Option<String>,
+    /// The catalog name of the activated local embedding model, whose
+    /// `embedding.model` is an opaque `cortana-managed/<digest>` alias.
+    pub managed_embedding_model: Option<String>,
     pub needs_setup: bool,
     pub restart_required: bool,
     pub workspaces: Vec<WorkspaceSettings>,
@@ -253,6 +262,8 @@ pub struct SettingsSnapshot {
     pub ingestion: IngestionSettings,
     pub runtime: RuntimeSettings,
     pub secrets: Vec<SecretState>,
+    /// Identifies the values a settings update replaces, as they were read.
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -610,6 +621,16 @@ pub fn connector_command_configured_at(config_path: &Path) -> bool {
     }
 }
 
+/// Whether Cortana runs the embedding model with its own managed runtime,
+/// which model activation records in the config.
+pub(crate) fn embedding_runtime_managed_at(config_path: &Path) -> bool {
+    read_config(config_path).is_ok_and(|root| {
+        nested_table(&root, "embedding", "service")
+            .and_then(|service| service.get("managed"))
+            .is_some()
+    })
+}
+
 /// Move managed secret values into the OS credential store. The renderer
 /// must pass the user's explicit approval.
 pub fn migrate_secrets_to_secure_storage(
@@ -901,6 +922,15 @@ impl SettingsStore {
         let _config_lock = lock_config_file(&self.config_path)?;
 
         let mut root = read_config(&self.config_path)?;
+        if let Some(revision) = &update.revision {
+            // The update replaces whole lists, so one made from older settings
+            // would remove a source another writer added, and retire its secret.
+            let current = load_without_secret_states_at(&self.config_path)?;
+            if current.revision != *revision {
+                // The web app recognises "changed outside this window".
+                return Err("Settings changed outside this window, so nothing was saved. Check the current settings and try again.".into());
+            }
+        }
         let visible_workspace_ids = configured_workspaces(&root)
             .into_iter()
             .map(|workspace| workspace.id)
@@ -936,6 +966,7 @@ impl SettingsStore {
             .collect::<Vec<_>>();
         validate_mutable_sections(&root)?;
         validate_external_sources(&root, &update.sources)?;
+        validate_gitlab_bindings(&root, &update.sources)?;
         apply_update(&mut root, &update, &secret_path);
 
         let native_backend = secret_storage_backend(&root) == "native";
@@ -1017,6 +1048,9 @@ impl SettingsStore {
                     .into(),
             );
         }
+        // With nothing to move yet, no entry is read or written below, and
+        // selecting a missing store would stop the runtime from starting.
+        secure_storage::check_available()?;
         let mut secrets = read_secret_map(&secret_path)?;
         let referenced = referenced_secret_names(&root);
         let names = referenced
@@ -1302,6 +1336,7 @@ impl PortableSettings {
             ingestion: self.ingestion,
             runtime: self.runtime,
             secrets: Vec::new(),
+            revision: None,
         }
     }
 
@@ -1361,11 +1396,17 @@ fn snapshot(
         secret_names.clear();
     }
 
-    SettingsSnapshot {
+    let mut state = SettingsSnapshot {
         config_path: config_path.display().to_string(),
         secret_file_path: secret_path.display().to_string(),
         secret_file_managed,
         embedding_service_program,
+        managed_embedding_model: nested_table(root, "embedding", "service")
+            .and_then(|service| service.get("managed"))
+            .and_then(|managed| managed.get("selection"))
+            .and_then(|selection| selection.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         needs_setup,
         restart_required: false,
         workspaces,
@@ -1418,8 +1459,8 @@ fn snapshot(
         },
         memory: MemorySettings {
             max_active: usize_value(root, "memory", "max_active", 100_000),
-            default_confidence: f32_value(root, "memory", "default_confidence", 0.7),
-            default_importance: f32_value(root, "memory", "default_importance", 0.5),
+            default_confidence: decimal_value(root, "memory", "default_confidence", 0.7),
+            default_importance: decimal_value(root, "memory", "default_importance", 0.5),
         },
         ingestion: IngestionSettings {
             max_documents_per_source: usize_value(
@@ -1471,7 +1512,26 @@ fn snapshot(
                 }
             })
             .collect(),
-    }
+        revision: String::new(),
+    };
+    state.revision = settings_revision(&state);
+    state
+}
+
+/// Hash of the values a settings update replaces. Everything else in the
+/// config file is kept by a save, so a change there does not refuse one.
+fn settings_revision(state: &SettingsSnapshot) -> String {
+    let values = serde_json::json!([
+        state.workspaces,
+        state.sources,
+        state.auth_principals,
+        state.embedding,
+        state.query,
+        state.memory,
+        state.ingestion,
+        state.runtime,
+    ]);
+    format!("{:x}", Sha256::digest(values.to_string()))
 }
 
 fn configured_auth_principals(root: &Table) -> Vec<AuthPrincipalSettings> {
@@ -1486,7 +1546,12 @@ fn configured_auth_principals(root: &Table) -> Vec<AuthPrincipalSettings> {
                     Some(AuthPrincipalSettings {
                         principal: item.get("principal")?.as_str()?.to_string(),
                         token_env: item.get("token_env")?.as_str()?.to_string(),
-                        scopes: table_string_array(item, "scopes"),
+                        // The runtime's default for a token without scopes.
+                        scopes: if item.contains_key("scopes") {
+                            table_string_array(item, "scopes")
+                        } else {
+                            vec!["query".into(), "status".into()]
+                        },
                         acl: table_string_array(item, "acl"),
                     })
                 })
@@ -1528,11 +1593,17 @@ fn configured_sources(root: &Table) -> Vec<SourceSettings> {
                 .filter_map(Value::as_table)
                 .filter_map(|item| {
                     let kind = item.get("kind")?.as_str()?.to_string();
+                    // The runtime keeps chat sources off until they are
+                    // enabled explicitly.
+                    let default_enabled = !matches!(kind.as_str(), "slack" | "discord");
                     Some(SourceSettings {
                         name: item.get("name")?.as_str()?.to_string(),
                         editable: kind != "external",
                         kind,
-                        enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        enabled: item
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(default_enabled),
                         project: item
                             .get("project")
                             .and_then(Value::as_str)
@@ -1853,11 +1924,11 @@ fn validate_update_with_legacy_scopes(
         1,
         1_000_000,
     )?;
-    bounded_f32(
+    bounded_fraction(
         "default memory confidence",
         update.memory.default_confidence,
     )?;
-    bounded_f32(
+    bounded_fraction(
         "default memory importance",
         update.memory.default_importance,
     )?;
@@ -2158,7 +2229,55 @@ fn apply_auth_principals(root: &mut Table, principals: &[AuthPrincipalSettings])
                 Value::Table(table)
             }),
     );
+    retain_principal_expiry(root, &rendered);
     mutable_table(root, "auth").insert("tokens".into(), Value::Array(rendered));
+}
+
+/// Keep `auth.principal_expiry` in step with the `next` token rows, before
+/// they replace the current ones. The runtime refuses an expiry that names no
+/// configured token, so a removed principal's goes with it; a renamed
+/// principal (same token, new name) keeps its expiry.
+fn retain_principal_expiry(root: &mut Table, next: &[Value]) {
+    let field = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+    let current = table(root, "auth")
+        .and_then(|auth| auth.get("tokens"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has = |rows: &[Value], name: &str| {
+        rows.iter()
+            .any(|row| field(row, "principal").as_deref() == Some(name))
+    };
+    let Some(expiry) = root
+        .get_mut("auth")
+        .and_then(|auth| auth.get_mut("principal_expiry"))
+        .and_then(Value::as_table_mut)
+    else {
+        return;
+    };
+    let orphaned = expiry
+        .keys()
+        .filter(|name| !has(next, name))
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in orphaned {
+        let Some(expires_at) = expiry.remove(&name) else {
+            continue;
+        };
+        let token = current
+            .iter()
+            .find(|row| field(row, "principal").as_deref() == Some(name.as_str()))
+            .and_then(|row| field(row, "token_env"));
+        let renamed = token.and_then(|token| {
+            next.iter()
+                .filter(|row| field(row, "token_env").as_deref() == Some(token.as_str()))
+                .find_map(|row| field(row, "principal"))
+                .filter(|name| !has(&current, name))
+        });
+        if let Some(renamed) = renamed {
+            expiry.entry(renamed).or_insert(expires_at);
+        }
+    }
 }
 
 fn validate_auth_principals(principals: &mut [AuthPrincipalSettings]) -> Result<(), String> {
@@ -2212,6 +2331,17 @@ fn validate_auth_principals(principals: &mut [AuthPrincipalSettings]) -> Result<
             ));
         }
         normalize_string_list("auth ACL", &mut principal.acl, 100, 128)?;
+        // The runtime refuses to start with these labels.
+        if let Some(label) = principal
+            .acl
+            .iter()
+            .find(|label| *label == "*" || label.starts_with("gitlab-project:"))
+        {
+            return Err(format!(
+                "auth principal `{}` cannot use the reserved ACL label `{label}`; list the workspace ids it may read",
+                principal.principal
+            ));
+        }
     }
     Ok(())
 }
@@ -2380,12 +2510,17 @@ fn restore_native_values(previous: &BTreeMap<String, Option<String>>) -> Result<
     Ok(())
 }
 
+/// The runtime's rule (`cortana_core::config`): an empty or relative XDG
+/// folder is ignored. Desktop must agree, or the two read different settings.
+fn xdg_directory(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 pub fn default_config_path() -> PathBuf {
     std::env::var_os("CORTANA_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
+            xdg_directory(std::env::var_os("XDG_CONFIG_HOME"))
                 .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
                 .unwrap_or_else(|| PathBuf::from(".config"))
                 .join("cortana/config.toml")
@@ -2804,8 +2939,7 @@ pub fn config_lock_path(config_path: &Path) -> PathBuf {
 }
 
 fn default_data_path() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
+    xdg_directory(std::env::var_os("XDG_DATA_HOME"))
         .or_else(|| dirs::home_dir().map(|home| home.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from(".local/share"))
         .join("cortana")
@@ -2879,6 +3013,40 @@ fn validate_external_sources(root: &Table, sources: &[SourceSettings]) -> Result
                 "external command sources can be retained but not created in Cortana Desktop"
                     .into(),
             );
+        }
+    }
+    Ok(())
+}
+
+/// Keep the sources that `[gitlab_projects]` permission bindings name in the
+/// shape the runtime accepts: it refuses the whole config otherwise. Desktop
+/// does not edit bindings, and dropping one with a renamed source would widen
+/// who can read that project, so such a change is refused.
+fn validate_gitlab_bindings(root: &Table, sources: &[SourceSettings]) -> Result<(), String> {
+    for name in table(root, "gitlab_projects")
+        .into_iter()
+        .flat_map(Table::keys)
+    {
+        let bound = sources.iter().any(|source| {
+            source.name == *name
+                && matches!(source.kind.as_str(), "gitlab" | "gitlab-activity")
+                && source.acl.is_empty()
+                && source
+                    .repositories
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .split_once('@')
+                            .map_or(entry.as_str(), |(path, _)| path)
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == 1
+        });
+        if !bound {
+            return Err(format!(
+                "source `{name}` has a GitLab permission binding: keep its name, its kind, one project and no ACL labels, or remove gitlab_projects.{name} from config.toml first"
+            ));
         }
     }
     Ok(())
@@ -2975,12 +3143,13 @@ fn validate_sources(
             ));
         }
         normalize_string_list("source community", &mut source.communities, 100, 128)?;
-        normalize_string_list(
-            "source community name",
-            &mut source.community_names,
-            100,
-            128,
-        )?;
+        // Two communities may share a display name; only ids are unique.
+        if source.community_names.len() > 100 {
+            return Err("source community name has too many values".into());
+        }
+        for name in &mut source.community_names {
+            normalize_string_list("source community name", std::slice::from_mut(name), 1, 128)?;
+        }
         if source.communities.len() != source.community_names.len() {
             return Err(format!(
                 "source `{}` must keep Buzz community ids and names aligned",
@@ -3182,6 +3351,15 @@ fn validate_source_paths_and_credentials(source: &SourceSettings) -> Result<(), 
                 source.name
             ))
         }
+        "gitlab" | "gitlab-activity"
+            if source.repositories.is_empty()
+                || (source.token_env.is_none() && source.token_path.is_none()) =>
+        {
+            Err(format!(
+                "GitLab source `{}` needs projects and a token environment name or token file",
+                source.name
+            ))
+        }
         "google-drive" | "gmail" | "google-calendar"
             if source.token_path.is_none() && source.token_env.is_none() =>
         {
@@ -3317,8 +3495,8 @@ fn read_config(path: &Path) -> Result<Table, String> {
 
 /// Parse an env file with the runtime's semantics (`Config::load_environment`
 /// in `crates/core`): `NAME=value` lines, `#` comments, names of ASCII
-/// alphanumerics and `_`, surrounding quotes trimmed, and a duplicate name or a
-/// NUL in a value rejected rather than resolved last-wins.
+/// alphanumerics and `_`, one matching pair of surrounding quotes removed, and a
+/// duplicate name or a NUL in a value rejected rather than resolved last-wins.
 fn parse_secret_map(body: &str) -> Result<BTreeMap<String, String>, String> {
     let mut values = BTreeMap::new();
     for (line_number, raw) in body.lines().enumerate() {
@@ -3340,7 +3518,7 @@ fn parse_secret_map(body: &str) -> Result<BTreeMap<String, String>, String> {
                 line_number + 1
             ));
         }
-        let value = value.trim().trim_matches(['"', '\'']);
+        let value = unquote_secret(value.trim());
         if value.contains('\0') {
             return Err(format!(
                 "environment variable value contains NUL at secret file line {}",
@@ -3355,6 +3533,15 @@ fn parse_secret_map(body: &str) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(values)
+}
+
+/// Strip exactly one matching pair of surrounding quotes, as the runtime does;
+/// any other quote is part of the value.
+fn unquote_secret(value: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(value)
 }
 
 fn read_secret_map(path: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -3379,7 +3566,15 @@ fn render_secrets(values: &BTreeMap<String, String>) -> String {
     for (name, value) in values {
         rendered.push_str(name);
         rendered.push('=');
+        // Quote a value that would not read back as itself.
+        let quote = if unquote_secret(value.trim()) == value {
+            ""
+        } else {
+            "\""
+        };
+        rendered.push_str(quote);
         rendered.push_str(value);
+        rendered.push_str(quote);
         rendered.push('\n');
     }
     rendered
@@ -3891,7 +4086,7 @@ fn bounded_u64(name: &str, value: u64, minimum: u64, maximum: u64) -> Result<(),
     }
 }
 
-fn bounded_f32(name: &str, value: f32) -> Result<(), String> {
+fn bounded_fraction(name: &str, value: f64) -> Result<(), String> {
     if value.is_finite() && (0.0..=1.0).contains(&value) {
         Ok(())
     } else {
@@ -3978,11 +4173,19 @@ fn u64_value(root: &Table, section: &str, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn f32_value(root: &Table, section: &str, key: &str, default: f32) -> f32 {
+/// A decimal setting. The runtime keeps these in single precision, so the
+/// shortest decimal for that precision is the number the user typed: `0.7`,
+/// never `0.699999988079071`.
+fn decimal_value(root: &Table, section: &str, key: &str, default: f64) -> f64 {
     table(root, section)
         .and_then(|table| table.get(key))
-        .and_then(Value::as_float)
-        .map(|value| value as f32)
+        // TOML writes a whole number (`1`) as an integer.
+        .and_then(|value| {
+            value
+                .as_float()
+                .or_else(|| value.as_integer().map(|value| value as f64))
+        })
+        .and_then(|value| (value as f32).to_string().parse().ok())
         .unwrap_or(default)
 }
 
@@ -4066,8 +4269,8 @@ fn set_integer(root: &mut Table, section: &str, key: &str, value: i64) {
     mutable_table(root, section).insert(key.into(), Value::Integer(value));
 }
 
-fn set_float(root: &mut Table, section: &str, key: &str, value: f32) {
-    mutable_table(root, section).insert(key.into(), Value::Float(f64::from(value)));
+fn set_float(root: &mut Table, section: &str, key: &str, value: f64) {
+    mutable_table(root, section).insert(key.into(), Value::Float(value));
 }
 
 fn set_nested_integer(root: &mut Table, section: &str, nested: &str, key: &str, value: i64) {
@@ -4195,6 +4398,7 @@ mod tests {
                     clear: false,
                 },
             ],
+            revision: None,
         }
     }
 
@@ -6158,6 +6362,367 @@ scopes = ["status"]
         assert_ne!(
             unique_temporary(temp.path(), "x"),
             unique_temporary(temp.path(), "x")
+        );
+    }
+
+    /// Write `body` as the config, then save exactly what Settings loaded.
+    fn save_unchanged(config_path: &Path, body: &str) -> Result<Table, String> {
+        fs::create_dir_all(config_path.parent().expect("config parent")).expect("config directory");
+        fs::write(config_path, body).expect("config");
+        let snapshot = load_at(config_path)?;
+        save_at(
+            config_path,
+            SettingsUpdate {
+                workspaces: snapshot.workspaces,
+                sources: snapshot.sources,
+                auth_principals: snapshot.auth_principals,
+                embedding: snapshot.embedding,
+                query: snapshot.query,
+                memory: snapshot.memory,
+                ingestion: snapshot.ingestion,
+                runtime: snapshot.runtime,
+                secrets: Vec::new(),
+                revision: Some(snapshot.revision),
+            },
+        )?;
+        read_config(config_path)
+    }
+
+    #[test]
+    fn a_save_from_settings_read_before_another_writer_is_refused_and_removes_nothing() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("cortana/config.toml");
+        let secrets_path = temp.path().join("cortana/secrets.env");
+        let before = save_at(&config_path, valid_update(temp.path())).expect("first save");
+        assert_eq!(
+            before.revision,
+            load_at(&config_path).expect("load").revision
+        );
+
+        // Another writer, such as the CLI, adds a source and its secret.
+        let mut root = read_config(&config_path).expect("config");
+        let source: Table = toml::from_str(
+            "name = \"added\"\nkind = \"slack\"\nproject = \"work\"\ntoken_env = \"ADDED_TOKEN\"\n",
+        )
+        .expect("source");
+        root.insert("sources".into(), Value::Array(vec![Value::Table(source)]));
+        fs::write(&config_path, toml::to_string(&root).expect("render")).expect("config");
+        let mut secrets = fs::read_to_string(&secrets_path).expect("secrets");
+        secrets.push_str("ADDED_TOKEN=kept\n");
+        fs::write(&secrets_path, &secrets).expect("secrets");
+
+        let mut update = valid_update(temp.path());
+        update.revision = Some(before.revision);
+        let written = fs::read_to_string(&config_path).expect("config");
+        let error = save_at(&config_path, update).expect_err("an outdated save");
+        assert!(error.contains("changed outside this window"), "{error}");
+        assert_eq!(fs::read_to_string(&config_path).expect("config"), written);
+        assert_eq!(fs::read_to_string(&secrets_path).expect("secrets"), secrets);
+
+        // Settings read again can be saved, and keep the added source.
+        let saved = save_unchanged(&config_path, &written).expect("a current save");
+        assert_eq!(configured_sources(&saved)[0].name, "added");
+        assert!(
+            fs::read_to_string(&secrets_path)
+                .expect("secrets")
+                .contains("ADDED_TOKEN")
+        );
+    }
+
+    #[test]
+    fn a_change_that_a_settings_save_keeps_does_not_refuse_it() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("cortana/config.toml");
+        let before = save_at(&config_path, valid_update(temp.path())).expect("first save");
+        let mut body = fs::read_to_string(&config_path).expect("config");
+        body.push_str("\n[connectors.extra]\nnote = \"kept\"\n");
+        fs::write(&config_path, body).expect("config");
+        let mut update = valid_update(temp.path());
+        update.revision = Some(before.revision);
+        save_at(&config_path, update).expect("save");
+        assert!(
+            fs::read_to_string(&config_path)
+                .expect("config")
+                .contains("note = \"kept\"")
+        );
+    }
+
+    #[test]
+    fn chat_sources_without_an_enabled_key_stay_off_when_settings_are_saved() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let root = save_unchanged(
+            &config_path,
+            r#"
+[[sources]]
+name = "team-chat"
+kind = "slack"
+project = "work"
+channels = ["C012345"]
+token_env = "SLACK_BOT_TOKEN"
+
+[[sources]]
+name = "notes"
+kind = "apple-notes"
+project = "work"
+"#,
+        )
+        .expect("save unchanged settings");
+        let sources = configured_sources(&root);
+        assert!(
+            !sources[0].enabled,
+            "the runtime keeps this Slack source off"
+        );
+        assert!(sources[1].enabled, "other kinds default to on");
+    }
+
+    #[test]
+    fn an_activated_embedding_model_is_reported_by_its_catalog_name() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config.toml");
+        let alias = format!("cortana-managed/{}", "a".repeat(64));
+        fs::write(
+            &config_path,
+            format!(
+                "[embedding]\nmodel = \"{alias}\"\n\n[embedding.service.managed.selection]\nmodel_id = \"example/embed-small\"\n"
+            ),
+        )
+        .expect("config");
+        let snapshot = load_at(&config_path).expect("settings");
+        assert_eq!(snapshot.embedding.model, alias);
+        assert_eq!(
+            snapshot.managed_embedding_model.as_deref(),
+            Some("example/embed-small")
+        );
+    }
+
+    #[test]
+    fn secure_storage_is_not_selected_on_a_computer_without_a_keyring() {
+        if secure_storage::check_available().is_ok() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config.toml");
+        migrate_secrets_to_secure_storage(&config_path, true).expect_err("no keyring");
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn empty_or_relative_xdg_directories_are_ignored() {
+        assert_eq!(xdg_directory(None), None);
+        assert_eq!(xdg_directory(Some("".into())), None);
+        assert_eq!(xdg_directory(Some("relative/config".into())), None);
+        let absolute = std::env::temp_dir();
+        assert_eq!(
+            xdg_directory(Some(absolute.clone().into_os_string())),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    fn gitlab_sources_do_not_block_saving_settings() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let body = r#"
+[[sources]]
+name = "team-code"
+kind = "gitlab"
+project = "work"
+repositories = ["acme/app@main"]
+token_env = "GITLAB_TOKEN"
+
+[[sources]]
+name = "team-activity"
+kind = "gitlab-activity"
+project = "work"
+repositories = ["acme/platform/app"]
+token_env = "GITLAB_TOKEN"
+
+[gitlab_projects.team-code]
+issuer = "https://gitlab.com"
+project_id = 42
+
+[gitlab_projects.team-activity]
+issuer = "https://gitlab.com"
+project_id = 42
+"#;
+        let root = save_unchanged(&config_path, body).expect("save unchanged settings");
+        let sources = configured_sources(&root);
+        assert_eq!(sources[0].kind, "gitlab");
+        assert_eq!(sources[0].repositories, ["acme/app@main"]);
+        assert_eq!(sources[1].kind, "gitlab-activity");
+
+        // The runtime refuses a permission binding without its source.
+        let snapshot = load_at(&config_path).expect("settings");
+        let mut update = valid_update(temp.path());
+        update.workspaces = snapshot.workspaces;
+        update.sources = snapshot.sources;
+        update.sources.remove(0);
+        let error = save_at(&config_path, update).expect_err("a bound source stays");
+        assert!(error.contains("permission binding"), "{error}");
+        assert_eq!(
+            configured_sources(&read_config(&config_path).expect("config")).len(),
+            2
+        );
+
+        let mut update = valid_update(temp.path());
+        let mut source = source_settings("team-code", "gitlab");
+        source.enabled = true;
+        update.sources.push(source);
+        let error = validate_update(&mut update).expect_err("nothing to index");
+        assert!(error.contains("GitLab source"), "{error}");
+    }
+
+    #[test]
+    fn auth_tokens_without_scopes_keep_the_runtime_default() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let root = save_unchanged(
+            &config_path,
+            r#"
+[[auth.tokens]]
+principal = "agent"
+token_env = "CORTANA_AGENT_TOKEN"
+acl = ["work"]
+"#,
+        )
+        .expect("save unchanged settings");
+        assert_eq!(
+            configured_auth_principals(&root)[0].scopes,
+            ["query", "status"]
+        );
+    }
+
+    #[test]
+    fn a_wildcard_principal_acl_is_refused_before_it_stops_the_runtime() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let mut update = valid_update(temp.path());
+        update.auth_principals[0].acl = vec!["*".into()];
+        let error = validate_update(&mut update).expect_err("the runtime refuses `*`");
+        assert!(error.contains("work-agent"), "{error}");
+    }
+
+    #[test]
+    fn principal_expiry_follows_a_removed_or_renamed_principal() {
+        let expiry = |config_path: &Path| {
+            table(&read_config(config_path).expect("config"), "auth")
+                .and_then(|auth| auth.get("principal_expiry"))
+                .and_then(Value::as_table)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        save_at(&config_path, valid_update(temp.path())).expect("initial settings");
+        let mut root = read_config(&config_path).expect("config");
+        mutable_nested_table(&mut root, "auth", "principal_expiry").insert(
+            "work-agent".into(),
+            Value::String("2030-01-01T00:00:00Z".into()),
+        );
+        atomic_write(
+            &config_path,
+            toml::to_string_pretty(&root).expect("config").as_bytes(),
+        )
+        .expect("write config");
+
+        let mut update = valid_update(temp.path());
+        update.auth_principals[0].principal = "renamed-agent".into();
+        save_at(&config_path, update).expect("rename the principal");
+        let renamed = expiry(&config_path);
+        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        assert_eq!(
+            renamed.get("renamed-agent").and_then(Value::as_str),
+            Some("2030-01-01T00:00:00Z"),
+            "a renamed token still expires"
+        );
+
+        let mut update = valid_update(temp.path());
+        update.auth_principals.clear();
+        update.secrets.pop();
+        save_at(&config_path, update).expect("remove the principal");
+        assert!(
+            expiry(&config_path).is_empty(),
+            "the runtime refuses an expiry without its principal"
+        );
+    }
+
+    #[test]
+    fn saving_one_secret_leaves_quotes_inside_other_secrets_alone() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let secrets_path = temp.path().join("config/secrets.env");
+        fs::create_dir_all(temp.path().join("config")).expect("config directory");
+        let body = "UNPAIRED=pass\"\nQUOTED=\"two\"\nINNER='\"json\"'\nMIXED=\"abc'\nQUOTE=\"\n";
+        fs::write(&secrets_path, body).expect("secret file");
+        set_owner_only(&secrets_path).expect("private secret file");
+        let before = parse_secret_map(body).expect("valid env file");
+        assert_eq!(before["UNPAIRED"], "pass\"");
+        assert_eq!(before["QUOTED"], "two");
+        assert_eq!(before["INNER"], "\"json\"");
+        assert_eq!(before["MIXED"], "\"abc'");
+        assert_eq!(before["QUOTE"], "\"");
+
+        save_at(&config_path, valid_update(temp.path())).expect("save settings");
+        let after = read_secret_map(&secrets_path).expect("saved secrets");
+        for (name, value) in &before {
+            assert_eq!(after.get(name), Some(value), "{name}");
+        }
+    }
+
+    #[test]
+    fn whole_number_memory_defaults_survive_a_settings_save() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let root = save_unchanged(
+            &config_path,
+            "[memory]\ndefault_confidence = 1\ndefault_importance = 0\n",
+        )
+        .expect("save unchanged settings");
+        assert_eq!(
+            decimal_value(&root, "memory", "default_confidence", 0.7),
+            1.0
+        );
+        assert_eq!(
+            decimal_value(&root, "memory", "default_importance", 0.5),
+            0.0
+        );
+    }
+
+    #[test]
+    fn buzz_communities_may_share_a_display_name() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let mut update = valid_update(temp.path());
+        let mut source = source_settings("agent-buzz", "buzz");
+        source.communities = vec!["team:one".into(), "team:two".into()];
+        source.community_names = vec!["Research".into(), "Research".into()];
+        update.sources.push(source);
+        validate_update(&mut update).expect("two communities called Research");
+        assert_eq!(update.sources[0].community_names, ["Research", "Research"]);
+    }
+
+    #[test]
+    fn memory_defaults_are_shown_and_saved_as_the_numbers_people_typed() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config_path = temp.path().join("config/config.toml");
+        let root = save_unchanged(&config_path, "").expect("save unchanged settings");
+        let snapshot = load_at(&config_path).expect("settings");
+        let shown = serde_json::to_value(&snapshot.memory).expect("encode");
+        assert_eq!(shown["default_confidence"].to_string(), "0.7");
+        let memory = table(&root, "memory").expect("memory");
+        assert_eq!(memory["default_confidence"].to_string(), "0.7");
+
+        // Values earlier releases saved with the extra digits read clean.
+        fs::write(
+            &config_path,
+            "[memory]\ndefault_confidence = 0.699999988079071\n",
+        )
+        .expect("config");
+        let snapshot = load_at(&config_path).expect("settings");
+        assert_eq!(
+            serde_json::to_value(snapshot.memory.default_confidence)
+                .expect("encode")
+                .to_string(),
+            "0.7"
         );
     }
 }

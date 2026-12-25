@@ -36,6 +36,12 @@ pub const SYNC_JOURNAL_RETENTION_DAYS: i64 = 30;
 /// pass at most once per [`SYNC_RETENTION_CHECK_INTERVAL_SECONDS`].
 const SYNC_RETENTION_CHECKED_META: &str = "sync.retention_checked_at";
 const SYNC_RETENTION_CHECK_INTERVAL_SECONDS: i64 = 6 * 60 * 60;
+/// Set once content from before this store had a device identity is journaled.
+const SYNC_EXISTING_JOURNALED_META: &str = "sync.existing_content_journaled";
+/// How long journaling that content may hold the write lock at a time, and how
+/// long it then leaves the lock free. Other processes give up after 5 seconds.
+const EXISTING_CONTENT_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(100);
+const EXISTING_CONTENT_BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
 const DOCUMENT_COLUMNS: &[&str] = &[
     "id",
     "source",
@@ -211,6 +217,7 @@ pub struct SyncConflictRecord {
 }
 
 struct PendingSyncConflict {
+    local_revision: i64,
     kind: String,
     object_id: String,
     resolution: String,
@@ -399,6 +406,63 @@ fn document_metadata(payload: &Value) -> Result<Value> {
     serde_json::from_str(metadata_json).context("synced document metadata is invalid JSON")
 }
 
+/// Settle a dedupe key two devices used for different memories before they
+/// synced. A project holds one memory per key, so exactly one keeps it: the
+/// active one, then the later `updated_at`, then the larger id. The other is
+/// superseded and loses the key, the way a second write on one device would
+/// have replaced the first. Both devices reach the same rows from either side.
+///
+/// Returns the payload to store instead when the incoming memory loses.
+fn settle_memory_key(
+    transaction: &Transaction<'_>,
+    object_id: &str,
+    payload: &Value,
+) -> Result<Option<Value>> {
+    let text = |field: &str| {
+        payload
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    if text("dedupe_key").is_empty() {
+        return Ok(None);
+    }
+    let holder: Option<(String, String, String)> = transaction
+        .query_row(
+            "SELECT id, status, updated_at FROM memories
+             WHERE project=?1 AND dedupe_key=?2 AND id<>?3",
+            params![text("project"), text("dedupe_key"), object_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((holder_id, holder_status, holder_updated_at)) = holder else {
+        return Ok(None);
+    };
+    let incoming_wins = (text("status") == "active")
+        .cmp(&(holder_status == "active"))
+        .then_with(|| changed_at_order(text("updated_at"), &holder_updated_at))
+        .then_with(|| object_id.cmp(&holder_id))
+        .is_gt();
+    if incoming_wins {
+        transaction.execute(
+            "UPDATE memories SET dedupe_key=NULL,
+               valid_until=CASE WHEN status='active' THEN ?2 ELSE valid_until END,
+               status=CASE WHEN status='active' THEN 'superseded' ELSE status END
+             WHERE id=?1",
+            params![holder_id, text("updated_at")],
+        )?;
+        journal_in_transaction(transaction, "memory", &holder_id)?;
+        return Ok(None);
+    }
+    let mut settled = payload.clone();
+    settled["dedupe_key"] = Value::Null;
+    if text("status") == "active" {
+        settled["status"] = json!("superseded");
+        settled["valid_until"] = json!(holder_updated_at);
+    }
+    Ok(Some(settled))
+}
+
 /// Upsert one canonical sync object. A document's chunk FTS rows are
 /// queued in `fts_deletes`, which the caller flushes before commit.
 fn apply_payload(
@@ -419,6 +483,12 @@ fn apply_payload(
             .map_or(0, |content| content.len() as u64);
         Store::enforce_tenant_quota(transaction, object_id, incoming_bytes)?;
     }
+    let settled = if kind == "memory" {
+        settle_memory_key(transaction, object_id, payload)?
+    } else {
+        None
+    };
+    let payload = settled.as_ref().unwrap_or(payload);
     let values: Vec<rusqlite::types::Value> = columns
         .iter()
         .map(|column| column_value(payload.get(*column).unwrap_or(&Value::Null)))
@@ -469,7 +539,12 @@ fn apply_payload(
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        crate::store::index_memory_fts(transaction, object_id, title, content)?;
+        if memory_status(Some(payload)) == Some("retracted") {
+            crate::store::delete_memory_fts(transaction, object_id)?;
+            crate::store::redact_memory_candidates(transaction, object_id)?;
+        } else {
+            crate::store::index_memory_fts(transaction, object_id, title, content)?;
+        }
         bump_memory_revision(transaction)?;
     }
     Ok(())
@@ -731,6 +806,75 @@ pub(crate) fn journal_in_transaction(
     journal_state_in_transaction(transaction, kind, object_id, false)
 }
 
+/// Journal one object the journal does not describe: it is not there at all, or
+/// it is a restricted document or superseded memory whose latest entry names
+/// an earlier state, because older versions made those changes without an
+/// entry. A repaired entry sorts right after the state it was made from, so it
+/// reaches peers without beating what they changed since.
+fn journal_unlisted_state(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    object_id: &str,
+) -> Result<()> {
+    let sql = if kind == "document" {
+        "SELECT updated_at, acl_json<>'[]' FROM documents WHERE id=?1"
+    } else {
+        "SELECT updated_at, status='superseded' FROM memories WHERE id=?1"
+    };
+    let row: Option<(String, bool)> = transaction
+        .prepare_cached(sql)?
+        .query_row(params![object_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let (Some((updated_at, repairable)), Some(origin_device)) =
+        (row, self_device_in_transaction(transaction)?)
+    else {
+        // Deleted since it was listed, which has its own entry.
+        return Ok(());
+    };
+    let latest: Option<(i64, String, String)> = transaction
+        .prepare_cached(
+            "SELECT revision, fingerprint, changed_at FROM sync_journal
+             WHERE object_kind=?1 AND object_id=?2 ORDER BY revision DESC LIMIT 1",
+        )?
+        .query_row(params![kind, object_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    if latest.is_some() && !repairable {
+        return Ok(());
+    }
+    let fingerprint = row_fingerprint_in_transaction(transaction, kind, object_id)?
+        .context("content disappeared while it was being journaled")?;
+    let now = chrono::Utc::now();
+    let (revision, changed_at) = match latest {
+        Some((_, latest_fingerprint, _)) if latest_fingerprint == fingerprint => return Ok(()),
+        Some((revision, _, latest_changed_at)) => (
+            revision + 1,
+            parse_changed_at(&latest_changed_at)
+                .and_then(|latest| latest.checked_add_signed(chrono::Duration::milliseconds(1)))
+                .unwrap_or(now),
+        ),
+        None => (
+            1,
+            parse_changed_at(&updated_at).map_or(now, |updated| updated.min(now)),
+        ),
+    };
+    transaction
+        .prepare_cached(
+            "INSERT INTO sync_journal(object_kind,object_id,revision,origin_device,fingerprint,tombstone,changed_at)
+             VALUES(?1,?2,?3,?4,?5,0,?6)",
+        )?
+        .execute(params![
+            kind,
+            object_id,
+            revision,
+            origin_device,
+            fingerprint,
+            changed_at.to_rfc3339()
+        ])?;
+    Ok(())
+}
+
 /// Re-publish the current local state after the owner keeps it over a remote
 /// tombstone. The prior local revision may already be acknowledged by that
 /// peer, so this deliberate resolution needs a new journal sequence even when
@@ -755,26 +899,32 @@ fn journal_state_in_transaction(
     let fingerprint = row_fingerprint_in_transaction(transaction, kind, object_id)?;
     let tombstone = i64::from(fingerprint.is_none());
     let fingerprint = fingerprint.unwrap_or_else(|| "deleted".to_string());
-    let latest: Option<(i64, String, i64)> = transaction
+    let latest: Option<(i64, String, i64, String)> = transaction
         .prepare_cached(
-            "SELECT revision, fingerprint, tombstone FROM sync_journal
+            "SELECT revision, fingerprint, tombstone, changed_at FROM sync_journal
              WHERE object_kind=?1 AND object_id=?2 ORDER BY revision DESC LIMIT 1",
         )?
         .query_row(params![kind, object_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?;
+    let now = chrono::Utc::now();
     let (revision, changed_at) = match latest {
-        Some((_revision, latest_fingerprint, latest_tombstone))
+        Some((_revision, latest_fingerprint, latest_tombstone, _))
             if !force && latest_fingerprint == fingerprint && latest_tombstone == tombstone =>
         {
             return Ok(false);
         }
-        Some((revision, _, _)) => {
-            let next = revision + 1;
-            (next, chrono::Utc::now().to_rfc3339())
+        // This change was made on top of the latest version, so it must sort
+        // after it even when that version came from a device whose clock is
+        // ahead of ours; peers settle conflicts by changed_at.
+        Some((revision, _, _, latest_changed_at)) => {
+            let changed_at = parse_changed_at(&latest_changed_at)
+                .and_then(|latest| latest.checked_add_signed(chrono::Duration::milliseconds(1)))
+                .map_or(now, |after_latest| after_latest.max(now));
+            (revision + 1, changed_at.to_rfc3339())
         }
-        None => (1, chrono::Utc::now().to_rfc3339()),
+        None => (1, now.to_rfc3339()),
     };
     transaction.prepare_cached(
         "INSERT INTO sync_journal(object_kind,object_id,revision,origin_device,fingerprint,tombstone,changed_at)
@@ -799,6 +949,68 @@ impl Store {
     /// The device identity this store operates as, when adopted.
     pub fn sync_self_device(&self) -> Result<Option<String>> {
         self.meta_get(SYNC_SELF_DEVICE_META)
+    }
+
+    /// Journal the documents and memories this store already held when it
+    /// adopted a device identity, since writes before that journal nothing,
+    /// and changes older versions did not journal. Without this a newly
+    /// paired device never receives them, and an import takes them for
+    /// objects this store does not hold. Runs once per store, before its
+    /// first exchange. Entries carry the content's own `updated_at`, so
+    /// older content does not beat a peer's newer copy because it was
+    /// journaled later.
+    ///
+    /// A store can hold many thousands of documents, so this works in short
+    /// transactions and lets other writers in between them. If it is
+    /// interrupted, the next exchange continues where it stopped.
+    fn journal_existing_content_once(&self) -> Result<()> {
+        let objects = {
+            let mut connection = self.writer();
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            if self_device_in_transaction(&transaction)?.is_none()
+                || sync_meta_i64(&transaction, SYNC_EXISTING_JOURNALED_META)?.is_some()
+            {
+                return Ok(());
+            }
+            let mut objects = Vec::new();
+            for kind in ["document", "memory"] {
+                let (_, table) = columns_for_kind(kind)?;
+                let ids = transaction
+                    .prepare(&format!("SELECT id FROM {table} ORDER BY updated_at, id"))?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                objects.extend(ids.into_iter().map(|id| (kind, id)));
+            }
+            objects
+        };
+        let mut objects = objects.iter().peekable();
+        loop {
+            let started = std::time::Instant::now();
+            let mut connection = self.writer();
+            let transaction = connection.transaction()?;
+            while started.elapsed() < EXISTING_CONTENT_BATCH_TIME
+                && let Some((kind, object_id)) = objects.next()
+            {
+                journal_unlisted_state(&transaction, kind, object_id)?;
+            }
+            let finished = objects.peek().is_none();
+            if finished {
+                transaction.execute(
+                    "INSERT INTO meta(key,value) VALUES(?1,'1')
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![SYNC_EXISTING_JOURNALED_META],
+                )?;
+            }
+            transaction.commit()?;
+            drop(connection);
+            if finished {
+                return Ok(());
+            }
+            // SQLite has no queue for its write lock: a waiting process only
+            // gets it if it is free at the moment that process looks again.
+            std::thread::sleep(EXISTING_CONTENT_BATCH_PAUSE);
+        }
     }
 
     /// Export the latest pending journal entry for each object with its full
@@ -835,6 +1047,7 @@ impl Store {
     /// and what it has imported from the peer. Everything is read in one
     /// transaction so the ack and the entries describe the same moment.
     pub fn sync_export_bundle(&self, peer_device: &str, limit: usize) -> Result<SyncExport> {
+        self.journal_existing_content_once()?;
         let mut connection = self.writer();
         // Creating the incarnation on first use writes, so this is a write
         // transaction even though most calls only read.
@@ -967,6 +1180,7 @@ impl Store {
             entries: entries.len(),
             up_to_journal_id: up_to,
         };
+        self.journal_existing_content_once()?;
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let self_device = self_device_in_transaction(&transaction)?;
@@ -1171,6 +1385,9 @@ impl Store {
         // The bundle's chunk FTS deletions, in one ascending pass before
         // commit (see `PendingChunkFtsDeletes`).
         let mut fts_deletes = PendingChunkFtsDeletes::default();
+        let forgot_memory = entries
+            .iter()
+            .any(|entry| memory_status(entry.payload.as_ref()) == Some("retracted"));
         for entry in entries {
             if !retired && entry.journal_id <= legacy_imported_watermark {
                 // Before per-object receipts existed, this peer's imported
@@ -1273,9 +1490,21 @@ impl Store {
                 local_changed_at,
             )) = local_latest
             else {
-                // Unknown object here: apply unless the entry is a tombstone
-                // for something this store never held.
+                // Unknown object here: apply it. A tombstone for something this
+                // store never held changes no content but is still remembered,
+                // so a peer that has not seen the deletion cannot hand the
+                // object to this device afterwards.
                 if entry.tombstone {
+                    transaction.execute(
+                        "INSERT INTO sync_journal(object_kind,object_id,revision,origin_device,fingerprint,tombstone,changed_at)
+                         VALUES(?1,?2,1,?3,'deleted',1,?4)",
+                        params![
+                            entry.object_kind,
+                            entry.object_id,
+                            entry.origin_device,
+                            entry.changed_at
+                        ],
+                    )?;
                     report.acknowledged += 1;
                     continue;
                 }
@@ -1292,13 +1521,47 @@ impl Store {
                         entry.changed_at
                     ],
                 )?;
+                journal_if_settled(&transaction, &entry)?;
                 report.applied += 1;
                 continue;
             };
             if local_fingerprint == entry.fingerprint {
+                // Both devices came to the same state on their own, such as by
+                // deleting the same document. Take over the later date: a
+                // change made here from now on has to sort after both, or the
+                // peer refuses it for good.
+                if changed_at_order(&entry.changed_at, &local_changed_at).is_gt() {
+                    transaction.execute(
+                        "INSERT INTO sync_journal(object_kind,object_id,revision,origin_device,fingerprint,tombstone,changed_at)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                        params![
+                            entry.object_kind,
+                            entry.object_id,
+                            local_revision + 1,
+                            entry.origin_device,
+                            entry.fingerprint,
+                            i64::from(entry.tombstone),
+                            entry.changed_at
+                        ],
+                    )?;
+                }
                 report.acknowledged += 1;
                 continue;
             }
+            if journal_moved_past(&transaction, &entry)? {
+                // An echo of a version this store has already replaced or
+                // deleted, whatever the clocks said at the time.
+                report.acknowledged += 1;
+                continue;
+            }
+            // The deterministic order every device agrees on: the later
+            // changed_at, with ties broken to the larger origin device id. One
+            // device can date two versions alike: a change made on top of a
+            // version from a fast clock is dated just after it, and is made
+            // twice when a restore undoes the first. The content decides then.
+            let incoming_order = changed_at_order(&entry.changed_at, &local_changed_at)
+                .then_with(|| entry.origin_device.cmp(&local_origin))
+                .then_with(|| entry.fingerprint.cmp(&local_fingerprint));
             // Entries from a restored peer's snapshot (journal IDs up to the high
             // water it had when we noticed the new incarnation) are state it
             // rebuilt from a backup, not a continuation of what we already hold.
@@ -1313,7 +1576,7 @@ impl Store {
             if recovering
                 && !retired
                 && local_origin == entry.origin_device
-                && changed_at_order(&entry.changed_at, &local_changed_at).is_le()
+                && incoming_order.is_lt()
             {
                 // The same device authored both and our copy is newer: the
                 // restored peer is replaying a version it later lost. Keep ours;
@@ -1322,34 +1585,54 @@ impl Store {
                 continue;
             }
             let local_edited_here = Some(&local_origin) == self_device.as_ref();
-            // After our own restore a peer can hand back changes this device
-            // authored and then lost. They are the same author's history, not a
-            // concurrent edit: a newer one catches us up, an older one is stale.
-            let own_lost_history = own_generation > 0
-                && Some(&entry.origin_device) == self_device.as_ref()
-                && local_edited_here;
-            if own_lost_history && changed_at_order(&entry.changed_at, &local_changed_at).is_le() {
+            // A peer can hand back changes this device authored: every peer
+            // echoes the version it received until it sees the next one, and
+            // after our own restore it may hold changes we lost. They are the
+            // same author's history, not a concurrent edit: an older one is
+            // stale, a newer one after a restore catches us up.
+            let own_history =
+                local_edited_here && Some(&entry.origin_device) == self_device.as_ref();
+            if own_history && incoming_order.is_lt() {
                 report.acknowledged += 1;
                 continue;
             }
+            let own_lost_history = own_history && own_generation > 0;
             if ((local_edited_here && local_tombstone == 0) || recovering) && !own_lost_history {
-                // Genuine concurrent edit: deterministic winner is the later
-                // changed_at, with ties broken to the larger origin device id.
-                let incoming_wins = changed_at_order(&entry.changed_at, &local_changed_at)
-                    .then_with(|| entry.origin_device.cmp(&local_origin))
-                    .is_gt();
-                record_conflict(
-                    &transaction,
-                    peer_device,
-                    &entry,
-                    local_revision,
-                    &local_origin,
-                    if incoming_wins {
-                        "remote-wins-by-recency"
-                    } else {
-                        "local-wins-by-recency-remote-preserved"
-                    },
-                )?;
+                // Genuine concurrent edit.
+                let incoming_wins = incoming_order.is_gt();
+                let local_payload =
+                    object_payload(&transaction, &entry.object_kind, &entry.object_id)?;
+                let local_labels = access_labels(local_payload.as_ref());
+                // A memory forgotten by a peer that had received the version
+                // held here, or forgotten here and only replaced over there,
+                // leaves no version to review: keeping one would keep the text
+                // the person asked to have forgotten.
+                let forgotten = incoming_wins
+                    && (replaces_forgotten(&entry, local_payload.as_ref())
+                        || (memory_status(entry.payload.as_ref()) == Some("retracted")
+                            && peer_received_latest(
+                                &transaction,
+                                &entry,
+                                fence.filter(|fence| {
+                                    fence.ack_peer_incarnation.as_deref() == Some(&*own_incarnation)
+                                }),
+                            )?));
+                if !forgotten {
+                    record_conflict(
+                        &transaction,
+                        peer_device,
+                        &entry,
+                        local_revision,
+                        &local_origin,
+                        if incoming_wins {
+                            "remote-wins-by-recency"
+                        } else {
+                            "local-wins-by-recency-remote-preserved"
+                        },
+                    )?;
+                } else {
+                    crate::store::redact_memory_conflicts(&transaction, &entry.object_id)?;
+                }
                 if incoming_wins {
                     apply_incoming(&transaction, &entry, local_revision, &mut fts_deletes)?;
                     report.conflicts_resolved_remote += 1;
@@ -1361,9 +1644,42 @@ impl Store {
                 } else {
                     report.conflicts_recorded_local += 1;
                 }
+                if !recovering {
+                    let labels = local_labels.or_else(|| access_labels(entry.payload.as_ref()));
+                    keep_restricted(&transaction, &entry, labels)?;
+                }
+                continue;
+            }
+            // The incoming version loses to a deletion made here, or to a newer
+            // version another device already delivered. Applying it would undo
+            // that, and the peers that hold the newer state would never resend
+            // it. Changes that arrive from the device that made both versions
+            // are ordered by its journal, whatever its clock said.
+            let next_from_author =
+                entry.origin_device == peer_device && local_origin == entry.origin_device;
+            if incoming_order.is_lt() && !own_lost_history && !next_from_author {
+                let unseen_edit = !entry.tombstone
+                    && (local_edited_here || entry.origin_device == peer_device)
+                    && !journal_held_fingerprint(&transaction, &entry)?;
+                if unseen_edit {
+                    record_conflict(
+                        &transaction,
+                        peer_device,
+                        &entry,
+                        local_revision,
+                        &local_origin,
+                        "local-wins-by-recency-remote-preserved",
+                    )?;
+                    report.conflicts_recorded_local += 1;
+                } else {
+                    report.acknowledged += 1;
+                }
                 continue;
             }
             // Plain catch-up: the local copy has not diverged.
+            if memory_status(entry.payload.as_ref()) == Some("retracted") {
+                crate::store::redact_memory_conflicts(&transaction, &entry.object_id)?;
+            }
             if entry.tombstone {
                 report.tombstones_applied += 1;
             } else {
@@ -1372,6 +1688,9 @@ impl Store {
             apply_incoming(&transaction, &entry, local_revision, &mut fts_deletes)?;
         }
         fts_deletes.flush(&transaction)?;
+        if forgot_memory {
+            crate::store::purge_memory_fts_words(&transaction)?;
+        }
         if !unverified.is_empty() {
             quarantine_bundle(
                 &transaction,
@@ -1472,6 +1791,23 @@ impl Store {
         )?;
         // A header-only ack (bundles from binaries without restore fencing)
         // arrives here rather than through the import transaction.
+        compact_journal_if_acks_advanced(&transaction)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Drop every cursor kept for a peer that can never sync again (revoked
+    /// or wiped). It will not acknowledge anything more, so its watermark
+    /// would otherwise hold superseded journal history forever.
+    pub(crate) fn sync_forget_peer(&self, peer_device: &str) -> Result<()> {
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        for table in ["sync_watermarks", "sync_peer_objects", "sync_peer_receipts"] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE peer_device=?1"),
+                params![peer_device],
+            )?;
+        }
         compact_journal_if_acks_advanced(&transaction)?;
         transaction.commit()?;
         Ok(())
@@ -1605,6 +1941,7 @@ impl Store {
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let PendingSyncConflict {
+            local_revision,
             kind,
             object_id,
             resolution,
@@ -1620,7 +1957,7 @@ impl Store {
             .query_row(
                 "SELECT object_kind, object_id, resolution, remote_origin, payload_json, remote_tombstone,
                         local_payload_json, remote_peer_device, remote_journal_id,
-                        remote_fingerprint, remote_changed_at FROM sync_conflicts
+                        remote_fingerprint, remote_changed_at, local_revision FROM sync_conflicts
                  WHERE conflict_id=?1 AND resolved_at IS NULL",
                 params![conflict_id],
                 |row| {
@@ -1636,6 +1973,7 @@ impl Store {
                         remote_journal_id: row.get(8)?,
                         remote_fingerprint: row.get(9)?,
                         remote_changed_at: row.get(10)?,
+                        local_revision: row.get(11)?,
                     })
                 },
             )
@@ -1667,6 +2005,20 @@ impl Store {
                     validate_payload_identity(&kind, &object_id, &remote_payload)?;
                     current_payload.as_ref() == Some(&remote_payload)
                 };
+                // The import itself may have adjusted the winning version
+                // (`keep_restricted`, `settle_memory_key`) as the revision
+                // right after it. That is no later change by the owner.
+                let remote_state_was_settled = remote_tombstone == 0
+                    && current_payload.as_ref().is_some_and(|current| {
+                        serde_json::from_str(&payload_json)
+                            .is_ok_and(|remote| settled_by_import(&remote, &local_payload, current))
+                    })
+                    && transaction.query_row(
+                        "SELECT COALESCE(MAX(revision),0)=?3+2 FROM sync_journal
+                         WHERE object_kind=?1 AND object_id=?2",
+                        params![kind, object_id, local_revision],
+                        |row| row.get::<_, bool>(0),
+                    )?;
                 let latest_local_event: Option<(String, String, String, i64)> = transaction
                     .query_row(
                         "SELECT origin_device, fingerprint, changed_at, tombstone FROM sync_journal
@@ -1709,7 +2061,7 @@ impl Store {
                             && *latest_tombstone == remote_tombstone
                             && expected_remote_journal_id == latest_journal_id
                     );
-                if remote_state_is_current {
+                if remote_state_is_current || remote_state_was_settled {
                     apply_payload(&transaction, &kind, &local_payload, &mut fts_deletes)?;
                 }
             }
@@ -1754,6 +2106,11 @@ fn apply_incoming(
         return Ok(());
     }
     let payload = require_payload(entry)?;
+    let replaces_forgotten = entry.object_kind == "memory"
+        && replaces_forgotten(
+            entry,
+            object_payload(transaction, &entry.object_kind, &entry.object_id)?.as_ref(),
+        );
     apply_payload(transaction, &entry.object_kind, payload, fts_deletes)?;
     transaction.execute(
         "INSERT INTO sync_journal(object_kind,object_id,revision,origin_device,fingerprint,tombstone,changed_at)
@@ -1767,6 +2124,120 @@ fn apply_incoming(
             entry.changed_at
         ],
     )?;
+    if replaces_forgotten {
+        // A change of its own, so the device that replaced it forgets it too.
+        // `updated_at` stays, so every device that does this has the same row.
+        transaction.execute(
+            "UPDATE memories SET status='retracted',content='',provenance_json='{}' WHERE id=?1",
+            [&entry.object_id],
+        )?;
+        crate::store::delete_memory_fts(transaction, &entry.object_id)?;
+        journal_in_transaction(transaction, "memory", &entry.object_id)?;
+    }
+    journal_if_settled(transaction, entry)?;
+    Ok(())
+}
+
+/// The status of a memory payload. Documents have none.
+fn memory_status(payload: Option<&Value>) -> Option<&str> {
+    payload?.get("status")?.as_str()
+}
+
+/// Whether `entry` only replaced (superseded) a memory that was forgotten
+/// here meanwhile. Replacing says nothing about keeping the old text, so
+/// forgetting stands whichever came later. An edit is different: the newer of
+/// the two wins and the other is kept for review.
+fn replaces_forgotten(entry: &SyncEntry, local: Option<&Value>) -> bool {
+    memory_status(entry.payload.as_ref()) == Some("superseded")
+        && memory_status(local) == Some("retracted")
+}
+
+/// Whether the sender had imported this store's latest version of the object
+/// before it sent the bundle, by the acknowledgement in its `fence`.
+fn peer_received_latest(
+    transaction: &Transaction<'_>,
+    entry: &SyncEntry,
+    fence: Option<&SyncFence>,
+) -> Result<bool> {
+    let Some(fence) = fence else {
+        return Ok(false);
+    };
+    Ok(transaction.query_row(
+        "SELECT COALESCE(MAX(journal_id)<=?3,0) FROM sync_journal
+         WHERE object_kind=?1 AND object_id=?2",
+        params![entry.object_kind, entry.object_id, fence.ack_for_peer],
+        |row| row.get(0),
+    )?)
+}
+
+/// The access labels of a payload, unless it is open to everyone.
+fn access_labels(payload: Option<&Value>) -> Option<String> {
+    payload?
+        .get("acl_json")
+        .and_then(Value::as_str)
+        .filter(|labels| *labels != "[]")
+        .map(str::to_string)
+}
+
+/// Two devices changed an object apart from each other and one version is
+/// open to everyone while the other is not. Whichever content won, keep the
+/// labels: the device with the winning version may never have known them.
+/// The result is a change of its own, so peers of any version receive it.
+fn keep_restricted(
+    transaction: &Transaction<'_>,
+    entry: &SyncEntry,
+    labels: Option<String>,
+) -> Result<()> {
+    let Some(labels) = labels else {
+        return Ok(());
+    };
+    let (_, table) = columns_for_kind(&entry.object_kind)?;
+    let restricted = transaction.execute(
+        &format!("UPDATE {table} SET acl_json=?2 WHERE id=?1 AND acl_json='[]'"),
+        params![entry.object_id, labels],
+    )?;
+    if restricted > 0 {
+        journal_in_transaction(transaction, &entry.object_kind, &entry.object_id)?;
+    }
+    Ok(())
+}
+
+/// Whether `current` is `remote` as an import stores it when it has to adjust
+/// it: with the labels of the `local` version it replaced
+/// ([`keep_restricted`]) or without a key another memory holds
+/// ([`settle_memory_key`]).
+fn settled_by_import(remote: &Value, local: &Value, current: &Value) -> bool {
+    let mut settled = remote.clone();
+    if access_labels(Some(remote)).is_none() {
+        settled["acl_json"] = local["acl_json"].clone();
+    }
+    if remote["dedupe_key"].is_string() && current["dedupe_key"].is_null() {
+        settled["dedupe_key"] = Value::Null;
+        if remote["status"] == "active" {
+            settled["status"] = json!("superseded");
+            settled["valid_until"] = current["valid_until"].clone();
+        }
+    }
+    settled == *current && settled != *remote
+}
+
+/// Journal the stored memory when it differs from the entry that delivered it
+/// (see [`settle_memory_key`]), so peers receive the settled state.
+fn journal_if_settled(transaction: &Transaction<'_>, entry: &SyncEntry) -> Result<()> {
+    let sent_key = entry
+        .payload
+        .as_ref()
+        .is_some_and(|payload| payload.get("dedupe_key").is_some_and(Value::is_string));
+    if entry.object_kind == "memory" && sent_key {
+        let kept_key: bool = transaction.query_row(
+            "SELECT dedupe_key IS NOT NULL FROM memories WHERE id=?1",
+            params![entry.object_id],
+            |row| row.get(0),
+        )?;
+        if !kept_key {
+            journal_in_transaction(transaction, "memory", &entry.object_id)?;
+        }
+    }
     Ok(())
 }
 
@@ -1885,6 +2356,25 @@ fn journal_held_fingerprint(transaction: &Transaction<'_>, entry: &SyncEntry) ->
             entry.object_id,
             entry.fingerprint,
             i64::from(entry.tombstone)
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether the local journal holds this very change, the caller having seen
+/// that it is not the latest one: same author, time and content.
+fn journal_moved_past(transaction: &Transaction<'_>, entry: &SyncEntry) -> Result<bool> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_journal
+           WHERE object_kind=?1 AND object_id=?2 AND fingerprint=?3 AND tombstone=?4
+             AND origin_device=?5 AND changed_at=?6)",
+        params![
+            entry.object_kind,
+            entry.object_id,
+            entry.fingerprint,
+            i64::from(entry.tombstone),
+            entry.origin_device,
+            entry.changed_at
         ],
         |row| row.get(0),
     )?)
@@ -6541,5 +7031,878 @@ mod tests {
         );
         assert!(peers.store_b.sync_list_quarantine(10).unwrap().is_empty());
         assert!(peers.store_b.sync_list_conflicts(10).unwrap().is_empty());
+    }
+
+    /// A store that journals as `device`, for exchanges among several peers.
+    fn device_store(device: &str) -> (tempfile::TempDir, Store) {
+        let guard = tempdir().expect("temp dir");
+        let store = Store::open(&guard.path().join("store.sqlite3")).expect("open");
+        store
+            .meta_set(SYNC_SELF_DEVICE_META, device)
+            .expect("self device");
+        (guard, store)
+    }
+
+    /// Export everything `sender` has pending for `target` and apply it there.
+    fn send(sender: &Store, target: &Store) -> ApplyReport {
+        let from = sender.sync_self_device().expect("sender").expect("sender");
+        let to = target.sync_self_device().expect("target").expect("target");
+        let export = sender.sync_export_bundle(&to, 500).expect("export");
+        target
+            .sync_import_bundle(&from, Some(&export.fence), export.entries, export.up_to)
+            .expect("import")
+    }
+
+    fn delete_all_documents(store: &Store) {
+        store.reconcile("test", "demo", &[]).expect("delete");
+    }
+
+    fn write_document(store: &Store, content: &str) {
+        store
+            .upsert(&document("doc", content), &[])
+            .expect("write document");
+    }
+
+    #[test]
+    fn a_peer_echoing_a_deleted_version_does_not_bring_it_back() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        write_document(&a, "secret");
+        send(&a, &b);
+        delete_all_documents(&a);
+
+        // B has not seen the deletion yet; its bundle still names the version
+        // it received from A.
+        let report = send(&b, &a);
+
+        assert_eq!(document_content(&a, "doc"), None, "{report:?}");
+        assert_eq!(open_conflict_count(&a), 0);
+        send(&a, &b);
+        assert_eq!(document_content(&b, "doc"), None);
+    }
+
+    #[test]
+    fn a_peer_echoing_an_earlier_version_is_not_a_conflict() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        write_document(&a, "first");
+        send(&a, &b);
+        write_document(&a, "second");
+
+        send(&b, &a);
+
+        assert_eq!(document_content(&a, "doc").as_deref(), Some("second"));
+        assert_eq!(
+            open_conflict_count(&a),
+            0,
+            "this device's own earlier version is not a rival edit"
+        );
+    }
+
+    #[test]
+    fn a_lagging_peer_does_not_roll_a_relayed_document_back() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        let (_guard_c, c) = device_store("device-c");
+        write_document(&c, "first");
+        send(&c, &b);
+        write_document(&c, "second");
+        send(&c, &a);
+
+        // B still holds the first version.
+        send(&b, &a);
+        assert_eq!(document_content(&a, "doc").as_deref(), Some("second"));
+
+        send(&a, &b);
+        assert_eq!(document_content(&b, "doc").as_deref(), Some("second"));
+        assert_eq!(open_conflict_count(&a) + open_conflict_count(&b), 0);
+    }
+
+    #[test]
+    fn crossing_edit_and_later_deletion_converge_and_keep_the_edit_for_review() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        write_document(&a, "original");
+        send(&a, &b);
+        write_document(&b, "edited on b");
+        delete_all_documents(&a);
+
+        // Both bundles are sealed before either side imports.
+        let from_a = a.sync_export_bundle("device-b", 500).expect("export a");
+        let from_b = b.sync_export_bundle("device-a", 500).expect("export b");
+        a.sync_import_bundle(
+            "device-b",
+            Some(&from_b.fence),
+            from_b.entries,
+            from_b.up_to,
+        )
+        .expect("import a");
+        b.sync_import_bundle(
+            "device-a",
+            Some(&from_a.fence),
+            from_a.entries,
+            from_a.up_to,
+        )
+        .expect("import b");
+
+        assert_eq!(document_content(&a, "doc"), None);
+        assert_eq!(document_content(&b, "doc"), None);
+        let conflict = a
+            .sync_list_conflicts(10)
+            .expect("conflicts")
+            .pop()
+            .expect("the losing edit stays reviewable");
+        a.sync_resolve_conflict(conflict.conflict_id, true)
+            .expect("restore the edit");
+        assert_eq!(document_content(&a, "doc").as_deref(), Some("edited on b"));
+    }
+
+    #[test]
+    fn an_edit_made_after_receiving_a_fast_clock_version_still_wins() {
+        for delete in [false, true] {
+            let (_guard_a, a) = device_store("device-a");
+            let (_guard_b, b) = device_store("device-b");
+            write_document(&a, "first");
+            // Device A's clock runs an hour fast.
+            a.sync_write_connection()
+                .lock()
+                .expect("lock")
+                .execute(
+                    "UPDATE sync_journal SET changed_at=?1",
+                    params![(Utc::now() + chrono::Duration::hours(1)).to_rfc3339()],
+                )
+                .expect("skew");
+            send(&a, &b);
+
+            let expected = if delete {
+                delete_all_documents(&b);
+                None
+            } else {
+                write_document(&b, "second");
+                Some("second")
+            };
+            send(&b, &a);
+
+            assert_eq!(document_content(&a, "doc").as_deref(), expected);
+            assert_eq!(document_content(&b, "doc").as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn a_deletion_is_remembered_even_when_the_object_was_never_held() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        let (_guard_c, c) = device_store("device-c");
+        write_document(&a, "secret");
+        send(&a, &c);
+        delete_all_documents(&a);
+        send(&a, &b);
+
+        // C was offline when A deleted the document.
+        send(&c, &b);
+
+        assert_eq!(document_content(&b, "doc"), None);
+    }
+
+    fn memory_row(store: &Store, id: &str) -> Option<(String, Option<String>, String)> {
+        let connection = store.sync_write_connection().lock().expect("lock");
+        connection
+            .query_row(
+                "SELECT status, dedupe_key, content FROM memories WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .expect("memory row")
+    }
+
+    #[test]
+    fn a_superseded_memory_stops_being_active_on_peers() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        let old = a.remember(&memory_input("Editor", "vim")).expect("old");
+        send(&a, &b);
+        // B's bundle back acknowledges what it received.
+        send(&b, &a);
+        let mut replacement = memory_input("Editor", "helix");
+        replacement.supersedes_id = Some(old.id.clone());
+        a.remember(&replacement).expect("new");
+        send(&a, &b);
+
+        assert_eq!(memory_row(&b, &old.id).expect("old memory").0, "superseded");
+    }
+
+    #[test]
+    fn backfilled_document_acls_reach_peers() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        write_document(&a, "team only");
+        send(&a, &b);
+        send(&b, &a);
+        a.backfill_project_acls(&[("demo".into(), vec!["team".into()])])
+            .expect("backfill");
+        send(&a, &b);
+
+        let acl: String = b
+            .sync_write_connection()
+            .lock()
+            .expect("lock")
+            .query_row("SELECT acl_json FROM documents", [], |row| row.get(0))
+            .expect("acl");
+        assert_eq!(acl, r#"["team"]"#);
+    }
+
+    #[test]
+    fn the_same_dedupe_key_written_on_two_devices_converges_instead_of_blocking_sync() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        let mut input = memory_input("Editor", "vim");
+        input.dedupe_key = Some("preferred-editor".into());
+        let from_a = a.remember(&input).expect("a");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        input.content = "helix".into();
+        let from_b = b.remember(&input).expect("b");
+        write_document(&a, "unrelated");
+
+        send(&a, &b);
+        send(&b, &a);
+        send(&a, &b);
+        send(&b, &a);
+
+        for store in [&a, &b] {
+            assert!(document_content(store, "doc").is_some());
+            let (status, key, content) = memory_row(store, &from_b.id).expect("newer memory");
+            assert_eq!(
+                (status.as_str(), key.as_deref(), content.as_str()),
+                ("active", Some("preferred-editor"), "helix")
+            );
+            let (status, key, content) = memory_row(store, &from_a.id).expect("older memory");
+            assert_eq!(
+                (status.as_str(), key.as_deref(), content.as_str()),
+                ("superseded", None, "vim")
+            );
+            assert_eq!(open_conflict_count(store), 0);
+        }
+    }
+
+    #[test]
+    fn content_from_before_the_identity_was_created_syncs_too() {
+        let guard = tempdir().expect("temp dir");
+        let a = Store::open(&guard.path().join("a.sqlite3")).expect("open");
+        write_document(&a, "years of notes");
+        let memory = a.remember(&memory_input("Editor", "vim")).expect("memory");
+        a.meta_set(SYNC_SELF_DEVICE_META, "device-a").expect("self");
+        let (_guard_b, b) = device_store("device-b");
+
+        send(&a, &b);
+
+        assert_eq!(
+            document_content(&b, "doc").as_deref(),
+            Some("years of notes")
+        );
+        assert_eq!(memory_row(&b, &memory.id).expect("memory").2, "vim");
+        assert_eq!(send(&a, &b).applied, 0, "the backfill runs once");
+    }
+
+    #[test]
+    fn an_import_does_not_silently_replace_content_from_before_the_identity() {
+        let guard = tempdir().expect("temp dir");
+        let b = Store::open(&guard.path().join("b.sqlite3")).expect("open");
+        write_document(&b, "only on b");
+        b.meta_set(SYNC_SELF_DEVICE_META, "device-b").expect("self");
+        let (_guard_a, a) = device_store("device-a");
+        write_document(&a, "only on a");
+
+        send(&a, &b);
+
+        assert_eq!(document_content(&b, "doc").as_deref(), Some("only on a"));
+        assert_eq!(open_conflict_count(&b), 1, "the replaced copy is kept");
+    }
+
+    #[test]
+    fn revoking_a_device_releases_the_journal_history_kept_for_it() {
+        let peers = paired_stores();
+        exchange(
+            &peers.store_b,
+            &peers.device_a,
+            &peers.recovery,
+            &peers.store_a,
+        );
+        assert_eq!(acked_watermark(&peers.store_a, &peers.device_b), 0);
+        let mut registry = device_identity::load(&peers.store_a)
+            .expect("load")
+            .expect("registry");
+        device_identity::revoke_device(&peers.store_a, &mut registry, &peers.device_b, 100)
+            .expect("revoke");
+
+        assert_eq!(
+            peers.store_a.sync_status().expect("status")["peers"],
+            serde_json::json!([]),
+            "a revoked device can never acknowledge, so it must not hold history"
+        );
+    }
+
+    #[test]
+    fn a_rotated_device_can_keep_syncing_after_its_peer_adopts_the_new_export() {
+        let peers = paired_stores();
+        let mut registry = device_identity::load(&peers.store_a)
+            .expect("load")
+            .expect("registry");
+        let mut stale_export =
+            device_identity::export_device(&registry, &peers.device_b).expect("export");
+        device_identity::prove_export(&mut stale_export, &peers.recovery).expect("prove");
+        device_identity::rotate_device(
+            &peers.store_a,
+            &mut registry,
+            &peers.recovery,
+            &peers.device_a,
+            100,
+        )
+        .expect("rotate");
+        let third = device_identity::enroll(
+            &peers.store_a,
+            &mut registry,
+            &peers.recovery,
+            "tablet",
+            100,
+        )
+        .expect("enroll");
+        device_identity::revoke_device(&peers.store_a, &mut registry, &third.device_id, 100)
+            .expect("revoke");
+        let mut export =
+            device_identity::export_device(&registry, &peers.device_b).expect("export");
+        let unproven = device_identity::adopt(&peers.store_b, &export, &peers.recovery, 100)
+            .expect_err("nothing shows who wrote this list of devices");
+        assert!(unproven.to_string().contains("recovery key"), "{unproven}");
+        device_identity::prove_export(&mut export, &peers.recovery).expect("prove");
+        let export: device_identity::DeviceExport =
+            serde_json::from_value(serde_json::to_value(&export).expect("write")).expect("read");
+
+        device_identity::adopt(&peers.store_b, &export, &peers.recovery, 100)
+            .expect("refresh the trust view");
+
+        write_document(&peers.store_a, "after rotation");
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        assert_eq!(
+            document_content(&peers.store_b, "doc").as_deref(),
+            Some("after rotation")
+        );
+        let known = device_identity::load(&peers.store_b)
+            .expect("load")
+            .expect("registry");
+        assert_eq!(known.devices.len(), 3, "the revoked device is known too");
+
+        // An older export must not bring retired keys or revoked devices back.
+        assert!(
+            device_identity::adopt(&peers.store_b, &stale_export, &peers.recovery, 100).is_err()
+        );
+        // The device that holds the account root never adopts.
+        assert!(device_identity::adopt(&peers.store_a, &export, &peers.recovery, 100).is_err());
+    }
+
+    #[test]
+    fn superseding_a_memory_retires_the_old_fact_on_the_paired_device() {
+        let peers = paired_stores();
+        let old = peers
+            .store_a
+            .remember(&memory_input("Deploy day", "Deploys happen on Friday"))
+            .expect("old fact");
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        let mut replacement = memory_input("Deploy day", "Deploys happen on Monday");
+        replacement.supersedes_id = Some(old.id.clone());
+        peers.store_a.remember(&replacement).expect("new fact");
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        let recalled = peers
+            .store_b
+            .recall_memories("deploys happen", None, None, 10, &["*".into()])
+            .expect("recall on the paired device");
+        assert_eq!(
+            recalled
+                .iter()
+                .map(|result| result.memory.content.as_str())
+                .collect::<Vec<_>>(),
+            ["Deploys happen on Monday"]
+        );
+    }
+
+    #[test]
+    fn acl_backfill_reaches_the_paired_device() {
+        let peers = paired_stores();
+        peers
+            .store_a
+            .upsert(
+                &document("unlabelled", "team plan"),
+                &[("team plan".into(), vec![1.0])],
+            )
+            .expect("insert");
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        peers
+            .store_a
+            .backfill_project_acls(&[("demo".into(), vec!["team".into()])])
+            .expect("backfill");
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        let visible = |store: &Store| {
+            store
+                .list_documents_scoped(None, None, None, None, 10, &["guest".into()])
+                .expect("browse")
+                .documents
+                .len()
+        };
+        assert_eq!(visible(&peers.store_a), 0);
+        assert_eq!(visible(&peers.store_b), 0);
+    }
+
+    /// Change a store's journal timestamps, as a wrong clock would have.
+    fn stamp_journal(store: &Store, revision: i64, changed_at: &str) {
+        store
+            .sync_write_connection()
+            .lock()
+            .expect("lock")
+            .execute(
+                "UPDATE sync_journal SET changed_at=?2 WHERE revision=?1",
+                params![revision, changed_at],
+            )
+            .expect("stamp");
+    }
+
+    #[test]
+    fn an_echo_does_not_undo_a_change_stamped_by_a_clock_that_was_set_back() {
+        for delete in [false, true] {
+            let (_guard_a, a) = device_store("device-a");
+            let (_guard_b, b) = device_store("device-b");
+            write_document(&a, "first");
+            stamp_journal(&a, 1, "2026-06-01T12:00:00+00:00");
+            send(&a, &b);
+            if delete {
+                delete_all_documents(&a);
+            } else {
+                write_document(&a, "second");
+            }
+            // Written by a version that did not keep changes in order.
+            stamp_journal(&a, 2, "2026-06-01T11:00:00+00:00");
+
+            send(&b, &a);
+
+            let expected = (!delete).then_some("second");
+            assert_eq!(document_content(&a, "doc").as_deref(), expected);
+            assert_eq!(open_conflict_count(&a), 0);
+            send(&a, &b);
+            assert_eq!(document_content(&b, "doc").as_deref(), expected);
+        }
+    }
+
+    fn document_acl(store: &Store) -> String {
+        store
+            .sync_write_connection()
+            .lock()
+            .expect("lock")
+            .query_row("SELECT acl_json FROM documents", [], |row| row.get(0))
+            .expect("acl")
+    }
+
+    #[test]
+    fn a_conflict_never_opens_a_restricted_document_to_everyone() {
+        // Both devices indexed the same source before they were paired. Only
+        // one restricted it; whichever version is newer, both stay restricted.
+        for restricted_is_newer in [false, true] {
+            for restricted_sends_first in [false, true] {
+                let (_guard_a, a) = device_store("device-a");
+                let (_guard_b, b) = device_store("device-b");
+                let mut labelled = document("doc", "from a");
+                labelled.acl = vec!["team".into()];
+                if restricted_is_newer {
+                    write_document(&b, "from b");
+                    a.upsert(&labelled, &[]).expect("a");
+                } else {
+                    a.upsert(&labelled, &[]).expect("a");
+                    write_document(&b, "from b");
+                }
+                let newer = if restricted_is_newer {
+                    "from a"
+                } else {
+                    "from b"
+                };
+                for _ in 0..2 {
+                    if restricted_sends_first {
+                        send(&a, &b);
+                        send(&b, &a);
+                    } else {
+                        send(&b, &a);
+                        send(&a, &b);
+                    }
+                }
+                for store in [&a, &b] {
+                    assert_eq!(document_acl(store), r#"["team"]"#);
+                    assert_eq!(document_content(store, "doc").as_deref(), Some(newer));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeping_the_local_version_works_after_its_labels_were_kept() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        let mut labelled = document("doc", "from a");
+        labelled.acl = vec!["team".into()];
+        a.upsert(&labelled, &[]).expect("a");
+        write_document(&b, "from b");
+        send(&b, &a);
+        assert_eq!(document_content(&a, "doc").as_deref(), Some("from b"));
+        let conflict = a.sync_list_conflicts(1).expect("conflicts").remove(0);
+
+        a.sync_resolve_conflict(conflict.conflict_id, false)
+            .expect("keep local");
+
+        assert_eq!(document_content(&a, "doc").as_deref(), Some("from a"));
+        assert_eq!(document_acl(&a), r#"["team"]"#);
+        send(&a, &b);
+        assert_eq!(document_content(&b, "doc").as_deref(), Some("from a"));
+    }
+
+    #[test]
+    fn a_deleted_document_written_again_on_a_peer_returns_everywhere() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        write_document(&a, "secret");
+        send(&a, &b);
+        delete_all_documents(&a);
+        send(&a, &b);
+        send(&b, &a);
+        // B's bundle still names the deletion; A's own copy of it is known.
+        assert_eq!(document_content(&a, "doc"), None);
+        assert_eq!(document_content(&b, "doc"), None);
+        // Written again later, it is a new change and comes back on both.
+        write_document(&b, "written again");
+        send(&b, &a);
+        assert_eq!(
+            document_content(&a, "doc").as_deref(),
+            Some("written again")
+        );
+        assert_eq!(open_conflict_count(&a), 0);
+    }
+
+    /// Not a check but a measurement:
+    /// `cargo test --release -p cortana-core --lib first_exchange_of_a_large_store -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement on 50,000 documents"]
+    fn first_exchange_of_a_large_store() {
+        let guard = tempdir().expect("temp dir");
+        let path = guard.path().join("a.sqlite3");
+        let a = Store::open(&path).expect("open");
+        a.sync_write_connection()
+            .lock()
+            .expect("lock")
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50000)
+                 INSERT INTO documents(id,source,source_id,title,content_hash,updated_at,project,acl_json,metadata_json,content)
+                 SELECT printf('doc-%06d',i),'test',i,'note '||i,'hash',
+                        strftime('%Y-%m-%dT%H:%M:%SZ','2026-01-01','+'||i||' seconds'),'demo','[]','{}',
+                        replace(hex(zeroblob(2500)),'00','word ') FROM n;",
+            )
+            .expect("fill");
+        a.meta_set(SYNC_SELF_DEVICE_META, "device-a").expect("self");
+        let other = Store::open(&path).expect("second process");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut longest = std::time::Duration::ZERO;
+                let mut writes = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let started = std::time::Instant::now();
+                    other.meta_set("measure", "1").expect("write in time");
+                    longest = longest.max(started.elapsed());
+                    writes += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                (longest, writes)
+            });
+            let started = std::time::Instant::now();
+            let export = a.sync_export_bundle("device-b", 500);
+            let took = started.elapsed();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (longest, writes) = writer.join().expect("writer");
+            eprintln!("first export {took:?}; {writes} writes elsewhere, longest wait {longest:?}");
+            assert_eq!(export.expect("export").entries.len(), 500);
+        });
+        let started = std::time::Instant::now();
+        a.sync_export_bundle("device-b", 500).expect("export");
+        eprintln!("next export {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_forged_export_is_not_adopted() {
+        let peers = paired_stores();
+        let mut registry = device_identity::load(&peers.store_a)
+            .expect("load")
+            .expect("registry");
+        let before =
+            device_identity::export_device(&registry, &peers.device_b).expect("old export");
+        device_identity::rotate_device(
+            &peers.store_a,
+            &mut registry,
+            &peers.recovery,
+            &peers.device_a,
+            100,
+        )
+        .expect("rotate");
+        let mut export =
+            device_identity::export_device(&registry, &peers.device_b).expect("export");
+        device_identity::prove_export(&mut export, &peers.recovery).expect("prove");
+        // Whoever can change the file on its way, but not open it, puts their
+        // own key in place of the other device's.
+        let mut forged = export.clone();
+        for device in &mut forged.devices {
+            if device.device_id == peers.device_a {
+                device.signing_public = before.devices[1].signing_public.clone();
+                device.key_version += 1;
+            }
+        }
+        assert!(device_identity::adopt(&peers.store_b, &forged, &peers.recovery, 100).is_err());
+        // Nor on a device that has not adopted anything yet.
+        let (_guard, fresh) = {
+            let guard = tempdir().expect("temp dir");
+            let store = Store::open(&guard.path().join("fresh.sqlite3")).expect("open");
+            (guard, store)
+        };
+        assert!(device_identity::adopt(&fresh, &forged, &peers.recovery, 100).is_err());
+        forged.proof = None;
+        assert!(device_identity::adopt(&peers.store_b, &forged, &peers.recovery, 100).is_err());
+        let known = device_identity::load(&peers.store_b)
+            .expect("load")
+            .expect("registry");
+        assert_eq!(
+            device_identity::trust_view(&known)[0].signing_public,
+            before.devices[0].signing_public
+        );
+
+        // Another account's export, even for a device with the same id.
+        let other = paired_stores();
+        let other_registry = device_identity::load(&other.store_a)
+            .expect("load")
+            .expect("registry");
+        let mut foreign =
+            device_identity::export_device(&other_registry, &other.device_b).expect("export");
+        device_identity::prove_export(&mut foreign, &other.recovery).expect("prove");
+        assert!(device_identity::adopt(&peers.store_b, &foreign, &other.recovery, 100).is_err());
+        foreign.account_id = export.account_id.clone();
+        foreign.device_id = peers.device_b.clone();
+        device_identity::prove_export(&mut foreign, &other.recovery).expect("prove");
+        assert!(device_identity::adopt(&peers.store_b, &foreign, &other.recovery, 100).is_err());
+    }
+
+    #[test]
+    fn changes_an_older_version_did_not_send_reach_peers_after_the_update() {
+        let (_guard_a, a) = device_store("device-a");
+        let (_guard_b, b) = device_store("device-b");
+        write_document(&a, "team only");
+        let old = a.remember(&memory_input("Editor", "vim")).expect("memory");
+        send(&a, &b);
+        send(&b, &a);
+        // `acl apply` and superseding used to change the rows only.
+        a.sync_write_connection()
+            .lock()
+            .expect("lock")
+            .execute_batch(&format!(
+                "UPDATE documents SET acl_json='[\"team\"]';
+                 UPDATE memories SET status='superseded';
+                 DELETE FROM meta WHERE key='{SYNC_EXISTING_JOURNALED_META}';"
+            ))
+            .expect("older version");
+
+        send(&a, &b);
+
+        assert_eq!(document_acl(&b), r#"["team"]"#);
+        assert_eq!(memory_row(&b, &old.id).expect("memory").0, "superseded");
+        assert_eq!(open_conflict_count(&b), 0);
+        assert_eq!(send(&a, &b).applied, 0, "sent once");
+    }
+
+    fn memory_state(store: &Store, id: &str) -> (String, String) {
+        let memory = store.memory(id).expect("read").expect("memory");
+        (memory.status, memory.content)
+    }
+
+    fn rows_holding(store: &Store, text: &str) -> i64 {
+        store
+            .sync_write_connection()
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM memories WHERE content LIKE ?1)
+                      + (SELECT COUNT(*) FROM memories_fts WHERE title LIKE ?1 OR content LIKE ?1)
+                      + (SELECT COUNT(*) FROM memory_candidates WHERE content LIKE ?1)
+                      + (SELECT COUNT(*) FROM sync_conflicts
+                         WHERE payload_json LIKE ?1 OR local_payload_json LIKE ?1)",
+                [format!("%{text}%")],
+                |row| row.get(0),
+            )
+            .expect("count")
+    }
+
+    #[test]
+    fn a_memory_forgotten_on_another_device_leaves_no_text_where_it_was_written() {
+        let peers = paired_stores();
+        let send = |from: &Store, to_device: &str, to: &Store| {
+            exchange(from, to_device, &peers.recovery, to);
+        };
+        let memory = peers
+            .store_a
+            .remember(&memory_input("Door", "opens with quokkaword"))
+            .expect("remember");
+        send(&peers.store_a, &peers.device_b, &peers.store_b);
+        assert!(peers.store_b.forget_memory(&memory.id).expect("forget"));
+        send(&peers.store_b, &peers.device_a, &peers.store_a);
+
+        assert_eq!(
+            memory_state(&peers.store_a, &memory.id),
+            ("retracted".into(), String::new())
+        );
+        assert_eq!(rows_holding(&peers.store_a, "quokkaword"), 0);
+        assert!(
+            peers
+                .store_a
+                .sync_list_conflicts(10)
+                .expect("list")
+                .is_empty()
+        );
+        let indexed: i64 = peers
+            .store_a
+            .sync_write_connection()
+            .lock()
+            .expect("lock")
+            .query_row("SELECT COUNT(*) FROM memories_fts", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(indexed, 0);
+    }
+
+    #[test]
+    fn replacing_a_memory_elsewhere_does_not_bring_its_forgotten_text_back() {
+        let peers = paired_stores();
+        let both_ways = || {
+            exchange(
+                &peers.store_a,
+                &peers.device_b,
+                &peers.recovery,
+                &peers.store_b,
+            );
+            exchange(
+                &peers.store_b,
+                &peers.device_a,
+                &peers.recovery,
+                &peers.store_a,
+            );
+        };
+        let memory = peers
+            .store_a
+            .remember(&memory_input("Door", "opens with quokkaword"))
+            .expect("remember");
+        both_ways();
+        assert!(peers.store_a.forget_memory(&memory.id).expect("forget"));
+        // The other device does not know yet, and replaces the memory later.
+        let mut replacement = memory_input("Door", "is closed");
+        replacement.supersedes_id = Some(memory.id.clone());
+        peers.store_b.remember(&replacement).expect("replace");
+        for _ in 0..3 {
+            both_ways();
+        }
+        for store in [&peers.store_a, &peers.store_b] {
+            assert_eq!(
+                memory_state(store, &memory.id),
+                ("retracted".into(), String::new())
+            );
+            assert_eq!(rows_holding(store, "quokkaword"), 0);
+        }
+    }
+
+    #[test]
+    fn a_memory_from_a_device_with_a_fast_clock_is_recalled_at_once() {
+        let peers = paired_stores();
+        let memory = peers
+            .store_a
+            .remember(&memory_input("Deploy day", "Deploys happen on Friday"))
+            .expect("remember");
+        let ahead = (Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+        peers
+            .store_a
+            .sync_write_connection()
+            .lock()
+            .expect("lock")
+            .execute(
+                "UPDATE memories SET observed_at=?1,valid_from=?1,created_at=?1,updated_at=?1",
+                [ahead],
+            )
+            .expect("clock ahead");
+        exchange(
+            &peers.store_a,
+            &peers.device_b,
+            &peers.recovery,
+            &peers.store_b,
+        );
+        let found = peers
+            .store_b
+            .recall_memories_as_owner("deploys friday", Some("demo"), None, 5)
+            .expect("recall");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].memory.id, memory.id);
+    }
+
+    #[test]
+    fn a_bundle_signed_with_a_rotated_key_says_how_to_continue() {
+        let peers = paired_stores();
+        let mut registry = device_identity::load(&peers.store_a)
+            .expect("load")
+            .expect("registry");
+        device_identity::rotate_device(
+            &peers.store_a,
+            &mut registry,
+            &peers.recovery,
+            &peers.device_a,
+            100,
+        )
+        .expect("rotate");
+        let bundle = device_identity::seal_sync_bundle(
+            &peers.store_a,
+            &registry,
+            &peers.recovery,
+            &peers.device_b,
+            b"{}",
+        )
+        .expect("seal");
+        let known = device_identity::load(&peers.store_b)
+            .expect("load")
+            .expect("registry");
+        let error =
+            device_identity::open_sync_bundle(&peers.store_b, &known, &peers.recovery, &bundle)
+                .expect_err("the new key is unknown here")
+                .to_string();
+        assert!(error.contains("identity export"), "{error}");
+        assert!(error.contains("identity adopt"), "{error}");
+        assert!(error.contains(&peers.device_b), "{error}");
     }
 }

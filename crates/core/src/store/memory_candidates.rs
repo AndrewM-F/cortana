@@ -218,7 +218,7 @@ impl Store {
         }
         let search_pattern = normalized_query.map(|value| {
             let escaped = value
-                .to_ascii_lowercase()
+                .to_lowercase()
                 .replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_");
@@ -246,10 +246,10 @@ impl Store {
                  WHERE principal_acl.value='*' OR EXISTS(
                    SELECT 1 FROM json_each(c.acl_json) candidate_acl
                    WHERE candidate_acl.value=principal_acl.value)))
-               AND (?7 IS NULL OR lower(c.title) LIKE ?7 ESCAPE '\\'
-                    OR lower(c.content) LIKE ?7 ESCAPE '\\'
-                    OR lower(c.project) LIKE ?7 ESCAPE '\\'
-                    OR lower(c.source) LIKE ?7 ESCAPE '\\')
+               AND (?7 IS NULL OR cortana_lower(c.title) LIKE ?7 ESCAPE '\\'
+                    OR cortana_lower(c.content) LIKE ?7 ESCAPE '\\'
+                    OR cortana_lower(c.project) LIKE ?7 ESCAPE '\\'
+                    OR cortana_lower(c.source) LIKE ?7 ESCAPE '\\')
                AND (?8 IS NULL OR ?8=(CASE
                     WHEN c.status='expired' THEN 'expired'
                     WHEN c.status='accepted' AND j.decision='auto-retain' THEN 'auto-retained'
@@ -606,9 +606,39 @@ impl Store {
     ) -> Result<ConsolidationOutcome> {
         policy.validate()?;
         self.expire_memory_candidates()?;
-        let candidate = self
-            .memory_candidate(id)?
-            .ok_or_else(|| anyhow::anyhow!("memory candidate not found"))?;
+        loop {
+            let candidate = self
+                .memory_candidate(id)?
+                .ok_or_else(|| anyhow::anyhow!("memory candidate not found"))?;
+            if let Some(outcome) = self.consolidate_loaded_memory_candidate(
+                &candidate,
+                policy,
+                principal_id,
+                principal_acl,
+                owner,
+                explicit_approval,
+                explicit_supersession,
+            )? {
+                return Ok(outcome);
+            }
+            // Edited since it was read: judge what it says now.
+        }
+    }
+
+    /// Consolidate `candidate` as the caller read it. Returns `None`, having
+    /// changed nothing, when the stored candidate is no longer that one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn consolidate_loaded_memory_candidate(
+        &self,
+        candidate: &ObservationCandidate,
+        policy: &ConsolidationPolicy,
+        principal_id: &str,
+        principal_acl: &[String],
+        owner: bool,
+        explicit_approval: bool,
+        explicit_supersession: bool,
+    ) -> Result<Option<ConsolidationOutcome>> {
+        let id = candidate.id.as_str();
         anyhow::ensure!(
             owner || acl_allows(&candidate.acl, principal_acl),
             "candidate ACL denied"
@@ -625,9 +655,9 @@ impl Store {
             "owner-global candidate scope requires owner authorization"
         );
         let classification =
-            self.classify_loaded_memory_candidate(&candidate, principal_id, principal_acl, owner)?;
+            self.classify_loaded_memory_candidate(candidate, principal_id, principal_acl, owner)?;
         let mut report = consolidation::evaluate(
-            &candidate,
+            candidate,
             &classification,
             policy,
             &PolicyContext {
@@ -654,6 +684,22 @@ impl Store {
             |row| row.get(0),
         )?;
         anyhow::ensure!(!paused, "memory consolidation is paused");
+        let unchanged: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_candidates
+             WHERE id=?1 AND title=?2 AND content=?3 AND retention_tier=?4 AND status=?5)",
+            params![
+                id,
+                candidate.title,
+                candidate.content,
+                candidate.retention_tier,
+                candidate.status
+            ],
+            |row| row.get(0),
+        )?;
+        if !unchanged {
+            transaction.rollback()?;
+            return Ok(None);
+        }
         if super::memories::active_memories_at_least(&transaction, &now, active_ceiling)?
             && matches!(
                 report.decision,
@@ -726,13 +772,13 @@ impl Store {
                     0,
                     self.audit_max_events(),
                 )?;
-                return Ok(ConsolidationOutcome {
+                return Ok(Some(ConsolidationOutcome {
                     candidate_id: id.into(),
                     status,
                     decision: report,
                     memory_id,
                     attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-                });
+                }));
             }
             // Jobs the UPDATE above just reconciled are terminal now and are
             // reported (with their attempts and memory id) by this lookup.
@@ -758,13 +804,13 @@ impl Store {
                     0,
                     self.audit_max_events(),
                 )?;
-                return Ok(ConsolidationOutcome {
+                return Ok(Some(ConsolidationOutcome {
                     candidate_id: id.into(),
                     status,
                     decision: report,
                     memory_id,
                     attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-                });
+                }));
             }
             transaction.execute(
                 "INSERT INTO memory_consolidation_jobs(
@@ -798,13 +844,13 @@ impl Store {
                 0,
                 self.audit_max_events(),
             )?;
-            return Ok(ConsolidationOutcome {
+            return Ok(Some(ConsolidationOutcome {
                 candidate_id: id.into(),
                 status: reconciled_status.into(),
                 decision: report,
                 memory_id: None,
                 attempts: 0,
-            });
+            }));
         }
         transaction.execute(
             "UPDATE memory_consolidation_jobs
@@ -850,13 +896,13 @@ impl Store {
                     .unwrap_or(false);
                 if !retry_ready {
                     transaction.commit()?;
-                    return Ok(ConsolidationOutcome {
+                    return Ok(Some(ConsolidationOutcome {
                         candidate_id: id.into(),
                         status,
                         decision: report,
                         memory_id,
                         attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-                    });
+                    }));
                 }
             }
             let promotable = matches!(
@@ -881,13 +927,13 @@ impl Store {
                 job_id
             } else {
                 transaction.commit()?;
-                return Ok(ConsolidationOutcome {
+                return Ok(Some(ConsolidationOutcome {
                     candidate_id: id.into(),
                     status,
                     decision: report,
                     memory_id,
                     attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-                });
+                }));
             }
         } else {
             let queued_count: i64 = transaction.query_row(
@@ -961,13 +1007,13 @@ impl Store {
                 0,
                 self.audit_max_events(),
             )?;
-            return Ok(ConsolidationOutcome {
+            return Ok(Some(ConsolidationOutcome {
                 candidate_id: id.into(),
                 status: "review".into(),
                 decision: report,
                 memory_id: None,
                 attempts: 0,
-            });
+            }));
         }
 
         // Persist scheduling before work begins. A crash leaves a recoverable
@@ -1081,13 +1127,13 @@ impl Store {
                             0,
                             self.audit_max_events(),
                         )?;
-                        return Ok(ConsolidationOutcome {
+                        return Ok(Some(ConsolidationOutcome {
                             candidate_id: id.into(),
                             status: retry_status.into(),
                             decision: report,
                             memory_id: None,
                             attempts: u32::try_from(next_attempt).unwrap_or(u32::MAX),
-                        });
+                        }));
                     }
                 };
                 let changed = transaction.execute(
@@ -1134,13 +1180,13 @@ impl Store {
             0,
             self.audit_max_events(),
         )?;
-        Ok(ConsolidationOutcome {
+        Ok(Some(ConsolidationOutcome {
             candidate_id: id.into(),
             status: status.into(),
             decision: report,
             memory_id,
             attempts: u32::try_from(next_attempt).unwrap_or(u32::MAX),
-        })
+        }))
     }
 
     /// Recover and consume a bounded batch from the persistent consolidation

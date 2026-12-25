@@ -20,6 +20,7 @@ import {
   parseDesktopSettings,
   parseReflectResponse,
 } from './responseParsers'
+import { requireDesktop } from './requireDesktop'
 import type {
   AnswerResponse,
   BrainDocument,
@@ -50,14 +51,16 @@ export const isDesktopApp = desktopShell !== null
 const invokeDesktopCommand = createDesktopInvoker({ shell: desktopShell })
 
 let tokenPromptInFlight: Promise<string | null> | null = null
+let tokenPromptsAnswered = 0
+let tokenPromptDismissed = false
 
 export async function getDesktopSettings(): Promise<DesktopSettings> {
-  if (!isDesktopApp) throw new Error('Settings are available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Settings are')
   return parseDesktopSettings(await invokeDesktop<DesktopSettings>('desktop_settings_get'))
 }
 
 export async function saveDesktopSettings(update: DesktopSettingsUpdate): Promise<DesktopSettings> {
-  if (!isDesktopApp) throw new Error('Settings are available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Settings are')
   return parseDesktopSettings(
     await invokeDesktop<DesktopSettings>('desktop_settings_save', { update })
   )
@@ -71,24 +74,24 @@ export async function invokeDesktopInstallerJob(
 }
 
 export async function scanDesktopReadiness(): Promise<DesktopReadiness> {
-  if (!isDesktopApp) throw new Error('Readiness is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Readiness is')
   return parseDesktopReadiness(await invokeDesktop<DesktopReadiness>('desktop_readiness_scan'))
 }
 
 export async function getDesktopInfo(): Promise<DesktopInfo> {
-  if (!isDesktopApp) throw new Error('Desktop information is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Desktop information is')
   return invokeDesktop<DesktopInfo>('desktop_info')
 }
 
 export async function getDesktopServices(): Promise<DesktopServiceReport> {
-  if (!isDesktopApp) throw new Error('Service status is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Service status is')
   return parseDesktopServiceReport(await invokeDesktop<unknown>('desktop_services_status'))
 }
 
 export async function runDesktopServicesActionAll(
   action: 'start' | 'stop' | 'restart'
 ): Promise<DesktopServiceReport> {
-  if (!isDesktopApp) throw new Error('Service control is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Service control is')
   return parseDesktopServiceReport(
     await invokeDesktop<DesktopServiceReport>('desktop_services_action_all', {
       action,
@@ -102,7 +105,7 @@ export async function runDesktopServicesActionAll(
  * Desktop every call is refused.
  */
 export const invokeDesktopUpdate: DesktopServiceInvoke = async (command, args) => {
-  if (!isDesktopApp) throw new Error('Updates are available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Updates are')
   return invokeDesktop<unknown>(command, args)
 }
 
@@ -126,7 +129,7 @@ export async function saveDesktopUpdateChannel(
 }
 
 export async function openDesktopUrl(url: string): Promise<void> {
-  if (!isDesktopApp) throw new Error('Desktop URL opens are available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Desktop URL opens are')
   const safe = safeSourceLink(url, { allowLocalFile: true })
   if (!safe) throw new Error('Unsupported or unsafe source link')
   // Web links go to the framework's system-browser service; the bridge keeps the schemes only
@@ -142,7 +145,7 @@ export async function openDesktopUrl(url: string): Promise<void> {
 }
 
 export async function getDesktopInstaller(id: string): Promise<DesktopInstallJob> {
-  if (!isDesktopApp) throw new Error('Installer is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Installer is')
   return invokeDesktopInstallerJob('desktop_installer_status', { id })
 }
 
@@ -154,37 +157,40 @@ export async function invokeDesktopSourceJob(
 }
 
 export async function startDesktopSourceAuthorization(source: string): Promise<DesktopSourceJob> {
-  if (!isDesktopApp) throw new Error('Source authorization is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Source authorization is')
   return invokeDesktopSourceJob('desktop_source_authorization_start', { source })
 }
 
 export async function openDesktopSourceSetup(source: string): Promise<DesktopSetupOpen> {
-  if (!isDesktopApp) throw new Error('Source setup is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Source setup is')
   return invokeDesktop<DesktopSetupOpen>('desktop_source_setup_open', { source })
 }
 
 export async function getDesktopSourceValidation(id: string): Promise<DesktopSourceJob> {
-  if (!isDesktopApp) throw new Error('Source validation is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Source validation is')
   return invokeDesktopSourceJob('desktop_source_validation_status', { id })
 }
 
 export async function getDesktopSourceJobs(): Promise<DesktopSourceJob[]> {
-  if (!isDesktopApp) throw new Error('Source jobs are available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Source jobs are')
   return invokeDesktop<DesktopSourceJob[]>('desktop_source_jobs_status')
 }
 
 export async function cancelDesktopSourceValidation(id: string): Promise<DesktopSourceJob> {
-  if (!isDesktopApp) throw new Error('Source validation is available in Cortana Desktop')
+  requireDesktop(isDesktopApp, 'Source validation is')
   return invokeDesktopSourceJob('desktop_source_validation_cancel', { id })
 }
 
 const STATUS_WARMUP_MESSAGE = 'Cortana is warming up; live status will be available shortly'
 
-export async function getStatus(signal?: AbortSignal): Promise<BrainStatus> {
+export async function getStatus(
+  signal?: AbortSignal,
+  options: { background?: boolean } = {}
+): Promise<BrainStatus> {
   if (isDemoMode) return (await import('../demo/demo')).demoStatus
   if (isDesktopApp)
     return parseBrainStatus(await invokeDesktop<unknown>('brain_status', undefined, signal))
-  const response = await authorizedFetch('/v1/status', { signal })
+  const response = await authorizedFetch('/v1/status', { signal }, options)
   if (!response.ok) {
     // A local embedding restart can temporarily block the first statistics
     // snapshot while the model warms. Preserve the server's bounded retry
@@ -530,24 +536,41 @@ export async function invokeDesktop<T>(
   }
 }
 
-export async function authorizedFetch(input: string, init: RequestInit): Promise<Response> {
+/**
+ * `background` marks a read nobody asked for, such as a poll tick: it does not
+ * reopen the token prompt after the person dismissed it.
+ */
+export async function authorizedFetch(
+  input: string,
+  init: RequestInit,
+  options: { background?: boolean } = {}
+): Promise<Response> {
   const request = (token: string | null) => {
     const headers = new Headers(init.headers)
     if (token) headers.set('Authorization', `Bearer ${token}`)
     return fetch(input, { ...init, headers })
   }
+  const promptsBefore = tokenPromptsAnswered
   const current = window.sessionStorage.getItem('cortana_api_token')
   let response = await request(current)
   if (response.status !== 401) return response
 
   // A cold web shell starts status, document, and graph requests together.
   // Reuse one prompt for that burst instead of opening several modal dialogs.
+  // The browser holds the page while a prompt is open, so the rest of the burst
+  // usually sees its 401 after the prompt was answered: those requests take that
+  // answer (or its dismissal) too, instead of discarding it and asking again.
   if (init.signal?.aborted) return response
-  window.sessionStorage.removeItem('cortana_api_token')
-  const token = await requestAccessToken()
+  let token: string | null
+  if (tokenPromptsAnswered === promptsBefore) {
+    if (options.background && tokenPromptDismissed) return response
+    window.sessionStorage.removeItem('cortana_api_token')
+    token = await requestAccessToken()
+  } else {
+    token = window.sessionStorage.getItem('cortana_api_token')
+  }
   if (!token || init.signal?.aborted) return response
 
-  window.sessionStorage.setItem('cortana_api_token', token)
   response = await request(token)
   if (response.status === 401) window.sessionStorage.removeItem('cortana_api_token')
   return response
@@ -556,7 +579,13 @@ export async function authorizedFetch(input: string, init: RequestInit): Promise
 function requestAccessToken(): Promise<string | null> {
   if (!tokenPromptInFlight) {
     tokenPromptInFlight = Promise.resolve(window.prompt('Enter the Cortana access token'))
-      .then((token) => token?.trim() || null)
+      .then((entered) => {
+        const token = entered?.trim() || null
+        tokenPromptsAnswered += 1
+        tokenPromptDismissed = token === null
+        if (token) window.sessionStorage.setItem('cortana_api_token', token)
+        return token
+      })
       .finally(() => {
         tokenPromptInFlight = null
       })

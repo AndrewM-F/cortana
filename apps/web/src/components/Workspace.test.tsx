@@ -1149,3 +1149,31 @@ test('a reflection keeps its chronology and proposed memories as labelled Card r
   expect(screen.getByText('Releases are weekly.').closest('[data-slot="card"]')).toBeTruthy()
   expect(document.querySelector('.answer-copy, .answer-memory, .answer-note')).toBeNull()
 })
+
+test('the Evidence and Timeline tabs say so when a result cites no passages', () => {
+  const [tab, setTab] = createSignal<WorkspaceTab>('sources')
+  render(() => (
+    <Workspace
+      {...props}
+      answer={{ ...answerResponse, evidence: [] }}
+      tab={tab()}
+      onTabChange={setTab}
+    />
+  ))
+  expect(screen.getByRole('heading', { name: 'No cited passages' })).toBeTruthy()
+  setTab('timeline')
+  flush()
+  expect(screen.getByRole('heading', { name: 'No cited passages' })).toBeTruthy()
+})
+
+test('document and answer paragraphs take their direction from their own text', async () => {
+  const { unmount } = render(() => (
+    <Workspace {...props} document={{ ...canonicalDocument, content: 'ناقش الفريق الخطة.' }} />
+  ))
+  expect((await screen.findByText('ناقش الفريق الخطة.')).getAttribute('dir')).toBe('auto')
+  unmount()
+  render(() => (
+    <Workspace {...props} answer={{ ...answerResponse, answer: 'הצוות דן בתקציב.' }} tab="answer" />
+  ))
+  expect((await screen.findByText('הצוות דן בתקציב.')).getAttribute('dir')).toBe('auto')
+})

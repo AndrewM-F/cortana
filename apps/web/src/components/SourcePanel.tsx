@@ -12,6 +12,7 @@ import {
   Show,
 } from 'solid-js'
 
+import { createClock } from '../lib/clock'
 import { activeJobs, describeSourceJobProgress } from '../sourceJobs'
 import { operationalSources, sourceHealth, type OperationalSource } from '../operations'
 import { SourceIcon } from './sourceIcons'
@@ -134,6 +135,7 @@ export function SourcePanel(props: {
   // The job snapshot store reconciles by id, so this only re-runs when a job
   // actually changed instead of on every poll tick.
   const active = createMemo(() => activeJobs(jobs()))
+  const now = createClock(() => active().length > 0)
   const visibleSourceItems = createMemo<TreeItemDescriptor[]>(() =>
     sources.flatMap((item) => {
       const key = sourceKey(item)
@@ -238,7 +240,7 @@ export function SourcePanel(props: {
                 <Spinner />
                 <span class="source-job-item-text">
                   {job.project} · {job.source} · {job.operation} · {job.status} ·{' '}
-                  {describeSourceJobProgress(job)}
+                  {describeSourceJobProgress(job, Math.floor(now() / 1000))}
                 </span>
                 <Show when={props.onCancelSourceJob}>
                   <ActionButton

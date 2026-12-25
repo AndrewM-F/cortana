@@ -9,6 +9,7 @@ import { demoEvidence, demoStatus } from '../demo/demo'
 import type {
   AnswerResponse,
   BrainDocument,
+  BrainDocumentPage,
   BrainGraphPage,
   BrainStatus,
   ContextBundle,
@@ -69,6 +70,7 @@ export const state = {
         signal?: AbortSignal
       ) => Promise<ContextBundle>)
     | null,
+  getDocuments: null as (() => Promise<BrainDocumentPage>) | null,
   getDocument: null as ((id: string, signal?: AbortSignal) => Promise<BrainDocument>) | null,
   getGraph: null as
     | ((request: GraphRequest, signal?: AbortSignal) => Promise<BrainGraphPage>)
@@ -81,6 +83,7 @@ const resetState = () => {
   state.answer = null
   state.context = null
   state.getContext = null
+  state.getDocuments = null
   state.getDocument = null
   state.getGraph = null
   state.graphCalls = []
@@ -98,10 +101,12 @@ mock.module('../api/api', () => ({
   isDemoMode: false,
   getStatus: () => Promise.resolve(state.status),
   getDocuments: () =>
-    Promise.resolve({
-      documents: [],
-      next_cursor: null,
-    }),
+    state.getDocuments
+      ? state.getDocuments()
+      : Promise.resolve({
+          documents: [],
+          next_cursor: null,
+        }),
   getAnswer: (query?: string) =>
     state.answer ? state.answer(query) : Promise.reject(new Error('Answer request failed (503)')),
   getDocument: (id: string, signal?: AbortSignal) =>

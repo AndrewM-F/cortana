@@ -1,5 +1,6 @@
 import { isActionDisabled } from './test/actionState'
 import { expect, test } from 'bun:test'
+import userEvent from '@testing-library/user-event'
 import { fireEvent, render, screen, waitFor, within } from './test/render'
 import { demoStatus } from './demo/demo'
 import { desktopSettings } from './test/fixtures'
@@ -901,6 +902,48 @@ test('source tree toggles a saved connector without touching indexed data', asyn
     state.lastSettingsUpdate = null
   }
 })
+const workCodeToggle = () => screen.findByRole('switch', { name: 'Enable work-code' })
+
+test('a source toggle refused because settings changed elsewhere works the next time', async () => {
+  const originalConfirm = window.confirm
+  const originalSettings = state.settings
+  window.confirm = () => true
+  state.applySettingsUpdate = true
+  const added = { ...workSource, name: 'added-by-cli', source: 'added-by-cli' }
+  state.settings = {
+    ...desktopSettings,
+    revision: 'first',
+    sources: [{ ...workSource, enabled: false }],
+  }
+  try {
+    render(() => <App />)
+    await workCodeToggle()
+    state.settings = {
+      ...state.settings,
+      revision: 'second',
+      sources: [...state.settings.sources, added],
+    }
+    const reads = state.getDesktopSettingsCalls
+    fireEvent.click(await workCodeToggle())
+    await waitFor(() => expect(state.getDesktopSettingsCalls).toBe(reads + 1))
+    expect((await screen.findAllByText(/Settings changed outside this window/)).length).not.toBe(0)
+    await waitFor(async () =>
+      expect((await workCodeToggle()).getAttribute('aria-disabled')).not.toBe('true')
+    )
+    fireEvent.click(await workCodeToggle())
+    await screen.findByText('Source setting saved for future ingestion.')
+    expect(state.lastSettingsUpdate?.sources.map(({ name, enabled }) => [name, enabled])).toEqual([
+      ['work-code', true],
+      ['added-by-cli', added.enabled],
+    ])
+  } finally {
+    window.confirm = originalConfirm
+    state.settings = originalSettings
+    state.applySettingsUpdate = false
+    state.lastSettingsUpdate = null
+  }
+})
+
 test('source tree toggle waits for the shared dialog and cancelling saves nothing', async () => {
   const originalSettings = state.settings
   state.applySettingsUpdate = true
@@ -1426,6 +1469,89 @@ test('source tree Google authorization asks in the shared dialog and cancelling 
     state.status = originalStatus
     state.sourceJob = null
     state.authorizationCalls = []
+  }
+})
+test.each([
+  ['github', 'GitHub', 'Opens your browser', 'your browser'],
+  ['discord', 'Discord', 'Asks for approval in Discord Desktop', 'Discord Desktop'],
+] as const)(
+  'source tree authorization names the provider of a %s source',
+  async (kind, provider, how, where) => {
+    const originalSettings = state.settings
+    const originalStatus = state.status
+    state.settings = { ...desktopSettings, sources: [{ ...workSource, kind }] }
+    state.status = () =>
+      Promise.resolve({
+        ...demoStatus,
+        ingestion: {
+          ...demoStatus.ingestion,
+          configured_sources: demoStatus.ingestion.configured_sources.map((summary) =>
+            summary.name === 'work-code'
+              ? Object.assign({}, summary, {
+                  kind,
+                  authorization: {
+                    method:
+                      kind === 'github' ? ('github_oauth' as const) : ('discord_rpc' as const),
+                    setup_required: false,
+                    authorized: false,
+                  },
+                })
+              : summary
+          ),
+        },
+      })
+    state.authorizationCalls = []
+    try {
+      render(() => <App />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Authorize work-code' }))
+      const confirmation = await screen.findByRole('alertdialog')
+      expect(
+        within(confirmation).getByText(
+          `Authorize work-code in work with ${provider}? ${how}; the token is saved.`
+        )
+      ).toBeTruthy()
+      fireEvent.click(within(confirmation).getByRole('button', { name: 'Continue' }))
+      await waitFor(() => expect(state.authorizationCalls).toEqual(['work-code']))
+      expect(await screen.findByText(`${provider} authorization opened in ${where}.`)).toBeTruthy()
+    } finally {
+      state.settings = originalSettings
+      state.status = originalStatus
+      state.sourceJob = null
+      state.authorizationCalls = []
+    }
+  }
+)
+const tooltipElapsed = () => /1m \d+s/.exec(screen.queryByRole('tooltip')?.textContent ?? '')?.[0]
+test('the system status keeps counting the time of a running source job', async () => {
+  state.recoveredSourceJobs = [
+    {
+      id: 'job-elapsed',
+      operation: 'validation',
+      source: 'work-code',
+      kind: 'filesystem',
+      project: 'work',
+      acl: ['work'],
+      status: 'running',
+      summary: '',
+      log: '',
+      started_at_unix_seconds: Math.floor(Date.now() / 1000) - 100,
+      completed_at_unix_seconds: null,
+      exit_code: null,
+      retryable: false,
+      writes_indexed_data: false,
+      budget: null,
+    },
+  ]
+  state.sourceJob = state.recoveredSourceJobs[0]
+  try {
+    render(() => <App />)
+    const button = await findSystemAction({ name: 'Open active source jobs' })
+    await userEvent.setup().hover(button)
+    await waitFor(() => expect(tooltipElapsed()).toBeTruthy())
+    const first = tooltipElapsed()
+    await waitFor(() => expect(tooltipElapsed()).not.toBe(first), { timeout: 2500 })
+  } finally {
+    state.sourceJob = null
   }
 })
 async function renderGoogleSourceNeedingAuthorization() {

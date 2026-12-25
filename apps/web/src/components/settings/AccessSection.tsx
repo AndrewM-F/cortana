@@ -5,6 +5,7 @@ import { For, Show } from 'solid-js'
 import type { AuthPrincipalSettings } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'
 import { type SettingsSectionProps } from './settingsSectionProps'
+import { ListInput } from './ListField'
 import { applyConfirmed } from './SettingsWorkflowUtils'
 import { FormField, FieldGroup, FieldLegend, FieldSet } from '@adea-ai/ui/components/ui/field'
 import { SettingsSection } from '@adea-ai/ui/components/composites/settings'
@@ -169,20 +170,10 @@ export function AccessSection(
                         }
                       />
                     </FormField>
-                    <FormField
-                      label="ACL labels"
-                      hint="comma-separated workspace IDs; * grants all"
-                    >
-                      <Input
-                        value={principal().acl.join(', ')}
-                        onInput={(event) =>
-                          change(index(), {
-                            acl: event.target.value
-                              .split(',')
-                              .map((value) => value.trim())
-                              .filter(Boolean),
-                          })
-                        }
+                    <FormField label="ACL labels" hint="comma-separated workspace IDs">
+                      <ListInput
+                        values={principal().acl}
+                        onValues={(acl) => change(index(), { acl })}
                       />
                     </FormField>
                   </FieldGroup>

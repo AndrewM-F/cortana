@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import io
 import itertools
 import json
 import os
@@ -35,6 +36,8 @@ _LAZY: dict[str, tuple[str, str]] = {
     "validate_token_path": (".google", "validate_token_path"),
     "fetch_website": (".website", "fetch_website"),
 }
+# Options whose value a person writes, so it may start with a dash.
+_FREE_TEXT_OPTIONS = frozenset({"--query", "--label", "--folder", "--exclude-folder"})
 # Kept in step with ``certification.BUILTIN_MANIFESTS`` by a test, so that
 # building the parser does not import the certification harness.
 CERTIFIABLE_CONNECTORS = ("discord", "external-reference", "slack")
@@ -185,8 +188,29 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def _join_dashed_values(argv: list[str]) -> list[str]:
+    """Write ``--query -label:news`` as ``--query=-label:news``.
+
+    The host passes each option and its value as two arguments, and argparse
+    takes a value that starts with a dash for another option. The connectors
+    have no short options, so a single dash can only start a value.
+    """
+    joined: list[str] = []
+    for argument in argv:
+        if (
+            joined
+            and joined[-1] in _FREE_TEXT_OPTIONS
+            and argument.startswith("-")
+            and not argument.startswith("--")
+        ):
+            joined[-1] = f"{joined[-1]}={argument}"
+        else:
+            joined.append(argument)
+    return joined
+
+
 def main(argv: list[str] | None = None) -> int:
-    arguments = parser().parse_args(argv)
+    arguments = parser().parse_args(_join_dashed_values(sys.argv[1:] if argv is None else argv))
     if arguments.version:
         print(__version__)
         return 0
@@ -214,6 +238,11 @@ def main(argv: list[str] | None = None) -> int:
     documents = _documents(arguments)
     if arguments.max_documents is not None:
         documents = itertools.islice(documents, arguments.max_documents)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        # The host reads UTF-8 lines, but a redirected stdout follows the
+        # locale, which on Windows cannot encode most scripts. ``replace``
+        # turns an unpaired surrogate from a provider into "?".
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     count = emit(documents, sys.stdout)
     print(f"connector={arguments.connector} emitted={count}", file=sys.stderr)
     return 0

@@ -2094,3 +2094,192 @@ def test_google_drive_skips_a_file_repeated_by_a_shifted_page(
             ("b",),
             ("c",),
         ]
+
+
+@pytest.mark.parametrize(
+    "failure", ["corrupt-word", "oversized-pdf", "download-denied", "locked-pdf"]
+)
+def test_drive_file_that_can_never_be_read_does_not_block_the_others(
+    tmp_path: Path,
+    failure: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def locked(*_args: object, **_kwargs: object) -> object:
+        raise ValueError("File has not been decrypted")
+
+    monkeypatch.setitem(sys.modules, "pypdf", types.SimpleNamespace(PdfReader=locked))
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    modified = "2026-07-29T12:00:00Z"
+    unreadable = {
+        "corrupt-word": {"mimeType": google.DOCX_MIME_TYPE},
+        "oversized-pdf": {
+            "mimeType": "application/pdf",
+            "size": str(google.MAX_DRIVE_PDF_BYTES + 1),
+        },
+        "download-denied": {"mimeType": "text/plain"},
+        "locked-pdf": {"mimeType": "application/pdf"},
+    }[failure]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files":
+            return response(
+                {
+                    "files": [
+                        {"id": "bad", "name": "Unreadable", "modifiedTime": modified, **unreadable},
+                        {
+                            "id": "good",
+                            "name": "Notes",
+                            "mimeType": "text/plain",
+                            "modifiedTime": modified,
+                        },
+                    ]
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/good"):
+            return httpx.Response(200, text="readable", request=request)
+        if failure == "download-denied":
+            return response(
+                {"error": {"code": 403, "errors": [{"reason": "cannotDownloadFile"}]}},
+                status=403,
+                request=request,
+            )
+        return httpx.Response(200, content=b"not a zip", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        documents = list(fetch_drive(token, "work", client=client))
+    assert [document.source_id for document in documents] == ["bad", "good"]
+    assert documents[0].title == "Unreadable"
+    assert documents[0].content == google.DRIVE_NO_TEXT_MARKER
+    assert documents[0].metadata["content_unavailable"] is True
+    assert documents[1].content == "readable"
+    assert "drive file content unreadable: id=bad" in capsys.readouterr().err
+
+
+def test_drive_permission_denial_without_a_permanent_reason_still_fails(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files":
+            file = {"id": "f", "mimeType": "text/plain", "modifiedTime": "2026-07-29T12:00:00Z"}
+            return response({"files": [file]}, request=request)
+        return response(
+            {"error": {"code": 403, "errors": [{"reason": "insufficientPermissions"}]}},
+            status=403,
+            request=request,
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(RuntimeError, match="refusing incomplete snapshot"),
+    ):
+        list(fetch_drive(token, "work", client=client))
+
+
+def test_drive_download_cut_off_midway_is_fetched_again(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    downloads = 0
+
+    class CutOff(httpx.SyncByteStream):
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            yield b"first half"
+            raise httpx.ReadError("connection reset")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal downloads
+        if request.url.path == "/drive/v3/files":
+            file = {"id": "f", "mimeType": "text/plain", "modifiedTime": "2026-07-29T12:00:00Z"}
+            return response({"files": [file]}, request=request)
+        downloads += 1
+        if downloads == 1:
+            return httpx.Response(200, stream=CutOff(), request=request)
+        return httpx.Response(200, text="first half and second", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        (document,) = fetch_drive(token, "work", client=client)
+    assert document.content == "first half and second"
+
+
+def test_drive_first_sync_that_fails_keeps_what_it_downloaded(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    downloads: list[str] = []
+    fail = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/startPageToken"):
+            return response({"startPageToken": "1"}, request=request)
+        if path == "/drive/v3/files":
+            if request.url.params.get("pageToken") == "two":
+                return response({"files": []}, status=400 if fail else 200, request=request)
+            files = [
+                {
+                    "id": f"f{index}",
+                    "mimeType": "text/plain",
+                    "modifiedTime": "2026-07-29T12:00:00Z",
+                }
+                for index in range(3)
+            ]
+            return response({"files": files, "nextPageToken": "two"}, request=request)
+        downloads.append(path)
+        return httpx.Response(200, text="body", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            list(fetch_drive(token, "work", client=client, cache_dir=tmp_path / "cache"))
+        fail = False
+        documents = list(fetch_drive(token, "work", client=client, cache_dir=tmp_path / "cache"))
+    assert len(documents) == 3
+    assert len(downloads) == 3, "the second run must not download the same files again"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("Größe\n".encode("utf-8-sig"), "Größe"),
+        ("Größe\n".encode("utf-16"), "Größe"),
+        (b"\xfe\xff" + "Größe\n".encode("utf-16-be"), "Größe"),
+        ("Größe\n".encode(), "Größe"),
+        # Google exports an empty document as a byte order mark alone.
+        (b"\xef\xbb\xbf", google.DRIVE_NO_TEXT_MARKER),
+    ],
+)
+def test_drive_text_honours_a_byte_order_mark(tmp_path: Path, body: bytes, expected: str) -> None:
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+
+    class Bytewise(httpx.SyncByteStream):
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            for index in range(len(body)):
+                yield body[index : index + 1]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files":
+            file = {"id": "f", "mimeType": "text/plain", "modifiedTime": "2026-07-29T12:00:00Z"}
+            return response({"files": [file]}, request=request)
+        return httpx.Response(
+            200, stream=Bytewise(), headers={"content-type": "text/plain"}, request=request
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        (document,) = fetch_drive(token, "work", client=client)
+    assert document.content == expected
+
+
+def test_large_pdf_sample_keeps_pages_apart() -> None:
+    class Page:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        def extract_text(self) -> str:
+            return f"start{self.index} end{self.index}"
+
+    pages = [Page(index) for index in range(google.MAX_DRIVE_FULL_PDF_PAGES + 1)]
+    words = google._extract_pdf_text(type("Reader", (), {"pages": pages})()).split()
+
+    assert {"end0", "start1", "end31", "start32"} <= set(words)

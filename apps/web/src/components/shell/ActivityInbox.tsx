@@ -8,10 +8,12 @@ import {
 import { AlertTriangle, CheckCircle2, CircleStop, CircleX, Inbox, Settings } from '@lucide/solid'
 import { createMemo, createProjection, For, Show } from 'solid-js'
 
+import { createClock } from '@/lib/clock'
 import { describeSyncRunProgress } from '@/operations'
 import {
   activeJobs,
   describeSourceJobProgress,
+  isActiveJob,
   recentCompletedJobs,
   sourceJobOperationLabel,
 } from '@/sourceJobs'
@@ -130,7 +132,7 @@ function ActivityEmpty(props: {
   )
 }
 
-function SyncActivityCard(props: { run: SourceSyncSummary }) {
+function SyncActivityCard(props: { run: SourceSyncSummary; now: number }) {
   const documents = () => props.run.progress_documents ?? props.run.documents ?? 0
   const progress = () =>
     props.run.budget_documents
@@ -153,7 +155,7 @@ function SyncActivityCard(props: { run: SourceSyncSummary }) {
       <CardContent>
         <div class="flex min-w-0 items-center gap-4 max-[520px]:flex-col max-[520px]:items-stretch max-[520px]:gap-3">
           <p class="m-0 min-w-0 flex-1 text-sm text-muted-foreground">
-            {describeSyncRunProgress(props.run)}
+            {describeSyncRunProgress(props.run, props.now)}
           </p>
           <div class="flex min-w-0 shrink-0 items-center justify-end gap-3 whitespace-nowrap max-[520px]:justify-start max-[520px]:whitespace-normal">
             <Show when={props.run.status === 'running'}>
@@ -177,13 +179,17 @@ function SyncActivityCard(props: { run: SourceSyncSummary }) {
   )
 }
 
-function SourceJobCard(props: { job: DesktopSourceJob; onCancel?: (id: string) => void }) {
+function SourceJobCard(props: {
+  job: DesktopSourceJob
+  now: number
+  onCancel?: (id: string) => void
+}) {
   const completed = () =>
     props.job.completed_at_unix_seconds
       ? new Date(props.job.completed_at_unix_seconds * 1000)
       : null
   const started = () => new Date(props.job.started_at_unix_seconds * 1000)
-  const running = () => props.job.status === 'running' || props.job.status === 'cancelling'
+  const running = () => isActiveJob(props.job)
   return (
     <Card>
       <CardHeader>
@@ -203,7 +209,7 @@ function SourceJobCard(props: { job: DesktopSourceJob; onCancel?: (id: string) =
       <CardContent>
         <div class="flex min-w-0 items-center gap-4 max-[520px]:flex-col max-[520px]:items-stretch max-[520px]:gap-3">
           <p class="m-0 min-w-0 flex-1 text-sm text-muted-foreground">
-            {describeSourceJobProgress(props.job)}
+            {describeSourceJobProgress(props.job, Math.floor(props.now / 1000))}
           </p>
           <div class="flex min-w-0 shrink-0 items-center justify-end gap-3 whitespace-nowrap max-[520px]:justify-start max-[520px]:whitespace-normal">
             <Show when={running()}>
@@ -273,6 +279,9 @@ export function ActivityInbox(props: ActivityInboxProps) {
   // Source jobs are a reconciled store, so the filtered rows keep their identity.
   const active = createMemo(() => activeJobs(props.sourceJobs))
   const completed = createMemo(() => recentCompletedJobs(props.sourceJobs))
+  const now = createClock(
+    () => active().length > 0 || attention.some((run) => run.status === 'running')
+  )
   const empty = () => attention.length === 0 && active().length === 0 && completed().length === 0
 
   return (
@@ -354,7 +363,7 @@ export function ActivityInbox(props: ActivityInboxProps) {
                   Sync attention
                 </Heading>
                 <div class="grid grid-cols-1 gap-3">
-                  <For each={attention}>{(run) => <SyncActivityCard run={run} />}</For>
+                  <For each={attention}>{(run) => <SyncActivityCard run={run} now={now()} />}</For>
                 </div>
               </section>
             </Show>
@@ -365,7 +374,9 @@ export function ActivityInbox(props: ActivityInboxProps) {
                 </Heading>
                 <div class="grid grid-cols-1 gap-3">
                   <For each={active()}>
-                    {(job) => <SourceJobCard job={job} onCancel={props.onCancelSourceJob} />}
+                    {(job) => (
+                      <SourceJobCard job={job} now={now()} onCancel={props.onCancelSourceJob} />
+                    )}
                   </For>
                 </div>
               </section>
@@ -376,7 +387,7 @@ export function ActivityInbox(props: ActivityInboxProps) {
                   Recent source jobs
                 </Heading>
                 <div class="grid grid-cols-1 gap-3">
-                  <For each={completed()}>{(job) => <SourceJobCard job={job} />}</For>
+                  <For each={completed()}>{(job) => <SourceJobCard job={job} now={now()} />}</For>
                 </div>
               </section>
             </Show>

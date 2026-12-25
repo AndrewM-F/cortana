@@ -9,8 +9,8 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ServerCapabilities,
-        ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ServerCapabilities, ServerConfig,
     },
     schemars,
     service::RequestContext,
@@ -85,7 +85,6 @@ struct CodeSearchParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CodeSymbolParams {
-    #[serde(default)]
     query: String,
     project: Option<String>,
     /// Exact branch name. If omitted, searches each repository's default branch.
@@ -101,7 +100,6 @@ pub struct CodeSymbolParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CodeRelationParams {
-    #[serde(default)]
     symbol_id: String,
     project: Option<String>,
     /// Exact branch name. If omitted, searches each repository's default branch.
@@ -260,6 +258,8 @@ struct BrainStatus {
     #[serde(flatten)]
     stats: crate::store::StoreStats,
     memory: crate::memory::MemoryStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_warning: Option<&'static str>,
     configured_sources: Vec<ConfiguredSourceStatus>,
     retrieval_fallbacks_total: u64,
 }
@@ -876,6 +876,9 @@ impl BrainServer {
                     None,
                     started,
                 );
+                if error.is::<RetryableRateLimit>() {
+                    return Err(principal_error_message(&error));
+                }
                 tracing::warn!(%error, "MCP code lookup authorization failed");
                 return Err(code_error("unauthorized", "authorization required", false));
             }
@@ -1069,6 +1072,9 @@ impl BrainServer {
                     None,
                     started,
                 );
+                if error.is::<RetryableRateLimit>() {
+                    return Err(principal_error_message(&error));
+                }
                 tracing::warn!(%error, "MCP code relations authorization failed");
                 return Err(code_error("unauthorized", "authorization required", false));
             }
@@ -1553,20 +1559,23 @@ impl BrainServer {
             let project = params.project.clone();
             let observation_kind = params.observation_kind;
             let scope = params.scope;
-            let limit = params.limit.unwrap_or(100);
+            let requested = params.limit;
+            let limit = requested.unwrap_or(100);
             let principal_name = principal.name.clone();
             let visible_acl = principal.visible_acl();
             let owner = principal.is_owner();
             self.on_store(move |store| {
-                store.list_memory_candidates(
-                    project.as_deref(),
-                    observation_kind.as_deref(),
-                    scope.as_deref(),
-                    limit,
-                    &principal_name,
-                    &visible_acl,
-                    owner,
-                )
+                store
+                    .export_memory_candidates_page(
+                        project.as_deref(),
+                        observation_kind.as_deref(),
+                        scope.as_deref(),
+                        limit.min(crate::observation::MAX_CANDIDATE_LIST_LIMIT),
+                        &principal_name,
+                        &visible_acl,
+                        owner,
+                    )
+                    .and_then(|page| requested_candidates(page, requested))
             })
             .await
         };
@@ -1617,20 +1626,23 @@ impl BrainServer {
             let project = params.project.clone();
             let observation_kind = params.observation_kind;
             let scope = params.scope;
-            let limit = params.limit.unwrap_or(100);
+            let requested = params.limit;
+            let limit = requested.unwrap_or(100);
             let principal_name = principal.name.clone();
             let visible_acl = principal.visible_acl();
             let owner = principal.is_owner();
             self.on_store(move |store| {
-                store.export_memory_candidates(
-                    project.as_deref(),
-                    observation_kind.as_deref(),
-                    scope.as_deref(),
-                    limit,
-                    &principal_name,
-                    &visible_acl,
-                    owner,
-                )
+                store
+                    .export_memory_candidates_page(
+                        project.as_deref(),
+                        observation_kind.as_deref(),
+                        scope.as_deref(),
+                        limit.min(crate::observation::MAX_CANDIDATE_EXPORT_LIMIT),
+                        &principal_name,
+                        &visible_acl,
+                        owner,
+                    )
+                    .and_then(|page| requested_candidates(page, requested))
             })
             .await
         };
@@ -1738,6 +1750,18 @@ impl BrainServer {
         };
         if !principal.has_scope(MEMORY_SCOPE) {
             return Err("authorization error: memory scope required".into());
+        }
+        if request.include_evidence && !principal.has_scope(QUERY_SCOPE) {
+            self.audit_principal(
+                &principal,
+                "mcp.memory.reflect",
+                request.project.as_deref(),
+                request.source.as_deref(),
+                "forbidden",
+                None,
+                started,
+            );
+            return Err("authorization error: query scope required to include evidence".into());
         }
         match crate::reflection::reflect_authorized(
             &self.store,
@@ -2386,12 +2410,27 @@ impl BrainServer {
             }
         };
         let (stats, memory, configured_sources) = tokio::join!(stats, memory, configured_sources);
+        // Zero memory counts would read as "no memories"; say they are missing,
+        // as the HTTP status route does.
+        let (memory, stats_warning) = match memory {
+            Ok(memory) => (memory, None),
+            Err(error) => {
+                tracing::warn!(%error, "memory statistics are unavailable for MCP status");
+                (
+                    MemoryStats::default(),
+                    Some(
+                        "memory statistics are temporarily unavailable; memory counts are not current",
+                    ),
+                )
+            }
+        };
         match stats {
             Ok(stats) => {
                 let count = usize::try_from(stats.documents).ok();
                 let result = serde_json::to_string(&BrainStatus {
                     stats,
-                    memory: memory.unwrap_or_default(),
+                    memory,
+                    stats_warning,
                     configured_sources,
                     retrieval_fallbacks_total: self.retrieval_fallbacks.load(Ordering::Relaxed),
                 });
@@ -2450,6 +2489,20 @@ where
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => panic!("store task was cancelled: {error}"),
     }
+}
+
+/// The rows of a candidate page. A page that holds as many rows as the caller
+/// asked for is complete; any other page cut short by the row or byte ceiling is an
+/// error, because an array cannot say that rows are missing.
+fn requested_candidates(
+    page: crate::store::BoundedMemoryCandidates<crate::observation::ObservationCandidate>,
+    requested: Option<usize>,
+) -> anyhow::Result<Vec<crate::observation::ObservationCandidate>> {
+    anyhow::ensure!(
+        !page.truncated || requested.is_some_and(|limit| page.candidates.len() >= limit),
+        "more candidates match than one response can hold; pass a smaller limit or narrow the project or scope filter"
+    );
+    Ok(page.candidates)
 }
 
 async fn stats_with_timeout<F>(
@@ -2670,7 +2723,9 @@ impl ServerHandler for BrainServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("cortana", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
             "Call context before answering questions about the user or their work. Use recall for durable agent memory, remember only explicit conclusions with provenance, and forget when a memory is withdrawn. Prefer search_code, search_messages, or who_knows for narrow discovery.",
         )
     }
@@ -4178,6 +4233,172 @@ mod tests {
             bounded_code_json(&oversized).expect_err("oversized response"),
             "code index error: response budget exceeded"
         );
+    }
+
+    fn scoped_principal(scopes: &[&str]) -> Principal {
+        let mut config = Config::default();
+        config
+            .environment
+            .insert("SCOPED_TOKEN".into(), "scoped-secret".into());
+        config.auth.tokens = vec![AuthTokenConfig {
+            principal: "scoped-agent".into(),
+            token_env: "SCOPED_TOKEN".into(),
+            scopes: scopes.iter().map(ToString::to_string).collect(),
+            acl: vec!["work".into()],
+        }];
+        AuthPolicy::from_config(&config)
+            .expect("policy")
+            .authenticate("scoped-secret")
+            .expect("principal")
+    }
+
+    fn scoped_server(directory: &std::path::Path, scopes: &[&str]) -> BrainServer {
+        let store = Store::open(&directory.join("store.sqlite3")).expect("store");
+        BrainServer::new(store, Arc::new(DeterministicEmbedder::new(16)))
+            .with_principal(scoped_principal(scopes))
+    }
+
+    #[test]
+    fn the_server_introduces_itself_as_cortana() {
+        let directory = tempdir().expect("temporary directory");
+        let info = scoped_server(directory.path(), &[QUERY_SCOPE]).get_info();
+        assert_eq!(info.server_info.name, "cortana");
+        assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn code_tool_schemas_require_the_arguments_the_tools_require() {
+        for (tool, argument) in [("lookup_symbol", "query"), ("code_relations", "symbol_id")] {
+            let schema = BrainServer::tool_router()
+                .list_all()
+                .into_iter()
+                .find(|candidate| candidate.name == tool)
+                .map(|tool| serde_json::to_value(&*tool.input_schema).expect("schema"))
+                .expect("tool");
+            assert_eq!(
+                schema["required"],
+                serde_json::json!([argument]),
+                "{tool} rejects a call without {argument}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limited_code_tools_say_when_to_retry() {
+        let directory = tempdir().expect("temporary directory");
+        let server = scoped_server(directory.path(), &[QUERY_SCOPE])
+            .with_rate_limit(crate::config::AuthRateLimitConfig {
+                requests_per_minute: 60,
+                burst: 1,
+                ..Default::default()
+            })
+            .expect("rate limiter");
+        // The first call spends the only token in the bucket.
+        let arguments = |value: serde_json::Value| value.as_object().expect("object").clone();
+        server
+            .lookup_symbol(Parameters(CodeSymbolToolParams(arguments(
+                serde_json::json!({"query": "target"}),
+            ))))
+            .await
+            .expect("first call");
+        let lookup = server
+            .lookup_symbol(Parameters(CodeSymbolToolParams(arguments(
+                serde_json::json!({"query": "target"}),
+            ))))
+            .await;
+        let relations = server
+            .code_relations(Parameters(CodeRelationToolParams(arguments(
+                serde_json::json!({"symbol_id": "target"}),
+            ))))
+            .await;
+        for limited in [lookup, relations] {
+            let error: serde_json::Value =
+                serde_json::from_str(&limited.expect_err("rate limited")).expect("JSON error");
+            assert_eq!(error["code"], "rate_limited", "{error}");
+            assert_eq!(error["retryable"], true);
+            assert!(error["retry_after_seconds"].as_u64().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_tools_return_the_newest_rows_up_to_the_requested_limit() {
+        let directory = tempdir().expect("temporary directory");
+        let server = scoped_server(directory.path(), &[MEMORY_SCOPE]);
+        for index in 0..3 {
+            server
+                .propose_memory_candidate(Parameters(MemoryCandidateParams {
+                    observation_kind: "evidence-backed".into(),
+                    content_type: "semantic".into(),
+                    retention_tier: "working".into(),
+                    scope: "workspace".into(),
+                    project: "work".into(),
+                    title: format!("Candidate {index}"),
+                    content: "Review this bounded candidate".into(),
+                    source: "mcp-test".into(),
+                    source_id: format!("candidate-{index}"),
+                    dedupe_key: None,
+                    confidence: 0.8,
+                    importance: 0.5,
+                    sensitivity: "normal".into(),
+                    acl: None,
+                    provenance: std::collections::BTreeMap::new(),
+                    expires_at: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                }))
+                .await
+                .expect("proposal");
+        }
+        let params = |limit| {
+            Parameters(MemoryCandidateListParams {
+                project: Some("work".into()),
+                observation_kind: None,
+                scope: None,
+                limit,
+            })
+        };
+        let rows = |result: ToolResult| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&result.expect("candidates"))
+                .expect("JSON array")
+                .len()
+        };
+        assert_eq!(
+            rows(server.list_memory_candidates(params(Some(2))).await),
+            2
+        );
+        assert_eq!(
+            rows(server.export_memory_candidates(params(Some(2))).await),
+            2
+        );
+        assert_eq!(rows(server.list_memory_candidates(params(None)).await), 3);
+        assert_eq!(rows(server.export_memory_candidates(params(None)).await), 3);
+    }
+
+    #[tokio::test]
+    async fn reflection_reads_evidence_only_with_the_query_scope() {
+        let directory = tempdir().expect("temporary directory");
+        let request = |include_evidence: bool| {
+            Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "objective": "Review launch risk",
+                    "project": "work",
+                    "include_evidence": include_evidence,
+                }))
+                .expect("request"),
+            )
+        };
+        let memory_only = scoped_server(directory.path(), &[MEMORY_SCOPE]);
+        assert_eq!(
+            memory_only.reflect_memory(request(true)).await,
+            Err("authorization error: query scope required to include evidence".to_string())
+        );
+        memory_only
+            .reflect_memory(request(false))
+            .await
+            .expect("memory-only reflection");
+        memory_only
+            .with_principal(scoped_principal(&[MEMORY_SCOPE, QUERY_SCOPE]))
+            .reflect_memory(request(true))
+            .await
+            .expect("reflection with evidence");
     }
 }
 

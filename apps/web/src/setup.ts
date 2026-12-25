@@ -7,8 +7,15 @@ export type SetupStep = {
   complete: boolean
 }
 
+/** An activated local model is stored as an opaque alias; people see its name. */
+export const modelName = (model: string, managed?: string | null) =>
+  (model.startsWith('cortana-managed/') && managed) || model
+
 export function buildSetupSteps(
-  settings: Pick<DesktopSettings, 'workspaces' | 'embedding' | 'sources'>,
+  settings: Pick<
+    DesktopSettings,
+    'workspaces' | 'embedding' | 'sources' | 'managed_embedding_model'
+  >,
   readiness: DesktopReadiness | null
 ): SetupStep[] {
   return [
@@ -31,7 +38,9 @@ export function buildSetupSteps(
     {
       section: 'embedding',
       label: 'Embedding',
-      detail: settings.embedding.model || 'Choose a local or cloud model',
+      detail:
+        modelName(settings.embedding.model, settings.managed_embedding_model) ||
+        'Choose a local or cloud model',
       complete: Boolean(settings.embedding.base_url && settings.embedding.model),
     },
     {

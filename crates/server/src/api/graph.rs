@@ -64,6 +64,23 @@ impl DerivedSupport<'_> {
     }
 }
 
+/// The node ID of a document's source.
+fn source_node_id(document: &DocumentSummary) -> Result<GraphNodeId> {
+    GraphNodeId::new(
+        NodeKind::Source,
+        serde_json::json!([document.project, document.source]).to_string(),
+    )
+}
+
+/// Whether the graph contract can name the document's workspace and source.
+/// Ingestion accepts names it refuses (empty, control characters, very
+/// long); such a document is left out instead of failing the whole page.
+fn graph_can_name(document: &DocumentSummary) -> bool {
+    !document.project.trim().is_empty()
+        && GraphNodeId::new(NodeKind::Workspace, &document.project).is_ok()
+        && source_node_id(document).is_ok()
+}
+
 /// Runs on the blocking pool: the store calls below are synchronous SQLite
 /// reads and an audit write that must not stall Tokio's async workers.
 pub(super) async fn graph(
@@ -154,7 +171,7 @@ fn graph_blocking(
         )
     };
     match result {
-        Ok(page) => {
+        Ok(mut page) => {
             let next_cursor = if page.has_more {
                 page.documents
                     .last()
@@ -162,6 +179,15 @@ fn graph_blocking(
                     .transpose()?
             } else {
                 None
+            };
+            let listed = page.documents.len();
+            page.documents.retain(graph_can_name);
+            let failures = match listed - page.documents.len() {
+                0 => Vec::new(),
+                1 => vec!["1 document has a workspace or source name the graph cannot show".into()],
+                hidden => vec![format!(
+                    "{hidden} documents have a workspace or source name the graph cannot show"
+                )],
             };
             let mut nodes = Vec::new();
             let mut edges = Vec::new();
@@ -171,11 +197,7 @@ fn graph_blocking(
             for document in &page.documents {
                 let workspace_id = GraphNodeId::new(NodeKind::Workspace, &document.project)
                     .map_err(internal_error)?;
-                let source_id = GraphNodeId::new(
-                    NodeKind::Source,
-                    serde_json::json!([document.project, document.source]).to_string(),
-                )
-                .map_err(internal_error)?;
+                let source_id = source_node_id(document).map_err(internal_error)?;
                 let document_id =
                     GraphNodeId::new(NodeKind::Document, &document.id).map_err(internal_error)?;
                 let invalidation_key = format!(
@@ -281,6 +303,9 @@ fn graph_blocking(
                 .map(|document| (document.id.clone(), document))
                 .collect::<BTreeMap<_, _>>();
             for link in document_links {
+                if !graph_can_name(&link.source) || !graph_can_name(&link.target) {
+                    continue;
+                }
                 graph_documents
                     .entry(link.source.id.clone())
                     .or_insert_with(|| link.source.clone());
@@ -402,11 +427,13 @@ fn graph_blocking(
                     (EdgeKind::Mentions, metadata.entities),
                 ] {
                     for value in values {
-                        let entity_id = GraphNodeId::new(
+                        // JSON escapes can push a bounded value past the key limit.
+                        let Ok(entity_id) = GraphNodeId::new(
                             NodeKind::Entity,
                             serde_json::json!([kind, value.clone()]).to_string(),
-                        )
-                        .map_err(internal_error)?;
+                        ) else {
+                            continue;
+                        };
                         if entity_nodes.insert(entity_id.clone()) {
                             nodes.push(GraphNode {
                                 contract_version: GraphContract::VERSION,
@@ -741,7 +768,7 @@ fn graph_blocking(
                         .filter(|kind| !state.graph_edge_kinds.contains(kind))
                         .collect(),
                     rebuild_required: false,
-                    failures: Vec::new(),
+                    failures,
                 },
             };
             // Almost every page fits on its first encoding; only an oversized

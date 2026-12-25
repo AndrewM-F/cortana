@@ -7,6 +7,9 @@ use std::{
 };
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// The runtime's own limit of seven hours, which covers a slow download of the
+/// accelerated packages, plus time for it to clean up.
+const INSTALL_SECONDS: u64 = 7 * 60 * 60 + 60;
 const MANIFEST: &[u8] =
     include_bytes!("../../../../packaging/runtimes/python/distributions-v1.json");
 
@@ -245,6 +248,18 @@ fn decode_installed(bytes: &[u8], plan: &EnvironmentPlan) -> Result<bool, String
     Ok(installed.reused)
 }
 
+fn install_error(stderr: &[u8]) -> String {
+    let error = String::from_utf8_lossy(stderr);
+    if error.contains("runtime_environment_in_use") {
+        "Stop the local model runtime before installing a new version of it."
+    } else if error.contains("timed_out") {
+        "The local model runtime took too long to install. Finished downloads are kept; try again to continue."
+    } else {
+        "The local model runtime could not be installed. Check storage and network access, then retry."
+    }
+    .into()
+}
+
 pub(crate) async fn install(
     cli: &CortanaCli,
     plan: &EnvironmentPlan,
@@ -271,7 +286,16 @@ pub(crate) async fn install(
         "--cancel-file".into(),
         marker.clone().into_os_string(),
     ];
-    let bytes = crate::bootstrap::capture(cli, args, cancelled, 630, Some(&marker), 20).await?;
+    let bytes = crate::bootstrap::capture_or(
+        cli,
+        args,
+        cancelled,
+        INSTALL_SECONDS,
+        Some(&marker),
+        20,
+        install_error,
+    )
+    .await?;
     let reused = decode_installed(&bytes, plan)?;
     Ok(if reused {
         "Local model runtime is already installed."
@@ -439,5 +463,50 @@ mod tests {
         let mut altered = installed;
         altered["extra"] = true.into();
         assert!(decode_installed(&serde_json::to_vec(&altered).unwrap(), &plan).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_install_says_what_to_do_next() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (data, resources) = (root.join("data"), root.join("resources"));
+        let plan = decode_plan(
+            &serde_json::to_vec(&fixture(&data, &resources, "macos-aarch64", "cpu")).unwrap(),
+            &data,
+            &resources,
+            Backend::Cpu,
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        for (stderr, message) in [
+            (
+                "Error: runtime_environment_in_use",
+                "Stop the local model runtime before installing a new version of it.",
+            ),
+            (
+                "Error: runtime_environment_install_timed_out",
+                "The local model runtime took too long to install. Finished downloads are kept; try again to continue.",
+            ),
+            (
+                "Error: private synthetic diagnostic",
+                "The local model runtime could not be installed. Check storage and network access, then retry.",
+            ),
+        ] {
+            let cli = root.join("cli");
+            std::fs::write(&cli, format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n")).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let error = install(
+                &CortanaCli::new(cli),
+                &plan,
+                &plan.plan_digest,
+                &Cancellation::default(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, message);
+        }
     }
 }

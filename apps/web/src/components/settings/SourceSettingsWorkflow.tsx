@@ -1,3 +1,4 @@
+import { errorMessage } from '../../lib/errorMessage'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { EmptyState } from '@adea-ai/ui/components/ui/empty'
 import {
@@ -36,7 +37,7 @@ import {
 import { WorkspaceLogo } from '../../workspaceLogos'
 import { sourceJobOperationLabel } from '../../sourceJobs'
 import { SourceIcon } from '../sourceIcons'
-import { sourceDisplayName } from '../sourceIconData'
+import { sourceDisplayName, sourceProvider } from '../sourceIconData'
 import {
   cancelDesktopSourceValidation,
   getDesktopSourceValidation,
@@ -75,7 +76,8 @@ import type {
 import { useSettingsConfirm } from './SettingsConfirm'
 import { type SettingsSectionProps } from './settingsSectionProps'
 import { StatusGlyph } from './SettingsWorkflowShared'
-import { applyConfirmed, jobGlyphState, sourceSubtitle } from './SettingsWorkflowUtils'
+import { ListInput, ListTextarea } from './ListField'
+import { applyConfirmed, jobGlyphState, sourceSubtitle, splitLines } from './SettingsWorkflowUtils'
 import { useDesktopForeground } from '../../lib/foreground'
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { PropertyList, PropertyTerm, PropertyValue } from '@adea-ai/ui/components/composites/stat'
@@ -103,7 +105,6 @@ import { RadioGroupItem, RadioGroup } from '@adea-ai/ui/components/ui/radio-grou
 import { NativeSelect } from '@adea-ai/ui/components/ui/native-select'
 import { Switch } from '@adea-ai/ui/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@adea-ai/ui/components/ui/tabs'
-import { Textarea } from '@adea-ai/ui/components/ui/textarea'
 import { pollIntervals } from '../../pollIntervals'
 const SOURCE_KINDS: Array<{
   value: SourceKind
@@ -313,7 +314,7 @@ export function SourcesSection(
       if (props.onSourceRemoved) await props.onSourceRemoved()
       else props.update((current) => ({ ...current, sources }))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Source purge failed')
+      setError(errorMessage(caught, 'Source purge failed'))
     } finally {
       setRemoving(false)
       props.onRemovingChange?.(false)
@@ -563,7 +564,7 @@ export function SourcesSection(
         })
         .catch((caught: unknown) => {
           if (active) {
-            setError(caught instanceof Error ? caught.message : 'Source validation status failed')
+            setError(errorMessage(caught, 'Source validation status failed'))
           }
         })
     }, pollIntervals.standaloneSourceJobMs)
@@ -610,8 +611,7 @@ export function SourcesSection(
           ? {
               ...current,
               planning: false,
-              flowError:
-                caught instanceof Error ? caught.message : 'Initial sync plan request failed',
+              flowError: errorMessage(caught, 'Initial sync plan request failed'),
             }
           : current
       )
@@ -644,6 +644,7 @@ export function SourcesSection(
     }
   )
   const openInitialSync = (source: SourceSettings, budget: InitialSyncBudget = 'small') => {
+    setError('')
     setInitialSync({
       source: source.name,
       budget,
@@ -673,7 +674,7 @@ export function SourcesSection(
     try {
       applyJob(await startDesktopSourceValidation(source.name, budget))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Budget validation failed to start')
+      setError(errorMessage(caught, 'Budget validation failed to start'))
     }
   }
   const startInitialSync = async (source: SourceSettings) => {
@@ -692,7 +693,7 @@ export function SourcesSection(
       applyJob(next)
       setInitialSync(null)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Initial sync failed to start')
+      setError(errorMessage(caught, 'Initial sync failed to start'))
     }
   }
   const changeSource = (index: number, patch: Partial<SourceSettings>) => {
@@ -741,7 +742,7 @@ export function SourcesSection(
       const root = await pickDesktopPath(picker)
       if (root) addSource('filesystem', root)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'File selection failed')
+      setError(errorMessage(caught, 'File selection failed'))
     }
   }
   const connectProviderSource = async (kind: SourceKind) => {
@@ -768,6 +769,9 @@ export function SourcesSection(
         kind,
         props.settings.sources.map((item) => item.name)
       )
+      // The desktop refuses to enable these before repositories or channels are
+      // chosen, and those can only be discovered once the account is authorized.
+      source.enabled = !['github', 'slack', 'discord'].includes(kind)
       if (kind !== 'apple-notes') {
         const oauthClientPath = await pickDesktopPath('oauth-client')
         if (!oauthClientPath) return
@@ -782,14 +786,15 @@ export function SourcesSection(
         if (!tokenPath) return
         source.oauth_client_path = oauthClientPath
         source.token_path = tokenPath
-        source.token_env = null
+        // Slack reads messages with its bot token; the token file only lists workspaces.
+        source.token_env = kind === 'slack' ? defaultTokenEnv(kind) : null
       }
       await props.onPersistSources([...props.settings.sources, source])
       setSourceTypeOpen(false)
       if (kind === 'apple-notes') await openDesktopSourceSetup(source.name)
       else applyJob(await startDesktopSourceAuthorization(source.name))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Source connection could not be started')
+      setError(errorMessage(caught, 'Source connection could not be started'))
     } finally {
       setConnectingSource(false)
     }
@@ -812,7 +817,7 @@ export function SourcesSection(
     try {
       applyJob(await startDesktopSourceConnectionCheck(source.name))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Source connection check failed to start')
+      setError(errorMessage(caught, 'Source connection check failed to start'))
     }
   }
   const authorizeSource = async (source: SourceSettings) => {
@@ -822,14 +827,7 @@ export function SourcesSection(
       )
       return
     }
-    const provider =
-      source.kind === 'github'
-        ? 'GitHub'
-        : source.kind === 'discord'
-          ? 'Discord'
-          : source.kind === 'slack'
-            ? 'Slack'
-            : 'Google'
+    const provider = sourceProvider(source.kind)
     const authorizationGuidance =
       source.kind === 'discord'
         ? 'Cortana will ask the running Discord Desktop client for approval and store the resulting token in the configured private file.'
@@ -847,9 +845,7 @@ export function SourcesSection(
     try {
       applyJob(await startDesktopSourceAuthorization(source.name))
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : `${provider} authorization failed to start`
-      )
+      setError(errorMessage(caught, `${provider} authorization failed to start`))
     }
   }
   // In-flight discoveries, one entry per kind and source, so two discoveries
@@ -881,7 +877,7 @@ export function SourcesSection(
       discovery.apply(result)
       if (result.truncated) setError(discovery.truncatedNotice)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : discovery.failure)
+      setError(errorMessage(caught, discovery.failure))
     } finally {
       setDiscoveriesInFlight((current) => {
         const next = new Set(current)
@@ -1029,7 +1025,7 @@ export function SourcesSection(
     try {
       applyJob(await startDesktopSourceTrialSync(source.name))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Trial sync failed to start')
+      setError(errorMessage(caught, 'Trial sync failed to start'))
     }
   }
   const openSetup = async (source: SourceSettings) => {
@@ -1041,7 +1037,7 @@ export function SourcesSection(
     try {
       await openDesktopSourceSetup(source.name)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Account setup page could not be opened')
+      setError(errorMessage(caught, 'Account setup page could not be opened'))
     }
   }
   const choosePath = async (
@@ -1063,7 +1059,7 @@ export function SourcesSection(
           [field]: path,
         })
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Path selection failed')
+      setError(errorMessage(caught, 'Path selection failed'))
     }
   }
   const cancel = async () => {
@@ -1086,7 +1082,7 @@ export function SourcesSection(
         setJob(previous)
         if (typeof rollback !== 'function') props.onJob?.(previous)
       }
-      setError(caught instanceof Error ? caught.message : 'Source job cancellation failed')
+      setError(errorMessage(caught, 'Source job cancellation failed'))
     } finally {
       cancelInFlight.delete(current.id)
     }
@@ -1099,7 +1095,13 @@ export function SourcesSection(
       help="Most sources need only Check connection, then Initial sync. Budget validation runs inside Initial sync; Trial sync is an optional recovery check."
     >
       <div class="p-4">
-        <Dialog open={sourceTypeOpen()} onOpenChange={setSourceTypeOpen}>
+        <Dialog
+          open={sourceTypeOpen()}
+          onOpenChange={(open) => {
+            if (open) setError('')
+            setSourceTypeOpen(open)
+          }}
+        >
           <div class="source-settings-toolbar">
             <span>
               {props.settings.sources.filter((source) => source.enabled).length} enabled ·{' '}
@@ -1153,6 +1155,11 @@ export function SourcesSection(
                 )}
               </For>
             </RadioGroup>
+            <Show when={sourceTypeOpen() && error()}>
+              <Text as="p" role="status">
+                {error()}
+              </Text>
+            </Show>
             <DialogFooter>
               <ActionButton
                 tooltip="Cancel this operation and return to the previous view."
@@ -1539,7 +1546,7 @@ export function SourcesSection(
                                       disabled={sourceLocked() || !source().editable}
                                       required
                                       maxlength={64}
-                                      pattern="[a-z0-9][a-z0-9_-]*"
+                                      pattern="[a-z0-9][a-z0-9_\-]*"
                                       onInput={(event) =>
                                         changeSource(index, {
                                           name: event.target.value,
@@ -1563,11 +1570,28 @@ export function SourcesSection(
                                                 folders: [],
                                                 exclude_folders: [],
                                               }),
+                                          ...(kind === 'buzz'
+                                            ? {}
+                                            : { communities: [], community_names: [] }),
+                                          ...(kind === 'website'
+                                            ? {}
+                                            : { urls: [], allowed_domains: [] }),
                                         })
                                       }}
                                       options={[
                                         ...(source().kind === 'external'
                                           ? [{ value: 'external', label: 'External command' }]
+                                          : []),
+                                        // Kinds the catalog connects, not this menu.
+                                        ...(['website', 'gitlab', 'gitlab-activity'].includes(
+                                          source().kind
+                                        )
+                                          ? [
+                                              {
+                                                value: source().kind,
+                                                label: sourceDisplayName(source().kind, ''),
+                                              },
+                                            ]
                                           : []),
                                         ...SOURCE_KINDS.map((kind) => ({
                                           value: kind.value,
@@ -1583,16 +1607,14 @@ export function SourcesSection(
                                         hint="one folder per line; empty includes all. macOS asks for Automation access."
                                         class="col-span-full"
                                       >
-                                        <Textarea
+                                        <ListTextarea
                                           aria-label="Include Apple Notes folders"
                                           rows={3}
-                                          value={(source().folders ?? []).join('\n')}
+                                          separator={'\n'}
+                                          parse={splitLines}
+                                          values={source().folders ?? []}
                                           disabled={sourceLocked() || !source().editable}
-                                          onInput={(event) =>
-                                            changeSource(index, {
-                                              folders: splitList(event.target.value),
-                                            })
-                                          }
+                                          onValues={(folders) => changeSource(index, { folders })}
                                         />
                                       </FormField>
                                       <FormField
@@ -1600,15 +1622,15 @@ export function SourcesSection(
                                         hint="one folder per line; exclusions win"
                                         class="col-span-full"
                                       >
-                                        <Textarea
+                                        <ListTextarea
                                           aria-label="Exclude Apple Notes folders"
                                           rows={3}
-                                          value={(source().exclude_folders ?? []).join('\n')}
+                                          separator={'\n'}
+                                          parse={splitLines}
+                                          values={source().exclude_folders ?? []}
                                           disabled={sourceLocked() || !source().editable}
-                                          onInput={(event) =>
-                                            changeSource(index, {
-                                              exclude_folders: splitList(event.target.value),
-                                            })
+                                          onValues={(exclude_folders) =>
+                                            changeSource(index, { exclude_folders })
                                           }
                                         />
                                       </FormField>
@@ -1718,14 +1740,10 @@ export function SourcesSection(
                                       label="Excluded paths"
                                       hint="comma or line separated, relative paths"
                                     >
-                                      <Input
-                                        value={source().exclude.join(', ')}
+                                      <ListInput
+                                        values={source().exclude}
                                         disabled={sourceLocked() || !source().editable}
-                                        onInput={(event) =>
-                                          changeSource(index, {
-                                            exclude: splitList(event.target.value),
-                                          })
-                                        }
+                                        onValues={(exclude) => changeSource(index, { exclude })}
                                       />
                                     </FormField>
                                   )}
@@ -2130,11 +2148,12 @@ export function SourcesSection(
                                         }
                                         class="col-span-full"
                                       >
-                                        <Textarea
-                                          value={
+                                        <ListTextarea
+                                          separator={source().kind === 'github' ? '\n' : ', '}
+                                          values={
                                             source().kind === 'github'
-                                              ? source().repositories.join('\n')
-                                              : source().channels.join(', ')
+                                              ? source().repositories
+                                              : source().channels
                                           }
                                           disabled={sourceLocked() || !source().editable}
                                           required={source().enabled}
@@ -2149,19 +2168,14 @@ export function SourcesSection(
                                               ? 'GitHub repositories'
                                               : 'Channel IDs'
                                           }
-                                          onInput={(event) => {
-                                            const values = splitList(event.target.value)
+                                          onValues={(values) =>
                                             changeSource(
                                               index,
                                               source().kind === 'github'
-                                                ? {
-                                                    repositories: values,
-                                                  }
-                                                : {
-                                                    channels: values,
-                                                  }
+                                                ? { repositories: values }
+                                                : { channels: values }
                                             )
-                                          }}
+                                          }
                                         />
                                       </FormField>
                                       {source().kind !== 'discord' && (
@@ -2440,14 +2454,10 @@ export function SourcesSection(
                                         hint="comma or line separated"
                                         class="col-span-full"
                                       >
-                                        <Input
+                                        <ListInput
                                           disabled={sourceLocked()}
-                                          value={source().labels.join(', ')}
-                                          onInput={(event) =>
-                                            changeSource(index, {
-                                              labels: splitList(event.target.value),
-                                            })
-                                          }
+                                          values={source().labels}
+                                          onValues={(labels) => changeSource(index, { labels })}
                                         />
                                       </FormField>
                                       <FormField
@@ -2455,14 +2465,10 @@ export function SourcesSection(
                                         hint="comma or line separated; leave blank only for public data"
                                         class="col-span-full"
                                       >
-                                        <Input
+                                        <ListInput
                                           disabled={sourceLocked()}
-                                          value={source().acl.join(', ')}
-                                          onInput={(event) =>
-                                            changeSource(index, {
-                                              acl: splitList(event.target.value),
-                                            })
-                                          }
+                                          values={source().acl}
+                                          onValues={(acl) => changeSource(index, { acl })}
                                         />
                                       </FormField>
                                     </>
@@ -2574,11 +2580,16 @@ export function SourcesSection(
                       void startInitialSync(sourceOf(props.settings, initialSync()!.source))
                     }
                   />
+                  <Show when={error()}>
+                    <Text as="p" role="status">
+                      {error()}
+                    </Text>
+                  </Show>
                 </DialogContent>
               </Dialog>
             )}
 
-            {error() && (
+            {error() && !sourceTypeOpen() && !(initialSync() && initialSyncSource()) && (
               <Text as="p" role="status">
                 {error()}
               </Text>
@@ -2832,10 +2843,4 @@ function hasBrowserSetup(kind: SourceKind) {
 }
 function setupActionLabel(kind: SourceKind) {
   return kind === 'apple-notes' ? 'Grant Apple Notes access' : 'Setup'
-}
-function splitList(value: string) {
-  return value
-    .split(/[,\n]/)
-    .map((item) => item.trim())
-    .filter(Boolean)
 }

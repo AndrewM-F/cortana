@@ -1,3 +1,4 @@
+import { errorMessage } from '../../lib/errorMessage'
 import { For, Show, createSignal, onSettled } from 'solid-js'
 import { ActionButton } from '@adea-ai/ui/components/composites/action-button'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
@@ -29,7 +30,7 @@ export function ManagedPrincipalAccess() {
     try {
       setPrincipals(await getManagedPrincipals())
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Managed principals could not be loaded.')
+      setError(errorMessage(caught, 'Managed principals could not be loaded.'))
     }
   }
   onSettled(() => {
@@ -54,7 +55,7 @@ export function ManagedPrincipalAccess() {
       if (edit.action === 'mint') setPrincipal('')
       await refresh()
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'The principal could not be changed.')
+      setError(errorMessage(caught, 'The principal could not be changed.'))
     } finally {
       setBusy(false)
     }

@@ -1,3 +1,4 @@
+import { errorMessage } from '../lib/errorMessage'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@adea-ai/ui/components/ui/tooltip'
 import { VirtualWindow } from '@adea-ai/ui/components/layout/virtual-window'
@@ -331,6 +332,12 @@ const DEFAULT_POLICY: MemoryReviewPolicy = {
   schedule: 'manual',
 }
 
+/** Consolidation outcomes that end an approval without a canonical memory. */
+const UNSTORED_OUTCOMES = new Set(['dead-letter', 'retry', 'rejected'])
+
+const keepIds = (ids: Set<string>, rows: readonly { id: string }[]) =>
+  ids.size === 0 ? ids : new Set(rows.flatMap(({ id }) => (ids.has(id) ? [id] : [])))
+
 /** Quiet period before a scope, query or view change re-fetches the queue. */
 const REFRESH_DEBOUNCE_MS = 200
 
@@ -364,8 +371,11 @@ export function MemoryReview(props: {
     ...(current ?? DEFAULT_POLICY),
     maxActive: props.maxActive ?? DEFAULT_POLICY.maxActive,
   }))
-  const [editing, setEditing] = createSignal(false)
   let refreshVersion = 0
+  // A pause or resume the user made while a refresh was reading the old state.
+  let pauseVersion = 0
+  // The next candidates to arrive belong to a different search or status view.
+  let viewChanged = false
   let disposed = false
   onCleanup(() => {
     disposed = true
@@ -381,6 +391,10 @@ export function MemoryReview(props: {
       !candidatesOnly ||
       loadedScope?.client !== scope.client ||
       loadedScope?.project !== scope.project
+    // Until these reads land the layers are out of date, so a view change that
+    // supersedes this refresh has to read them again.
+    if (full) loadedScope = null
+    const readPauseVersion = pauseVersion
     setLoading(true)
     setError('')
     try {
@@ -400,14 +414,17 @@ export function MemoryReview(props: {
       ])
       if (version !== refreshVersion) return
       setCandidates(nextCandidates)
-      // Only the view effect asks for candidates alone; its results are a new view.
-      if (candidatesOnly) setViewKey((current) => current + 1)
+      if (viewChanged) setViewKey((current) => current + 1)
+      viewChanged = false
+      setSelectedIds((current) => keepIds(current, nextCandidates))
       if (scoped) {
         const [nextCanonical, nextDerived, consolidationState] = scoped
-        setCanonical(nextCanonical.memories.slice(0, 100))
+        const memories = nextCanonical.memories.slice(0, 100)
+        setCanonical(memories)
+        setCheckedMemories((current) => keepIds(current, memories))
         setCanonicalTruncated(nextCanonical.truncated)
         setDerived(nextDerived)
-        setPaused(consolidationState.paused)
+        if (readPauseVersion === pauseVersion) setPaused(consolidationState.paused)
         setCanControl(consolidationState.canControl)
         loadedScope = scope
       }
@@ -418,7 +435,7 @@ export function MemoryReview(props: {
       )
     } catch (caught) {
       if (version !== refreshVersion) return
-      setError(caught instanceof Error ? caught.message : 'Memory review failed')
+      setError(errorMessage(caught, 'Memory review failed'))
     } finally {
       if (version === refreshVersion) setLoading(false)
     }
@@ -435,6 +452,7 @@ export function MemoryReview(props: {
     }),
     ({ delay }) => {
       ++refreshVersion
+      viewChanged = true
       // The visible queue stays until the new results replace it, so typing a
       // search does not blank the list on every keystroke. Actions wait for the
       // refresh (they are disabled while loading), and the bulk selection is
@@ -497,6 +515,12 @@ export function MemoryReview(props: {
     }
   )
 
+  // The edit form is part of that selection too, so it closes with its draft.
+  const [editing, setEditing] = createSignal(() => {
+    selectionKey()
+    return false
+  })
+
   createEffect(selectionKey, () => {
     // The candidate and client as they are when the selection changes; a
     // refresh of the same candidate is not a reason to classify it again.
@@ -516,6 +540,14 @@ export function MemoryReview(props: {
       active = false
     }
   })
+
+  // Whether the memory an action started on is still the one on screen. A search
+  // or status view may change while a bulk action runs: the confirmed items are
+  // still acted on, and the refresh at the end reads the view of that moment.
+  const currentScope = () => {
+    const scope = { client: client(), project: props.project }
+    return () => !disposed && scope.client === client() && scope.project === props.project
+  }
 
   async function runAction(
     action: MemoryCandidateAction,
@@ -545,6 +577,7 @@ export function MemoryReview(props: {
     if (disposed || actionVersion !== refreshVersion || loading() || busy()) return
     const actionClient = client()
     const actionPolicy = policy()
+    const current = currentScope()
     setBusy(true)
     setError('')
     setNotice('')
@@ -558,8 +591,12 @@ export function MemoryReview(props: {
           if (boundedIds.length === 1) throw caught
           failed.add(id)
         }
-        if (disposed || actionVersion !== refreshVersion) return
+        if (!current()) return
       }
+      const unstored = canonicalWrite
+        ? results.filter((result) => !result.memory_id && UNSTORED_OUTCOMES.has(result.status))
+            .length
+        : 0
       const reviews = results.filter(
         (result) => result.status === 'review' || result.decision?.decision === 'review'
       ).length
@@ -567,6 +604,10 @@ export function MemoryReview(props: {
       if (failed.size) {
         setNotice(
           `${results.length} of ${boundedIds.length} candidate actions recorded. ${failed.size} failed.`
+        )
+      } else if (unstored) {
+        setNotice(
+          `${unstored} of ${boundedIds.length} candidate(s) not stored; canonical memory did not change for those records.`
         )
       } else if (reviews) {
         setNotice(
@@ -581,8 +622,7 @@ export function MemoryReview(props: {
       setSelectedIds(failed)
       await refresh()
     } catch (caught) {
-      if (!disposed && actionVersion === refreshVersion)
-        setError(caught instanceof Error ? caught.message : `Memory candidate ${action} failed`)
+      if (current()) setError(errorMessage(caught, `Memory candidate ${action} failed`))
     } finally {
       if (!disposed) setBusy(false)
     }
@@ -601,6 +641,7 @@ export function MemoryReview(props: {
     )
       return
     if (disposed || version !== refreshVersion || busy() || loading()) return
+    const current = currentScope()
     setBusy(true)
     setError('')
     setNotice('')
@@ -612,14 +653,13 @@ export function MemoryReview(props: {
         } catch {
           failed.add(id)
         }
-        if (disposed || version !== refreshVersion) return
+        if (!current()) return
       }
       setCheckedMemories(failed)
       const forgotten = new Set(ids.filter((id) => !failed.has(id)))
       setCanonical((items) => items.filter((memory) => !forgotten.has(memory.id)))
-      const nextVersion = refreshVersion + 1
       await refresh()
-      if (!disposed && refreshVersion === nextVersion)
+      if (current())
         setNotice(
           `${ids.length - failed.size} of ${ids.length} memories forgotten.${failed.size ? ` ${failed.size} failed.` : ''}`
         )
@@ -634,10 +674,11 @@ export function MemoryReview(props: {
     try {
       const next = !paused()
       await client().setConsolidationPaused(next)
+      pauseVersion++
       setPaused(next)
       setNotice(`Consolidation ${next ? 'paused' : 'resumed'}.`)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Consolidation control failed')
+      setError(errorMessage(caught, 'Consolidation control failed'))
     } finally {
       setBusy(false)
     }

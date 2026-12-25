@@ -248,7 +248,8 @@ def _documents(
         project_id, default = metadata.get("id"), metadata.get("default_branch")
         if type(project_id) is not int or project_id <= 0:
             raise RuntimeError("GitLab project identity is invalid")
-        if default is None and metadata.get("empty_repo") is True:
+        if metadata.get("empty_repo") is True:
+            # The default branch of an empty project is a name without a ref.
             continue
         if not isinstance(default, str) or not _valid_branch(default):
             raise RuntimeError("GitLab project has no valid default branch")

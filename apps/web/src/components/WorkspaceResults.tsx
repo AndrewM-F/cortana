@@ -153,13 +153,13 @@ export function AnswerView(props: {
       <div class="mt-5.5 mb-7.5 flex flex-col gap-1">
         <Card>
           <CardContent>
-            <div class="flex flex-col gap-3.75">
+            <div class="flex flex-col gap-3.75 whitespace-pre-wrap">
               <For
                 each={(props.response?.answer ?? 'Cortana found relevant evidence below.').split(
                   /\n{2,}/
                 )}
               >
-                {(paragraph) => <Text>{paragraph}</Text>}
+                {(paragraph) => <Text dir="auto">{paragraph}</Text>}
               </For>
             </div>
           </CardContent>

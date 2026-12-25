@@ -29,7 +29,7 @@ pub const RELAY_CONTRACT: &str = "cortana.relay.v1";
 const DB_FILE: &str = "relay.sqlite3";
 /// Per-recipient mailbox bound: oldest acknowledged-or-swept, newest kept.
 const MAILBOX_BUNDLE_LIMIT: usize = 64;
-const BUNDLE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+pub const BUNDLE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 /// Bundles older than this are swept on access; the operator owns the disk.
 const RETENTION_DAYS: i64 = 14;
 const RELAY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -351,6 +351,13 @@ pub async fn push_bundle(
     token: Option<&str>,
     payload: &[u8],
 ) -> Result<i64> {
+    if payload.len() > BUNDLE_BYTE_LIMIT {
+        bail!(
+            "the sealed bundle is {} bytes, over the relay limit of {BUNDLE_BYTE_LIMIT}; \
+             export it to a file with `sync-bundle export` instead",
+            payload.len()
+        );
+    }
     let client = relay_client();
     let mut request = client
         .post(format!(
@@ -365,10 +372,11 @@ pub async fn push_bundle(
     }
     let response = request.send().await.context("relay push failed")?;
     let status = response.status();
-    let body: serde_json::Value = response.json().await.context("relay push body")?;
+    // A refusal carries no JSON body: report its status, not a parse error.
     if !status.is_success() {
-        bail!("relay push rejected ({status}): {body}");
+        bail!("relay push rejected ({status})");
     }
+    let body: serde_json::Value = response.json().await.context("relay push body")?;
     body.get("id")
         .and_then(serde_json::Value::as_i64)
         .context("relay push response is missing the bundle id")
@@ -391,10 +399,10 @@ pub async fn list_remote_bundles(
     }
     let response = request.send().await.context("relay list failed")?;
     let status = response.status();
-    let body: serde_json::Value = response.json().await.context("relay list body")?;
     if !status.is_success() {
-        bail!("relay list rejected ({status}): {body}");
+        bail!("relay list rejected ({status})");
     }
+    let body: serde_json::Value = response.json().await.context("relay list body")?;
     let mut bundles = Vec::new();
     for bundle in body
         .get("bundles")
@@ -754,6 +762,39 @@ mod tests {
         assert!(
             first_id > 4,
             "oldest bundles must have been evicted for the newest"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_calls_report_the_relay_status() {
+        let directory = tempdir().expect("temp dir");
+        let server = RelayServer::open(directory.path(), Some("secret".into())).expect("relay");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let app = server.router();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let pushed = push_bundle(&url, "device-b", Some("wrong"), b"sealed")
+            .await
+            .expect_err("wrong token");
+        assert!(format!("{pushed:#}").contains("401"), "{pushed:#}");
+        let listed = list_remote_bundles(&url, "device-b", Some("wrong"))
+            .await
+            .expect_err("wrong token");
+        assert!(format!("{listed:#}").contains("401"), "{listed:#}");
+        let oversized = push_bundle(
+            &url,
+            "device-b",
+            Some("secret"),
+            &vec![0_u8; BUNDLE_BYTE_LIMIT + 1],
+        )
+        .await
+        .expect_err("too large");
+        assert!(
+            format!("{oversized:#}").contains("sync-bundle export"),
+            "{oversized:#}"
         );
     }
 }
