@@ -101,7 +101,11 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
     if let Some(manifest) = &old_manifest {
         validate_managed_files(&output, manifest, &options.cancel, true)?;
     }
-    let rendered = render_documents(store, options)?;
+    let added_files = match &old_manifest {
+        Some(manifest) => added_files(&output, manifest, &options.cancel)?,
+        None => BTreeMap::new(),
+    };
+    let rendered = render_documents(store, options, &added_files)?;
     let new_ids = rendered
         .iter()
         .map(|document| document.id.as_str())
@@ -145,10 +149,10 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
         files_truncated: rendered.len() > MAX_REPORT_FILES,
         previous_vault: backup.is_dir().then_some(backup.clone()),
     };
-    if options.dry_run {
+    if content_rewrites == 0 && deleted_documents == 0 && old_manifest.is_some() {
         return Ok(report);
     }
-    if content_rewrites == 0 && deleted_documents == 0 && old_manifest.is_some() {
+    if options.dry_run {
         return Ok(report);
     }
     fs::create_dir_all(parent)
@@ -192,6 +196,8 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
             }
             emit_progress(options, "writing", rendered.len(), index.saturating_add(1));
         }
+        // After the documents, so a link among these files cannot redirect one.
+        carry_added_files(&output, &stage, &added_files, &options.cancel)?;
         let manifest = VaultManifest {
             format_version: MANIFEST_VERSION,
             derived_read_only: true,
@@ -221,6 +227,10 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
         validate_managed_files(&stage, &manifest, &options.cancel, false)?;
         if let Some(manifest) = &old_manifest {
             validate_managed_files(&output, manifest, &options.cancel, true)?;
+            anyhow::ensure!(
+                self::added_files(&output, manifest, &options.cancel)? == added_files,
+                "a file you added to the vault changed while it was exported; run the export again"
+            );
         }
         publish_stage(&output, &stage, &backup)?;
         emit_progress(options, "complete", rendered.len(), rendered.len());
@@ -237,47 +247,24 @@ pub fn export_vault(store: &Store, options: &VaultExportOptions) -> Result<Vault
     })
 }
 
-fn render_documents(store: &Store, options: &VaultExportOptions) -> Result<Vec<RenderedDocument>> {
+fn render_documents(
+    store: &Store,
+    options: &VaultExportOptions,
+    added_files: &AddedFiles,
+) -> Result<Vec<RenderedDocument>> {
     let mut rendered = Vec::new();
+    let mut seen = BTreeSet::new();
     for workspace in &options.workspaces {
-        let mut cursor: Option<DocumentCursor> = None;
+        // Pages are newest first and read apart from each other, so a document
+        // updated meanwhile can move past the scan position without being
+        // read. Read the list again until a pass finds nothing new. One page
+        // is one snapshot and needs no second pass.
         loop {
-            if options.cancel.load(Ordering::SeqCst) {
-                bail!("vault export cancelled while reading canonical documents");
-            }
-            let page = store.list_documents_scoped(
-                Some(workspace),
-                None,
-                None,
-                cursor.as_ref(),
-                100,
-                &options.principal_acl,
-            )?;
-            for summary in &page.documents {
-                let detail = store
-                    .document_scoped(
-                        &summary.id,
-                        &options.principal_acl,
-                        MAX_EXPORT_DOCUMENT_BYTES,
-                    )?
-                    .context("authorized vault document disappeared during export")?;
-                if detail.truncated {
-                    bail!(
-                        "document {} exceeds the {} byte vault export limit",
-                        summary.id,
-                        MAX_EXPORT_DOCUMENT_BYTES
-                    );
-                }
-                rendered.push(render_document(&detail));
-                emit_progress(options, "scanning", rendered.len(), 0);
-            }
-            if !page.has_more {
+            let before = rendered.len();
+            let pages = render_workspace(store, options, workspace, &mut seen, &mut rendered)?;
+            if pages == 1 || rendered.len() == before {
                 break;
             }
-            cursor = page.documents.last().map(|document| DocumentCursor {
-                updated_at: document.updated_at.clone(),
-                id: document.id.clone(),
-            });
         }
     }
     rendered.sort_by(|left, right| {
@@ -285,16 +272,78 @@ fn render_documents(store: &Store, options: &VaultExportOptions) -> Result<Vec<R
             .cmp(&right.relative_path)
             .then_with(|| left.id.cmp(&right.id))
     });
-    disambiguate_paths(&mut rendered);
+    disambiguate_paths(&mut rendered, added_files);
     Ok(rendered)
+}
+
+/// Render the documents of `workspace` that are not in `seen` yet, and return
+/// the number of list pages read.
+fn render_workspace(
+    store: &Store,
+    options: &VaultExportOptions,
+    workspace: &str,
+    seen: &mut BTreeSet<String>,
+    rendered: &mut Vec<RenderedDocument>,
+) -> Result<usize> {
+    let mut cursor: Option<DocumentCursor> = None;
+    let mut pages = 0;
+    loop {
+        if options.cancel.load(Ordering::SeqCst) {
+            bail!("vault export cancelled while reading canonical documents");
+        }
+        let page = store.list_documents_scoped(
+            Some(workspace),
+            None,
+            None,
+            cursor.as_ref(),
+            100,
+            &options.principal_acl,
+        )?;
+        pages += 1;
+        for summary in &page.documents {
+            if seen.contains(&summary.id) {
+                continue;
+            }
+            // Deleted since the page was read: it no longer belongs in the vault.
+            let Some(detail) = store.document_scoped(
+                &summary.id,
+                &options.principal_acl,
+                MAX_EXPORT_DOCUMENT_BYTES,
+            )?
+            else {
+                continue;
+            };
+            if detail.truncated {
+                bail!(
+                    "document {} exceeds the {} byte vault export limit",
+                    summary.id,
+                    MAX_EXPORT_DOCUMENT_BYTES
+                );
+            }
+            seen.insert(summary.id.clone());
+            rendered.push(render_document(&detail));
+            emit_progress(options, "scanning", rendered.len(), 0);
+        }
+        if !page.has_more {
+            return Ok(pages);
+        }
+        cursor = page.documents.last().map(|document| DocumentCursor {
+            updated_at: document.updated_at.clone(),
+            id: document.id.clone(),
+        });
+    }
 }
 
 /// Give every document a path that is unique even on case-insensitive file
 /// systems. The first document (in sorted order) keeps its natural name;
 /// later collisions get a stable suffix derived from the document id, so one
-/// colliding pair never fails the whole export.
-fn disambiguate_paths(rendered: &mut [RenderedDocument]) {
-    let mut taken = std::collections::HashSet::new();
+/// colliding pair never fails the whole export. Files the owner added keep
+/// their names too.
+fn disambiguate_paths(rendered: &mut [RenderedDocument], added_files: &AddedFiles) {
+    let mut taken = added_files
+        .keys()
+        .map(|path| path_string(path).to_lowercase())
+        .collect::<std::collections::HashSet<_>>();
     for document in rendered.iter_mut() {
         if taken.insert(path_string(&document.relative_path).to_lowercase()) {
             continue;
@@ -522,6 +571,97 @@ fn validate_managed_files(
             );
         }
     }
+    Ok(())
+}
+
+/// Files in the vault that the export did not write, such as a note the owner
+/// created there, with the size and time that show a later change.
+type AddedFiles = BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>;
+
+/// Find the files the owner added. An export replaces the whole folder, and
+/// the one after it deletes the replaced copy, so these must move along.
+/// `.obsidian` has its own rules, and system files are not worth keeping.
+fn added_files(output: &Path, manifest: &VaultManifest, cancel: &AtomicBool) -> Result<AddedFiles> {
+    let managed = manifest
+        .documents
+        .values()
+        .map(|entry| entry.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut added = AddedFiles::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(folder) = pending.pop() {
+        anyhow::ensure!(
+            !cancel.load(Ordering::SeqCst),
+            "vault export cancelled while checking existing files"
+        );
+        let directory = output.join(&folder);
+        for entry in fs::read_dir(&directory)
+            .with_context(|| format!("read vault directory {}", directory.display()))?
+        {
+            let entry = entry?;
+            let relative = folder.join(entry.file_name());
+            let name = path_string(&relative);
+            if matches!(name.as_str(), MANIFEST_NAME | ".obsidian")
+                || managed.contains(name.as_str())
+                || matches!(
+                    entry.file_name().to_str(),
+                    Some(".DS_Store" | "Thumbs.db" | "desktop.ini")
+                )
+            {
+                continue;
+            }
+            // Describes a link itself, not what it points at.
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                pending.push(relative);
+            } else {
+                added.insert(relative, (metadata.len(), metadata.modified().ok()));
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Copy the owner's own files to the same places in the new vault.
+fn carry_added_files(
+    output: &Path,
+    stage: &Path,
+    added_files: &AddedFiles,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    for relative in added_files.keys() {
+        anyhow::ensure!(
+            !cancel.load(Ordering::SeqCst),
+            "vault export cancelled before publication"
+        );
+        let source = output.join(relative);
+        carry_added_file(&source, &stage.join(relative)).with_context(|| {
+            format!(
+                "vault contains a file Cortana did not create and cannot keep in place; move it \
+                 outside the generated vault before retrying: {}",
+                source.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn carry_added_file(source: &Path, target: &Path) -> Result<()> {
+    if let Some(folder) = target.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    anyhow::ensure!(
+        fs::symlink_metadata(target).is_err(),
+        "its place is taken by an exported document"
+    );
+    let kind = fs::symlink_metadata(source)?.file_type();
+    #[cfg(unix)]
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+        return Ok(());
+    }
+    anyhow::ensure!(kind.is_file(), "it is not a regular file");
+    fs::copy(source, target)?;
     Ok(())
 }
 
@@ -772,7 +912,7 @@ mod tests {
             document("doc-d", "work/notes/other.md"),
         ];
         rendered.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-        disambiguate_paths(&mut rendered);
+        disambiguate_paths(&mut rendered, &AddedFiles::new());
         let lowered = rendered
             .iter()
             .map(|document| path_string(&document.relative_path).to_lowercase())

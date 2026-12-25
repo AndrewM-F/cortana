@@ -5,6 +5,7 @@ import { createUniqueId, lazy, Loading } from 'solid-js'
 import { type JSX } from '@solidjs/web'
 
 import { isLoopbackUrl } from '../../operations'
+import { modelName } from '../../setup'
 import type { DesktopSettings } from '../../types'
 import type { ModelChoice, ProviderValue } from './providerUtils'
 import { useSettingsConfirm } from './SettingsConfirm'
@@ -47,6 +48,7 @@ export function EmbeddingSection(incoming: {
       title="Embedding model"
       description="Local Qwen is most private. Cloud endpoints need HTTPS."
       provider={props.settings.embedding}
+      managedModel={props.settings.managed_embedding_model}
       secrets={props.settings.secrets}
       secretValues={props.secretValues}
       onSecret={props.onSecret}
@@ -162,6 +164,7 @@ function ProviderSection<T extends ProviderValue>(incoming: {
   title: string
   description: string
   provider: T
+  managedModel?: string | null
   secrets: DesktopSettings['secrets']
   secretValues: Record<string, string>
   onSecret: (values: Record<string, string>) => void
@@ -221,7 +224,7 @@ function ProviderSection<T extends ProviderValue>(incoming: {
         }
         options={dropdownCatalog().map((candidate) => ({
           value: candidate.value,
-          label: candidate.label,
+          label: modelName(candidate.label, props.managedModel),
         }))}
       />
     </FormField>

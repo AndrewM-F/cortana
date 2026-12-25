@@ -16,3 +16,6 @@ export const pollIntervals = {
   /** Settings' own installer poll when no shell installer job is passed in. */
   standaloneInstallerMs: 700,
 }
+
+/** The wait before the next status read: doubled for each failed read in a row, 10 s at most. */
+export const retryDelay = (ms: number, failures: number) => Math.min(ms * 2 ** failures, 10_000)

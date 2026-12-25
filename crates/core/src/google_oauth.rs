@@ -172,8 +172,10 @@ fn read_existing_refresh_token(path: &Path) -> Result<Option<String>> {
         Err(error) if oauth_common::is_not_found(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let token: ExistingToken =
-        serde_json::from_slice(&body).context("existing Google token JSON is invalid")?;
+    // Authorizing again is how a damaged token file is repaired.
+    let Ok(token) = serde_json::from_slice::<ExistingToken>(&body) else {
+        return Ok(None);
+    };
     if let Some(refresh_token) = token.refresh_token.as_deref() {
         validate_credential("Google refresh token", refresh_token, 16 * 1024)?;
     }
@@ -539,5 +541,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_damaged_token_file_does_not_block_a_new_authorization() {
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("token.json");
+        for body in ["", "{\"access_token\": \"cut o", "[]"] {
+            fs::write(&token, body).unwrap();
+            #[cfg(unix)]
+            oauth_common::set_owner_only(&token).unwrap();
+            assert_eq!(read_existing_refresh_token(&token).unwrap(), None);
+        }
     }
 }

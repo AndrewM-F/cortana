@@ -62,6 +62,8 @@ export const sourceKindMetadata: Readonly<Record<SourceKind, SourceKindMetadata>
     displayName: 'Google Calendar',
   },
   github: { icon: GitBranch, brand: githubBrand, displayName: 'GitHub code' },
+  gitlab: { icon: GitBranch, displayName: 'GitLab code' },
+  'gitlab-activity': { icon: GitBranch, displayName: 'GitLab activity' },
   slack: { icon: MessageCircle, brand: slackBrand, displayName: 'Slack' },
   discord: { icon: MessageCircle, brand: discordBrand, displayName: 'Discord' },
   website: { icon: Globe, displayName: 'Website' },
@@ -86,4 +88,10 @@ export function sourceBrandForKind(kind: string): BrandGlyph | undefined {
 export function sourceDisplayName(kind: string, fallback: string): string {
   if (kind === 'indexed') return fallback
   return metadataForKind(kind)?.displayName ?? 'External source'
+}
+
+/** The account provider a source is authorized with. */
+export function sourceProvider(kind: string): string {
+  if (kind === 'github') return 'GitHub'
+  return kind === 'discord' || kind === 'slack' ? sourceDisplayName(kind, kind) : 'Google'
 }

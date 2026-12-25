@@ -1,9 +1,17 @@
 use super::*;
+use clap::builder::{PathBufValueParser, TypedValueParser};
 
 #[derive(Debug, Parser)]
 #[command(name = "cortana", version, about = "Your own knowledge stack, managed")]
 pub(crate) struct Cli {
-    #[arg(long, global = true, env = "CORTANA_CONFIG")]
+    // Made absolute once: a bare `config.toml` has no parent directory, and the
+    // environment file and lock beside it are found through the parent.
+    #[arg(
+        long,
+        global = true,
+        env = "CORTANA_CONFIG",
+        value_parser = PathBufValueParser::new().try_map(std::path::absolute)
+    )]
     pub(crate) config: Option<PathBuf>,
     #[arg(long, global = true, help = "Use deterministic local test embeddings")]
     pub(crate) offline: bool,
@@ -576,8 +584,9 @@ pub(crate) enum MemoryCandidateAction {
         observation_kind: Option<String>,
         #[arg(long)]
         scope: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 100)]
-        limit: usize,
+        /// Print only this many of the newest candidates (at most 100).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
     },
     /// Export bounded candidates, including lifecycle tombstones, for audit or backup.
     Export {
@@ -587,8 +596,9 @@ pub(crate) enum MemoryCandidateAction {
         observation_kind: Option<String>,
         #[arg(long)]
         scope: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 10_000)]
-        limit: usize,
+        /// Export only this many of the newest candidates (at most 10000).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
     },
     /// Cancel a pending candidate.
     Cancel { id: String },
@@ -1037,12 +1047,17 @@ pub(crate) enum IdentityAction {
     },
     /// Export a device's sealed credential plus the account trust view for
     /// pairing a new device. The file stays sealed; the recovery key travels
-    /// with the owner, never inside the export.
+    /// with the owner, never inside the export. Set the recovery key when the
+    /// export is for a device that is already paired.
     Export {
         #[arg(long)]
         device_id: String,
+        #[arg(long, value_name = "VAR", default_value = DEFAULT_RECOVERY_KEY_ENV)]
+        recovery_key_env: String,
     },
-    /// Adopt an exported device credential into this store.
+    /// Adopt an exported device credential into this store. Repeat with a new
+    /// export, made with the recovery key set, to pick up rotated, added or
+    /// revoked devices.
     Adopt {
         /// Path to the exported credential file.
         #[arg(long)]

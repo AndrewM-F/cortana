@@ -157,6 +157,8 @@ pub struct BridgeContext {
     pub desktop_version: String,
     /// Cortana config file the settings commands read and write.
     pub config_path: PathBuf,
+    /// Why the Desktop owner credential could not be set up at startup.
+    pub owner_error: Option<String>,
     /// Client for the local Cortana runtime, shared by the `brain_*` commands.
     pub backend: BackendClient,
     /// The bundled `cortana` command-line runtime the host shipped beside the bridge.
@@ -914,7 +916,8 @@ pub async fn dispatch(
         "desktop_readiness_scan" => {
             let NoArgs {} = parse_args(&command, args)?;
             let workspace = connector_workspace.as_deref();
-            to_value(readiness::scan(cli, config_path, workspace).await)
+            let owner_error = context.owner_error.as_deref();
+            to_value(readiness::scan(cli, config_path, workspace, owner_error).await)
         }
         "desktop_embedding_generation_migrate" => {
             let EmbeddingMigrationArgs { from, approved } = parse_args(&command, args)?;
@@ -1438,6 +1441,7 @@ mod tests {
         BridgeContext {
             desktop_version: "9.8.7".into(),
             config_path: directory.path().join("cortana/config.toml"),
+            owner_error: None,
             backend: BackendClient::new(directory.path().join("cortana/config.toml"))
                 .expect("runtime client"),
             cli: CortanaCli::new(directory.path().join("cortana")),

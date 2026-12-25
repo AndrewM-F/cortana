@@ -358,9 +358,7 @@ fn memory_is_active(memory: &MemoryRecord) -> bool {
     if memory.status != "active" || memory_is_stale(memory) {
         return false;
     }
-    DateTime::parse_from_rfc3339(&memory.valid_from)
-        .map(|value| value.with_timezone(&Utc) <= Utc::now())
-        .unwrap_or(false)
+    crate::memory::has_started(memory, Utc::now())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,12 +430,15 @@ fn dice_similarity(
 }
 
 fn has_negation(value: &str) -> bool {
-    value.split_whitespace().any(|word| {
-        matches!(
-            word,
-            "no" | "not" | "never" | "dont" | "don't" | "cannot" | "can't"
-        )
-    })
+    value.split_whitespace().any(is_negation)
+}
+
+/// Whether one lowercased word negates its sentence. Contractions count with
+/// a typed or a typographic apostrophe ("don't", "isn\u{2019}t").
+pub(crate) fn is_negation(word: &str) -> bool {
+    matches!(word, "no" | "not" | "never" | "cannot" | "dont" | "cant")
+        || word.ends_with("n't")
+        || word.ends_with("n\u{2019}t")
 }
 
 fn has_change_marker(value: &str) -> bool {
@@ -681,5 +682,24 @@ mod tests {
         );
         assert_eq!(result.classification, "new");
         assert!(result.supporting_memory_ids.is_empty());
+    }
+
+    #[test]
+    fn contracted_negations_conflict_with_the_plain_statement() {
+        for content in [
+            "Production deploys don\u{2019}t need owner approval",
+            "Production deploys doesn't need owner approval",
+            "Production deploys won\u{2019}t need owner approval",
+        ] {
+            let result = classify(
+                &candidate(content, "semantic", "durable"),
+                &[memory(
+                    "Production deploys need owner approval",
+                    "semantic",
+                    "durable",
+                )],
+            );
+            assert_eq!(result.classification, "contradiction", "{content}");
+        }
     }
 }

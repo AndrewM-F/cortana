@@ -1,3 +1,4 @@
+import { errorMessage } from '../../lib/errorMessage'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { Text } from '@adea-ai/ui/components/ui/typography'
@@ -14,6 +15,7 @@ import {
   startDesktopVaultExport,
 } from '../../api/settingsApi'
 
+import { retryDelay } from '../../pollIntervals'
 import type { DesktopSettings, DesktopVaultExport } from '../../types'
 import { useSettingsConfirm } from './SettingsConfirm'
 import { type SettingsSectionProps } from './settingsSectionProps'
@@ -78,19 +80,31 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
   const vaultJobRunning = () =>
     Boolean(vaultJob() && ['running', 'cancelling'].includes(vaultJob()!.status))
 
+  let failedReads = 0
   createEffect(vaultJob, (job) => {
     if (!job || !['running', 'cancelling'].includes(job.status)) return
     let active = true
-    const timer = window.setTimeout(async () => {
-      try {
-        const next = await getDesktopVaultExport(job.id)
-        if (active) setVaultJob(next)
-      } catch (caught) {
-        if (active) {
-          setVaultError(caught instanceof Error ? caught.message : 'Vault status unavailable')
+    const timer = window.setTimeout(
+      async () => {
+        try {
+          const next = await getDesktopVaultExport(job.id)
+          if (!active) return
+          // Only a failed read is over now; a refused cancellation stays on screen.
+          if (failedReads) setVaultError('')
+          failedReads = 0
+          setVaultJob(next)
+        } catch (caught) {
+          if (!active) return
+          failedReads += 1
+          const message = errorMessage(caught, 'Vault status unavailable')
+          setVaultError(message)
+          // One failed read does not end the export: a new object arms the next
+          // read. Only a job the desktop no longer holds has nothing left to follow.
+          setVaultJob(message.includes('vault export job was not found') ? null : { ...job })
         }
-      }
-    }, 250)
+      },
+      retryDelay(250, failedReads)
+    )
     return () => {
       active = false
       window.clearTimeout(timer)
@@ -114,9 +128,10 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
     setVaultError('')
     try {
       const job = await startDesktopVaultExport(workspaces, dryRun)
+      failedReads = 0
       if (job) setVaultJob(job)
     } catch (caught) {
-      setVaultError(caught instanceof Error ? caught.message : 'Vault export failed')
+      setVaultError(errorMessage(caught, 'Vault export failed'))
     }
   }
 
@@ -126,7 +141,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
     try {
       setVaultJob(await cancelDesktopVaultExport(job.id))
     } catch (caught) {
-      setVaultError(caught instanceof Error ? caught.message : 'Vault cancellation failed')
+      setVaultError(errorMessage(caught, 'Vault cancellation failed'))
     }
   }
 
@@ -142,7 +157,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
         : ''
       setPortableNotice(`Redacted settings exported to ${result.path}.${omitted}`)
     } catch (caught) {
-      setPortableError(caught instanceof Error ? caught.message : 'Settings export failed')
+      setPortableError(errorMessage(caught, 'Settings export failed'))
     } finally {
       setPortableBusy('')
     }
@@ -168,7 +183,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
         : ''
       setPortableNotice(`Imported settings are ready for review.${preserved}`)
     } catch (caught) {
-      setPortableError(caught instanceof Error ? caught.message : 'Settings import failed')
+      setPortableError(errorMessage(caught, 'Settings import failed'))
     } finally {
       setPortableBusy('')
     }
@@ -182,7 +197,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
       await openDesktopSecretFile()
       setPortableNotice('Opened the active secret file in your default application.')
     } catch (caught) {
-      setPortableError(caught instanceof Error ? caught.message : 'Unable to open secret file')
+      setPortableError(errorMessage(caught, 'Unable to open secret file'))
     } finally {
       setPortableBusy('')
     }
@@ -208,7 +223,7 @@ export function AdvancedSettingsSection(props: SettingsSectionProps & { dirty: b
           : `Migrated ${result.migrated} secret${result.migrated === 1 ? '' : 's'} to platform secure storage. Plaintext file values were removed.`
       )
     } catch (caught) {
-      setPortableError(caught instanceof Error ? caught.message : 'Secure-storage migration failed')
+      setPortableError(errorMessage(caught, 'Secure-storage migration failed'))
     } finally {
       setPortableBusy('')
     }

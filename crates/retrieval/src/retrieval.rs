@@ -408,6 +408,8 @@ async fn retrieve_scoped_with_reranking_policy(
     )
     .await?;
     finish_model_reranking(
+        store,
+        principal_acl,
         query,
         outcome,
         limit,
@@ -450,6 +452,8 @@ pub async fn retrieve_sources_scoped_with_reranker(
     )
     .await?;
     finish_model_reranking(
+        store,
+        principal_acl,
         query,
         outcome,
         limit,
@@ -461,7 +465,10 @@ pub async fn retrieve_sources_scoped_with_reranker(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_model_reranking(
+    store: &Store,
+    principal_acl: &[String],
     query: &str,
     mut outcome: RetrievalOutcome,
     limit: usize,
@@ -474,9 +481,24 @@ async fn finish_model_reranking(
         let succeeded = {
             let rerank = async {
                 if interactive {
+                    let ids = outcome
+                        .evidence
+                        .iter()
+                        .take(crate::rerank::MODEL_CANDIDATE_LIMIT)
+                        .map(|item| item.chunk_id.clone())
+                        .collect::<Vec<_>>();
+                    let store = store.clone();
+                    let principal_acl = principal_acl.to_vec();
+                    let passages =
+                        run_blocking(move || store.chunks_by_ids_scoped(&ids, &principal_acl))
+                            .await?
+                            .into_iter()
+                            .map(|chunk| (chunk.id, chunk.content))
+                            .collect();
                     crate::rerank::rerank_interactive_evidence(
                         reranker,
                         query,
+                        &passages,
                         &mut outcome.evidence,
                         limit,
                     )
@@ -789,7 +811,12 @@ async fn query_embedding(
     let embedding_query = query.split_whitespace().collect::<Vec<_>>().join(" ");
     match tokio::time::timeout(embedding_timeout, embedder.embed(&[embedding_query])).await {
         Ok(Ok(vectors)) => match vectors.into_iter().next() {
-            Some(vector) if !vector.is_empty() && vector.iter().all(|value| value.is_finite()) => {
+            // A zero vector is equally near to everything, so ranking by it
+            // would return unrelated documents as if they matched.
+            Some(vector)
+                if vector.iter().all(|value| value.is_finite())
+                    && vector.iter().any(|value| *value != 0.0) =>
+            {
                 (Some(vector), None)
             }
             None => {
@@ -1675,6 +1702,80 @@ mod tests {
         );
     }
 
+    /// Prefers the text that names the restart command and records its input.
+    struct RecordingReranker(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl crate::rerank::Reranker for RecordingReranker {
+        async fn rerank(
+            &self,
+            _query: &str,
+            documents: &[String],
+        ) -> Result<Vec<crate::rerank::RerankedDocument>> {
+            *self.0.lock().expect("lock") = documents.to_vec();
+            Ok((0..documents.len())
+                .map(|index| crate::rerank::RerankedDocument { index, score: 0.0 })
+                .collect())
+        }
+
+        fn fingerprint(&self) -> String {
+            "recording".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_interactive_reranker_judges_the_passage_that_matched() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+        let passages = [
+            "Holiday schedule for the office. ".repeat(30),
+            "Restart the gateway with the blue switch. ".repeat(20),
+            "Lunch menu. ".repeat(30),
+        ];
+        let document = Document {
+            source: "notes".into(),
+            source_id: "handbook".into(),
+            title: "Handbook".into(),
+            content: passages.join("\n\n"),
+            uri: None,
+            updated_at: Utc::now(),
+            project: "cortana".into(),
+            acl: vec!["work".into()],
+            metadata: json!({}),
+        };
+        store
+            .upsert(
+                &document,
+                &passages
+                    .iter()
+                    .map(|passage| (passage.clone(), vec![1.0, 0.0]))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("upsert");
+        let reranker = RecordingReranker(Default::default());
+
+        let outcome = retrieve_scoped_with_reranker(
+            &store,
+            &(Arc::new(UnavailableEmbedder) as Arc<dyn Embedder>),
+            "restart gateway switch",
+            Some("cortana"),
+            None,
+            5,
+            &["work".into()],
+            RetrievalTuning::default(),
+            Some(&reranker),
+        )
+        .await
+        .expect("retrieve");
+
+        assert_eq!(outcome.evidence.len(), 1);
+        let judged = reranker.0.lock().expect("lock").clone();
+        assert!(
+            judged[0].starts_with("Handbook\nRestart the gateway"),
+            "{judged:?}"
+        );
+    }
+
     #[tokio::test]
     async fn multi_source_retrieval_embeds_once_and_fuses_scoped_results() {
         let directory = tempdir().expect("temporary directory");
@@ -2086,5 +2187,53 @@ mod model_reranking_tests {
         assert_eq!(result.evidence[0].source_id, "deadline");
         assert_eq!(result.diagnostics.returned, 1);
         assert_eq!(reranker.0.load(Ordering::SeqCst), 1);
+    }
+
+    struct ZeroEmbedder;
+
+    #[async_trait]
+    impl Embedder for ZeroEmbedder {
+        fn fingerprint(&self) -> String {
+            "zero:2".into()
+        }
+
+        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(input.iter().map(|_| vec![0.0, 0.0]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zero_query_vector_falls_back_to_lexical_retrieval() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("store.sqlite3")).unwrap();
+        for (id, content) in [
+            ("a-parking", "Parking permits renew in spring."),
+            ("b-release", "Zephyr release checklist."),
+        ] {
+            store
+                .upsert(
+                    &Document {
+                        source: "test".into(),
+                        source_id: id.into(),
+                        title: id.into(),
+                        content: content.into(),
+                        uri: None,
+                        updated_at: Utc::now(),
+                        project: "demo".into(),
+                        acl: Vec::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                    &[(content.into(), vec![1.0, 0.0])],
+                )
+                .unwrap();
+        }
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder);
+        let outcome =
+            retrieve_scoped_with_status(&store, &embedder, "zephyr", None, None, 5, &["*".into()])
+                .await
+                .unwrap();
+        assert_eq!(outcome.mode, RetrievalMode::LexicalFallback);
+        assert_eq!(outcome.evidence.len(), 1, "unrelated rows have no match");
+        assert_eq!(outcome.evidence[0].source_id, "b-release");
     }
 }

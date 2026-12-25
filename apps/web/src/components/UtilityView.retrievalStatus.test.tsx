@@ -16,12 +16,12 @@ for (const mode of ['rerank-fallback', 'lexical-fallback', 'incomplete'] as cons
       cached: false,
       latency_ms: 20,
       warnings: [
-        'local model reranking unavailable; using retrieved ordering',
+        'local model reranking unavailable; using local heuristic reranking',
         'Planner unavailable; using the original question.',
       ],
       degradation: {
         code: mode === 'rerank-fallback' ? 'reranker_unavailable' : 'answer_degraded',
-        detail: 'local model reranking unavailable; using retrieved ordering',
+        detail: 'local model reranking unavailable; using local heuristic reranking',
       },
       retrieval_mode: mode,
       retrieval_degraded: true,
@@ -51,7 +51,7 @@ for (const mode of ['rerank-fallback', 'lexical-fallback', 'incomplete'] as cons
     expect(await screen.findByText(friendly)).toBeTruthy()
     expect(screen.getAllByText(friendly)).toHaveLength(1)
     expect(
-      screen.queryByText('local model reranking unavailable; using retrieved ordering')
+      screen.queryByText('local model reranking unavailable; using local heuristic reranking')
     ).toBeNull()
     expect(screen.getByText('Planner unavailable; using the original question.')).toBeTruthy()
     expect(

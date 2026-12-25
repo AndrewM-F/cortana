@@ -21,6 +21,10 @@ _ACTIVITY_LIMIT = 10_000
 _NOTES_LIMIT = 500
 _DIFF_LIMIT = 200
 _PAGE_SIZE = 25
+# Reading every item's notes takes minutes, and people keep working meanwhile.
+# In this order an edit moves nothing and new items join at the end, so pages
+# neither repeat an item nor skip one.
+_STABLE_ORDER = {"order_by": "created_at", "sort": "asc"}
 
 
 def fetch(
@@ -81,7 +85,7 @@ def _documents(
         remote = f"{_ORIGIN}/{quote(repository, safe='/')}"
         for kind, endpoint in (("issue", "issues"), ("merge_request", "merge_requests")):
             path = f"/projects/{project_id}/{endpoint}"
-            entries = _pages(client, token, path, state="all", scope="all", order_by="updated_at")
+            entries = _pages(client, token, path, state="all", scope="all", **_STABLE_ORDER)
             seen: set[int] = set()
             for entry in entries:
                 iid = _identifier(entry.get("iid"))
@@ -122,7 +126,7 @@ def _documents(
                     project=project,
                     metadata=fields,
                 )
-                notes = _pages(client, token, f"{entry_path}/notes", order_by="updated_at")
+                notes = _pages(client, token, f"{entry_path}/notes", **_STABLE_ORDER)
                 seen_notes: set[int] = set()
                 for note in notes:
                     note_id = _identifier(note.get("id"))

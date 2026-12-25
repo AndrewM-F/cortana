@@ -126,7 +126,11 @@ pub fn filesystem_plan_with_options(
         let Some(limit) = file_size_limit(entry.path()) else {
             continue;
         };
-        let bytes = entry.metadata()?.len();
+        let bytes = match entry.path().metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) if file_was_removed(entry.path(), &error) => continue,
+            Err(error) => return Err(error.into()),
+        };
         if bytes == 0 || bytes > limit {
             continue;
         }
@@ -252,14 +256,23 @@ fn filesystem_document(
     let Some(limit) = file_size_limit(path) else {
         return Ok(None);
     };
-    let metadata = path.metadata()?;
+    let metadata = match path.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if file_was_removed(path, &error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     if metadata.len() > limit {
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .with_context(|| format!("failed to read filesystem document {}", path.display()))?;
+    match std::fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes)) {
+        Ok(_) => {}
+        Err(error) if file_was_removed(path, &error) => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read filesystem document {}", path.display()));
+        }
+    }
     if bytes.len() as u64 > limit {
         return Ok(None);
     }
@@ -362,6 +375,13 @@ fn filesystem_document(
         acl: Vec::new(),
         metadata: document_metadata,
     }))
+}
+
+/// Whether a file listed by the walk was deleted or renamed before it was
+/// read. When its folder is gone as well the source itself may be out of
+/// reach, and that stays an error.
+fn file_was_removed(path: &Path, error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir)
 }
 
 fn is_excluded(path: &Path, root: &Path, excludes: &[String]) -> bool {
@@ -757,5 +777,39 @@ mod tests {
         assert!(uri.starts_with("cortana://filesystem/"));
         assert!(uri.ends_with("/notes%20%23%20draft.md"));
         assert!(!uri.contains(directory.path().to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn a_file_removed_during_the_walk_does_not_fail_the_source() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let folder = root.path().join("notes");
+        std::fs::create_dir(&folder).expect("folder");
+        for name in ["a.md", "b.md", "c.md"] {
+            std::fs::write(folder.join(name), "ordinary note").expect("note");
+        }
+        let walk = || {
+            filesystem_document_iter_with_options(root.path(), "notes", "work", &[], true)
+                .expect("documents")
+        };
+        let mut documents = walk();
+        let first = documents.next().expect("first note").expect("readable");
+        for name in ["a.md", "b.md", "c.md"] {
+            if !first.source_id.ends_with(name) {
+                std::fs::remove_file(folder.join(name)).expect("remove");
+            }
+        }
+        assert_eq!(
+            documents.collect::<Result<Vec<_>>>().expect("walk").len(),
+            0
+        );
+
+        std::fs::write(folder.join("d.md"), "ordinary note").expect("note");
+        let mut documents = walk();
+        documents.next().expect("first note").expect("readable");
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert!(
+            documents.any(|document| document.is_err()),
+            "a source that became unreachable must not look empty"
+        );
     }
 }

@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../test/render'
 import { createSignal, createStore, flush } from 'solid-js'
 
 import KnowledgeGraphView from './KnowledgeGraphView'
@@ -428,5 +428,86 @@ test('filters retrieved evidence when graph data is unavailable', async () => {
   fireEvent.input(input, { target: { value: '' } })
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Open evidence: Alpha notes' })).toBeTruthy()
+  )
+})
+
+const plainViewProps = {
+  graphLoading: false,
+  graphAppendLoading: false,
+  graphError: '',
+  evidence: [],
+  onSelectDocument: () => {},
+  graphFocused: false,
+  graphEdgeKind: 'all',
+  graphOrigin: 'all',
+  graphCanGoBack: false,
+  graphCanGoForward: false,
+  graphMinConfidence: null,
+} satisfies Omit<Parameters<typeof KnowledgeGraphView>[0], 'graph'>
+
+test('the map summary counts the links between the nodes a filter leaves', async () => {
+  const graph = graphWithEdges([
+    makeEdge('node-00', 'node-01'),
+    makeEdge('node-01', 'node-02'),
+    makeEdge('node-10', 'node-11'),
+  ])
+  render(() => <KnowledgeGraphView {...plainViewProps} graph={graph} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Map layout' }))
+  await waitFor(() =>
+    expect(screen.getByRole('status').textContent).toContain('12 nodes · 3 links')
+  )
+  const search = screen.getByRole('searchbox', { name: 'Filter graph nodes' })
+  fireEvent.input(search, { target: { value: 'node 1' } })
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('2 nodes · 1 link'))
+  fireEvent.input(search, { target: { value: 'no such node' } })
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('0 nodes · 0 links'))
+})
+
+test('a selected node lists all of its links when its neighbours sit outside the window', async () => {
+  const base = graphWithEdges([makeEdge('node-00', 'node-20'), makeEdge('node-20', 'node-21')])
+  const graph: BrainGraphPage = {
+    ...base,
+    nodes: Array.from({ length: 30 }, (_, index) => ({
+      ...base.nodes[0]!,
+      id: `node-${String(index).padStart(2, '0')}`,
+      label: `Node ${String(index).padStart(2, '0')}`,
+      document_id: `document-${index}`,
+    })),
+  }
+  render(() => <KnowledgeGraphView {...plainViewProps} graph={graph} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Show more nodes' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Open document: Node 20' }))
+  // Shrinks the window back to twelve nodes; node 20 stays selected.
+  fireEvent.click(screen.getByRole('button', { name: 'Documents' }))
+  const panel = await screen.findByRole('complementary', { name: 'Selected graph node' })
+  expect(within(panel).getByText('Node 20')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Open document: Node 20' })).toBeNull()
+  expect(within(panel).getAllByRole('listitem')).toHaveLength(2)
+})
+
+test('loading another page also shows more nodes in the orbit window', async () => {
+  const base = graphWithEdges([])
+  const page = (count: number): BrainGraphPage => ({
+    ...base,
+    next_cursor: 'next',
+    nodes: Array.from({ length: count }, (_, index) => ({
+      ...base.nodes[0]!,
+      id: `node-${index}`,
+      label: `Node ${index}`,
+      document_id: `document-${index}`,
+    })),
+  })
+  const [graph, setGraph] = createSignal(page(50))
+  render(() => (
+    <KnowledgeGraphView
+      {...plainViewProps}
+      graph={graph()}
+      onLoadMore={() => setGraph(page(100))}
+    />
+  ))
+  expect(screen.getByRole('status').textContent).toContain('Showing 12 of 50 documents')
+  fireEvent.click(screen.getByRole('button', { name: 'Load more nodes' }))
+  await waitFor(() =>
+    expect(screen.getByRole('status').textContent).toContain('Showing 24 of 100 documents')
   )
 })

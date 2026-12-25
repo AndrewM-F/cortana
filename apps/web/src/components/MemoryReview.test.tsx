@@ -687,3 +687,193 @@ test('terminal candidates show stored outcome without reclassification or action
   ).toBeNull()
   expect(classifications).toBe(0)
 })
+
+const pendingCandidate = (id: string, title = id) => ({ ...candidate, id, title })
+
+function renderConfirmed(ui: () => ReturnType<typeof MemoryReview>) {
+  return render(() => <SettingsConfirmProvider>{ui()}</SettingsConfirmProvider>)
+}
+
+test('an approval the runtime could not store is not reported as recorded', async () => {
+  for (const status of ['dead-letter', 'retry', 'rejected']) {
+    const api = client()
+    api.act = () =>
+      Promise.resolve({
+        status,
+        memory_id: null,
+        decision: {
+          decision: 'auto-retain',
+          classification: 'new',
+          reason_code: 'low-risk',
+          explanation: '',
+        },
+      })
+    renderConfirmed(() => <MemoryReview refreshDelayMs={0} client={api} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve canonical memory' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }))
+    expect(
+      await screen.findByText(
+        '1 of 1 candidate(s) not stored; canonical memory did not change for those records.'
+      )
+    ).toBeTruthy()
+    expect(screen.queryByText(/approve recorded/)).toBeNull()
+    cleanup()
+  }
+})
+
+test('a bulk action finishes and refreshes the queue when the search changes meanwhile', async () => {
+  const api = client()
+  const done = new Set<string>()
+  const all = ['one', 'two', 'three'].map((id) => pendingCandidate(id))
+  const rejected = new Map(all.map(({ id }) => [id, pendingCandidate(id)]))
+  for (const item of rejected.values()) item.status = 'cancelled'
+  api.listCandidates = () =>
+    Promise.resolve(all.map((item) => (done.has(item.id) ? rejected.get(item.id)! : item)))
+  const release: Array<() => void> = []
+  api.act = (id) =>
+    new Promise((resolve) =>
+      release.push(() => {
+        done.add(id)
+        resolve({ status: 'cancelled', updated: true })
+      })
+    )
+  renderConfirmed(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  for (const { title } of all)
+    fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${title}` }))
+  fireEvent.click(screen.getByRole('button', { name: 'Reject selected' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue' }))
+  await waitFor(() => expect(release).toHaveLength(1))
+  fireEvent.input(screen.getByRole('searchbox', { name: 'Search memory candidates' }), {
+    target: { value: 'o' },
+  })
+  await waitFor(() =>
+    expect(isActionDisabled(screen.getByRole('button', { name: 'Refresh' }))).toBe(true)
+  )
+  release[0]!()
+  await waitFor(() => expect(release).toHaveLength(2))
+  release[1]!()
+  await waitFor(() => expect(release).toHaveLength(3))
+  release[2]!()
+  expect(await screen.findByText('reject recorded for 3 candidate(s).')).toBeTruthy()
+  await waitFor(() =>
+    expect(screen.getAllByRole('button', { name: /, rejected$/ })).toHaveLength(3)
+  )
+})
+
+test('a search typed right after an approval still brings in the new canonical memory', async () => {
+  const api = client()
+  api.forget = () => Promise.resolve()
+  let approved = false
+  let finishExport!: () => void
+  const { listCanonical } = api
+  api.act = () => {
+    approved = true
+    return Promise.resolve({ status: 'accepted', memory_id: 'memory-2' })
+  }
+  let exportsHeld = 0
+  api.listCanonical = async (project) => {
+    const page = await listCanonical(project)
+    if (!approved) return page
+    if (exportsHeld++ === 0) await new Promise<void>((resolve) => (finishExport = resolve))
+    return {
+      ...page,
+      memories: [...page.memories, { ...page.memories[0]!, id: 'memory-2', title: 'Newly stored' }],
+    }
+  }
+  renderConfirmed(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve canonical memory' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue' }))
+  await waitFor(() => expect(finishExport).toBeDefined())
+  fireEvent.input(screen.getByRole('searchbox', { name: 'Search memory candidates' }), {
+    target: { value: 'release' },
+  })
+  finishExport()
+  expect(await screen.findByRole('checkbox', { name: 'Select memory Newly stored' })).toBeTruthy()
+})
+
+test('a refresh drops selections whose rows are gone', async () => {
+  const api = client()
+  let queue = [pendingCandidate('one'), pendingCandidate('two')]
+  api.listCandidates = () => Promise.resolve(queue)
+  let memories = await api.listCanonical().then((page) => page.memories)
+  memories = [...memories, { ...memories[0]!, id: 'memory-2', title: 'Second memory' }]
+  api.listCanonical = () => Promise.resolve({ memories, truncated: false })
+  api.forget = () => Promise.resolve()
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Select one' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Select two' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Select memory Release preference' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Select memory Second memory' }))
+  expect(screen.getByText('2/25 selected')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Forget selected (2)' })).toBeTruthy()
+  queue = [queue[1]!]
+  memories = [memories[1]!]
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  expect(await screen.findByText('1/25 selected')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Forget selected (1)' })).toBeTruthy()
+})
+
+test('choosing another candidate leaves the edit form of the previous one', async () => {
+  const api = client()
+  api.listCandidates = () =>
+    Promise.resolve([pendingCandidate('one'), { ...pendingCandidate('two'), status: 'accepted' }])
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit and approve' }))
+  expect(screen.getByRole('textbox', { name: 'Proposed title' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /^two, / }))
+  await waitFor(() => expect(screen.getByRole('heading', { name: 'two' })).toBeTruthy())
+  expect(screen.queryByRole('textbox', { name: 'Proposed title' })).toBeNull()
+})
+
+test('a refresh that started before a pause does not undo it', async () => {
+  const api = client()
+  render(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  await waitFor(() =>
+    expect(isActionDisabled(screen.getByRole('button', { name: 'Pause consolidation' }))).toBe(
+      false
+    )
+  )
+  let finish!: (state: { paused: boolean; canControl: boolean }) => void
+  api.getConsolidationState = () => new Promise((resolve) => (finish = resolve))
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  await waitFor(() => expect(finish).toBeDefined())
+  fireEvent.click(screen.getByRole('button', { name: 'Pause consolidation' }))
+  await screen.findByRole('button', { name: 'Resume consolidation' })
+  finish({ paused: false, canControl: true })
+  await waitFor(() =>
+    expect(isActionDisabled(screen.getByRole('button', { name: 'Refresh' }))).toBe(false)
+  )
+  expect(screen.getByRole('button', { name: 'Resume consolidation' })).toBeTruthy()
+})
+
+test('a bulk forget finishes when the search changes meanwhile', async () => {
+  const api = client()
+  const [base] = (await api.listCanonical()).memories
+  let memories = [
+    { ...base!, id: 'one', title: 'one' },
+    { ...base!, id: 'two', title: 'two' },
+  ]
+  api.listCanonical = () => Promise.resolve({ memories, truncated: false })
+  const release: Array<() => void> = []
+  api.forget = (id) =>
+    new Promise((resolve) =>
+      release.push(() => {
+        memories = memories.filter((memory) => memory.id !== id)
+        resolve()
+      })
+    )
+  renderConfirmed(() => <MemoryReview refreshDelayMs={0} client={api} />)
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Select memory one' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Select memory two' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Forget selected (2)' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue' }))
+  await waitFor(() => expect(release).toHaveLength(1))
+  fireEvent.input(screen.getByRole('searchbox', { name: 'Search memory candidates' }), {
+    target: { value: 'release' },
+  })
+  release[0]!()
+  await waitFor(() => expect(release).toHaveLength(2))
+  release[1]!()
+  expect(await screen.findByText('2 of 2 memories forgotten.')).toBeTruthy()
+  expect(screen.queryByRole('checkbox', { name: 'Select memory one' })).toBeNull()
+})

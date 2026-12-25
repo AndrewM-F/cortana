@@ -1,3 +1,4 @@
+import { errorMessage } from './lib/errorMessage'
 import { createEffect, createMemo, createSignal, createStore, reconcile } from 'solid-js'
 
 import { getDesktopSourceJobs, getDesktopSourceValidation, isDesktopApp } from './api/api'
@@ -255,7 +256,7 @@ export function useSourceJobs() {
           // preserve remembered jobs, but tell the operator that the snapshot
           // may be stale and expose the same explicit retry action used by the
           // active poller.
-          setError(caught instanceof Error ? caught.message : 'Source job history unavailable')
+          setError(errorMessage(caught, 'Source job history unavailable'))
         })
       return () => {
         owner.disposed = true

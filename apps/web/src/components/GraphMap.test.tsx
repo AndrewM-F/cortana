@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
+import { createSignal, flush } from 'solid-js'
 
 import GraphMap from './GraphMap'
 import KnowledgeGraphView from './KnowledgeGraphView'
@@ -133,3 +134,115 @@ test('a click on a node selects it and a drag pans instead', async () => {
     rect.mockRestore()
   }
 })
+
+test('a press the system cancels does not select the node under it', async () => {
+  const rect = sizeCanvas(400, 300)
+  try {
+    const selected: string[] = []
+    render(() => (
+      <GraphMap
+        nodes={[documentNode(1)]}
+        edges={[]}
+        selectedId={null}
+        onSelect={(node) => selected.push(node.id)}
+      />
+    ))
+    const canvas = document.querySelector('canvas')!
+    await waitFor(() => expect(canvas.width).toBeGreaterThan(0))
+    fireEvent.pointerDown(canvas, { pointerId: 1, clientX: 200, clientY: 150 })
+    fireEvent.pointerCancel(canvas, { pointerId: 1, clientX: 200, clientY: 150 })
+    expect(selected).toEqual([])
+    // The next press still works.
+    fireEvent.pointerDown(canvas, { pointerId: 2, clientX: 200, clientY: 150 })
+    fireEvent.pointerUp(canvas, { pointerId: 2, clientX: 200, clientY: 150 })
+    expect(selected).toEqual(['doc-1'])
+  } finally {
+    rect.mockRestore()
+  }
+})
+
+test('a panned map brings a completely different node set back into view', async () => {
+  const rect = sizeCanvas(400, 300)
+  try {
+    const selected: string[] = []
+    const [nodes, setNodes] = createSignal([documentNode(1)])
+    render(() => (
+      <GraphMap
+        nodes={nodes()}
+        edges={[]}
+        selectedId={null}
+        onSelect={(node) => selected.push(node.id)}
+      />
+    ))
+    const canvas = document.querySelector('canvas')!
+    await waitFor(() => expect(canvas.width).toBeGreaterThan(0))
+    fireEvent.pointerDown(canvas, { pointerId: 1, clientX: 20, clientY: 150 })
+    fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 5000, clientY: 150 })
+    fireEvent.pointerUp(canvas, { pointerId: 1, clientX: 5000, clientY: 150 })
+    setNodes([documentNode(2)])
+    flush()
+    fireEvent.pointerDown(canvas, { pointerId: 2, clientX: 200, clientY: 150 })
+    fireEvent.pointerUp(canvas, { pointerId: 2, clientX: 200, clientY: 150 })
+    expect(selected).toEqual(['doc-2'])
+  } finally {
+    rect.mockRestore()
+  }
+})
+
+test('with reduced motion the map draws the settled layout, not its way there', async () => {
+  const rect = sizeCanvas(400, 300)
+  // Without a worker the layout advances a few ticks per frame, so 1500 nodes
+  // take many frames to settle.
+  const worker = globalThis.Worker
+  Reflect.deleteProperty(globalThis, 'Worker')
+  const media = spyOn(window, 'matchMedia').mockImplementation(
+    (query) =>
+      ({
+        matches: query.includes('prefers-reduced-motion'),
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }) as unknown as MediaQueryList
+  )
+  // Where the first link starts, once per draw.
+  const layouts = new Set<string>()
+  let drawing = false
+  const context = new Proxy({} as Record<string, unknown>, {
+    get: (_target, name) => {
+      if (name === 'clearRect') return () => (drawing = true)
+      if (name !== 'moveTo') return () => {}
+      return (x: number, y: number) => {
+        if (drawing) layouts.add(`${x},${y}`)
+        drawing = false
+      }
+    },
+    set: () => true,
+  })
+  const getContext = spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+    (() => context) as unknown as HTMLCanvasElement['getContext']
+  )
+  try {
+    const graph = pagedGraph(1500)
+    render(() => (
+      <GraphMap nodes={graph.nodes} edges={graph.edges} selectedId={null} onSelect={() => {}} />
+    ))
+    let seen = -1
+    await waitFor(
+      () => {
+        const before = seen
+        seen = layouts.size
+        expect(seen).toBe(before)
+      },
+      { timeout: 20_000, interval: 1_000 }
+    )
+    // The seeded positions, the first frame's, then the settled ones.
+    expect(layouts.size).toBeGreaterThan(1)
+    expect(layouts.size).toBeLessThanOrEqual(3)
+  } finally {
+    cleanup()
+    getContext.mockRestore()
+    media.mockRestore()
+    globalThis.Worker = worker
+    rect.mockRestore()
+  }
+}, 30_000)

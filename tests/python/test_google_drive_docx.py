@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import sqlite3
 import sys
 import types
 import zipfile
@@ -182,3 +184,64 @@ def test_drive_pdf_parser_receives_the_open_download_handle(
     assert str(result) == "PDF fixture"
     assert len(parser_streams) == 1
     assert extraction_streams == parser_streams
+
+
+def test_docx_words_split_across_runs_stay_whole(tmp_path: Path) -> None:
+    # Word starts a new run at any formatting, spelling or revision boundary,
+    # which is often in the middle of a word.
+    path = tmp_path / "runs.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            "<document xmlns='urn:word'><body>"
+            "<p><pPr><tabs><tab val='left' pos='720'/></tabs></pPr>"
+            "<r><t>Kuber</t></r><r><t>netes roll</t></r><r><t>out </t></r><r><t>plan</t></r></p>"
+            "<p><r><t>Owner</t><tab/><t>Ada</t><br/><t>Due</t></r></p>"
+            "</body></document>",
+        )
+
+    result = google._extract_docx_text(str(path))
+
+    assert result.splitlines() == ["Kubernetes rollout plan", "", "Owner\tAda", "Due"]
+
+
+def test_docx_text_cached_with_split_words_is_downloaded_again(tmp_path: Path) -> None:
+    token = tmp_path / "token.json"
+    token.write_text('{"token":"fixture-access"}', encoding="utf-8")
+    token.chmod(0o600)
+    cache = tmp_path / "cache"
+    downloads: list[str] = []
+    files = [
+        {"id": "word", "mimeType": google.DOCX_MIME_TYPE, "modifiedTime": "2026-07-29T12:00:00Z"},
+        {"id": "note", "mimeType": "text/plain", "modifiedTime": "2026-07-29T12:00:00Z"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/startPageToken"):
+            return httpx.Response(200, json={"startPageToken": "1"}, request=request)
+        if path.endswith("/changes"):
+            return httpx.Response(
+                200, json={"changes": [], "newStartPageToken": "2"}, request=request
+            )
+        if path == "/drive/v3/files":
+            return httpx.Response(200, json={"files": files}, request=request)
+        downloads.append(path.rsplit("/", 1)[-1])
+        body = make_docx() if path.endswith("/word") else b"plain"
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        list(google.fetch_drive(token, "work", client=client, cache_dir=cache))
+        with contextlib.closing(sqlite3.connect(cache / "drive.sqlite3")) as database, database:
+            # What an earlier version stored.
+            database.execute("UPDATE files SET body='Dri ve fixture' WHERE id='word'")
+            database.execute("PRAGMA user_version=0")
+        downloads.clear()
+        repaired = list(google.fetch_drive(token, "work", client=client, cache_dir=cache))
+        assert downloads == ["word"]
+        assert {document.source_id: document.content for document in repaired} == {
+            "word": "Drive fixture",
+            "note": "plain",
+        }
+        list(google.fetch_drive(token, "work", client=client, cache_dir=cache))
+        assert downloads == ["word"]

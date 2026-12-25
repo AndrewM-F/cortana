@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::config::{EmbeddingConfig, validate_provider_base_url};
+use crate::config::{EmbeddingConfig, provider_client_builder, validate_provider_base_url};
 use crate::store::Store;
 
 const MAX_EMBEDDING_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -186,20 +186,21 @@ impl CachedEmbedder {
     }
 
     /// Cache a provider batch on the blocking pool and return the vectors the
-    /// cache selected, or `None` when another writer held SQLite's lock. The
-    /// LRU bound is enforced every `prune_interval` new rows rather than after
+    /// cache selected, or `None` when they could not be cached: another writer
+    /// held SQLite's lock, or the write failed (a full disk). The provider's
+    /// vectors are good either way, so neither is an error. The LRU bound is enforced every `prune_interval` new rows rather than after
     /// every miss: each prune counts the whole cache table.
     async fn store_vectors(
         &self,
         fingerprint: &str,
         pairs: Vec<(String, Vec<f32>)>,
         expected_dimension: Option<usize>,
-    ) -> Result<Option<Vec<Vec<f32>>>> {
+    ) -> Option<Vec<Vec<f32>>> {
         let store = self.store.clone();
         let fingerprint = fingerprint.to_string();
         let max_entries = self.max_entries;
         let unpruned = self.unpruned.clone();
-        crate::retrieval::run_blocking(move || {
+        let stored = crate::retrieval::run_blocking(move || {
             let input = pairs
                 .iter()
                 .map(|(text, vector)| (text.as_str(), vector.as_slice()))
@@ -219,7 +220,20 @@ impl CachedEmbedder {
             }
             Ok(selected)
         })
-        .await
+        .await;
+        match stored {
+            Ok(Some(selected)) => Some(selected),
+            Ok(None) => {
+                tracing::warn!(
+                    "embedding cache write skipped because another index writer is active"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "embedding cache write failed; using uncached vectors");
+                None
+            }
+        }
     }
 
     async fn embed_single_cached(&self, text: &str) -> Result<Vec<f32>> {
@@ -247,31 +261,18 @@ impl CachedEmbedder {
 
             let result = async {
                 let vectors = self.inner.embed(&[text.to_string()]).await?;
-                validate_embedding_batch(
-                    &vectors,
-                    1,
-                    expected_dimension,
-                    "provider",
-                )?;
+                validate_embedding_batch(&vectors, 1, expected_dimension, "provider")?;
                 let mut vector = vectors.into_iter().next().context("validated vector")?;
-                if self.max_entries > 0 {
-                    match self
+                if self.max_entries > 0
+                    && let Some(mut selected) = self
                         .store_vectors(
                             &fingerprint,
                             vec![(text.to_string(), vector.clone())],
                             expected_dimension,
                         )
-                        .await?
-                    {
-                        Some(mut selected) => {
-                            vector = selected.pop().context("cache write returned no vector")?;
-                        }
-                        None => {
-                            tracing::warn!(
-                                "embedding cache write skipped because another index writer is active"
-                            );
-                        }
-                    }
+                        .await
+                {
+                    vector = selected.pop().context("cache write returned no vector")?;
                 }
                 Ok(vector)
             }
@@ -353,44 +354,33 @@ impl CachedEmbedder {
                 .map(|(text, _)| text.clone())
                 .collect::<Vec<_>>();
             let leader_result = async {
-                let result: Result<Vec<(String, Vec<f32>)>> = match self
-                    .inner
-                    .embed(&leader_texts)
-                    .await
-                {
-                    Ok(vectors) => {
-                        validate_embedding_batch(
-                            &vectors,
-                            leader_texts.len(),
-                            expected_dimension,
-                            "provider",
-                        )?;
-                        let mut pairs = leader_texts
-                            .iter()
-                            .cloned()
-                            .zip(vectors)
-                            .collect::<Vec<_>>();
-                        if self.max_entries > 0 {
-                            match self
-                                .store_vectors(&fingerprint, pairs.clone(), expected_dimension)
-                                .await?
+                let result: Result<Vec<(String, Vec<f32>)>> =
+                    match self.inner.embed(&leader_texts).await {
+                        Ok(vectors) => {
+                            validate_embedding_batch(
+                                &vectors,
+                                leader_texts.len(),
+                                expected_dimension,
+                                "provider",
+                            )?;
+                            let mut pairs = leader_texts
+                                .iter()
+                                .cloned()
+                                .zip(vectors)
+                                .collect::<Vec<_>>();
+                            if self.max_entries > 0
+                                && let Some(selected) = self
+                                    .store_vectors(&fingerprint, pairs.clone(), expected_dimension)
+                                    .await
                             {
-                                Some(selected) => {
-                                    for ((_, vector), cached) in pairs.iter_mut().zip(selected) {
-                                        *vector = cached;
-                                    }
-                                }
-                                None => {
-                                    tracing::warn!(
-                                        "embedding cache write skipped because another index writer is active"
-                                    );
+                                for ((_, vector), cached) in pairs.iter_mut().zip(selected) {
+                                    *vector = cached;
                                 }
                             }
+                            Ok(pairs)
                         }
-                        Ok(pairs)
-                    }
-                    Err(error) => Err(error),
-                };
+                        Err(error) => Err(error),
+                    };
                 result
             };
             let finish_leaders = async {
@@ -470,7 +460,7 @@ impl OpenAiEmbedder {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let client = Client::builder()
+        let client = provider_client_builder(&self.config.base_url)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(
                 self.config.request_timeout_seconds.max(1),
@@ -495,6 +485,7 @@ struct EmbedResponse {
 
 #[derive(Deserialize)]
 struct EmbedItem {
+    index: Option<usize>,
     embedding: Vec<f32>,
 }
 
@@ -503,7 +494,7 @@ impl Embedder for OpenAiEmbedder {
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
         let url = format!("{}/embeddings", self.config.base_url.trim_end_matches('/'));
         let client = self.client()?;
-        let mut response = None;
+        let mut body = None;
         for attempt in 0..8 {
             let mut request = client.post(&url).json(&EmbedRequest {
                 model: &self.config.model,
@@ -522,8 +513,8 @@ impl Embedder for OpenAiEmbedder {
                                 attempt = attempt + 1,
                                 "embedding provider retry delay exceeds the per-retry budget"
                             );
-                            response = Some(candidate);
-                            break;
+                            candidate.error_for_status()?;
+                            bail!("embedding provider retry delay exceeds the per-retry budget");
                         }
                     };
                     tracing::warn!(
@@ -535,8 +526,24 @@ impl Embedder for OpenAiEmbedder {
                     tokio::time::sleep(delay).await;
                 }
                 Ok(candidate) => {
-                    response = Some(candidate);
-                    break;
+                    match read_embedding_body(candidate.error_for_status()?).await? {
+                        Ok(bytes) => {
+                            body = Some(bytes);
+                            break;
+                        }
+                        // The connection dropped after the headers: the same
+                        // transport failure as below, just later.
+                        Err(_) if attempt < 7 => {
+                            let delay = exponential_delay(attempt);
+                            tracing::warn!(
+                                attempt = attempt + 1,
+                                delay_ms = delay.as_millis(),
+                                "embedding provider response was cut off; retrying"
+                            );
+                            tokio::time::sleep(delay).await;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 // A provider can close an HTTP/2 or keep-alive connection after
                 // accepting the request but before completing its response. Reqwest
@@ -559,27 +566,19 @@ impl Embedder for OpenAiEmbedder {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut response = response
-            .context("embedding provider did not return a response after bounded retries")?
-            .error_for_status()?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_EMBEDDING_RESPONSE_BYTES as u64)
-        {
-            bail!(
-                "embedding provider response exceeded the {MAX_EMBEDDING_RESPONSE_BYTES} byte safety limit"
-            );
+        let body =
+            body.context("embedding provider did not return a response after bounded retries")?;
+        let mut vectors = serde_json::from_slice::<EmbedResponse>(&body)?.data;
+        // Each item names the input it belongs to; the list may arrive in
+        // another order. Servers that do not number their items keep theirs.
+        let numbered = vectors
+            .iter()
+            .filter_map(|item| item.index)
+            .filter(|index| *index < vectors.len())
+            .collect::<std::collections::HashSet<_>>();
+        if numbered.len() == vectors.len() {
+            vectors.sort_by_key(|item| item.index);
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len().saturating_add(chunk.len()) > MAX_EMBEDDING_RESPONSE_BYTES {
-                bail!(
-                    "embedding provider response exceeded the {MAX_EMBEDDING_RESPONSE_BYTES} byte safety limit"
-                );
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let vectors = serde_json::from_slice::<EmbedResponse>(&body)?.data;
         if vectors.len() != input.len()
             || vectors
                 .iter()
@@ -610,6 +609,36 @@ impl Embedder for OpenAiEmbedder {
 
     fn request_concurrency(&self) -> usize {
         self.config.request_concurrency.max(1)
+    }
+}
+
+/// Read a bounded response body. The inner error is a transport failure the
+/// caller may retry; the outer one is final.
+async fn read_embedding_body(
+    mut response: reqwest::Response,
+) -> Result<std::result::Result<Vec<u8>, reqwest::Error>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_EMBEDDING_RESPONSE_BYTES as u64)
+    {
+        bail!(
+            "embedding provider response exceeded the {MAX_EMBEDDING_RESPONSE_BYTES} byte safety limit"
+        );
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > MAX_EMBEDDING_RESPONSE_BYTES {
+                    bail!(
+                        "embedding provider response exceeded the {MAX_EMBEDDING_RESPONSE_BYTES} byte safety limit"
+                    );
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(Ok(body)),
+            Err(error) => return Ok(Err(error)),
+        }
     }
 }
 
@@ -754,6 +783,62 @@ mod tests {
     use tokio::sync::{Barrier, Notify};
 
     use super::*;
+
+    #[tokio::test]
+    async fn local_models_are_reached_past_a_configured_proxy() {
+        use crate::answer::{LanguageModel, OpenAiLanguageModel};
+
+        if std::env::var_os("CORTANA_TEST_MODEL_PROXY").is_none() {
+            // The proxy variables are process-wide: check them in a child.
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "embed::tests::local_models_are_reached_past_a_configured_proxy",
+                ])
+                .env("CORTANA_TEST_MODEL_PROXY", "1")
+                .env("HTTP_PROXY", "http://127.0.0.1:9")
+                .env("http_proxy", "http://127.0.0.1:9")
+                .env("NO_PROXY", "")
+                .env("no_proxy", "")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(|| async { Json(serde_json::json!({"data": [{"embedding": [1.0, 0.0]}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    Json(serde_json::json!({"choices": [{"message": {"content": "hello"}}]}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let query = crate::config::QueryConfig {
+            base_url: base_url.clone(),
+            ..Default::default()
+        };
+        let model = OpenAiLanguageModel::new(&query, None).unwrap();
+        assert_eq!(model.complete("", "", 8, "test").await.unwrap(), "hello");
+        let config = EmbeddingConfig {
+            base_url,
+            dimension: 2,
+            ..Default::default()
+        };
+        let embedder = OpenAiEmbedder::new(config, None).unwrap();
+        let vectors = embedder.embed(&["text".into()]).await.unwrap();
+        assert_eq!(vectors, [[1.0, 0.0]]);
+    }
 
     #[test]
     fn configured_embedding_fingerprint_is_available_without_credentials_or_a_request() {
@@ -961,6 +1046,26 @@ mod tests {
             release: Notify::new(),
             first_call,
         })
+    }
+
+    #[tokio::test]
+    async fn a_cache_that_cannot_be_written_does_not_lose_the_vectors() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("store.sqlite3");
+        let store = Store::open(&path).expect("open store");
+        rusqlite::Connection::open(&path)
+            .expect("connection")
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON embedding_cache
+                 BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+            )
+            .expect("trigger");
+        let cached = CachedEmbedder::new(store, Arc::new(DeterministicEmbedder::new(8)));
+
+        let single = cached.embed(&["one".into()]).await.expect("one text");
+        assert_eq!(single.len(), 1);
+        let batch = cached.embed(&["one".into(), "two".into()]).await;
+        assert_eq!(batch.expect("two texts").len(), 2);
     }
 
     #[tokio::test]
@@ -1850,5 +1955,94 @@ mod tests {
             Some(StatusCode::TOO_MANY_REQUESTS)
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_response_cut_off_in_the_middle_is_retried() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let mut buffer = [0_u8; 1024];
+                let read = stream.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\n{\"data\": [")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+            drop(stream);
+            let app = Router::new().route(
+                "/v1/embeddings",
+                post(|| async { Json(serde_json::json!({"data": [{"embedding": [0.5]}]})) }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let embedder = OpenAiEmbedder::new(
+            EmbeddingConfig {
+                base_url: format!("http://{address}/v1"),
+                dimension: 1,
+                request_timeout_seconds: 5,
+                ..EmbeddingConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            embedder.embed(&["cut response".into()]),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(result.unwrap(), vec![vec![0.5]]);
+    }
+
+    #[tokio::test]
+    async fn vectors_follow_the_provider_index_rather_than_arrival_order() {
+        async fn embed(data: serde_json::Value) -> Vec<Vec<f32>> {
+            let app = Router::new().route(
+                "/v1/embeddings",
+                post(move || async move { Json(serde_json::json!({ "data": data })) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            OpenAiEmbedder::new(
+                EmbeddingConfig {
+                    base_url: format!("http://{address}/v1"),
+                    dimension: 1,
+                    ..EmbeddingConfig::default()
+                },
+                None,
+            )
+            .unwrap()
+            .embed(&["first".into(), "second".into()])
+            .await
+            .unwrap()
+        }
+
+        assert_eq!(
+            embed(serde_json::json!([
+                {"index": 1, "embedding": [2.0]},
+                {"index": 0, "embedding": [1.0]}
+            ]))
+            .await,
+            vec![vec![1.0], vec![2.0]]
+        );
+        // Some servers label every item 0; their arrival order is all there is.
+        assert_eq!(
+            embed(serde_json::json!([
+                {"index": 0, "embedding": [1.0]},
+                {"index": 0, "embedding": [2.0]}
+            ]))
+            .await,
+            vec![vec![1.0], vec![2.0]]
+        );
     }
 }

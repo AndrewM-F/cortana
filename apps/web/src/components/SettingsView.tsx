@@ -1,3 +1,4 @@
+import { errorMessage } from '../lib/errorMessage'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import {
@@ -50,9 +51,17 @@ import { StatusGlyph } from './settings/SettingsWorkflowShared'
 import {
   failedReadinessCheckLabels,
   jobGlyphState,
+  isOutdatedSave,
+  keepDraftEdits,
+  settingsUpdate,
   readinessCheckLabel,
 } from './settings/SettingsWorkflowUtils'
 import { useDesktopForeground } from '../lib/foreground'
+import {
+  applyWorkspaceRenames,
+  renameWorkspace,
+  type WorkspaceRenames,
+} from '../preferences/workspaceRenames'
 import {
   getDesktopInstaller,
   getDesktopInfo,
@@ -90,7 +99,6 @@ import type {
   DesktopDatabaseActionResult,
   DesktopSchedule,
   DesktopSettings,
-  DesktopSettingsUpdate,
   DesktopSourceJob,
   SourceSettings,
 } from '../types'
@@ -180,6 +188,17 @@ type Section =
   | 'advanced'
   | 'voice'
 const sectionLabel = (item: Section) => item[0].toUpperCase() + item.slice(1)
+/** Tells the shell how a service action is going, so its status outlives this view. */
+const activityReporter =
+  (props: { onServiceActivity?: (activity: DesktopServiceActivity | null) => void }) =>
+  (
+    target: string,
+    action: DesktopServiceActivity['action'],
+    status: DesktopServiceActivity['status'],
+    detail: string | null = null
+  ) =>
+    props.onServiceActivity?.({ target, action, status, detail })
+
 function SettingsViewContent(incoming: {
   /** Shell-owned settings snapshot. Standalone renders fetch their own copy. */
   desktopSettings?: DesktopSettings
@@ -231,6 +250,7 @@ function SettingsViewContent(incoming: {
     },
     incoming
   )
+  const reportActivity = activityReporter(props)
   const confirm = useSettingsConfirm()
   // The draft stays a signal: it is seeded from and compared against the
   // shell-owned desktopSettings object, and a store would write leaf edits
@@ -245,6 +265,7 @@ function SettingsViewContent(incoming: {
   const [section, setSection] = createSignal<Section>(untrack(() => props.initialSection))
   const [secretValues, setSecretValues] = createSignal<Record<string, string>>({})
   const [clearedSecrets, setClearedSecrets] = createSignal<Set<string>>(new Set())
+  const [workspaceRenames, setWorkspaceRenames] = createSignal<WorkspaceRenames>({})
   const [saving, setSaving] = createSignal(false)
   const [removingSource, setRemovingSource] = createSignal(false)
   const [error, setError] = createSignal('')
@@ -263,19 +284,18 @@ function SettingsViewContent(incoming: {
   onCleanup(() => {
     componentMounted = false
   })
-  // Track the last shell snapshot actually adopted by this draft. The shell
-  // can deliver the same prop again while a save is settling; re-applying it
-  // whenever `dirty` changes would overwrite a just-saved draft with that
-  // stale snapshot. Defer newer snapshots while dirty and adopt them once the
-  // draft is clean.
-  let appliedExternalSettings = untrack(() => props.desktopSettings)
+  // The settings the draft started from: the last ones loaded, adopted or saved.
+  let lastSaved = untrack(() => props.desktopSettings ?? null)
   const [providerModels, setProviderModels] = createSignal<ProviderModelsState[]>([])
   const [modelsLoading, setModelsLoading] = createSignal<ProviderModelKind | null>(null)
   const [modelsError, setModelsError] = createSignal<Record<ProviderModelKind, string>>({
     embedding: '',
     query: '',
   })
+  const failModels = (kind: ProviderModelKind, message: string) =>
+    setModelsError((previous) => ({ ...previous, [kind]: message }))
   const applyLoadedSettings = (next: DesktopSettings) => {
+    lastSaved = next
     setSettings(next)
     props.onLoaded?.(next)
   }
@@ -311,10 +331,12 @@ function SettingsViewContent(incoming: {
         liveProvider.provider !== captured.mode ||
         liveProvider.api_key_env !== captured.key_env
       ) {
-        setModelsError((previous) => ({
-          ...previous,
-          [kind]: 'Endpoint changed. Refresh again.',
-        }))
+        failModels(kind, 'Endpoint changed. Refresh again.')
+        return
+      }
+      if (normalizeProviderUrl(list.provider) !== captured.provider) {
+        // The desktop reads the saved provider, so an unsaved one has no list yet.
+        failModels(kind, 'Save changes first, then refresh again.')
         return
       }
       setProviderModels((existing) => [
@@ -330,10 +352,7 @@ function SettingsViewContent(incoming: {
       ])
     } catch (caught) {
       if (!componentMounted) return
-      setModelsError((previous) => ({
-        ...previous,
-        [kind]: caught instanceof Error ? caught.message : 'Unable to refresh provider models',
-      }))
+      failModels(kind, errorMessage(caught, 'Unable to refresh provider models'))
     } finally {
       if (componentMounted) setModelsLoading(null)
     }
@@ -353,25 +372,23 @@ function SettingsViewContent(incoming: {
     }
     return entry
   }
-  // `dirty` matters only while the shell supplies a snapshot: without one, a
-  // dirty change must not load the settings again.
+  /** Moves the draft onto settings saved elsewhere, keeping what was edited in it. */
+  const rebase = (next: DesktopSettings) => {
+    const draft = settings()
+    const from = lastSaved
+    lastSaved = next
+    setSettings(draft && from && dirty() ? keepDraftEdits(draft, from, next).settings : next)
+    // Whoever saved these settings told the shell that the form is clean.
+    if (dirty()) props.onDirtyChange?.(true)
+  }
   createEffect(
-    () => {
-      const external = props.desktopSettings
-      return external ? { external, dirty: dirty() } : { external: null, dirty: false }
-    },
-    ({ external, dirty: draftDirty }) => {
+    () => props.desktopSettings,
+    (external) => {
       if (external) {
-        // The shell owns the saved snapshot. Do not replace an in-progress local
-        // draft, or re-apply the same stale object when a save clears `dirty`.
-        // A new object is adopted once the draft is clean; this preserves parent
-        // updates that arrived while the operator was editing.
-        if (draftDirty || appliedExternalSettings === external) return
-        appliedExternalSettings = external
-        setSettings(external)
+        // Also the snapshot that this form itself just loaded or saved.
+        if (external !== lastSaved) rebase(external)
         return
       }
-      appliedExternalSettings = undefined
       if (!isDesktopApp) return
       void getDesktopSettings()
         .then(applyLoadedSettings)
@@ -379,9 +396,7 @@ function SettingsViewContent(incoming: {
           setError((current) =>
             current.startsWith('Source removed,')
               ? current
-              : caught instanceof Error
-                ? caught.message
-                : 'Unable to load settings'
+              : errorMessage(caught, 'Unable to load settings')
           )
         )
     }
@@ -409,46 +424,72 @@ function SettingsViewContent(incoming: {
   // reports restart_required. Success clears the pending-restart notice;
   // failure keeps it visible with an explicit recovery action instead of
   // leaving the operator guessing which service needs attention.
-  const restartServices = (next: DesktopSettings) => {
-    props.onServiceActivity?.({
-      target: 'core services',
-      action: 'restart',
-      status: 'running',
-      detail: null,
-    })
+  let latestRestart = 0
+  // Only the pending flag changes: the draft may hold edits made since the
+  // save, and the shell must learn of the restart even after Settings closed.
+  const finishRestart = () => {
+    const current = componentMounted ? lastSaved : (props.desktopSettings ?? lastSaved)
+    if (!current) return
+    const cleared = { ...current, restart_required: false }
+    lastSaved = cleared
+    setSettings((draft) => (draft ? { ...draft, restart_required: false } : draft))
+    setSaved(false)
+    // The save already reported onSaved (and its refreshes); the restart
+    // only clears the pending flag in the shell's snapshot.
+    props.onLoaded?.(cleared)
+  }
+  const restartServices = () => {
+    const restart = ++latestRestart
+    reportActivity('core services', 'restart', 'running')
     void runDesktopServicesActionAll('restart')
       .then(() => {
-        if (!componentMounted) return
-        props.onServiceActivity?.({
-          target: 'core services',
-          action: 'restart',
-          status: 'succeeded',
-          detail: null,
-        })
-        const cleared = {
-          ...next,
-          restart_required: false,
-        }
-        setSettings(cleared)
-        // The save already reported onSaved (and its refreshes); the restart
-        // only clears the pending flag in the shell's snapshot.
-        props.onLoaded?.(cleared)
-        setSaved(false)
+        // A later save started its own restart, which reports for both.
+        if (restart !== latestRestart) return null
+        reportActivity('core services', 'restart', 'succeeded')
+        finishRestart()
         return null
       })
       .catch((caught: unknown) => {
-        if (!componentMounted) return
-        props.onServiceActivity?.({
-          target: 'core services',
-          action: 'restart',
-          status: 'failed',
-          detail: caught instanceof Error ? caught.message : 'Core services restart failed',
-        })
+        if (restart !== latestRestart) return
+        reportActivity(
+          'core services',
+          'restart',
+          'failed',
+          errorMessage(caught, 'Core services restart failed')
+        )
       })
   }
-  const restartAfterSaveIfNeeded = (next: DesktopSettings) => {
-    if (!next.restart_required) return
-    restartServices(next)
+  const currentDraft = () => ({
+    settings: settings()!,
+    secretValues: secretValues(),
+    clearedSecrets: clearedSecrets(),
+    workspaceRenames: workspaceRenames(),
+  })
+  /** Shows a finished save, keeping whatever was edited while it ran. */
+  const finishSave = (next: DesktopSettings, submitted: ReturnType<typeof currentDraft>) => {
+    const draft = keepDraftEdits(settings() ?? submitted.settings, submitted.settings, next)
+    const typedSince = Object.fromEntries(
+      Object.entries(secretValues()).filter(
+        ([name, value]) => value !== submitted.secretValues[name]
+      )
+    )
+    const clearedSince = new Set(
+      Array.from(clearedSecrets()).filter((name) => !submitted.clearedSecrets.has(name))
+    )
+    const stillDirty =
+      componentMounted &&
+      (draft.edited || clearedSince.size > 0 || Object.values(typedSince).some(Boolean))
+    lastSaved = next
+    setSettings(draft.settings)
+    setSecretValues(typedSince)
+    setClearedSecrets(clearedSince)
+    setWorkspaceRenames(applyWorkspaceRenames(submitted.workspaceRenames, workspaceRenames()))
+    setSaved(!stillDirty)
+    setDirty(stillDirty)
+    props.onSaved(next)
+    // The shell takes a save for a clean form.
+    if (stillDirty) props.onDirtyChange?.(true)
+    if (next.restart_required) restartServices()
   }
   const update = (change: (draft: DesktopSettings) => DesktopSettings) => {
     if (removingSource()) return
@@ -503,9 +544,7 @@ function SettingsViewContent(incoming: {
     setError('')
     void getDesktopSettings()
       .then(applyLoadedSettings)
-      .catch((caught: unknown) =>
-        setError(caught instanceof Error ? caught.message : 'Unable to load settings')
-      )
+      .catch((caught: unknown) => setError(errorMessage(caught, 'Unable to load settings')))
   }
   const discard = async () => {
     if (!dirty() || saving() || removingSource()) return
@@ -522,12 +561,26 @@ function SettingsViewContent(incoming: {
       applyLoadedSettings(next)
       setSecretValues({})
       setClearedSecrets(new Set<string>())
+      setWorkspaceRenames({})
       setSaved(false)
       setDirty(false)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Unable to discard settings changes')
+      setError(errorMessage(caught, 'Unable to discard settings changes'))
     } finally {
       setSaving(false)
+    }
+  }
+  /** Reports a refused save, and moves the draft onto the current settings if they changed. */
+  const failSave = async (caught: unknown, fallback: string) => {
+    const message = errorMessage(caught, fallback)
+    setError(message)
+    if (!isOutdatedSave(message)) return
+    try {
+      const next = await getDesktopSettings()
+      rebase(next)
+      props.onLoaded?.(next)
+    } catch {
+      // The next save is refused as well, and reads the settings again.
     }
   }
   async function submit(event: SubmitEvent) {
@@ -543,18 +596,11 @@ function SettingsViewContent(incoming: {
     }
     setSaving(true)
     setError('')
+    const submitted = currentDraft()
     try {
       const referencedSecrets = referencedSecretNames(settings()!)
-      const payload: DesktopSettingsUpdate = {
-        workspaces: settings()!.workspaces,
-        sources: settings()!.sources,
-        auth_principals: settings()!.auth_principals,
-        embedding: settings()!.embedding,
-        query: settings()!.query,
-        memory: settings()!.memory,
-        ingestion: settings()!.ingestion,
-        runtime: settings()!.runtime,
-        secrets: [
+      const next = await saveDesktopSettings(
+        settingsUpdate(settings()!, [
           ...Object.entries(secretValues())
             .filter(
               ([name, value]) =>
@@ -570,18 +616,11 @@ function SettingsViewContent(incoming: {
               name,
               clear: true,
             })),
-        ],
-      }
-      const next = await saveDesktopSettings(payload)
-      setSettings(next)
-      setSecretValues({})
-      setClearedSecrets(new Set<string>())
-      setSaved(true)
-      setDirty(false)
-      props.onSaved(next)
-      restartAfterSaveIfNeeded(next)
+        ])
+      )
+      finishSave(next, submitted)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Unable to save settings')
+      await failSave(caught, 'Unable to save settings')
     } finally {
       setSaving(false)
     }
@@ -589,30 +628,20 @@ function SettingsViewContent(incoming: {
   async function refreshAfterSourceRemoval(): Promise<void> {
     setError('')
     let restartError: unknown
-    props.onServiceActivity?.({
-      target: 'core services',
-      action: 'restart',
-      status: 'running',
-      detail: null,
-    })
+    reportActivity('core services', 'restart', 'running')
     try {
       // Restart even if the subsequent settings read fails. The CLI has
       // committed removal and the running core holds the old inventory.
       await runDesktopServicesActionAll('restart')
-      props.onServiceActivity?.({
-        target: 'core services',
-        action: 'restart',
-        status: 'succeeded',
-        detail: null,
-      })
+      reportActivity('core services', 'restart', 'succeeded')
     } catch (caught) {
       restartError = caught
-      props.onServiceActivity?.({
-        target: 'core services',
-        action: 'restart',
-        status: 'failed',
-        detail: caught instanceof Error ? caught.message : 'Core services restart failed',
-      })
+      reportActivity(
+        'core services',
+        'restart',
+        'failed',
+        errorMessage(caught, 'Core services restart failed')
+      )
     }
     try {
       // The CLI already persisted removal. Reload instead of writing the
@@ -623,11 +652,11 @@ function SettingsViewContent(incoming: {
       setDirty(false)
       props.onSaved(next)
       if (restartError) {
-        const message = `Source removed, but service restart failed: ${restartError instanceof Error ? restartError.message : 'Open Services to retry.'}`
+        const message = `Source removed, but service restart failed: ${errorMessage(restartError, 'Open Services to retry.')}`
         setError(message)
       }
     } catch (caught) {
-      const detail = caught instanceof Error ? caught.message : 'Reopen Settings to retry.'
+      const detail = errorMessage(caught, 'Reopen Settings to retry.')
       // A stale snapshot must not become editable after committed removal.
       // The empty-state retry reads native settings before exposing the form.
       setSettings(null)
@@ -643,26 +672,13 @@ function SettingsViewContent(incoming: {
     }
     setSaving(true)
     setError('')
+    const submitted = currentDraft()
     try {
-      const next = await saveDesktopSettings({
-        workspaces: settings()!.workspaces,
-        sources,
-        auth_principals: settings()!.auth_principals,
-        embedding: settings()!.embedding,
-        query: settings()!.query,
-        memory: settings()!.memory,
-        ingestion: settings()!.ingestion,
-        runtime: settings()!.runtime,
-        secrets: [],
-      })
-      setSettings(next)
-      setSaved(true)
-      setDirty(false)
-      props.onSaved(next)
-      restartAfterSaveIfNeeded(next)
+      const next = await saveDesktopSettings({ ...settingsUpdate(settings()!), sources })
+      finishSave(next, submitted)
       return next
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Unable to save the connected source')
+      await failSave(caught, 'Unable to save the connected source')
       throw caught
     } finally {
       setSaving(false)
@@ -691,16 +707,7 @@ function SettingsViewContent(incoming: {
             onDesktopInfo={props.onDesktopInfo}
             serviceActivity={props.serviceActivity}
             onServiceActivity={props.onServiceActivity}
-            onRestarted={() =>
-              setSettings((current) =>
-                current
-                  ? {
-                      ...current,
-                      restart_required: false,
-                    }
-                  : current
-              )
-            }
+            onRestarted={finishRestart}
           />
         </>
       ),
@@ -712,7 +719,14 @@ function SettingsViewContent(incoming: {
       render: () => (
         <>
           <Loading fallback={<p role="status">Loading workspace settings…</p>}>
-            <WorkspaceSection settings={settings()!} update={update} />
+            <WorkspaceSection
+              settings={settings()!}
+              update={update}
+              renames={workspaceRenames()}
+              onRename={(from, to) =>
+                setWorkspaceRenames((current) => renameWorkspace(current, from, to))
+              }
+            />
           </Loading>
         </>
       ),
@@ -830,8 +844,16 @@ function SettingsViewContent(incoming: {
               <LocalModelSetup
                 dirty={dirty() || saving()}
                 onActivated={async () => {
-                  const next = await getDesktopSettings()
-                  applyLoadedSettings({ ...next, restart_required: true })
+                  const next = { ...(await getDesktopSettings()), restart_required: true }
+                  const draft = settings()
+                  // Edits made while the models were activated stay in the form.
+                  if (!dirty() || !draft || !lastSaved) {
+                    applyLoadedSettings(next)
+                    return
+                  }
+                  setSettings(keepDraftEdits(draft, lastSaved, next).settings)
+                  lastSaved = next
+                  props.onLoaded?.(next)
                 }}
                 onOpenServices={() => setSection('services')}
               />
@@ -1071,7 +1093,7 @@ function SettingsViewContent(incoming: {
                               variant="outline"
                               size="xs"
                               type="button"
-                              onClick={() => restartServices(settings()!)}
+                              onClick={() => restartServices()}
                             >
                               <RefreshCw size={14} aria-hidden="true" /> Retry restart
                             </ActionButton>
@@ -1160,6 +1182,8 @@ function SetupGuide(incoming: {
     </Card>
   )
 }
+// A saved schedule only takes effect once it is applied, also after Services was closed.
+const [scheduleApplyPending, setScheduleApplyPending] = createSignal(false)
 function ServicesSection(incoming: {
   settings: DesktopSettings
   dirty: boolean
@@ -1174,6 +1198,7 @@ function ServicesSection(incoming: {
   onRestarted?: () => void
 }) {
   const props = incoming
+  const reportActivity = activityReporter(props)
   const confirm = useSettingsConfirm()
   const foreground = useDesktopForeground()
   const [localReport, setLocalReport] = createSignal<DesktopServiceReport | null>(null)
@@ -1207,7 +1232,6 @@ function ServicesSection(incoming: {
   )
   const [scheduleError, setScheduleError] = createSignal('')
   const [scheduleSaving, setScheduleSaving] = createSignal(false)
-  const [scheduleApplyPending, setScheduleApplyPending] = createSignal(false)
   const [databaseBusy, setDatabaseBusy] = createSignal<'backup' | 'restore' | ''>('')
   const [databaseResult, setDatabaseResult] = createSignal<DesktopDatabaseActionResult | null>(null)
   const [databaseError, setDatabaseError] = createSignal('')
@@ -1244,8 +1268,7 @@ function ServicesSection(incoming: {
       props.onServicesError?.('')
     } catch (caught) {
       if (!isFreshServicesRequest(requestId)) return
-      const message =
-        caught instanceof Error ? caught.message : 'Service status could not be loaded'
+      const message = errorMessage(caught, 'Service status could not be loaded')
       setLocalError(message)
       props.onServicesError?.(message)
     } finally {
@@ -1276,7 +1299,7 @@ function ServicesSection(incoming: {
       })
       .catch((caught) => {
         if (!active) return
-        setScheduleError(caught instanceof Error ? caught.message : 'Schedule could not be loaded')
+        setScheduleError(errorMessage(caught, 'Schedule could not be loaded'))
       })
     return () => {
       active = false
@@ -1288,14 +1311,14 @@ function ServicesSection(incoming: {
     setScheduleError('')
     try {
       const next = await saveDesktopSchedule(scheduleDraft()!)
-      if (!mounted) return
-      setSchedule(next)
-      setScheduleDraft(next)
       if (report()?.services.some((service) => service.name === 'sync' && service.installed)) {
         setScheduleApplyPending(true)
       }
+      if (!mounted) return
+      setSchedule(next)
+      setScheduleDraft(next)
     } catch (caught) {
-      setScheduleError(caught instanceof Error ? caught.message : 'Schedule could not be saved')
+      setScheduleError(errorMessage(caught, 'Schedule could not be saved'))
     } finally {
       setScheduleSaving(false)
     }
@@ -1337,33 +1360,18 @@ function ServicesSection(incoming: {
     refreshInFlight = false
     servicesRequestId += 1
     setLocalError('')
-    props.onServiceActivity?.({
-      target: service.name,
-      action,
-      status: 'running',
-      detail: null,
-    })
+    reportActivity(service.name, action, 'running')
     try {
       const next = await runDesktopServiceAction(service.name, action)
       if (mounted || props.onServices) {
         setReport(next)
         props.onServicesError?.('')
       }
-      props.onServiceActivity?.({
-        target: service.name,
-        action,
-        status: 'succeeded',
-        detail: null,
-      })
+      reportActivity(service.name, action, 'succeeded')
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : 'Service action failed'
+      const message = errorMessage(caught, 'Service action failed')
       if (mounted) setLocalError(message)
-      props.onServiceActivity?.({
-        target: service.name,
-        action,
-        status: 'failed',
-        detail: message,
-      })
+      reportActivity(service.name, action, 'failed', message)
     } finally {
       serviceActionInFlight = false
       if (mounted) setBusy('')
@@ -1379,9 +1387,7 @@ function ServicesSection(incoming: {
       const next = await setDesktopAutostart(enabled)
       if (mounted) setInfo(next)
     } catch (caught) {
-      setLocalError(
-        caught instanceof Error ? caught.message : 'Desktop autostart could not be changed'
-      )
+      setLocalError(errorMessage(caught, 'Desktop autostart could not be changed'))
     } finally {
       serviceActionInFlight = false
       setBusy('')
@@ -1404,34 +1410,19 @@ function ServicesSection(incoming: {
     refreshInFlight = false
     servicesRequestId += 1
     setLocalError('')
-    props.onServiceActivity?.({
-      target: 'core services',
-      action,
-      status: 'running',
-      detail: null,
-    })
+    reportActivity('core services', action, 'running')
     try {
       const next = await runDesktopServicesActionAll(action)
       if (mounted || props.onServices) {
         setReport(next)
         props.onServicesError?.('')
       }
-      props.onServiceActivity?.({
-        target: 'core services',
-        action,
-        status: 'succeeded',
-        detail: null,
-      })
-      if (mounted && action === 'restart') props.onRestarted?.()
+      reportActivity('core services', action, 'succeeded')
+      if (action === 'restart') props.onRestarted?.()
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : 'Whole-app service action failed'
+      const message = errorMessage(caught, 'Whole-app service action failed')
       if (mounted) setLocalError(message)
-      props.onServiceActivity?.({
-        target: 'core services',
-        action,
-        status: 'failed',
-        detail: message,
-      })
+      reportActivity('core services', action, 'failed', message)
     } finally {
       serviceActionInFlight = false
       if (mounted) setBusy('')
@@ -1465,7 +1456,7 @@ function ServicesSection(incoming: {
         action === 'backup' ? await backupDesktopDatabase() : await restoreDesktopDatabase()
       if (result) setDatabaseResult(result)
     } catch (caught) {
-      setDatabaseError(caught instanceof Error ? caught.message : `Database ${action} failed`)
+      setDatabaseError(errorMessage(caught, `Database ${action} failed`))
     } finally {
       setDatabaseBusy('')
     }
@@ -1483,34 +1474,18 @@ function ServicesSection(incoming: {
     refreshInFlight = false
     servicesRequestId += 1
     setLocalError('')
-    props.onServiceActivity?.({
-      target: 'core services',
-      action: 'install',
-      status: 'running',
-      detail: null,
-    })
+    reportActivity('core services', 'install', 'running')
     try {
       const next = await installDesktopServices()
       if (mounted || props.onServices) {
         setReport(next)
         props.onServicesError?.('')
       }
-      props.onServiceActivity?.({
-        target: 'core services',
-        action: 'install',
-        status: 'succeeded',
-        detail: null,
-      })
+      reportActivity('core services', 'install', 'succeeded')
     } catch (caught) {
-      const message =
-        caught instanceof Error ? caught.message : 'Cortana services could not be installed'
+      const message = errorMessage(caught, 'Cortana services could not be installed')
       if (mounted) setLocalError(message)
-      props.onServiceActivity?.({
-        target: 'core services',
-        action: 'install',
-        status: 'failed',
-        detail: message,
-      })
+      reportActivity('core services', 'install', 'failed', message)
     } finally {
       serviceActionInFlight = false
       if (mounted) setBusy('')
@@ -1552,35 +1527,19 @@ function ServicesSection(incoming: {
     refreshInFlight = false
     servicesRequestId += 1
     setLocalError('')
-    props.onServiceActivity?.({
-      target: 'recurring sync',
-      action: 'install',
-      status: 'running',
-      detail: null,
-    })
+    reportActivity('recurring sync', 'install', 'running')
     try {
       const next = await installDesktopSyncService()
       if (mounted || props.onServices) {
         setReport(next)
-        if (mounted) setScheduleApplyPending(false)
+        setScheduleApplyPending(false)
         props.onServicesError?.('')
       }
-      props.onServiceActivity?.({
-        target: 'recurring sync',
-        action: 'install',
-        status: 'succeeded',
-        detail: null,
-      })
+      reportActivity('recurring sync', 'install', 'succeeded')
     } catch (caught) {
-      const message =
-        caught instanceof Error ? caught.message : 'Recurring sync could not be installed'
+      const message = errorMessage(caught, 'Recurring sync could not be installed')
       if (mounted) setLocalError(message)
-      props.onServiceActivity?.({
-        target: 'recurring sync',
-        action: 'install',
-        status: 'failed',
-        detail: message,
-      })
+      reportActivity('recurring sync', 'install', 'failed', message)
     } finally {
       serviceActionInFlight = false
       if (mounted) setBusy('')
@@ -1989,9 +1948,7 @@ function ReadinessSection(incoming: {
               })
               .catch((caught: unknown) => {
                 if (pollAlive) {
-                  setError(
-                    caught instanceof Error ? caught.message : 'Post-install readiness scan failed'
-                  )
+                  setError(errorMessage(caught, 'Post-install readiness scan failed'))
                 }
               })
               .finally(() => {
@@ -2002,7 +1959,7 @@ function ReadinessSection(incoming: {
         })
         .catch((caught: unknown) => {
           if (pollAlive) {
-            setError(caught instanceof Error ? caught.message : 'Installer status failed')
+            setError(errorMessage(caught, 'Installer status failed'))
           }
         })
     }, pollIntervals.standaloneInstallerMs)
@@ -2016,7 +1973,7 @@ function ReadinessSection(incoming: {
       const next = await (props.onReadinessScan ? props.onReadinessScan() : scanDesktopReadiness())
       props.onResult(next)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Readiness scan failed')
+      setError(errorMessage(caught, 'Readiness scan failed'))
     } finally {
       setScanning(false)
     }
@@ -2058,7 +2015,7 @@ function ReadinessSection(incoming: {
         )
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Embedding generation migration failed')
+      setError(errorMessage(caught, 'Embedding generation migration failed'))
     } finally {
       setMigratingGeneration(false)
     }
@@ -2087,7 +2044,7 @@ function ReadinessSection(incoming: {
       })
       .catch((caught: unknown) => {
         if (autoScanAlive) {
-          setError(caught instanceof Error ? caught.message : 'Readiness scan failed')
+          setError(errorMessage(caught, 'Readiness scan failed'))
         }
       })
       .finally(() => {
@@ -2122,7 +2079,7 @@ function ReadinessSection(incoming: {
     try {
       props.onJob(await startDesktopInstaller(tool))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Installer failed to start')
+      setError(errorMessage(caught, 'Installer failed to start'))
     }
   }
   const cancel = async () => {
@@ -2130,7 +2087,7 @@ function ReadinessSection(incoming: {
     try {
       props.onJob(await cancelDesktopInstaller(props.job.id))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Installer could not be cancelled')
+      setError(errorMessage(caught, 'Installer could not be cancelled'))
     }
   }
   return (

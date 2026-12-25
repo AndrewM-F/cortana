@@ -20,7 +20,7 @@ function renderAnswer(
     warnings:
       retrievalMode === 'rerank-fallback'
         ? [
-            'local model reranking unavailable; using retrieved ordering',
+            'local model reranking unavailable; using local heuristic reranking',
             'Planner unavailable; using the original question.',
           ]
         : [],
@@ -28,7 +28,7 @@ function renderAnswer(
       retrievalMode === 'rerank-fallback'
         ? {
             code: 'reranker_unavailable',
-            detail: 'local model reranking unavailable; using retrieved ordering',
+            detail: 'local model reranking unavailable; using local heuristic reranking',
           }
         : null,
     retrieval_mode: retrievalMode,
@@ -77,7 +77,7 @@ test('lexical fallback still describes exact-term evidence', async () => {
 test('reranker fallback preserves the distinction from unavailable semantic search', async () => {
   renderAnswer('rerank-fallback')
   expect(
-    screen.queryByText('local model reranking unavailable; using retrieved ordering')
+    screen.queryByText('local model reranking unavailable; using local heuristic reranking')
   ).toBeNull()
   expect(screen.getByText('Planner unavailable; using the original question.')).toBeTruthy()
   expect(await screen.findByText('rerank fallback')).toBeTruthy()
@@ -92,7 +92,7 @@ for (const mode of ['lexical-fallback', 'incomplete'] as const) {
   test(`${mode} also explains model reranking failure once`, async () => {
     renderAnswer(mode, {
       warnings: [
-        'local model reranking unavailable; using retrieved ordering',
+        'local model reranking unavailable; using local heuristic reranking',
         'Planner unavailable; using the original question.',
       ],
       degradation: { code: 'answer_degraded', detail: 'semantic retrieval unavailable' },
@@ -104,7 +104,7 @@ for (const mode of ['lexical-fallback', 'incomplete'] as const) {
       screen.getAllByText('Model reranking unavailable. Showing retrieved results.')
     ).toHaveLength(1)
     expect(
-      screen.queryByText('local model reranking unavailable; using retrieved ordering')
+      screen.queryByText('local model reranking unavailable; using local heuristic reranking')
     ).toBeNull()
     expect(screen.getByText('Planner unavailable; using the original question.')).toBeTruthy()
     expect(

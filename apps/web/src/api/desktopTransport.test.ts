@@ -63,6 +63,24 @@ test('a failed framework connection is retried on the next call', async () => {
   expect(await invokeDesktop('desktop_info')).toBe(1)
 })
 
+test('a window whose shell grant ended says to reopen Cortana', async () => {
+  // The shell lets a window reconnect for 12 hours; after that its bootstrap always refuses.
+  let failure = new Error('Window bootstrap unavailable')
+  const invokeDesktop = createDesktopInvoker({
+    shell: 'electrobun',
+    connectFramework: async () => ({
+      invoke: async () => {
+        throw failure
+      },
+    }),
+  })
+  await expect(invokeDesktop('desktop_info')).rejects.toThrow(
+    'This window lost its connection to Cortana Desktop. Quit and reopen Cortana to continue.'
+  )
+  failure = new Error('Desktop service is busy')
+  await expect(invokeDesktop('desktop_info')).rejects.toThrow('Desktop service is busy')
+})
+
 test('the browser build refuses desktop commands', async () => {
   const invokeDesktop = createDesktopInvoker({ shell: null })
   await expect(invokeDesktop('desktop_info')).rejects.toThrow(

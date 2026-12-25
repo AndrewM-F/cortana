@@ -1,3 +1,4 @@
+import { errorMessage } from '../../lib/errorMessage'
 import { Text } from '@adea-ai/ui/components/ui/typography'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
@@ -13,12 +14,13 @@ import { writeWorkspaceLogo } from '../../preferences/workspaceLogoStore'
 import { WorkspaceLogo } from '../../workspaceLogos'
 import {
   clearWorkspaceThemePreference,
-  moveWorkspaceThemePreference,
   readDeviceThemePreference,
   readWorkspaceThemePreferences,
+  WORKSPACE_THEME_EVENT,
   writeDeviceThemePreference,
   writeWorkspaceThemePreference,
 } from '../../preferences/workspaceThemePreference'
+import { savedWorkspaceId, type WorkspaceRenames } from '../../preferences/workspaceRenames'
 import { useSettingsConfirm } from './SettingsConfirm'
 import {
   deriveWorkspaceIdentifier,
@@ -53,6 +55,9 @@ const MAX_WORKSPACES = 128
 export function WorkspaceSection(incoming: {
   settings: DesktopSettings
   update: (change: (draft: DesktopSettings) => DesktopSettings) => void
+  /** Ids changed in the draft; a theme and a logo stay under the saved id until Save. */
+  renames: WorkspaceRenames
+  onRename: (from: string, to: string) => void
 }) {
   const props = incoming
   const confirm = useSettingsConfirm()
@@ -80,10 +85,20 @@ export function WorkspaceSection(incoming: {
   const [logoError, setLogoError] = createSignal('')
   createToastNotice(logoError, { persistent: true })
   const [logoLoading, setLogoLoading] = createSignal<string | null>(null)
+  const storedId = (workspaceId: string) => savedWorkspaceId(props.renames, workspaceId)
   const [workspaceThemes, setWorkspaceThemes] = createSignal(readWorkspaceThemePreferences())
+  onSettled(() => {
+    // Captures the component's setWorkspaceThemes; hoisting it out would lose it.
+    // oxlint-disable-next-line unicorn/consistent-function-scoping
+    const refresh = () => setWorkspaceThemes(readWorkspaceThemePreferences())
+    window.addEventListener(WORKSPACE_THEME_EVENT, refresh)
+    return () => window.removeEventListener(WORKSPACE_THEME_EVENT, refresh)
+  })
   // Own-property lookup: a workspace id like `constructor` must not find an inherited member.
   const workspaceOverride = (workspaceId: string): ThemeMode | undefined =>
-    Object.hasOwn(workspaceThemes(), workspaceId) ? workspaceThemes()[workspaceId] : undefined
+    Object.hasOwn(workspaceThemes(), storedId(workspaceId))
+      ? workspaceThemes()[storedId(workspaceId)]
+      : undefined
   const [deviceTheme, setDeviceTheme] = createSignal(readDeviceThemePreference() ?? DEFAULT_THEME)
   const [workspaceQuery, setWorkspaceQuery] = createSignal('')
   const hasWorkspaceSources = (workspaceId: string) =>
@@ -92,34 +107,28 @@ export function WorkspaceSection(incoming: {
     if (!file) return
     setLogoLoading(workspaceId)
     try {
-      writeWorkspaceLogo(workspaceId, await readWorkspaceLogoFile(file))
+      const logo = await readWorkspaceLogoFile(file)
+      writeWorkspaceLogo(storedId(workspaceId), logo)
       setLogoError('')
     } catch (caught) {
-      setLogoError(caught instanceof Error ? caught.message : 'Workspace logo could not be saved.')
+      setLogoError(errorMessage(caught, 'Workspace logo could not be saved.'))
     } finally {
       setLogoLoading(null)
     }
   }
-  const addWorkspace = () =>
-    props.update((current) => {
-      const nextName = 'New workspace'
-      const nextId = ensureWorkspaceIdentifierUnique(
-        deriveWorkspaceIdentifier(nextName),
-        current.workspaces.map((workspace) => workspace.id)
-      )
-      return {
-        ...current,
-        workspaces: [
-          ...current.workspaces,
-          {
-            id: nextId,
-            name: nextName,
-            account_label: null,
-            color: null,
-          },
-        ],
-      }
-    })
+  const addWorkspace = () => {
+    const name = 'New workspace'
+    const ids = props.settings.workspaces.map((workspace) => workspace.id)
+    const id = ensureWorkspaceIdentifierUnique(deriveWorkspaceIdentifier(name), ids)
+    // A workspace renamed in this draft keeps its theme and logo under its former id until
+    // Save. A new one that takes that id stores its own under another.
+    const stored = ensureWorkspaceIdentifierUnique(id, [...ids, ...Object.values(props.renames)])
+    if (stored !== id) props.onRename(stored, id)
+    props.update((current) => ({
+      ...current,
+      workspaces: [...current.workspaces, { id, name, account_label: null, color: null }],
+    }))
+  }
   const changeWorkspace = (index: number, patch: Partial<WorkspaceSettings>) => {
     const currentWorkspace = props.settings.workspaces[index]
     if (!currentWorkspace) return
@@ -137,19 +146,7 @@ export function WorkspaceSection(incoming: {
       : shouldDeriveId
         ? ensureWorkspaceIdentifierUnique(deriveWorkspaceIdentifier(nextName), remainingIds)
         : currentWorkspace.id
-    if (nextId !== currentWorkspace.id) {
-      moveWorkspaceThemePreference(currentWorkspace.id, nextId)
-      setWorkspaceThemes((previous) => {
-        const theme = previous[currentWorkspace.id]
-        if (!theme) return previous
-        const next = {
-          ...previous,
-        }
-        delete next[currentWorkspace.id]
-        next[nextId] = theme
-        return next
-      })
-    }
+    if (nextId !== currentWorkspace.id) props.onRename(currentWorkspace.id, nextId)
     props.update((current) => {
       const workspaceToUpdate = current.workspaces[index]
       if (!workspaceToUpdate) return current
@@ -266,7 +263,10 @@ export function WorkspaceSection(incoming: {
               <Card size="sm">
                 <CardHeader>
                   <div class="flex flex-wrap items-center gap-2">
-                    <WorkspaceLogo workspace={workspace()} size="large" />
+                    <WorkspaceLogo
+                      workspace={{ ...workspace(), id: storedId(workspace().id) }}
+                      size="large"
+                    />
                     <div class="flex min-w-40 flex-1 flex-col gap-1 break-words">
                       <CardTitle>{workspace().name || 'New workspace'}</CardTitle>
                       <CardDescription>Workspace identity</CardDescription>
@@ -391,7 +391,7 @@ export function WorkspaceSection(incoming: {
                         disabled={!catalogueReady()}
                         onChange={(event) => {
                           const next = (event.target as HTMLSelectElement).value as ThemeMode
-                          const workspaceId = workspace().id
+                          const workspaceId = storedId(workspace().id)
                           if (!next) {
                             setWorkspaceThemes(
                               ({ [workspaceId]: _cleared, ...remaining }) => remaining
@@ -431,7 +431,7 @@ export function WorkspaceSection(incoming: {
                               title="Generated from the display name and used internally"
                               required
                               maxlength={32}
-                              pattern="[a-z0-9][a-z0-9_-]*"
+                              pattern="[a-z0-9][a-z0-9_\-]*"
                             />
                           </FormField>
                           <FormField

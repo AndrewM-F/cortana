@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 from conftest import response, write_token
 
+from cortana.connectors import google
 from cortana.connectors.google import drive_permission_acl, fetch_drive
 
 RESTRICTED = ("google-drive:restricted",)
@@ -231,3 +232,44 @@ def test_cli_passes_the_permission_flag(monkeypatch: Any, tmp_path: Path) -> Non
     assert captured["permission_acl"] is True
     assert cli.main(base) == 0
     assert captured["permission_acl"] is False
+
+
+def test_revoked_sharing_applies_even_when_the_changed_file_cannot_be_downloaded(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
+    token = tmp_path / "token.json"
+    write_token(token, '{"token":"access"}')
+    owner = {"type": "user", "role": "owner", "emailAddress": "alice@example.test"}
+    anyone = {"type": "anyone", "role": "reader"}
+    revoked = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/startPageToken"):
+            return response({"startPageToken": "1"}, request=request)
+        if path.endswith("/changes"):
+            changed = _file("plan", "2026-07-30T12:00:00Z", permissions=[owner])
+            return response(
+                {"changes": [{"fileId": "plan", "file": changed}], "newStartPageToken": "2"},
+                request=request,
+            )
+        if path == "/drive/v3/files":
+            return response({"files": [_file("plan", permissions=[owner, anyone])]})
+        if revoked:
+            return httpx.Response(503, request=request)
+        return httpx.Response(200, text="the plan", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+
+        def sync() -> list[Any]:
+            return list(
+                fetch_drive(token, "work", client=client, cache_dir=tmp_path, permission_acl=True)
+            )
+
+        assert "google-drive:anyone" in sync()[0].acl
+        revoked = True
+        (document,) = sync()
+    assert document.content == "the plan"
+    assert document.acl == ("google-drive:user:alice@example.test",)
+    assert document.updated_at.day == 29, "the old text keeps the date it came from"

@@ -1065,6 +1065,38 @@ fn fallback_workspaces_prefer_core_scopes_without_hiding_other_projects() {
     assert_eq!(fallback_workspaces(&oversized, std::iter::empty()).len(), 4);
 }
 
+#[test]
+fn fallback_workspaces_keep_the_spelling_their_documents_are_stored_under() {
+    // The web app sends the id back as the project filter, which is exact.
+    let workspaces = fallback_workspaces(
+        &[],
+        ["Atlas", "Work", "atlas", "notes"]
+            .into_iter()
+            .map(String::from),
+    );
+    let ids: Vec<_> = workspaces
+        .iter()
+        .map(|workspace| workspace.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["Work", "Atlas", "atlas", "notes"]);
+    let names: Vec<_> = workspaces
+        .iter()
+        .map(|workspace| workspace.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["Work", "Atlas", "atlas", "Notes"]);
+}
+
+#[test]
+fn fallback_workspaces_leave_out_documents_without_a_project() {
+    // A workspace with an empty id cannot be opened by the web app.
+    let workspaces = fallback_workspaces(&[], ["", "notes"].into_iter().map(String::from));
+    let ids: Vec<_> = workspaces
+        .iter()
+        .map(|workspace| workspace.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["notes"]);
+}
+
 #[tokio::test]
 async fn health_is_public_but_api_and_metrics_require_configured_token() {
     let (_directory, state) = test_state();
@@ -1781,6 +1813,20 @@ async fn remote_bind_requires_a_configured_bearer_token() {
             .to_string()
             .contains("--allow-remote requires a bearer token and auth.allowed_hosts")
     );
+}
+
+#[tokio::test]
+async fn a_port_in_use_is_reported_with_its_address() {
+    let (_directory, state) = test_state();
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    let mut config = Config::default();
+    config.auth.allow_unauthenticated_loopback = true;
+    let state = state.with_auth_policy(AuthPolicy::from_config(&config).expect("policy"));
+    let error = serve(state, &address, None, ServeMode::Local)
+        .await
+        .expect_err("the port is taken");
+    assert!(format!("{error:#}").contains(&address), "{error:#}");
 }
 
 #[tokio::test]
@@ -4254,6 +4300,302 @@ async fn forget_is_idempotent_only_for_memories_the_caller_could_see() {
     assert!(
         outcomes.contains(&"already_forgotten".to_string()),
         "{outcomes:?}"
+    );
+}
+
+fn error_body(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(body).expect("JSON error envelope")
+}
+
+#[tokio::test]
+async fn unusable_memory_filters_are_the_callers_error_not_a_server_failure() {
+    let (_directory, state) = test_state();
+    let app = memory_agent_app(state);
+    for body in [
+        serde_json::json!({"query": "???"}),
+        serde_json::json!({"query": "launch", "kind": "unknown-kind"}),
+    ] {
+        let (status, _, response) =
+            memory_agent_call(&app, "POST", "/v1/memory/recall", Some(body.clone())).await;
+        let error = error_body(&response);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {error}");
+        assert_eq!(error["retryable"], false);
+    }
+    let (status, _, response) =
+        memory_agent_call(&app, "GET", "/v1/memory/export?kind=unknown-kind", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        error_body(&response)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown-kind"))
+    );
+}
+
+#[tokio::test]
+async fn owner_global_memory_is_forbidden_to_a_scoped_principal_on_every_route() {
+    let (_directory, state) = test_state();
+    let app = memory_agent_app(state.clone());
+    let candidate = serde_json::json!({
+        "observation_kind": "evidence-backed",
+        "content_type": "semantic",
+        "retention_tier": "durable",
+        "scope": "owner-global",
+        "project": "work",
+        "title": "Synthetic",
+        "content": "Synthetic content",
+        "source": "test",
+        "source_id": "one",
+        "confidence": 0.8,
+        "importance": 0.5,
+        "sensitivity": "normal",
+        "provenance": {},
+        "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+    });
+    let memory = serde_json::json!({
+        "kind": "semantic",
+        "scope": "owner-global",
+        "project": "work",
+        "title": "Synthetic",
+        "content": "Synthetic content",
+    });
+    for (method, uri, body) in [
+        ("POST", "/v1/memory", Some(memory)),
+        (
+            "POST",
+            "/v1/memory/recall",
+            Some(serde_json::json!({"query": "launch", "scope": "owner-global"})),
+        ),
+        ("GET", "/v1/memory/export?scope=owner-global", None),
+        ("POST", "/v1/memory/candidates", Some(candidate)),
+        ("GET", "/v1/memory/candidates?scope=owner-global", None),
+        (
+            "GET",
+            "/v1/memory/candidates/export?scope=owner-global",
+            None,
+        ),
+    ] {
+        let (status, _, response) = memory_agent_call(&app, method, uri, body).await;
+        let error = error_body(&response);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {error}");
+        assert_eq!(error["code"], "forbidden");
+    }
+    state.store.flush_audit().expect("flush audit");
+    for event in state.store.audit_events(20).expect("audit") {
+        assert_eq!(event.outcome, "forbidden", "{}", event.action);
+    }
+}
+
+#[tokio::test]
+async fn actions_on_an_unknown_candidate_answer_not_found() {
+    let (_directory, state) = test_state();
+    let app = memory_agent_app(state);
+    let policy =
+        serde_json::to_value(crate::consolidation::ConsolidationPolicy::default()).expect("policy");
+    for (action, body) in [
+        ("classify", None),
+        ("retry", None),
+        ("consolidate", Some(serde_json::json!({"policy": policy}))),
+        ("cancel", None),
+        ("working", None),
+    ] {
+        let uri = format!("/v1/memory/candidates/no-such-candidate/{action}");
+        let (status, _, response) = memory_agent_call(&app, "POST", &uri, body).await;
+        let error = error_body(&response);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{action}: {error}");
+        assert_eq!(error["code"], "not_found");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_scope_is_named_in_the_refusal() {
+    let (_directory, state) = test_state();
+    let app = memory_agent_app(state.clone());
+    for (uri, message) in [
+        ("/v1/documents", "query scope required"),
+        ("/v1/status", "status scope required"),
+        ("/v1/audit", "admin scope required"),
+    ] {
+        let (status, _, response) = memory_agent_call(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_body(&response)["message"], message, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn reflection_reads_evidence_only_with_the_query_scope() {
+    let (_directory, state) = test_state();
+    let content = "Launch risk evidence".to_string();
+    state
+        .store
+        .upsert(
+            &Document {
+                source: "notes".into(),
+                source_id: "risk".into(),
+                title: "Risk".into(),
+                content: content.clone(),
+                uri: None,
+                updated_at: chrono::Utc::now(),
+                project: "work".into(),
+                acl: vec!["work".into()],
+                metadata: serde_json::json!({}),
+            },
+            &[(content, vec![1.0; 16])],
+        )
+        .expect("document");
+    let app = memory_agent_app(state);
+    let (status, _, response) = memory_agent_call(
+        &app,
+        "POST",
+        "/v1/memory/reflect",
+        Some(serde_json::json!({
+            "objective": "Launch risk",
+            "project": "work",
+            "include_evidence": true,
+        })),
+    )
+    .await;
+    let error = error_body(&response);
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["message"], "query scope required to include evidence");
+}
+
+#[tokio::test]
+async fn one_document_the_graph_cannot_name_does_not_hide_the_others() {
+    let (_directory, state) = test_state();
+    for (index, project) in ["work", "", "tab\tproject"].into_iter().enumerate() {
+        let content = format!("Synthetic document {index}");
+        state
+            .store
+            .upsert(
+                &Document {
+                    source: "notes".into(),
+                    source_id: format!("note-{index}"),
+                    title: format!("Note {index}"),
+                    content: content.clone(),
+                    uri: None,
+                    updated_at: chrono::DateTime::UNIX_EPOCH
+                        + chrono::Duration::seconds(index as i64),
+                    project: project.into(),
+                    acl: Vec::new(),
+                    metadata: serde_json::json!({"entities": ["Synthetic entity", "\"".repeat(256)]}),
+                },
+                &[(content, vec![1.0; 16])],
+            )
+            .expect("document");
+    }
+    let app = router(state);
+    let graph = |uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    request_builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("graph request"),
+                )
+                .await
+                .expect("graph response");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("graph body");
+            let value = error_body(&body);
+            assert_eq!(status, StatusCode::OK, "{value}");
+            value
+        }
+    };
+    let labels = |value: &serde_json::Value| {
+        value["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .filter(|node| node["kind"] == "document")
+            .map(|node| node["label"].as_str().expect("label").to_string())
+            .collect::<Vec<_>>()
+    };
+    let whole = graph("/v1/graph".into()).await;
+    assert_eq!(labels(&whole), ["Note 0"]);
+    assert_eq!(
+        whole["derivation"]["failures"],
+        serde_json::json!(["2 documents have a workspace or source name the graph cannot show"])
+    );
+
+    // Paging still walks past a page that holds only such a document.
+    let first = graph("/v1/graph?limit=1".into()).await;
+    assert!(labels(&first).is_empty());
+    let cursor = first["next_cursor"].as_str().expect("next page");
+    let second = graph(format!("/v1/graph?limit=1&cursor={cursor}")).await;
+    let cursor = second["next_cursor"].as_str().expect("last page");
+    let last = graph(format!("/v1/graph?limit=1&cursor={cursor}")).await;
+    assert_eq!(labels(&last), ["Note 0"]);
+    assert_eq!(last["derivation"]["failures"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn mcp_status_says_when_memory_counts_are_missing() {
+    let (directory, state) = test_state();
+    state
+        .store
+        .remember(&memory_input("work", "work-status", "Synthetic phrase"))
+        .expect("memory");
+    let mut config = Config::default();
+    config
+        .environment
+        .insert("OWNER_TOKEN".into(), "owner-secret".into());
+    config.auth.tokens = vec![AuthTokenConfig {
+        principal: "owner".into(),
+        token_env: "OWNER_TOKEN".into(),
+        scopes: vec![ADMIN_SCOPE.into(), STATUS_SCOPE.into()],
+        acl: vec!["work".into()],
+    }];
+    let app =
+        router(state.with_auth_policy(AuthPolicy::from_config(&config).expect("auth policy")));
+    let brain_status = || {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    request_builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::AUTHORIZATION, "Bearer owner-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json, text/event-stream")
+                        .header("mcp-protocol-version", "2025-06-18")
+                        .body(Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"brain_status","arguments":{}}}"#,
+                        ))
+                        .expect("MCP request"),
+                )
+                .await
+                .expect("MCP response");
+            let body = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("MCP body");
+            let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON-RPC");
+            let text = value["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("tool text: {value}"));
+            serde_json::from_str::<serde_json::Value>(text).expect("status JSON")
+        }
+    };
+    let healthy = brain_status().await;
+    assert_eq!(healthy["memory"]["active"], 1);
+    assert!(healthy.get("stats_warning").is_none());
+
+    // Break only the memory statistics.
+    rusqlite::Connection::open(directory.path().join("store.sqlite3"))
+        .expect("database")
+        .execute_batch("ALTER TABLE memories RENAME COLUMN status TO broken_status")
+        .expect("break memory statistics");
+    let degraded = brain_status().await;
+    assert_eq!(degraded["memory"]["active"], 0);
+    assert!(
+        degraded["stats_warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("memory statistics")),
+        "{degraded}"
     );
 }
 

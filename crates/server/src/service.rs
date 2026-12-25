@@ -375,7 +375,14 @@ fn configured_jobs(
         label: "ai.cortana.server",
         arguments: server_arguments,
         schedule: Schedule::KeepAlive,
-        writable_paths: Vec::new(),
+        // The server locks and rewrites its own configuration for the owner
+        // credential and for principals issued over HTTP.
+        writable_paths: options
+            .config
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect(),
     });
     if options.install_sync {
         jobs.push(Job {
@@ -419,6 +426,7 @@ fn configured_jobs(
 }
 
 struct JobOptions<'a> {
+    config: &'a Path,
     sync_seconds: u64,
     backup_seconds: u64,
     install_embedding: bool,
@@ -432,6 +440,7 @@ struct JobOptions<'a> {
 impl<'a> From<&'a InstallOptions<'a>> for JobOptions<'a> {
     fn from(options: &'a InstallOptions<'a>) -> Self {
         Self {
+            config: options.config,
             sync_seconds: options.sync_seconds,
             backup_seconds: options.backup_seconds,
             install_embedding: options.install_embedding,
@@ -1215,10 +1224,12 @@ fn parse_launchctl_status(body: &str) -> (Option<String>, Option<u32>, Option<i3
     (
         value("state = ").map(str::to_string),
         value("pid = ").and_then(|value| value.parse().ok()),
-        value("last exit code = ").and_then(|value| value.parse().ok()),
+        // launchd names the codes it knows: "78: EX_CONFIG".
+        value("last exit code = ").and_then(|value| value.split(':').next()?.trim().parse().ok()),
     )
 }
 
+const HUGGING_FACE_CACHE: &str = ".cache/huggingface";
 const SYSTEMD_SERVICE_UNITS: [&str; 5] = [
     "cortana-embedding.service",
     "cortana.service",
@@ -1254,6 +1265,15 @@ fn install_systemd(config: &Config, options: InstallOptions<'_>) -> Result<()> {
     let logs = config.data_dir.join("logs");
     std::fs::create_dir_all(&unit_directory)?;
     std::fs::create_dir_all(&logs)?;
+    if options.install_embedding
+        && let Some(home) = dirs::home_dir()
+    {
+        // The unit can write to this cache but not create it in a read-only
+        // home, and the first model load downloads into it.
+        let cache = home.join(HUGGING_FACE_CACHE);
+        std::fs::create_dir_all(&cache)
+            .with_context(|| format!("create model cache {}", cache.display()))?;
+    }
 
     let common = vec![
         executable.display().to_string(),
@@ -1583,13 +1603,25 @@ fn systemd_service_unit_body(
         ""
     };
     let home_cache = dirs::home_dir()
-        .map(|home| home.join(".cache/huggingface"))
-        .map(|path| systemd_quote(&path.display().to_string()))
+        .map(|home| home.join(HUGGING_FACE_CACHE))
+        // "-" lets a unit start when the path does not exist; without it
+        // systemd fails the whole service while setting up its namespace.
+        .map(|path| systemd_quote(&format!("-{}", path.display())))
         .unwrap_or_default();
     let additional_writable_paths = job
         .writable_paths
         .iter()
         .map(|path| format!(" {}", systemd_quote(&path.display().to_string())))
+        .chain(
+            if name == "sync" {
+                refreshed_token_directories(config)
+            } else {
+                Default::default()
+            }
+            .iter()
+            // Optional, so a removed folder does not stop every other source.
+            .map(|path| format!(" {}", systemd_quote(&format!("-{}", path.display())))),
+        )
         .collect::<String>();
     format!(
         "[Unit]\nDescription={description}\nAfter={after}\n\n[Service]\nType={service_type}\nExecStart={arguments}\nWorkingDirectory={working_directory}\n{restart}UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={}{}{}\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n{}",
@@ -1606,6 +1638,29 @@ fn systemd_service_unit_body(
             ""
         }
     )
+}
+
+/// Folders of the token files that connectors replace when a sync refreshes an
+/// expired access token. Other sources only read their credentials, and their
+/// `token_env` can hold the credential itself, which must not reach a unit file.
+fn refreshed_token_directories(config: &Config) -> std::collections::BTreeSet<PathBuf> {
+    config
+        .sources
+        .iter()
+        .filter_map(|source| {
+            let from_environment = match source.kind.as_str() {
+                "google-drive" | "gmail" | "google-calendar" => source.token_env.as_deref(),
+                "discord" => None,
+                _ => return None,
+            };
+            source.token.clone().or_else(|| {
+                let value = config.environment_value(from_environment?)?;
+                Some(PathBuf::from(value.trim()))
+            })
+        })
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect()
 }
 
 fn systemd_working_directory(path: &Path) -> Result<String> {
@@ -1632,8 +1687,10 @@ fn systemd_timer_unit_body(name: &str, seconds: u64) -> String {
         _ => "Back up Cortana",
     };
     let service = systemd_service_unit(name);
+    // The first run counts from the timer's own start, at login or at install.
+    // Counted from boot, a repeated install would leave no next run at all.
     format!(
-        "[Unit]\nDescription={description}\n\n[Timer]\nOnBootSec=5m\nOnUnitActiveSec={}s\nPersistent=true\nRandomizedDelaySec=30\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n",
+        "[Unit]\nDescription={description}\n\n[Timer]\nOnActiveSec=5m\nOnUnitActiveSec={}s\nPersistent=true\nRandomizedDelaySec=30\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n",
         seconds.max(60)
     )
 }
@@ -1781,6 +1838,7 @@ mod tests {
             &common,
             Some(Path::new("/tmp/web")),
             &JobOptions {
+                config: Path::new("/tmp/config.toml"),
                 sync_seconds: 900,
                 backup_seconds: 86_400,
                 install_embedding: true,
@@ -1799,6 +1857,7 @@ mod tests {
             &common,
             Some(Path::new("/tmp/web")),
             &JobOptions {
+                config: Path::new("/tmp/config.toml"),
                 sync_seconds: 900,
                 backup_seconds: 86_400,
                 install_embedding: true,
@@ -1833,6 +1892,7 @@ mod tests {
             &common,
             None,
             &JobOptions {
+                config: Path::new("/tmp/config.toml"),
                 sync_seconds: 900,
                 backup_seconds: 86_400,
                 install_embedding: true,
@@ -1861,6 +1921,7 @@ mod tests {
             &common,
             None,
             &JobOptions {
+                config: Path::new("/tmp/config.toml"),
                 sync_seconds: 900,
                 backup_seconds: 86_400,
                 install_embedding: false,
@@ -1910,6 +1971,134 @@ mod tests {
             parse_launchctl_status("state = running\n\tpid = 123\n\tlast exit code = 0\n"),
             (Some("running".into()), Some(123), Some(0))
         );
+        assert_eq!(
+            parse_launchctl_status("state = not running\n\tlast exit code = 78: EX_CONFIG\n"),
+            (Some("not running".into()), None, Some(78))
+        );
+        assert_eq!(
+            parse_launchctl_status("state = running\n\tlast exit code = (never exited)\n").2,
+            None
+        );
+    }
+
+    fn systemd_writable_paths(config: &Path) -> Vec<(&'static str, String)> {
+        let common = vec!["cortana".into()];
+        let options = JobOptions {
+            config,
+            sync_seconds: 900,
+            backup_seconds: 86_400,
+            install_embedding: true,
+            install_sync: true,
+            no_web: true,
+            vault_output: None,
+            vault_workspaces: &[],
+            vault_seconds: 86_400,
+        };
+        configured_jobs(&common, None, &options)
+            .iter()
+            .map(|job| {
+                let name = systemd_job_name(job.label).unwrap();
+                let unit = systemd_service_unit_body(&Config::default(), job, name, "/tmp");
+                let paths = unit
+                    .lines()
+                    .find_map(|line| line.strip_prefix("ReadWritePaths="))
+                    .unwrap();
+                (name, paths.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_systemd_server_can_write_its_configuration() {
+        let config = Path::new("/home/synthetic user/.config/cortana/config.toml");
+        for (name, writable) in systemd_writable_paths(config) {
+            assert_eq!(
+                writable.contains("\"/home/synthetic user/.config/cortana\""),
+                name == "server",
+                "{name}: {writable}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_systemd_sync_can_write_the_tokens_its_connectors_refresh() {
+        let mut config: Config = toml::from_str(
+            r#"
+[[sources]]
+name = "drive"
+kind = "google-drive"
+token = "/home/synthetic user/.config/cortana/google-token.json"
+
+[[sources]]
+name = "calendar"
+kind = "google-calendar"
+token = "/home/synthetic user/.config/cortana/calendar-token.json"
+
+[[sources]]
+name = "mail"
+kind = "gmail"
+token_env = "SYNTHETIC_GMAIL_TOKEN"
+
+[[sources]]
+name = "chat"
+kind = "discord"
+token = "/home/synthetic/discord/token.json"
+
+[[sources]]
+name = "team"
+kind = "slack"
+token_env = "SYNTHETIC_SLACK_TOKEN"
+"#,
+        )
+        .unwrap();
+        for (name, value) in [
+            ("SYNTHETIC_GMAIL_TOKEN", "/home/synthetic/gmail/token.json"),
+            ("SYNTHETIC_SLACK_TOKEN", "/not-a-path-but-a-secret"),
+        ] {
+            config.environment.insert(name.into(), value.into());
+        }
+        let paths = |label, name| {
+            let job = Job {
+                label,
+                arguments: Vec::new(),
+                schedule: Schedule::Interval(900),
+                writable_paths: Vec::new(),
+            };
+            systemd_service_unit_body(&config, &job, name, "/tmp")
+        };
+        let sync = paths("ai.cortana.sync", "sync");
+        for directory in [
+            "\"-/home/synthetic user/.config/cortana\"",
+            "\"-/home/synthetic/gmail\"",
+            "\"-/home/synthetic/discord\"",
+        ] {
+            assert_eq!(sync.matches(directory).count(), 1, "{directory}: {sync}");
+        }
+        assert!(!sync.contains("\"-/\""), "{sync}");
+        assert!(!sync.contains("not-a-path"), "{sync}");
+        assert!(!paths("ai.cortana.backup", "backup").contains("synthetic"));
+    }
+
+    #[test]
+    fn a_reinstalled_systemd_timer_still_has_a_first_run() {
+        // Five minutes after boot is in the past on a running computer, and systemd
+        // drops a past one-time trigger of a timer that has run before.
+        for name in ["sync", "backup", "vault"] {
+            let timer = systemd_timer_unit_body(name, 900);
+            assert!(timer.contains("\nOnActiveSec=5m\n"), "{timer}");
+            assert!(!timer.contains("OnBootSec"), "{timer}");
+        }
+    }
+
+    #[test]
+    fn an_absent_model_cache_does_not_stop_a_systemd_unit() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let optional = systemd_quote(&format!("-{}", home.join(HUGGING_FACE_CACHE).display()));
+        for (name, writable) in systemd_writable_paths(Path::new("/tmp/config.toml")) {
+            assert!(writable.contains(&optional), "{name}: {writable}");
+        }
     }
 
     #[test]

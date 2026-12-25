@@ -1,6 +1,9 @@
 import type { AnswerResponse } from './types'
 
-const RERANKER_WARNING = 'local model reranking unavailable; using retrieved ordering'
+// The runtime's wording after this prefix names its fallback and has changed between versions.
+const RERANKER_WARNING = 'local model reranking unavailable;'
+
+const isRerankerWarning = (warning: string) => warning.startsWith(RERANKER_WARNING)
 
 export function answerRetrievalStatus(response: AnswerResponse | null | undefined) {
   const mode = response?.retrieval_mode
@@ -8,7 +11,7 @@ export function answerRetrievalStatus(response: AnswerResponse | null | undefine
   const rerankerUnavailable =
     mode === 'rerank-fallback' ||
     response?.degradation?.code === 'reranker_unavailable' ||
-    warnings.includes(RERANKER_WARNING)
+    warnings.some(isRerankerWarning)
   const incomplete = mode === 'incomplete'
   const lexical =
     mode === 'lexical-fallback' ||
@@ -31,7 +34,7 @@ export function answerRetrievalStatus(response: AnswerResponse | null | undefine
         : rerankerUnavailable
           ? 'rerank fallback'
           : mode || 'hybrid retrieval',
-    warnings: warnings.filter((warning) => warning !== RERANKER_WARNING),
+    warnings: warnings.filter((warning) => !isRerankerWarning(warning)),
     statuses,
   }
 }

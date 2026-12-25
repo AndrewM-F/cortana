@@ -35,7 +35,7 @@ impl Autostart {
             .ok_or_else(|| "the Desktop executable path is not valid UTF-8".to_string())?;
         let launcher = AutoLaunchBuilder::new()
             .set_app_name(name)
-            .set_app_path(executable)
+            .set_app_path(&login_command(executable))
             .set_use_launch_agent(true)
             .build()
             .map_err(|error| format!("configure Desktop start at login: {error}"))?;
@@ -70,6 +70,42 @@ impl Autostart {
     }
 }
 
+/// The executable as the login entry needs it written. A Linux desktop entry
+/// holds a command line, so a path with spaces or other reserved characters
+/// must be quoted or the session splits it and starts nothing.
+#[cfg(target_os = "linux")]
+fn login_command(executable: &str) -> String {
+    let plain = |character: char| {
+        !character.is_ascii()
+            || character.is_ascii_alphanumeric()
+            || matches!(character, '/' | '.' | '-' | '_' | '+' | ',' | ':' | '@')
+    };
+    if executable.chars().all(plain) {
+        return executable.to_string();
+    }
+    let mut command = String::from("\"");
+    for character in executable.chars() {
+        match character {
+            '%' => command.push_str("%%"),
+            // Escaped once for the argument, and that backslash once more for
+            // the entry's string value.
+            '"' | '`' | '$' => {
+                command.push_str("\\\\");
+                command.push(character);
+            }
+            '\\' => command.push_str("\\\\\\\\"),
+            _ => command.push(character),
+        }
+    }
+    command.push('"');
+    command
+}
+
+#[cfg(not(target_os = "linux"))]
+fn login_command(executable: &str) -> String {
+    executable.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +121,24 @@ mod tests {
             assert!(Autostart::new(name, &executable).is_err(), "{name:?}");
         }
         assert!(Autostart::new("Cortana", Path::new("Cortana")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn login_entries_quote_paths_the_desktop_entry_format_would_split() {
+        let exec = |path: &str| {
+            Autostart::new("cortana-desktop-core-test-entry", Path::new(path))
+                .expect("configure")
+                .launcher
+                .get_app_path()
+                .to_string()
+        };
+        assert_eq!(exec("/opt/cortana/Cortana"), "/opt/cortana/Cortana");
+        assert_eq!(
+            exec("/home/zoé/My Apps/Cortana (1).AppImage"),
+            "\"/home/zoé/My Apps/Cortana (1).AppImage\""
+        );
+        assert_eq!(exec("/opt/100%/Cortana"), "\"/opt/100%%/Cortana\"");
+        assert_eq!(exec("/opt/a$b/Cortana"), r#""/opt/a\\$b/Cortana""#);
     }
 }

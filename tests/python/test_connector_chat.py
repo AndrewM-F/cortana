@@ -1314,3 +1314,15 @@ def test_discord_cache_prunes_channels_removed_from_the_source(
             ("100", "D2")
         ]
         assert connection.execute("SELECT channel_id FROM channels").fetchall() == [("D2",)]
+
+
+def test_slack_text_is_unescaped_once() -> None:
+    # Slack sends &, < and > as entities, and nothing else.
+    parent = {"ts": "10.0", "user": "U1", "text": "if a &lt; b &amp;&amp; c -&gt; d"}
+    reply = {"ts": "11.0", "user": "U2", "text": "type &amp;lt; and &copy;"}
+
+    document = chat._slack_document_from_thread("C1", "work", parent, [parent, reply])
+
+    assert document is not None
+    assert document.title == "if a < b && c -> d"
+    assert document.content == "U1: if a < b && c -> d\n\nU2: type &lt; and &copy;"

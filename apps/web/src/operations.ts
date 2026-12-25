@@ -23,7 +23,9 @@ export function embeddingLabel(fingerprint: string | null | undefined): string {
     return fingerprint
   }
   const model = fingerprint.slice(modelSeparator + 1, dimensionSeparator)
-  return model ? `${model} · ${dimension}d` : fingerprint
+  // An activated local model is stored as a 64-character alias.
+  const name = model.startsWith('cortana-managed/') ? 'Local model' : model
+  return name ? `${name} · ${dimension}d` : fingerprint
 }
 
 /**

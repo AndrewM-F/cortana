@@ -74,4 +74,12 @@ export function writeWorkspaceLogo(workspaceId: string, logo: string | null): vo
   }
 }
 
+export function moveWorkspaceLogo(fromId: string, toId: string): void {
+  const logo = readWorkspaceLogo(fromId)
+  if (!logo || fromId === toId) return
+  writeWorkspaceLogo(toId, logo)
+  // Keep the only copy when storage had no room for the second one.
+  if (readWorkspaceLogo(toId) === logo) writeWorkspaceLogo(fromId, null)
+}
+
 export { LOGO_EVENT }

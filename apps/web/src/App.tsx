@@ -1,7 +1,9 @@
+import { errorMessage } from './lib/errorMessage'
 import { desktopUpdateAdapter } from '@adea-ai/app-framework/update-adapter'
 import { LoadingBar } from '@adea-ai/ui/components/ui/progress'
 import { Spinner } from '@adea-ai/ui/components/ui/spinner'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
+import { createClock } from './lib/clock'
 import { FileText } from '@lucide/solid'
 import {
   lazy,
@@ -47,6 +49,7 @@ import {
 } from './api/api'
 import { isGraphEdgeKind, isGraphEdgeKindList, isGraphEdgeOrigin } from './graphEdgeKinds'
 import { pollIntervals } from './pollIntervals'
+import { isOutdatedSave, settingsUpdate } from './components/settings/SettingsWorkflowUtils'
 
 function edgeKindFilter(
   value: BrainGraphPage['edges'][number]['kind'] | 'all'
@@ -101,6 +104,7 @@ const changedWhileConfirming = (name: string, project: string) =>
 function utilityKindOf(value: AppView): UtilityKind {
   return isUtilityKind(value) ? value : 'index'
 }
+import { sourceProvider } from './components/sourceIconData'
 import { ContextPanel } from './components/ContextPanel'
 import { AppErrorBoundary } from './components/AppErrorBoundary'
 import {
@@ -113,7 +117,7 @@ import {
 import { SettingsConfirmProvider, useSettingsConfirm } from './components/settings/SettingsConfirm'
 import { SourcePanel } from './components/SourcePanel'
 import { isUtilityKind, type UtilityKind } from './utilityKinds'
-import { Workspace, type WorkspaceTab } from './components/Workspace'
+import { preloadResultViews, Workspace, type WorkspaceTab } from './components/Workspace'
 import { ActionButton as Button } from '@adea-ai/ui/components/composites/action-button'
 import { StatusChip } from '@adea-ai/ui/components/ui/status-chip'
 import { StatusBarItem } from '@adea-ai/ui/components/layout/status-bar'
@@ -225,7 +229,7 @@ const CommandPalette = lazy(() =>
     default: module.CommandPalette,
   }))
 )
-// Settings and the command palette are reached on essentially every session,
+// Settings, the command palette and results are reached on essentially every session,
 // so warm their chunks once the browser is idle instead of paying the fetch
 // when the operator first opens them.
 const prefetchDeferredSurfaces = () => {
@@ -233,6 +237,7 @@ const prefetchDeferredSurfaces = () => {
   idle(() => {
     void loadSettingsView()
     void loadCommandPalette()
+    void preloadResultViews()
   })
 }
 const STATUS_REFRESH_MS = 15_000
@@ -469,7 +474,7 @@ function CortanaApplication() {
   const [systemStatusOpen, setSystemStatusOpen] = createSignal(false)
   const [settingsSection, setSettingsSection] = createSignal<
     'readiness' | 'services' | 'sources' | 'memory' | 'workspaces'
-  >('readiness')
+  >('readiness', { equals: false }) // The same section again is a new request to show it.
   const [aboutOpen, setAboutOpen] = createSignal(false)
   const [aboutDialogMounted, setAboutDialogMounted] = createSignal(false)
   const [helpOpen, setHelpOpen] = createSignal(false)
@@ -555,6 +560,11 @@ function CortanaApplication() {
   const [documentRetryNonce, setDocumentRetryNonce] = createSignal(0)
   const [activeDocument, setActiveDocument] = createSignal<BrainDocument | null>(null)
   const [documentLoading, setDocumentLoading] = createSignal(false)
+  // The document that could not be opened. Kept apart from the list's error: it
+  // shows where the document would have, and the list stays usable.
+  const [failedDocument, setFailedDocument] = createSignal<{ id: string; message: string } | null>(
+    null
+  )
   const [documentQuery, setDocumentQuery] = createSignal('')
   const [debouncedDocumentQuery, setDebouncedDocumentQuery] = createSignal('')
   const [commandPaletteOpen, setCommandPaletteOpen] = createSignal(false)
@@ -777,7 +787,7 @@ function CortanaApplication() {
       })
       return next
     } catch (caught) {
-      const detail = caught instanceof Error ? caught.message : 'Readiness scan failed'
+      const detail = errorMessage(caught, 'Readiness scan failed')
       setReadinessActivity({
         status: 'failed',
         detail,
@@ -799,12 +809,12 @@ function CortanaApplication() {
     let disposed = false
     let initialRequest = true
     let controller: AbortController | null = null
-    const refresh = () => {
+    const read = (background: boolean) => {
       controller?.abort()
       const nextController = new AbortController()
       controller = nextController
       const requestId = ++statusRequestId
-      void getStatus(nextController.signal)
+      void getStatus(nextController.signal, { background })
         .then((result) => {
           if (disposed || nextController.signal.aborted || statusRequestId !== requestId)
             return null
@@ -814,7 +824,7 @@ function CortanaApplication() {
         })
         .catch((caught: unknown) => {
           if (disposed || nextController.signal.aborted || statusRequestId !== requestId) return
-          setStatusError(caught instanceof Error ? caught.message : 'Status unavailable')
+          setStatusError(errorMessage(caught, 'Status unavailable'))
         })
         .finally(() => {
           if (disposed || nextController.signal.aborted) return
@@ -828,9 +838,11 @@ function CortanaApplication() {
           initialRequest = false
         })
     }
+    const refresh = () => read(false)
+    const poll = () => read(true)
     statusRefresh = refresh
-    refresh()
-    const timer = window.setInterval(refresh, STATUS_REFRESH_MS)
+    poll()
+    const timer = window.setInterval(poll, STATUS_REFRESH_MS)
     return () => {
       disposed = true
       window.clearInterval(timer)
@@ -878,6 +890,7 @@ function CortanaApplication() {
         setDocumentCursor(null)
         setDocumentsError('')
         setActiveDocument(null)
+        setFailedDocument(null)
         // Keep the Knowledge pane honest during the one transient state where
         // Desktop settings have not arrived yet. Once setup is known to be
         // required there is no document request to wait for and the empty
@@ -892,7 +905,10 @@ function CortanaApplication() {
       lastDocumentListScope = scope
       const cached = documentListCache.get(scope)
       setDocumentsError('')
-      if (scopeChanged) setActiveDocument(null)
+      if (scopeChanged) {
+        setActiveDocument(null)
+        setFailedDocument(null)
+      }
       if (cached) {
         // Restore the remembered snapshot for this scope instantly; the
         // requests below still revalidate it without a loading state.
@@ -960,7 +976,7 @@ function CortanaApplication() {
           if (isAbort(caught) || controller.signal.aborted || stale()) return
           setDocuments([])
           setDocumentCursor(null)
-          setDocumentsError(caught instanceof Error ? caught.message : 'Documents unavailable')
+          setDocumentsError(errorMessage(caught, 'Documents unavailable'))
         })
         .finally(() => {
           if (!controller.signal.aborted && !stale()) {
@@ -1078,7 +1094,7 @@ function CortanaApplication() {
         .catch((caught: unknown) => {
           if (isAbort(caught) || controller.signal.aborted) return
           if (graphRequestId !== requestId) return
-          setGraphError(caught instanceof Error ? caught.message : 'Graph data unavailable')
+          setGraphError(errorMessage(caught, 'Graph data unavailable'))
         })
         .finally(() => {
           if (graphRequestId === requestId && !controller.signal.aborted) {
@@ -1128,7 +1144,7 @@ function CortanaApplication() {
           // visible, block reuse of the stale cursor, and let Retry graph
           // rebuild the loaded window from a fresh first-page cursor.
           setGraphPaginationReady(false)
-          setGraphError(caught instanceof Error ? caught.message : 'Graph data unavailable')
+          setGraphError(errorMessage(caught, 'Graph data unavailable'))
         }
       })
       .finally(() => {
@@ -1168,12 +1184,11 @@ function CortanaApplication() {
         }
       } else if (modifier && event.shiftKey && key === 'f') {
         event.preventDefault()
-        setLeftOpen(true)
-        window.setTimeout(() => document.getElementById('document-filter')?.focus(), 0)
+        focusDocumentFilter()
       } else if (modifier && key === ',') {
         // The rail's utilities menu advertises this chord on its Settings entry.
         event.preventDefault()
-        leaveSettings(() => setView('settings'))
+        setView('settings')
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -1249,9 +1264,7 @@ function CortanaApplication() {
       })
       .catch((caught: unknown) => {
         if (desktopServicesRequestId !== requestId) return
-        setDesktopServicesError(
-          caught instanceof Error ? caught.message : 'Service status is unavailable'
-        )
+        setDesktopServicesError(errorMessage(caught, 'Service status is unavailable'))
       })
       .finally(() => {
         if (desktopServicesRequestId === requestId) desktopServicesInFlight = false
@@ -1431,6 +1444,7 @@ function CortanaApplication() {
     setEvidence([])
     setSelected(0)
     setActiveDocument(null)
+    setFailedDocument(null)
     setWorkspaceTab('document')
     setGraph(null)
     setGraphError('')
@@ -1483,7 +1497,9 @@ function CortanaApplication() {
       setAnswer(next)
       setLastAnswerServing({ provenance: next.provenance, cached: next.cached })
       setReflection(null)
-      setContextBundle(null)
+      // Agent context belongs to the question it was built for, and so does a
+      // request still building it.
+      abortContextRequest()
       setEvidence(next.evidence)
       setActiveQuery(value)
       setSelected(0)
@@ -1492,7 +1508,7 @@ function CortanaApplication() {
       if (searchRequestId !== requestId || searchScopeToken !== requestedScope) {
         return
       }
-      setError(caught instanceof Error ? caught.message : 'Search failed')
+      setError(errorMessage(caught, 'Search failed'))
       setAnswer(null)
       setReflection(null)
       setEvidence([])
@@ -1508,6 +1524,8 @@ function CortanaApplication() {
   }
   async function runReflection(value = query().trim()) {
     if (!value || loading()) return
+    // The search menu is on every view; its result shows on this one.
+    setView('knowledge')
     lastSearchRequest = { kind: 'reflection', query: value }
     const requestId = ++searchRequestId
     const requestedScope = searchScope(source(), effectiveWorkspace(), value)
@@ -1528,6 +1546,7 @@ function CortanaApplication() {
       if (searchRequestId !== requestId || searchScopeToken !== requestedScope) return
       setAnswer(null)
       setReflection(reflectionResult)
+      abortContextRequest()
       setEvidence([])
       setActiveQuery(value)
       setSelected(0)
@@ -1536,7 +1555,7 @@ function CortanaApplication() {
       // A reflection superseded by a newer request or a scope change must not
       // report its failure over the newer surface.
       if (searchRequestId !== requestId || searchScopeToken !== requestedScope) return
-      setError(caught instanceof Error ? caught.message : 'Reflection failed')
+      setError(errorMessage(caught, 'Reflection failed'))
     } finally {
       if (
         searchRequestId === requestId &&
@@ -1565,6 +1584,19 @@ function CortanaApplication() {
       void runSearch(value)
     })
   }
+  // Search history steps from any view, so like a submitted search it returns to
+  // the answer surface.
+  function stepSearchHistory(offset: -1 | 1) {
+    leaveSettings(() => {
+      const nextIndex = queryHistoryIndex() + offset
+      if (nextIndex < 0 || nextIndex >= queryHistory().length) return
+      const next = queryHistory()[nextIndex]
+      setQueryHistoryIndex(nextIndex)
+      setQuery(next)
+      setView('knowledge')
+      void runSearch(next, source(), effectiveWorkspace(), false)
+    })
+  }
   function configuredSourceFor(sourceName: string, project: string) {
     return desktopSettings()?.sources.find(
       (candidate) =>
@@ -1572,11 +1604,10 @@ function CortanaApplication() {
         (candidate.name === sourceName || candidate.source === sourceName)
     )
   }
+  // Settings keeps its draft when it is already open, so there is nothing to ask about.
   function openSettingsAt(section: 'readiness' | 'services' | 'sources' | 'memory' | 'workspaces') {
-    leaveSettings(() => {
-      setSettingsSection(section)
-      setView('settings')
-    })
+    setSettingsSection(section)
+    setView('settings')
   }
   const setCoreRestart = (
     outcome: DesktopServiceActivity['status'],
@@ -1604,16 +1635,14 @@ function CortanaApplication() {
     if (sourceToggleBusy()) return null
     if (!isDesktopApp || !desktopSettings()) {
       if (redirect) {
-        setSettingsSection('sources')
-        setView('settings')
+        openSettingsAt('sources')
       }
       return null
     }
     if (settingsDirty()) {
       setSourceToggleError('Save or discard settings changes before toggling a source.')
       if (redirect) {
-        setSettingsSection('sources')
-        setView('settings')
+        openSettingsAt('sources')
       }
       return null
     }
@@ -1650,19 +1679,10 @@ function CortanaApplication() {
     setSourceToggleError('')
     setSourceToggleNotice('')
     try {
-      const saved = desktopSettings()!
+      const update = settingsUpdate(desktopSettings()!)
       const next = await saveDesktopSettings({
-        workspaces: saved.workspaces,
-        sources: saved.sources.map((candidate) =>
-          candidate === current ? { ...candidate, enabled } : candidate
-        ),
-        auth_principals: saved.auth_principals,
-        embedding: saved.embedding,
-        query: saved.query,
-        memory: saved.memory,
-        ingestion: saved.ingestion,
-        runtime: saved.runtime,
-        secrets: [],
+        ...update,
+        sources: update.sources.with(update.sources.indexOf(current), { ...current, enabled }),
       })
       applyDesktopSettings(next)
       if (next.restart_required) {
@@ -1682,7 +1702,7 @@ function CortanaApplication() {
             return null
           })
           .catch((caught: unknown) => {
-            const detail = caught instanceof Error ? caught.message : 'Core services restart failed'
+            const detail = errorMessage(caught, 'Core services restart failed')
             setCoreRestart('failed', detail)
             setSourceToggleError(
               `Source setting saved, but the service restart failed (${detail}). Restart from Settings → Services.`
@@ -1695,9 +1715,15 @@ function CortanaApplication() {
       // effort and reports its own failure in the status bar.
       statusRefresh?.()
     } catch (caught) {
-      setSourceToggleError(
-        caught instanceof Error ? caught.message : 'Source setting could not be saved'
-      )
+      const message = errorMessage(caught, 'Source setting could not be saved')
+      setSourceToggleError(message)
+      if (isOutdatedSave(message)) {
+        await getDesktopSettings()
+          .then(applyDesktopSettings)
+          .catch(() => {
+            // The next attempt is refused as well, and reads the settings again.
+          })
+      }
     } finally {
       setSourceToggleBusy(null)
     }
@@ -1705,8 +1731,7 @@ function CortanaApplication() {
   async function openSourceSetup(sourceName: string, project: string) {
     if (sourceToggleBusy()) return
     if (!isDesktopApp || !desktopSettings() || desktopSettings()!.needs_setup || settingsDirty()) {
-      setSettingsSection('sources')
-      setView('settings')
+      openSettingsAt('sources')
       return
     }
     const configuredSource = configuredSourceFor(sourceName, project)
@@ -1721,8 +1746,7 @@ function CortanaApplication() {
       // Google authorization needs both an OAuth client and a writable token
       // destination. Keep incomplete setup in the typed source editor instead
       // of opening a provider URL that cannot fix the saved configuration.
-      setSettingsSection('sources')
-      setView('settings')
+      openSettingsAt('sources')
       return
     }
     setSourceToggleBusy(`setup:${sourceName}`)
@@ -1732,22 +1756,19 @@ function CortanaApplication() {
       await openDesktopSourceSetup(configuredSource.name)
       setSourceToggleNotice('Provider setup opened in your browser.')
     } catch (caught) {
-      setSourceToggleError(
-        caught instanceof Error ? caught.message : 'Provider setup could not open'
-      )
+      setSourceToggleError(errorMessage(caught, 'Provider setup could not open'))
     } finally {
       setSourceToggleBusy(null)
     }
   }
-  // The guards for starting Google authorization, run before the confirmation
+  // The guards for starting browser authorization, run before the confirmation
   // and again after it for the same reason as permittedSourceToToggle. Returns
   // the saved source to authorize, or null when authorization must not start.
   function permittedSourceToAuthorize(sourceName: string, project: string, redirect = true) {
     if (sourceToggleBusy()) return null
     if (!isDesktopApp || !desktopSettings() || desktopSettings()!.needs_setup || settingsDirty()) {
       if (redirect) {
-        setSettingsSection('sources')
-        setView('settings')
+        openSettingsAt('sources')
       } else if (settingsDirty()) {
         setSourceToggleError('Save or discard settings changes before authorizing a source.')
       }
@@ -1763,9 +1784,11 @@ function CortanaApplication() {
   async function authorizeSource(sourceName: string, project: string) {
     const confirmedSource = permittedSourceToAuthorize(sourceName, project)
     if (!confirmedSource) return
+    const provider = sourceProvider(confirmedSource.kind)
+    const place = provider === 'Discord' ? 'Discord Desktop' : 'your browser'
     if (
       !(await confirm(
-        `Authorize ${sourceName} in ${project} with Google? Opens your browser; a read-only token is saved.`
+        `Authorize ${sourceName} in ${project} with ${provider}? ${provider === 'Discord' ? 'Asks for approval in' : 'Opens'} ${place}; ${provider === 'Google' ? 'a read-only' : 'the'} token is saved.`
       ))
     ) {
       return
@@ -1787,11 +1810,9 @@ function CortanaApplication() {
     try {
       const job = await startDesktopSourceAuthorization(configuredSource.name)
       sourceJobs.remember(job)
-      setSourceToggleNotice('Google authorization opened in your browser.')
+      setSourceToggleNotice(`${provider} authorization opened in ${place}.`)
     } catch (caught) {
-      setSourceToggleError(
-        caught instanceof Error ? caught.message : 'Google authorization could not start'
-      )
+      setSourceToggleError(errorMessage(caught, `${provider} authorization could not start`))
     } finally {
       setSourceToggleBusy(null)
     }
@@ -1818,6 +1839,11 @@ function CortanaApplication() {
     }
     if (isDesktopApp) {
       writeSourceSelectionPreference(nextSource)
+    }
+    // Choosing the source already in scope (its node in the graph) leaves the
+    // scope as it was, so ask for the list read that was just cancelled.
+    if (source() === nextSource && effectiveWorkspace() === nextWorkspace) {
+      setDocumentRetryNonce((current) => current + 1)
     }
     setSource(nextSource)
     setLeftOpen(false)
@@ -1905,7 +1931,7 @@ function CortanaApplication() {
       if (isAbort(caught) || controller.signal.aborted) return
       if (documentListRequestId !== requestId) return
       if (documentScope() === requestedScope) {
-        setDocumentsError(caught instanceof Error ? caught.message : 'Documents unavailable')
+        setDocumentsError(errorMessage(caught, 'Documents unavailable'))
       }
     } finally {
       if (
@@ -1945,10 +1971,10 @@ function CortanaApplication() {
   async function chooseDocument(id: string) {
     const requestId = ++documentSelectRequestId
     const cached = documentDetailCache.get(id)
-    // One render for the click: the tab, the cleared error and either the cached
+    // One render for the click: the tab, the cleared failure and either the cached
     // document or the loading flag land together.
     setWorkspaceTab('document')
-    setDocumentsError('')
+    setFailedDocument(null)
     setDocumentLoading(!cached)
     if (cached) {
       setActiveDocument(cached)
@@ -1973,7 +1999,12 @@ function CortanaApplication() {
       setDocumentLoading(false)
     } catch (caught) {
       if (documentSelectRequestId !== requestId || isAbort(caught)) return
-      setDocumentsError(caught instanceof Error ? caught.message : 'Document unavailable')
+      setFailedDocument({
+        id,
+        message: errorMessage(caught, 'Document unavailable'),
+      })
+      // The drawer would cover the failure and its retry.
+      setLeftOpen(false)
     } finally {
       if (documentSelectRequestId === requestId) setDocumentLoading(false)
     }
@@ -2007,7 +2038,7 @@ function CortanaApplication() {
       ) {
         return
       }
-      setContextError(caught instanceof Error ? caught.message : 'Context retrieval failed')
+      setContextError(errorMessage(caught, 'Context retrieval failed'))
     } finally {
       if (
         contextRequestId === requestId &&
@@ -2108,13 +2139,21 @@ function CortanaApplication() {
       })()
     })
   }
+  // Both side panels belong to Knowledge and are hidden while the graph is
+  // full-screen: return there first, so what is picked in a panel is seen.
+  function showKnowledgePanels() {
+    setView('knowledge')
+    if (workspaceTab() === 'graph') setWorkspaceTab('document')
+  }
+  function revealSourcePanel() {
+    showKnowledgePanels()
+    // A wide window holds the panel in the sidebar, which may be collapsed.
+    if (sourcePaneVisible()) setSidebarOpen(true)
+    else setLeftOpen(true)
+  }
   function focusDocumentFilter() {
     leaveSettings(() => {
-      setView('knowledge')
-      setLeftOpen(true)
-      // The source panel is hidden while the graph is full-screen; leave the
-      // graph so the filter and document list are reachable again.
-      if (workspaceTab() === 'graph') setWorkspaceTab('document')
+      revealSourcePanel()
       focusWhenReady(() => document.getElementById('document-filter') as HTMLElement | null)
     })
   }
@@ -2133,13 +2172,14 @@ function CortanaApplication() {
   }
   function openSourcePanel(origin?: HTMLElement | null) {
     sourcePanelOriginRef.current = panelOrigin(origin)
-    setLeftOpen(true)
-    if (workspaceTab() === 'graph') setWorkspaceTab('document')
+    leaveSettings(revealSourcePanel)
   }
   function openContextPanel(origin?: HTMLElement | null) {
     contextPanelOriginRef.current = panelOrigin(origin)
-    setRightOpen(true)
-    if (workspaceTab() === 'graph') setWorkspaceTab('document')
+    leaveSettings(() => {
+      showKnowledgePanels()
+      if (!contextPaneVisible()) setRightOpen(true)
+    })
   }
   function openCommandPalette(origin?: HTMLElement | null) {
     commandPaletteOriginRef.current =
@@ -2171,9 +2211,7 @@ function CortanaApplication() {
         // If native cancellation failed before it could change the job,
         // restore the last known running snapshot so the operator can retry.
         rollback()
-        setSourceJobError(
-          caught instanceof Error ? caught.message : 'Source job cancellation failed'
-        )
+        setSourceJobError(errorMessage(caught, 'Source job cancellation failed'))
       })
       .finally(() => {
         sourceCancelInFlight.delete(id)
@@ -2352,6 +2390,12 @@ function CortanaApplication() {
     (workspaceId) => {
       if (workspaceId === null) return
       writeSourceSelectionPreference('')
+      // A request still running for that source has no scope to answer to: end it,
+      // or its spinner would never clear.
+      untrack(() => {
+        abortSearchRequest()
+        abortContextRequest()
+      })
       // evicts a source no longer in the configured inventory; also persists and rescopes
       setSource('')
       untrack(() => scopeSources(workspaceId, ''))
@@ -2401,43 +2445,20 @@ function CortanaApplication() {
                 jobs={sourceJobs.jobs}
                 onOpen={() => leaveSettings(() => setView('inbox'))}
               />
-              <InstallerIndicator
-                job={installerJob()}
-                onOpen={() =>
-                  leaveSettings(() => {
-                    setSettingsSection('readiness')
-                    setView('settings')
-                  })
-                }
-              />
+              <InstallerIndicator job={installerJob()} onOpen={() => openSettingsAt('readiness')} />
               <ServiceActivityIndicator
                 activity={serviceActivity()}
-                onOpen={() =>
-                  leaveSettings(() => {
-                    setSettingsSection('services')
-                    setView('settings')
-                  })
-                }
+                onOpen={() => openSettingsAt('services')}
               />
               <ReadinessActivityIndicator
                 activity={readinessActivity()}
-                onOpen={() =>
-                  leaveSettings(() => {
-                    setSettingsSection('readiness')
-                    setView('settings')
-                  })
-                }
+                onOpen={() => openSettingsAt('readiness')}
               />
               <ServiceHealthIndicator
                 report={desktopServices()}
                 error={desktopServicesError()}
                 embeddingRequired={desktopSettings()?.embedding.provider !== 'cloud'}
-                onOpen={() =>
-                  leaveSettings(() => {
-                    setSettingsSection('services')
-                    setView('settings')
-                  })
-                }
+                onOpen={() => openSettingsAt('services')}
               />
               {isDesktopApp ? (
                 <Button
@@ -2474,23 +2495,9 @@ function CortanaApplication() {
           },
           onQueryChange: setQuery,
           onSubmit: submit,
-          onReflect: () => void runReflection(),
-          onHistoryBack: () => {
-            const nextIndex = queryHistoryIndex() - 1
-            if (nextIndex < 0) return
-            const next = queryHistory()[nextIndex]
-            setQueryHistoryIndex(nextIndex)
-            setQuery(next)
-            void runSearch(next, source(), effectiveWorkspace(), false)
-          },
-          onHistoryForward: () => {
-            const nextIndex = queryHistoryIndex() + 1
-            if (nextIndex >= queryHistory().length) return
-            const next = queryHistory()[nextIndex]
-            setQueryHistoryIndex(nextIndex)
-            setQuery(next)
-            void runSearch(next, source(), effectiveWorkspace(), false)
-          },
+          onReflect: () => leaveSettings(() => void runReflection()),
+          onHistoryBack: () => stepSearchHistory(-1),
+          onHistoryForward: () => stepSearchHistory(1),
           onOpenSources: openSourcePanel,
           onOpenFilters: focusDocumentFilter,
           onOpenHistory: () => navigate('conversations'),
@@ -2688,8 +2695,7 @@ function CortanaApplication() {
                       onLoadMoreDocuments={loadMoreDocuments}
                       onRetryDocuments={retryDocuments}
                       onOpenSourcesSettings={() => {
-                        setSettingsSection('sources')
-                        setView('settings')
+                        openSettingsAt('sources')
                         focusWhenReady(
                           () =>
                             document.querySelector(
@@ -2739,6 +2745,11 @@ function CortanaApplication() {
                   error={error()}
                   document={activeDocument()}
                   documentLoading={documentLoading()}
+                  documentError={failedDocument()?.message}
+                  onRetryDocument={() => {
+                    const failed = failedDocument()
+                    if (failed) void chooseDocument(failed.id)
+                  }}
                   selectDocumentOnChange={false}
                   graph={graph()}
                   graphLoading={graphLoading()}
@@ -2792,7 +2803,12 @@ function CortanaApplication() {
                       contextLoading={contextLoading()}
                       contextError={contextError()}
                       onRetrieveContext={() => void retrieveAgentContext()}
-                      onSelect={setSelected}
+                      onSelect={(index) => {
+                        setSelected(index)
+                        // The passage shows in the workspace, behind the drawer.
+                        setWorkspaceTab('sources')
+                        setRightOpen(false)
+                      }}
                       onClose={() => setRightOpen(false)}
                     />
                   </PanelBoundary>
@@ -2987,11 +3003,12 @@ function IngestionIndicator(incoming: { status: BrainStatus | null }) {
 function ActiveSourceJobs(incoming: { jobs: DesktopSourceJob[]; onOpen: () => void }) {
   const props = incoming
   const active = () => activeJobs(props.jobs)
+  const now = createClock(() => active().length > 0)
   const detail = () =>
     active()
       .map(
         (job) =>
-          `${job.project} · ${job.source} · ${job.operation} · ${describeSourceJobProgress(job)}`
+          `${job.project} · ${job.source} · ${job.operation} · ${describeSourceJobProgress(job, Math.floor(now() / 1000))}`
       )
       .join(', ')
   return (

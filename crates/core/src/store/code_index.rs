@@ -356,6 +356,56 @@ struct RelationScanSymbol {
     revision: Option<String>,
 }
 
+/// Time for parsing again a file whose first parse ran out of time. That one
+/// runs inside a write transaction, on a machine that may be busy; this one
+/// holds no lock.
+const CODE_INDEX_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Store {
+    /// Parse a file again whose stored projection was cut short by the parser
+    /// time budget. Its content is current, so nothing else would.
+    pub(super) fn retry_timed_out_code_index(
+        &self,
+        document_id: &str,
+        document: &Document,
+    ) -> Result<()> {
+        let timed_out = self
+            .reader()
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM code_indexes
+                 WHERE document_id=?1 AND status='timedout')",
+            )?
+            .query_row([document_id], |row| row.get::<_, bool>(0))?;
+        if !timed_out {
+            return Ok(());
+        }
+        let limits = ParseLimits {
+            timeout: CODE_INDEX_RETRY_TIMEOUT,
+            ..ParseLimits::default()
+        };
+        let mut output = TreeSitterParser.parse(document, &limits, &AtomicBool::new(false));
+        if output.status == crate::code_intelligence::ParseStatus::TimedOut {
+            return Ok(());
+        }
+        // The projection is what the ordinary limits give with enough time.
+        output.cache_key = TreeSitterParser.cache_key(document, &ParseLimits::default());
+        let mut connection = self.writer();
+        let transaction = connection.transaction()?;
+        // Another process may have stored other content since.
+        let replaced = transaction.execute(
+            "DELETE FROM code_indexes
+             WHERE document_id=?1 AND status='timedout' AND cache_key=?2",
+            params![document_id, output.cache_key],
+        )?;
+        if replaced == 1 {
+            insert_code_index(&transaction, document_id, document, &output)?;
+            bump_corpus_revision(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
 pub(super) fn replace_code_index(
     transaction: &Transaction<'_>,
     document_id: &str,
@@ -368,6 +418,15 @@ pub(super) fn replace_code_index(
         return Ok(());
     }
     let output = TreeSitterParser.parse(document, &ParseLimits::default(), &AtomicBool::new(false));
+    insert_code_index(transaction, document_id, document, &output)
+}
+
+fn insert_code_index(
+    transaction: &Transaction<'_>,
+    document_id: &str,
+    document: &Document,
+    output: &ParseOutput,
+) -> Result<()> {
     let repository_id = document
         .metadata
         .get("code")
@@ -378,7 +437,7 @@ pub(super) fn replace_code_index(
         .get("code")
         .and_then(|value| value.get("revision"))
         .and_then(Value::as_str);
-    let output_json = serde_json::to_string(&output)?;
+    let output_json = serde_json::to_string(output)?;
     transaction.execute(
         "INSERT INTO code_indexes(document_id,repository_id,revision,language,parser_version,content_hash,status,output_json,cache_key)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",

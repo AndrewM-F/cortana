@@ -2,7 +2,21 @@ use super::*;
 
 impl Store {
     pub fn integrity_check(&self) -> Result<()> {
-        let connection = self.reader();
+        let reader = self.reader();
+        let connection = reader.unchecked_transaction()?;
+        // A pooled reader remembers the layout of a search index it has read.
+        // FTS5 checks that against the newest commit when a table is opened,
+        // but not for `integrity_check`, which then reports an index another
+        // connection has written to since as damaged. So open both first.
+        for table in ["chunks_fts", "memories_fts"] {
+            connection
+                .query_row(
+                    &format!("SELECT rowid FROM {table} LIMIT 1"),
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?;
+        }
         let result: String =
             connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         anyhow::ensure!(result == "ok", "database integrity check failed: {result}");

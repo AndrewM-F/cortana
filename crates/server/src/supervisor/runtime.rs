@@ -26,6 +26,8 @@ const LIVENESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 const STABLE_UPTIME: Duration = Duration::from_secs(5 * 60);
 const STATUS_STALE_AFTER_SECONDS: u64 = 30;
+// Well inside the staleness bound, so one slow write cannot expire the status.
+const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) fn probe_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -256,6 +258,25 @@ impl StatusStore {
             tracing::warn!(%error, "could not persist supervised runtime resources");
         }
     }
+
+    /// Re-publish the current states under a fresh timestamp. A child waiting
+    /// out its backoff, still being verified, or given up on reports nothing
+    /// new, and readers discard states whose timestamp has gone stale.
+    fn heartbeat(&self) {
+        let Ok(children) = self.children.lock() else {
+            return;
+        };
+        if children.is_empty() {
+            return;
+        }
+        let report = RuntimeStatus {
+            updated_at_unix_seconds: unix_now(),
+            children: children.values().cloned().collect(),
+        };
+        if let Err(error) = write_status(&self.path, &report) {
+            tracing::warn!(%error, "could not refresh supervised runtime status");
+        }
+    }
 }
 
 fn write_status(path: &Path, status: &RuntimeStatus) -> Result<()> {
@@ -290,9 +311,20 @@ fn write_status(path: &Path, status: &RuntimeStatus) -> Result<()> {
     let mut file = options
         .open(&temporary)
         .context("create temporary supervisor status file")?;
-    file.write_all(&bytes).context("write supervisor status")?;
-    file.sync_all().context("sync supervisor status")?;
-    std::fs::rename(&temporary, path).context("publish supervisor status")
+    let published = file
+        .write_all(&bytes)
+        .context("write supervisor status")
+        .and_then(|()| file.sync_all().context("sync supervisor status"))
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&temporary, path).context("publish supervisor status")
+        });
+    if published.is_err() {
+        // Every update uses a new name, so a full disk would otherwise collect
+        // one abandoned file per second.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    published
 }
 
 #[derive(Clone)]
@@ -409,7 +441,7 @@ pub async fn run(config: &Config) -> Result<()> {
         children.spawn(run_child(spec, status.clone(), shutdown_receiver.clone()));
     }
 
-    shutdown.recv().await;
+    keep_status_fresh(&status, &mut children, shutdown.recv()).await;
     let _ = shutdown_sender.send(true);
     while let Some(result) = children.join_next().await {
         if let Err(error) = result {
@@ -417,6 +449,32 @@ pub async fn run(config: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Heartbeat the published status until shutdown is requested.
+async fn keep_status_fresh(
+    status: &StatusStore,
+    children: &mut tokio::task::JoinSet<()>,
+    shutdown: impl Future<Output = ()>,
+) {
+    tokio::pin!(shutdown);
+    let mut heartbeat = tokio::time::interval(STATUS_HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut supervising = true;
+    loop {
+        tokio::select! {
+            () = &mut shutdown => return,
+            Some(finished) = children.join_next() => {
+                if let Err(error) = finished {
+                    // Nobody updates this child any more: let its last state
+                    // go stale instead of vouching for it.
+                    tracing::warn!(%error, "supervised runtime task stopped unexpectedly");
+                    supervising = false;
+                }
+            }
+            _ = heartbeat.tick(), if supervising => status.heartbeat(),
+        }
+    }
 }
 
 async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Receiver<bool>) {
@@ -575,6 +633,9 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
                     update_state(&spec, &status, "starting", pid, restarts, None, last_exit_code, rss, gpu, None, Some(&log));
                     if sampled {
                         status.update_resources(spec.name, rss, gpu, committed, cpu);
+                        if exited_before_sampling(&mut child, &process_owner, rss) {
+                            break;
+                        }
                         if memory_limit_unavailable(spec.memory_limit_mb, rss) {
                             resource_enforcement_unavailable = true;
                             log.record("memory enforcement unavailable; child stopped");
@@ -649,6 +710,9 @@ async fn run_child(spec: ChildSpec, status: StatusStore, mut shutdown: watch::Re
                         let sample = resource_sample(pid, &mut process_owner).await;
                         let (rss, gpu) = (sample.0, sample.1);
                         status.update_resources(spec.name, rss, gpu, sample.2, sample.3);
+                        if exited_before_sampling(&mut child, &process_owner, rss) {
+                            break;
+                        }
                         if memory_limit_unavailable(spec.memory_limit_mb, rss) {
                             resource_enforcement_unavailable = true;
                             exit_message = Some("configured memory limit cannot be enforced because process-tree RSS is unavailable".into());
@@ -1278,6 +1342,13 @@ fn child_exit_observed(child: &mut Child, _owner: &ProcessOwner) -> std::io::Res
     }
 }
 
+/// A child that exits while it is being sampled has no memory left to measure.
+/// That is an ordinary exit to restart from, not a limit that cannot be
+/// enforced.
+fn exited_before_sampling(child: &mut Child, owner: &ProcessOwner, rss_mb: Option<u64>) -> bool {
+    rss_mb.is_none() && child_exit_observed(child, owner).unwrap_or(false)
+}
+
 #[cfg(target_os = "linux")]
 async fn unix_group_has_no_live_descendants(
     process_group: Option<u32>,
@@ -1882,6 +1953,85 @@ mod tests {
         let status = read_status(&path).unwrap();
         assert_eq!(status.children[0].state, "stopped");
         assert_eq!(status.children[0].restart_backoff_seconds, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_child_that_exits_during_memory_sampling_is_restarted() {
+        let data = tempfile::tempdir().unwrap();
+        let mut spec = fixture_spec("embedding", "long", None);
+        spec.program = "/bin/false".into();
+        spec.arguments.clear();
+        spec.memory_limit_mb = 4096;
+
+        let (mut child, mut owner) = spawn(&spec).await.unwrap();
+        while !child_exit_observed(&mut child, &owner).unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rss = resident_memory_mb(child.id()).await;
+        assert!(memory_limit_unavailable(spec.memory_limit_mb, rss));
+        assert!(exited_before_sampling(&mut child, &owner, rss));
+        stop(&mut child, &mut owner).await;
+
+        let path = status_path(data.path());
+        let (sender, receiver) = watch::channel(false);
+        let running = tokio::spawn(run_child(spec, StatusStore::new(path.clone()), receiver));
+        let status = wait_for_status(&path, |status| {
+            status.children.iter().any(|child| {
+                child.state == "failed" || (child.state == "restarting" && child.restarts == 2)
+            })
+        })
+        .await;
+        assert_eq!(status.children[0].state, "restarting");
+        assert_eq!(status.children[0].last_exit_code, Some(1));
+        sender.send(true).unwrap();
+        running.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_child_keeps_its_state_while_the_supervisor_is_alive() {
+        let data = tempfile::tempdir().unwrap();
+        let path = status_path(data.path());
+        let status = StatusStore::new(path.clone());
+        status.update(RuntimeChildStatus {
+            name: "embedding".into(),
+            state: "restarting".into(),
+            restart_backoff_seconds: Some(60),
+            last_error: Some("child exited with exit status: 1".into()),
+            ..RuntimeChildStatus::default()
+        });
+        let mut published: RuntimeStatus =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        published.updated_at_unix_seconds -= 45;
+        write_status(&path, &published).unwrap();
+        assert_eq!(read_status(&path).unwrap().children[0].state, "unknown");
+
+        let mut children = tokio::task::JoinSet::new();
+        children.spawn(async {});
+        keep_status_fresh(
+            &status,
+            &mut children,
+            tokio::time::sleep(STATUS_HEARTBEAT_INTERVAL + Duration::from_secs(1)),
+        )
+        .await;
+        let child = &read_status(&path).unwrap().children[0];
+        assert_eq!(child.state, "restarting");
+        assert_eq!(child.restart_backoff_seconds, Some(60));
+        assert_eq!(
+            child.last_error.as_deref(),
+            Some("child exited with exit status: 1")
+        );
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_published_leaves_no_temporary_file() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("supervisor-status.json");
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..3 {
+            assert!(write_status(&path, &RuntimeStatus::default()).is_err());
+        }
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 1);
     }
 
     #[test]

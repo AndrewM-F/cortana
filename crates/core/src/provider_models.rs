@@ -19,10 +19,10 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, redirect::Policy};
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, validate_provider_base_url};
+use crate::config::{Config, provider_client_builder, validate_provider_base_url};
 
 /// Strict wall-clock bound for the lightweight `/models` discovery call.
 const PROVIDER_MODELS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,7 +130,7 @@ pub async fn list_provider_models(config: &Config, kind: ModelKind) -> Result<Pr
         None => None,
     };
 
-    let client = Client::builder()
+    let client = provider_client_builder(base_url)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(PROVIDER_MODELS_TIMEOUT)
         .redirect(Policy::none())

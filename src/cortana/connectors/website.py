@@ -17,6 +17,7 @@ crawl.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import datetime as dt
 import gzip
@@ -25,7 +26,8 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ElementTree
-from collections.abc import Iterable, Iterator
+import zlib
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -35,6 +37,7 @@ import httpx
 
 from cortana import __version__
 
+from .http import retry_after_seconds
 from .model import Document
 
 SOURCE = "website"
@@ -48,6 +51,9 @@ MAX_SITEMAP_BYTES = 16 * 1024 * 1024
 MAX_SITEMAPS = 64
 MAX_SITEMAP_DEPTH = 3
 MAX_REDIRECTS = 5
+MAX_REQUEST_ATTEMPTS = 3
+RETRY_BASE_SECONDS = 0.5
+MAX_RETRY_WAIT_SECONDS = 30.0
 MAX_CRAWL_DELAY_SECONDS = 5.0
 MAX_SECTIONS = 2_000
 SKIPPED_ELEMENTS = frozenset(
@@ -74,8 +80,29 @@ BLOCK_ELEMENTS = frozenset(
         "dt",
         "br",
         "hr",
+        "address",
+        "caption",
+        "details",
+        "dl",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "legend",
+        "option",
+        "summary",
     }
 )
+_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
+# The HTML standard looks for the charset in the first 1024 bytes; real pages
+# often put it a little later.
+META_CHARSET_BYTES = 4096
+_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)")
+_META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
 HEADINGS = {f"h{level}": level for level in range(1, 7)}
 
 
@@ -108,15 +135,28 @@ def host_allowed(host: str, allowed: Iterable[str]) -> bool:
 def canonical_url(url: str) -> str | None:
     """The URL without its fragment, with a lower-case scheme and host, or
     ``None`` when it is not an absolute http(s) URL without credentials."""
-    url, _ = urldefrag(url.strip())
-    parts = urlsplit(url)
+    try:
+        url, _ = urldefrag(url.strip())
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
     if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
         return None
     if parts.username is not None or parts.password is not None:
         return None
     host = parts.hostname.lower()
-    netloc = host if parts.port is None else f"{host}:{parts.port}"
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
     return urlunsplit((parts.scheme.lower(), netloc, parts.path or "/", parts.query, ""))
+
+
+def _resolve_url(base: str, reference: str) -> str | None:
+    try:
+        return canonical_url(urljoin(base, reference))
+    except ValueError:
+        return None
 
 
 # --- robots.txt --------------------------------------------------------------
@@ -248,11 +288,14 @@ class _SectionParser(HTMLParser):
             self._heading = (HEADINGS[tag], attributes.get("id") or None)
             self._heading_text = []
         elif tag == "pre":
-            self._pre_depth += 1
             self._break()
+            self._pre_depth += 1
         elif tag == "li":
             self._break()
             self._text.append("- ")
+        elif tag in {"td", "th"}:
+            if any(text.strip() for text in self._text):
+                self._text.append(" | ")
         elif tag in BLOCK_ELEMENTS:
             self._break()
 
@@ -297,6 +340,10 @@ class _SectionParser(HTMLParser):
         self._text.append(data)
 
     def _break(self) -> None:
+        if self._heading is not None:
+            # A line break or block inside a heading only separates its words.
+            self._heading_text.append(" ")
+            return
         text = "".join(self._text)
         self._text = []
         if self._pre_depth:
@@ -308,6 +355,8 @@ class _SectionParser(HTMLParser):
             self._lines[-1].append(block)
 
     def finish(self) -> list[tuple[dict[str, Any], str]]:
+        while self._stack:
+            self._close(self._stack.pop())
         self._break()
         return [
             (section, "\n\n".join(lines))
@@ -360,6 +409,7 @@ class _Response:
     content_type: str
     body: bytes
     last_modified: str | None
+    retry_after: str | None
 
 
 class _Budget:
@@ -387,21 +437,50 @@ class _Fetcher:
         self.delays = delays
         self.last_request: dict[str, float] = {}
 
-    def get(self, url: str, max_bytes: int) -> _Response:
-        """GET with hand-followed, allowlist-checked redirects and a byte cap."""
+    def get(
+        self, url: str, max_bytes: int, check_redirect: Callable[[str], None] | None = None
+    ) -> _Response:
+        """GET ``url``, repeating a throttled, failed or dropped request a few times."""
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
+            delay = RETRY_BASE_SECONDS * float(2**attempt)
+            last = attempt + 1 == MAX_REQUEST_ATTEMPTS
+            try:
+                response = self._get_once(url, max_bytes, check_redirect)
+            except _TRANSIENT_TRANSPORT_ERRORS:
+                if last:
+                    raise
+            else:
+                if last or response.status not in _TRANSIENT_STATUSES:
+                    return response
+                delay = max(delay, retry_after_seconds(response.retry_after) or 0.0)
+                if delay > MAX_RETRY_WAIT_SECONDS:
+                    return response
+            time.sleep(delay)
+        raise AssertionError("retry loop must return")
+
+    def _get_once(
+        self, url: str, max_bytes: int, check_redirect: Callable[[str], None] | None
+    ) -> _Response:
+        """GET with hand-followed, allowlist-checked redirects and a byte cap.
+
+        ``check_redirect`` sees each redirect target before it is requested
+        and raises to refuse it.
+        """
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             parts = urlsplit(current)
             host = parts.hostname or ""
             if not host_allowed(host, self.allowed):
                 raise PermissionError(f"host is not allowlisted: {host}")
+            if check_redirect is not None and current != url:
+                check_redirect(current)
             self._pace(parts.netloc)
             with self.client.stream(
                 "GET", current, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
             ) as response:
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("location")
-                    target = canonical_url(urljoin(current, location or ""))
+                    target = _resolve_url(current, location or "")
                     if not location or target is None:
                         raise CrawlIncomplete(f"invalid redirect from {current}")
                     current = target
@@ -418,6 +497,7 @@ class _Fetcher:
                     content_type=response.headers.get("content-type", "").lower(),
                     body=bytes(body),
                     last_modified=response.headers.get("last-modified"),
+                    retry_after=response.headers.get("retry-after"),
                 )
         raise CrawlIncomplete(f"too many redirects from {url}")
 
@@ -435,13 +515,35 @@ class _TooLarge(Exception):
     pass
 
 
+class _RobotsUnavailable(Exception):
+    """A host's rules are unknown, so its pages can be neither read nor dropped."""
+
+
 def _decode(response: _Response) -> str:
-    match = re.search(r"charset=([\w.-]+)", response.content_type)
-    encoding = match.group(1) if match else "utf-8"
-    try:
-        return response.body.decode(encoding, errors="replace")
-    except LookupError:
-        return response.body.decode("utf-8", errors="replace")
+    """Decode a body by its byte order mark, HTTP charset, or HTML ``<meta>``."""
+    body = response.body
+    if body.startswith(codecs.BOM_UTF8):
+        return body.decode("utf-8-sig", errors="replace")
+    if body.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return body.decode("utf-16", errors="replace")
+    header = _CHARSET.search(response.content_type)
+    encoding = header.group(1) if header else ""
+    if not encoding and "html" in response.content_type:
+        meta = _META_CHARSET.search(body[:META_CHARSET_BYTES])
+        encoding = meta.group(1).decode("ascii") if meta else ""
+        if encoding.lower().startswith("utf-16"):
+            # The tag was readable as ASCII, so the page is not UTF-16.
+            encoding = "utf-8"
+    if encoding.lower() in {"iso-8859-1", "latin1", "us-ascii", "ascii"}:
+        # Browsers read these labels as Windows-1252, and pages rely on it.
+        encoding = "cp1252"
+    with contextlib.suppress(LookupError, ValueError):
+        return body.decode(encoding or "utf-8", errors="replace")
+    return body.decode("utf-8", errors="replace")
+
+
+def _is_xml(content_type: str) -> bool:
+    return "xml" in content_type and "html" not in content_type
 
 
 def _gunzip(body: bytes, limit: int) -> bytes:
@@ -502,7 +604,10 @@ def _timestamp(value: str | None) -> dt.datetime | None:
             return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
-    return parsed.astimezone(dt.UTC)
+    try:
+        return parsed.astimezone(dt.UTC)
+    except OverflowError:
+        return None
 
 
 def fetch_website(
@@ -585,6 +690,13 @@ def _crawl(
             delays[parts.netloc] = robots[origin].crawl_delay
         return robots[origin]
 
+    def check_robots(url: str) -> None:
+        rules = rules_for(url)
+        if rules.disallow_all:
+            raise _RobotsUnavailable(f"robots.txt is unavailable for {url}")
+        if not rules.allows(url):
+            raise PermissionError(f"robots.txt disallows {url}")
+
     def incomplete(message: str) -> None:
         if strict:
             raise CrawlIncomplete(f"{message}; refusing partial snapshot")
@@ -592,6 +704,7 @@ def _crawl(
 
     # Expand sitemaps breadth-first into an ordered, de-duplicated page list.
     pages: dict[str, str | None] = {}
+    seed_pages: dict[str, _Response] = {}
     queue = [(seed, 0) for seed in seeds]
     sitemaps_read = 0
     while queue:
@@ -600,15 +713,26 @@ def _crawl(
             incomplete(f"robots.txt disallows {url}")
             continue
         looks_like_sitemap = urlsplit(url).path.lower().endswith((".xml", ".xml.gz"))
+        response: _Response | None = None
         if not looks_like_sitemap and depth == 0:
-            pages.setdefault(url, None)
-            continue
+            # Only the response tells whether this is a page or a sitemap. A
+            # request that fails is repeated, and reported, with the pages.
+            with contextlib.suppress(
+                _TooLarge, _RobotsUnavailable, PermissionError, httpx.HTTPError
+            ):
+                response = fetcher.get(url, max(max_page_bytes, MAX_SITEMAP_BYTES), check_robots)
+            if response is None or response.status != 200 or not _is_xml(response.content_type):
+                pages.setdefault(url, None)
+                if response is not None:
+                    seed_pages[url] = response
+                continue
         sitemaps_read += 1
         if sitemaps_read > MAX_SITEMAPS:
             incomplete("too many sitemaps")
             break
         try:
-            response = fetcher.get(url, MAX_SITEMAP_BYTES)
+            if response is None:
+                response = fetcher.get(url, MAX_SITEMAP_BYTES)
         except _TooLarge:
             incomplete(f"sitemap exceeds {MAX_SITEMAP_BYTES} bytes: {url}")
             continue
@@ -619,20 +743,20 @@ def _crawl(
             incomplete(f"sitemap returned HTTP {response.status}: {url}")
             continue
         body = response.body
-        if body[:2] == b"\x1f\x8b":
-            body = _gunzip(body, MAX_SITEMAP_BYTES)
         try:
+            if body[:2] == b"\x1f\x8b":
+                body = _gunzip(body, MAX_SITEMAP_BYTES)
             entries, nested = parse_sitemap(body)
-        except (ValueError, ElementTree.ParseError) as error:
+        except (ValueError, ElementTree.ParseError, OSError, EOFError, zlib.error) as error:
             incomplete(f"invalid sitemap: {url} ({error})")
             continue
         for location, lastmod in entries:
-            canonical = canonical_url(urljoin(url, location))
+            canonical = _resolve_url(url, location)
             if canonical is None or not host_allowed(urlsplit(canonical).hostname or "", allowed):
                 continue
             pages.setdefault(canonical, lastmod)
         for location in nested:
-            canonical = canonical_url(urljoin(url, location))
+            canonical = _resolve_url(url, location)
             if canonical is None or not host_allowed(urlsplit(canonical).hostname or "", allowed):
                 continue
             if depth + 1 > MAX_SITEMAP_DEPTH:
@@ -653,16 +777,29 @@ def _crawl(
     for url, lastmod in list(pages.items())[:max_pages]:
         if max_documents is not None and emitted >= max_documents:
             break
-        if not rules_for(url).allows(url):
+        try:
+            check_robots(url)
+        except PermissionError:
             # Disallowed pages are not indexed; their documents are removed.
             continue
+        except _RobotsUnavailable as error:
+            incomplete(str(error))
+            continue
         try:
-            response = fetcher.get(url, max_page_bytes)
+            response = seed_pages.pop(url, None)
+            if response is None:
+                response = fetcher.get(url, max_page_bytes, check_robots)
+            elif len(response.body) > max_page_bytes:
+                raise _TooLarge(url)
+        except _RobotsUnavailable as error:
+            incomplete(str(error))
+            continue
         except _TooLarge:
             incomplete(f"page exceeds {max_page_bytes} bytes: {url}")
             continue
         except PermissionError as error:
-            # A redirect off the allowlist: the page is not indexable here.
+            # A redirect off the allowlist or into a path robots.txt disallows:
+            # the page is not indexable here.
             print(f"website crawl: skipping {url} ({error})", file=sys.stderr)
             continue
         except httpx.HTTPError as error:

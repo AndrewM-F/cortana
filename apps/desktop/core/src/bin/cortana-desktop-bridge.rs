@@ -41,10 +41,14 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     let config_path = settings::default_config_path();
-    if let Err(error) = settings::ensure_desktop_owner_auth(&config_path) {
-        eprintln!("cortana-desktop-bridge: configure the Desktop owner credential: {error}");
-        return ExitCode::FAILURE;
-    }
+    // Keep serving without the credential (no keyring, unreadable settings):
+    // exiting would only make the host restart the bridge until it gives up,
+    // and the person would never see the reason, which readiness reports.
+    let owner_error = settings::ensure_desktop_owner_auth(&config_path)
+        .inspect_err(|error| {
+            eprintln!("cortana-desktop-bridge: configure the Desktop owner credential: {error}");
+        })
+        .err();
     let backend = match BackendClient::new(config_path.clone()) {
         Ok(backend) => backend,
         Err(error) => {
@@ -55,6 +59,7 @@ fn main() -> ExitCode {
     let context = BridgeContext {
         desktop_version: arguments.desktop_version,
         config_path,
+        owner_error,
         backend,
         cli: CortanaCli::new(arguments.cortana_cli),
         // A build without the workspace still serves everything else; the

@@ -920,3 +920,29 @@ def test_google_session_refreshes_only_once_per_request(tmp_path: Path) -> None:
         session.request("GET", "https://api.test/data")
 
     assert (refreshes, calls) == (1, 2)
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError])
+def test_google_session_retries_a_dropped_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[httpx.TransportError]
+) -> None:
+    monkeypatch.setattr(google.time, "sleep", lambda _seconds: None)
+    token = tmp_path / "token.json"
+    write_token(token, '{"refresh_token":"refresh","client_id":"client"}')
+    seen: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen[path] = seen.get(path, 0) + 1
+        if seen[path] == 1:
+            raise error("Server disconnected without sending a response.", request=request)
+        return response({"access_token": "fresh", "expires_in": 3600}, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleSession(token, client) as session:
+        assert session.request("GET", "https://example.test/list").status_code == 200
+        with session.stream("GET", "https://example.test/file") as streamed:
+            assert streamed.read()
+        with pytest.raises(error):
+            session.request("POST", "https://example.test/write")
+    assert seen == {"/token": 2, "/list": 2, "/file": 2, "/write": 1}

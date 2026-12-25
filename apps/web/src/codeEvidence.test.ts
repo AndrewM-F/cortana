@@ -30,3 +30,20 @@ test('code evidence exposes a bounded repository and revision label', () => {
     })
   ).toBeNull()
 })
+
+test('code from a folder without Git names no branch or commit', () => {
+  expect(
+    codeRevisionLabel({
+      ...evidence,
+      metadata: {
+        code: {
+          repository: 'docs',
+          branch: null,
+          commit_sha: null,
+          dirty: false,
+          git_available: false,
+        },
+      },
+    })
+  ).toBe('docs')
+})

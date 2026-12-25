@@ -15,6 +15,7 @@ import {
   runtimeAuditEvents,
 } from './fixtures'
 import type {
+  AnswerResponse,
   BrainGraphPage,
   DesktopServiceReport,
   DesktopDatabaseActionResult,
@@ -67,6 +68,7 @@ afterEach(() => {
   window.localStorage.removeItem('cortana.device-theme.v1')
   window.localStorage.removeItem('cortana.appearance')
   state.getDocumentsCalls = []
+  state.answer = null
   state.recoveredSourceJobs = []
   state.getGraphCalls = 0
   state.graphResult = null
@@ -323,6 +325,7 @@ export const state = {
   pathPickerCalls: [] as string[],
   serviceAction: null as (() => Promise<DesktopServiceReport>) | null,
   status: null as (() => Promise<typeof demoStatus>) | null,
+  answer: null as (() => Promise<AnswerResponse>) | null,
   readinessScan: null as
     | (() => Promise<Awaited<ReturnType<typeof realApi.scanDesktopReadiness>>>)
     | null,
@@ -421,7 +424,8 @@ const apiMock = {
       next_cursor: null,
     })
   },
-  getAnswer: () => Promise.reject(new Error('Answer request failed (503)')),
+  getAnswer: () =>
+    state.answer ? state.answer() : Promise.reject(new Error('Answer request failed (503)')),
   getDocument: () => Promise.reject(new Error('Document unavailable')),
   getContext: () => Promise.reject(new Error('Context retrieval failed (503)')),
   getDesktopSettings: () => {
@@ -436,6 +440,10 @@ const apiMock = {
   saveDesktopSettings: (update: DesktopSettingsUpdate) => {
     state.saveSettingsCalls += 1
     state.lastSettingsUpdate = update
+    if (update.revision !== state.settings.revision)
+      return Promise.reject(
+        new Error('Settings changed outside this window, so nothing was saved.')
+      )
     if (state.applySettingsUpdate) {
       state.settings = {
         ...state.settings,

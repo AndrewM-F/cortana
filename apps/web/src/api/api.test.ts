@@ -5,7 +5,7 @@ import type { BrainGraphPage } from '../types'
 // then rebind './api' to it so the fetch doubles below actually apply.
 const realApi = await import('./api?transport-test')
 mock.module('./api', () => realApi)
-const { getGraph, getReflection, getStatus } = realApi
+const { authorizedFetch, getGraph, getReflection, getStatus } = realApi
 const { listCanonicalMemories } = await import('./memoryApi')
 const originalFetch = globalThis.fetch
 afterEach(() => {
@@ -283,5 +283,75 @@ describe('canonical memory transport', () => {
       memories: [memory],
       truncated: false,
     })
+  })
+})
+const readStatusAs = async (background: boolean) =>
+  (await authorizedFetch('/v1/status', {}, { background })).status
+// Browsers hold the whole page while a prompt is open, so the other requests of a burst only see
+// their 401 once it has been answered.
+const refusedBurst = (answer: string | null, accepted: string) => {
+  let prompts = 0
+  window.prompt = () => {
+    prompts += 1
+    return answer
+  }
+  let sent = 0
+  globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
+    const delay = sent++ * 15
+    await new Promise((resolve) => setTimeout(resolve, delay))
+    const authorized = new Headers(init?.headers).get('Authorization') === `Bearer ${accepted}`
+    return new Response('{}', { status: authorized ? 200 : 401 })
+  }) as unknown as typeof fetch
+  return {
+    responses: Promise.all(['/a', '/b', '/c'].map((path) => authorizedFetch(path, {}))),
+    prompts: () => prompts,
+  }
+}
+describe('access token prompt', () => {
+  const originalPrompt = window.prompt
+  afterEach(() => {
+    window.prompt = originalPrompt
+    window.sessionStorage.removeItem('cortana_api_token')
+  })
+  test('asks once for requests that were refused together', async () => {
+    window.sessionStorage.setItem('cortana_api_token', 'expired')
+    const { responses, prompts } = refusedBurst('fresh', 'fresh')
+    expect((await responses).map((response) => response.status)).toEqual([200, 200, 200])
+    expect(prompts()).toBe(1)
+    expect(window.sessionStorage.getItem('cortana_api_token')).toBe('fresh')
+  })
+  test('a dismissed prompt is not repeated for the rest of the burst', async () => {
+    const { responses, prompts } = refusedBurst(null, 'fresh')
+    expect((await responses).map((response) => response.status)).toEqual([401, 401, 401])
+    expect(prompts()).toBe(1)
+  })
+  test('asks again for a request made after a dismissed prompt', async () => {
+    await refusedBurst(null, 'fresh').responses
+    const { responses, prompts } = refusedBurst('fresh', 'fresh')
+    expect((await responses).map((response) => response.status)).toEqual([200, 200, 200])
+    expect(prompts()).toBe(1)
+  })
+  test('a background read does not reopen a prompt that was dismissed', async () => {
+    window.sessionStorage.setItem('cortana_api_token', 'expired')
+    let prompts = 0
+    let answer: string | null = null
+    window.prompt = () => {
+      prompts += 1
+      return answer
+    }
+    globalThis.fetch = mock((_input: unknown, init?: RequestInit) => {
+      const authorized = new Headers(init?.headers).get('Authorization') === 'Bearer fresh'
+      return Promise.resolve(new Response('{}', { status: authorized ? 200 : 401 }))
+    }) as unknown as typeof fetch
+    // An expired sign-in is still reported by whichever read notices it first.
+    expect(await readStatusAs(true)).toBe(401)
+    expect(prompts).toBe(1)
+    expect(await readStatusAs(true)).toBe(401)
+    expect(prompts).toBe(1)
+    // Something the person did asks again, and a sign-in restores the background reads.
+    answer = 'fresh'
+    expect(await readStatusAs(false)).toBe(200)
+    expect(prompts).toBe(2)
+    expect(await readStatusAs(true)).toBe(200)
   })
 })

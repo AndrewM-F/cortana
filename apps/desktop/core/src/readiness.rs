@@ -59,11 +59,13 @@ pub struct ReadinessSnapshot {
 }
 
 /// Scan the runtime and every tool. `connector_workspace` is the connector
-/// workspace this shell bundles, when it has a complete one.
+/// workspace this shell bundles, when it has a complete one; `owner_error` is
+/// why the owner credential could not be set up at startup.
 pub async fn scan(
     cli: &CortanaCli,
     config_path: &Path,
     connector_workspace: Option<&Path>,
+    owner_error: Option<&str>,
 ) -> ReadinessSnapshot {
     // These probes are independent and each has its own bounded timeout. Run
     // them together so first-launch readiness is limited by the slowest local
@@ -78,7 +80,7 @@ pub async fn scan(
     let cortana = bundled_runtime_status(bundled_version.as_ref());
     let connector = enforce_connector_version_match(connector, cortana.version.as_deref());
     let python = python_status(uv.available).await;
-    let tools = vec![
+    let mut tools = vec![
         cortana.clone(),
         uv,
         python,
@@ -86,6 +88,7 @@ pub async fn scan(
         embedding_runtime,
         rust,
     ];
+    tools.extend(owner_credential_status(config_path, owner_error).await);
     let (core, core_error) = if bundled_version.is_ok() {
         match runtime_readiness(cli, config_path).await {
             Ok(report) => (Some(report), None),
@@ -112,6 +115,30 @@ pub async fn scan(
         core_error,
         tools,
     }
+}
+
+/// Desktop's own credential for the runtime, listed only when it has a problem.
+/// It is required only while Desktop cannot sign in at all: without a keyring
+/// the runtime itself creates a file-backed owner token when it first starts.
+async fn owner_credential_status(
+    config_path: &Path,
+    owner_error: Option<&str>,
+) -> Option<ToolStatus> {
+    let path = config_path.to_path_buf();
+    let bearer =
+        tokio::task::spawn_blocking(move || settings::desktop_bearer_at(&path, "status")).await;
+    let sign_in_error = bearer.ok().and_then(Result::err);
+    let detail = sign_in_error.as_deref().or(owner_error)?.to_string();
+    Some(ToolStatus {
+        id: "owner-credential",
+        label: "Desktop sign-in",
+        required: sign_in_error.is_some(),
+        available: false,
+        path: None,
+        version: None,
+        install_supported: false,
+        detail,
+    })
 }
 
 /// Start repairing the user-scoped connector environment from the connector
@@ -442,9 +469,11 @@ fn release_version(value: &str) -> Option<&str> {
 
 async fn embedding_runtime_status(config_path: &Path) -> ToolStatus {
     let settings = settings::load_without_secret_states_at(config_path).ok();
-    let required = settings
-        .as_ref()
-        .is_none_or(|snapshot| snapshot.embedding.provider == "local");
+    let managed = settings::embedding_runtime_managed_at(config_path);
+    let required = !managed
+        && settings
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.embedding.provider == "local");
     let configured_program = settings
         .as_ref()
         .and_then(|snapshot| snapshot.embedding_service_program.as_deref());
@@ -453,6 +482,9 @@ async fn embedding_runtime_status(config_path: &Path) -> ToolStatus {
         required && cfg!(target_os = "macos") && find_executable("brew").is_some();
     let detail = match (required, path.as_ref(), configured_program) {
         (false, Some(path), _) => format!("Found optional local runtime at {}", path.display()),
+        (false, None, _) if managed => {
+            "Not required: Cortana runs the activated local model itself.".into()
+        }
         (false, None, _) => "Not required for the configured cloud embedding provider.".into(),
         (true, Some(path), _) => format!("Found {}", path.display()),
         (true, None, Some(program)) if install_supported => format!(
@@ -709,6 +741,45 @@ mod tests {
     #[test]
     fn configured_embedding_runtime_does_not_fall_back_to_a_different_binary() {
         assert!(embedding_runtime_path(Some("cortana-tool-that-does-not-exist")).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_activated_local_model_does_not_need_a_separate_embedding_runtime() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config = temp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[embedding.service.managed.selection]\nruntime = \"mlx\"\n",
+        )
+        .expect("config");
+        let status = embedding_runtime_status(&config).await;
+        assert!(!status.required, "{status:?}");
+        assert!(!status.install_supported, "{status:?}");
+        std::fs::write(&config, "[embedding]\nmodel = \"local\"\n").expect("config");
+        assert!(embedding_runtime_status(&config).await.required);
+    }
+
+    #[tokio::test]
+    async fn a_failed_owner_credential_is_reported_with_its_reason() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config = temp.path().join("config.toml");
+        assert!(owner_credential_status(&config, None).await.is_none());
+        // Not set up yet: the runtime creates its own token when it starts.
+        let status = owner_credential_status(&config, Some("no keyring"))
+            .await
+            .expect("problem");
+        assert_eq!(status.detail, "no keyring");
+        assert!(!status.required && !status.available);
+        // Configured for a credential that cannot be read: nothing works.
+        std::fs::write(
+            &config,
+            "[[auth.tokens]]\nprincipal = \"reader\"\ntoken_env = \"CORTANA_TEST_UNSET_TOKEN\"\nscopes = [\"status\"]\n",
+        )
+        .expect("config");
+        let status = owner_credential_status(&config, None)
+            .await
+            .expect("problem");
+        assert!(status.required, "{status:?}");
     }
 
     #[test]

@@ -1318,6 +1318,50 @@ test('leaving settings with edits asks in the shared dialog and cancel keeps the
     expect(screen.queryByRole('heading', { level: 1, name: 'Settings' })).toBeNull()
   )
 })
+const pressSettingsShortcut = () => {
+  const mac = shortcutLabel('MOD') === '⌘'
+  window.dispatchEvent(
+    new KeyboardEvent('keydown', {
+      key: ',',
+      metaKey: mac,
+      ctrlKey: !mac,
+      bubbles: true,
+      cancelable: true,
+    })
+  )
+}
+const sourcesSelected = () =>
+  screen.getByRole('tab', { name: 'Sources' }).getAttribute('aria-selected')
+test('opening settings from settings keeps the draft and still guards it', async () => {
+  render(() => <App />)
+  await screen.findByRole('button', { name: 'Search and reflect' })
+  await openSidebarDestination('Settings')
+  await screen.findByRole('heading', { level: 1, name: 'Settings' })
+  fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+  fireEvent.input((await screen.findAllByLabelText('Display name'))[0], {
+    target: { value: 'Draft work' },
+  })
+  await act(pressSettingsShortcut)
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  fireEvent.click(getSystemAction({ name: 'Configure sources' }))
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  await waitFor(() => expect(sourcesSelected()).toBe('true'))
+  fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+  expect((await screen.findAllByLabelText('Display name'))[0]).toHaveProperty('value', 'Draft work')
+  fireEvent.click(screen.getByRole('button', { name: 'Knowledge' }))
+  const confirmation = await screen.findByRole('alertdialog')
+  expect(within(confirmation).getByText('Discard unsaved Cortana settings changes?')).toBeTruthy()
+})
+test('a settings link works again after moving to another section', async () => {
+  render(() => <App />)
+  await screen.findByRole('button', { name: 'Search and reflect' })
+  fireEvent.click(await findSystemAction({ name: 'Configure sources' }))
+  await waitFor(() => expect(sourcesSelected()).toBe('true'))
+  fireEvent.click(screen.getByRole('tab', { name: 'Workspaces' }))
+  await waitFor(() => expect(sourcesSelected()).toBe('false'))
+  fireEvent.click(await findSystemAction({ name: 'Configure sources' }))
+  await waitFor(() => expect(sourcesSelected()).toBe('true'))
+})
 const pressSearchShortcut = () => {
   const modifier = shortcutLabel('MOD')
   const event = new KeyboardEvent('keydown', {

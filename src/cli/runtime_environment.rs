@@ -11,6 +11,11 @@ use std::{
 };
 
 const MANIFEST: &[u8] = include_bytes!("../../packaging/runtimes/python/distributions-v1.json");
+/// Time to download the wheels, over 3 GB of them for CUDA. The worker asks for
+/// the same limit. uv itself gives up on a server that stops sending.
+const WHEEL_DOWNLOAD_SECONDS: u64 = 6 * 60 * 60;
+/// Time for the whole install; Desktop waits a little longer than this.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(WHEEL_DOWNLOAD_SECONDS + 60 * 60);
 const HEALTH_SCRIPT: &[u8] = include_bytes!("../cortana/runtime_health.py");
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -181,17 +186,38 @@ fn inherited_environment() -> BTreeMap<&'static str, String> {
         "TMPDIR",
         "LANG",
         "LC_ALL",
+        // Where the person keeps the certificates to trust, when it is not the
+        // system store. An empty value would leave uv trusting none.
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
     ]
     .into_iter()
     .filter_map(|key| {
         std::env::var_os(key)
             .and_then(|value| value.into_string().ok())
+            .filter(|value| !key.starts_with("SSL_") || !value.is_empty())
             .map(|value| (key, value))
     })
     .collect()
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// Where the person's network proxy is, for the steps that download. The address
+/// can hold a password: it goes to those processes only and is never shown.
+fn proxy_environment() -> BTreeMap<&'static str, String> {
+    let lowercase: &[&str] = if cfg!(windows) {
+        // Names have no case here, so these would repeat the ones above.
+        &[]
+    } else {
+        &["https_proxy", "http_proxy", "all_proxy", "no_proxy"]
+    };
+    ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
+        .iter()
+        .chain(lowercase)
+        .filter_map(|key| Some((*key, std::env::var(key).ok()?)))
+        .collect()
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CommandRequest {
     kind: String,
@@ -200,6 +226,21 @@ struct CommandRequest {
     cwd: String,
     env: BTreeMap<String, String>,
     timeout_seconds: u64,
+}
+
+// The environment can hold a proxy password.
+impl std::fmt::Debug for CommandRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CommandRequest")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("argv", &self.argv)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.keys())
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
 }
 
 struct NativeCommands {
@@ -216,8 +257,13 @@ struct NativeCommands {
     worker: WorkerPlan,
 }
 
+/// `path` spelled as Python's `Path` prints it, because the installer's requests
+/// and receipts are compared as text: single separators, and on Windows only
+/// backslashes, where `join("a/b")` would keep the `/`.
 fn path_text(path: &Path) -> Result<String> {
     Ok(path
+        .components()
+        .collect::<PathBuf>()
         .to_str()
         .context("runtime_environment_path_invalid")?
         .to_owned())
@@ -253,6 +299,9 @@ impl NativeCommands {
             ("UV_EXCLUDE_NEWER", "7 days".into()),
             ("UV_PYTHON_DOWNLOADS", "never".into()),
             ("UV_LINK_MODE", "copy".into()),
+            // uv's built-in roots do not include a certificate authority the
+            // computer's administrator added, as TLS-inspecting networks need.
+            ("UV_SYSTEM_CERTS", "1".into()),
             ("UV_CACHE_DIR", path_text(&root.join("wheel-cache"))?),
             ("UV_PROJECT_ENVIRONMENT", path_text(&environment)?),
             ("UV_HTTP_TIMEOUT", "30".into()),
@@ -365,7 +414,7 @@ impl NativeCommands {
                 ]
                 .map(str::to_owned)
                 .into(),
-                600,
+                WHEEL_DOWNLOAD_SECONDS,
             ),
             5 => (
                 vec![
@@ -386,12 +435,20 @@ impl NativeCommands {
             ),
             _ => anyhow::bail!("runtime_environment_command_out_of_order"),
         };
+        let mut env = self.env.clone();
+        if id == 4 {
+            env.extend(
+                proxy_environment()
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value)),
+            );
+        }
         Ok(CommandRequest {
             kind: "command".into(),
             id,
             argv,
             cwd: profile,
-            env: self.env.clone(),
+            env,
             timeout_seconds,
         })
     }
@@ -939,7 +996,7 @@ pub(super) async fn install(
     accepted: &str,
     cancel_file: Option<&Path>,
 ) -> Result<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let deadline = tokio::time::Instant::now() + INSTALL_TIMEOUT;
     let mut marker = CancellationMarker::new(data, cancel_file)?;
     ensure!(!marker.requested(), "runtime_environment_cancelled");
     let plan = prepare(data, resources, backend).await?;
@@ -952,6 +1009,9 @@ pub(super) async fn install(
         backend,
         serde_json::from_value(plan["worker"].clone())?,
     )?;
+    if !commands.existing_receipt()? {
+        super::runtime_environment_store::ensure_unused(data).await?;
+    }
     let mut active = None;
     let mut worker: Option<RuntimeProcess> = None;
     let mut input = None;
@@ -1000,6 +1060,7 @@ pub(super) async fn install(
                 .arg(&marker.path)
                 .env_clear()
                 .envs(inherited_environment())
+                .envs(proxy_environment())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1332,6 +1393,10 @@ mod tests {
             sync.env.get("UV_EXCLUDE_NEWER").map(String::as_str),
             Some("7 days")
         );
+        assert_eq!(
+            sync.env.get("UV_SYSTEM_CERTS").map(String::as_str),
+            Some("1")
+        );
         for flag in [
             "--frozen",
             "--no-build",
@@ -1344,6 +1409,68 @@ mod tests {
         let mut health = commands.expected(5).unwrap();
         health.argv[4] = "[\"sentence-transformers\", \"transformers\", \"torch\"]".into();
         assert!(commands.validate(health, 5).is_ok());
+    }
+
+    #[test]
+    fn only_the_download_step_is_told_where_the_proxy_is() {
+        const MARK: &str = "CORTANA_TEST_INSTALL_PROXY";
+        if std::env::var_os(MARK).is_none() {
+            // The proxy variables are process-wide: check them in a child.
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(MARK, "1")
+                .env(
+                    "HTTPS_PROXY",
+                    "http://person:synthetic-password@proxy.test:3128",
+                )
+                .env("NO_PROXY", "intranet.test")
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{shown}");
+            assert!(shown.contains("1 passed"), "{shown}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let commands =
+            NativeCommands::new(&root, RuntimeEnvironmentBackend::Cpu, worker()).unwrap();
+        for id in 0..6 {
+            let request = commands.expected(id).unwrap();
+            assert_eq!(request.env.contains_key("HTTPS_PROXY"), id == 4);
+            assert_eq!(request.env.contains_key("NO_PROXY"), id == 4);
+            let shown = format!("{request:?}");
+            assert!(!shown.contains("synthetic-password"));
+        }
+    }
+
+    #[test]
+    fn approved_command_paths_are_spelled_the_way_the_installer_spells_them() {
+        // Python's `Path` collapses repeated separators and, on Windows, turns
+        // every `/` into `\`. The requests are compared as text.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let typed = format!("{}//data", root.display());
+        let commands =
+            NativeCommands::new(Path::new(&typed), RuntimeEnvironmentBackend::Cpu, worker())
+                .unwrap();
+        for index in 0..6 {
+            let request = commands.expected(index).unwrap();
+            for text in request
+                .argv
+                .iter()
+                .chain([&request.cwd])
+                .chain(request.env.values())
+                .filter(|text| text.starts_with(root.to_str().unwrap()))
+            {
+                let native: PathBuf = Path::new(text).components().collect();
+                assert_eq!(text, native.to_str().unwrap());
+                if cfg!(windows) {
+                    assert!(!text.contains('/'), "{text}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

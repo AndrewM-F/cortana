@@ -96,18 +96,7 @@ pub(crate) fn remove_source(config_path: &std::path::Path, action: &SourceAction
         );
         return Ok(());
     }
-    let mut root: toml::Value = toml::from_str(&body)?;
-    root.get_mut("sources")
-        .and_then(toml::Value::as_array_mut)
-        .context("configuration has no sources")?
-        .retain(|s| s.get("name").and_then(toml::Value::as_str) != Some(name));
-    if let Some(bindings) = root
-        .get_mut("gitlab_projects")
-        .and_then(toml::Value::as_table_mut)
-    {
-        bindings.remove(name);
-    }
-    let rendered = toml::to_string_pretty(&root)?;
+    let rendered = without_source(&body, name)?;
     // Stage the replacement before deleting anything, to catch ordinary write
     // failures while all evidence is still intact.
     let temporary = parent.join(format!(".cortana-source-{}.tmp", uuid::Uuid::new_v4()));
@@ -150,4 +139,62 @@ pub(crate) fn remove_source(config_path: &std::path::Path, action: &SourceAction
     })();
     let _ = std::fs::remove_file(&temporary);
     result
+}
+
+/// Drop one source from the configuration text and leave every other line,
+/// comments included, as the user wrote it.
+fn without_source(body: &str, name: &str) -> Result<String> {
+    let mut root: toml_edit::DocumentMut = body.parse()?;
+    match root
+        .get_mut("sources")
+        .context("configuration has no sources")?
+    {
+        toml_edit::Item::ArrayOfTables(sources) => {
+            sources.retain(|source| {
+                source.get("name").and_then(toml_edit::Item::as_str) != Some(name)
+            });
+        }
+        // `sources = [{ name = "..." }]`
+        sources => {
+            sources
+                .as_array_mut()
+                .context("configuration has no sources")?
+                .retain(|source| {
+                    source
+                        .as_inline_table()
+                        .and_then(|source| source.get("name"))
+                        .and_then(toml_edit::Value::as_str)
+                        != Some(name)
+                });
+        }
+    }
+    if let Some(bindings) = root
+        .get_mut("gitlab_projects")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        bindings.remove(name);
+    }
+    Ok(root.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_a_source_keeps_the_rest_of_the_file_as_written() {
+        let body = "# My notes setup\ndata_dir = \"/tmp/synthetic\" # external disk\n\n[[sources]]\nname = \"old\"\nkind = \"filesystem\"\n\n# Work vault, ask before changing\n[[sources]]\nname = \"work\"\nkind = \"filesystem\"\nexclude = [\"drafts\"] # noisy\n\n[gitlab_projects.old]\nissuer = \"https://gitlab.com\"\nproject_id = 1\n";
+        assert_eq!(
+            without_source(body, "old").unwrap(),
+            "# My notes setup\ndata_dir = \"/tmp/synthetic\" # external disk\n\n# Work vault, ask before changing\n[[sources]]\nname = \"work\"\nkind = \"filesystem\"\nexclude = [\"drafts\"] # noisy\n"
+        );
+    }
+
+    #[test]
+    fn removing_a_source_understands_inline_sources() {
+        let body = "sources = [{ name = \"old\", kind = \"buzz\" }, { name = \"new\", kind = \"buzz\" }]\n";
+        let config: Config = toml::from_str(&without_source(body, "old").unwrap()).unwrap();
+        assert_eq!(config.sources.len(), 1);
+        assert_eq!(config.sources[0].name, "new");
+    }
 }

@@ -164,10 +164,29 @@ export default function KnowledgeGraphView(props: {
   })
   const selectedEdges = createMemo(() => {
     const active = activeGraphNode()
+    // Every loaded edge, not the orbit window's: the map selects any node, and
+    // a link to a node outside the window is still a link of the selected one.
     return active
-      ? visibleEdges().filter((edge) => edge.source === active.id || edge.target === active.id)
+      ? (props.graph?.edges ?? []).filter(
+          (edge) => edge.source === active.id || edge.target === active.id
+        )
       : []
   })
+
+  // The map draws a link only when both of its nodes pass the filter.
+  const mapLinkCount = createMemo(() => {
+    if (!showMap() || !props.graph) return 0
+    if (!filtered()) return props.graph.edges.length
+    const ids = new Set(filteredNodes().map((node) => node.id))
+    return props.graph.edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)).length
+  })
+
+  // The orbit window would hide a newly loaded page behind the nodes it already
+  // leaves out, so loading more also shows more.
+  const loadMore = () => {
+    if (!showMap()) setVisibleCount((count) => count + 12)
+    props.onLoadMore?.()
+  }
 
   const activateNode = (node: GraphNodeLike) => {
     setSelectedNodeId(node.id)
@@ -419,7 +438,7 @@ export default function KnowledgeGraphView(props: {
               <div class="graph-summary" role="status">
                 <span>
                   {showMap()
-                    ? `${filteredNodes().length} node${filteredNodes().length === 1 ? '' : 's'} · ${props.graph?.edges.length ?? 0} link${props.graph?.edges.length === 1 ? '' : 's'}`
+                    ? `${filteredNodes().length} node${filteredNodes().length === 1 ? '' : 's'} · ${mapLinkCount()} link${mapLinkCount() === 1 ? '' : 's'}`
                     : props.graph && !usingEvidenceFallback()
                       ? graphNodes().every((node) => node.kind === 'document')
                         ? `Showing ${nodes().length} of ${filteredNodes().length}${normalizedFilter() ? ` matching ${graphNodes().length}` : ''} document${filteredNodes().length === 1 ? '' : 's'} · ${visibleEdges().length} link${visibleEdges().length === 1 ? '' : 's'}`
@@ -497,7 +516,7 @@ export default function KnowledgeGraphView(props: {
                       }
                       variant="secondary"
                       size="sm"
-                      onClick={props.onLoadMore}
+                      onClick={loadMore}
                       disabled={props.graphAppendLoading || props.graphPaginationReady === false}
                     >
                       {props.graphAppendLoading

@@ -16,9 +16,13 @@ import {
 } from './test/utilityAppHarness'
 
 type DictationStubProps = {
+  draft: boolean
   onText(text: string, final: boolean): void
   onFinal?(text: string): void
 }
+
+// Whether each dictation started from text still being written, not a past search.
+const dictatedDrafts: boolean[] = []
 
 // A synthetic dictation: one click delivers a partial result, then the final result and its
 // auto-send in one synchronous turn, the order the framework's DictationButton uses.
@@ -28,6 +32,7 @@ mock.module('./voice/SearchDictationButton', () => ({
     button.type = 'button'
     button.setAttribute('aria-label', 'Dictate search')
     button.addEventListener('click', () => {
+      dictatedDrafts.push(props.draft)
       props.onText('reliable releases', false)
       props.onText('reliable release notes', true)
       props.onFinal?.('reliable release notes')
@@ -306,4 +311,19 @@ test('a final dictation result searches the final text, not the partial or prior
   expect(searchField().value).toBe('')
   fireEvent.click(await screen.findByRole('button', { name: 'Dictate search' }))
   await waitFor(() => expect(queries).toEqual(['reliable release notes']))
+})
+test('dictation adds to typed text but not to the search the box still shows', async () => {
+  dictatedDrafts.length = 0
+  await renderApp()
+  // The box starts with an example search nobody typed.
+  expect(searchField().value).not.toBe('')
+  fireEvent.click(await screen.findByRole('button', { name: 'Dictate search' }))
+  await waitFor(() => expect(screen.queryByLabelText('Search your knowledge')).toBeNull())
+  expect(searchField().value).toBe('reliable release notes')
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Dictate search' })).toBeTruthy())
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate search' }))
+  await waitFor(() => expect(screen.queryByLabelText('Search your knowledge')).toBeNull())
+  fireEvent.input(searchField(), { target: { value: 'notes about' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Dictate search' }))
+  expect(dictatedDrafts).toEqual([false, false, true])
 })

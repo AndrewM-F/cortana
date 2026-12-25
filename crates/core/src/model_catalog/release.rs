@@ -48,7 +48,6 @@ fn release_catalog_url() -> Result<Url> {
 fn release_client() -> Result<Client> {
     Client::builder()
         .https_only(true)
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
@@ -200,6 +199,41 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_release_catalog_is_fetched_through_the_configured_proxy() {
+        const MARK: &str = "CORTANA_TEST_CATALOG_PROXY";
+        if std::env::var_os(MARK).is_some() {
+            assert!(fetch_release_model_catalog().await.is_err());
+            return;
+        }
+        // The proxy variables are process-wide: check them in a child.
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "model_catalog::release::tests::the_release_catalog_is_fetched_through_the_configured_proxy",
+            ])
+            .env(MARK, "1")
+            .env("HTTPS_PROXY", &address)
+            .env("https_proxy", &address)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), proxy.accept())
+            .await
+            .expect("the proxy is asked")
+            .unwrap();
+        let mut head = [0_u8; 1024];
+        let read = stream.read(&mut head).await.unwrap();
+        drop(stream);
+        assert!(head[..read].starts_with(b"CONNECT "));
+        assert!(child.wait_with_output().await.unwrap().status.success());
     }
 
     #[tokio::test]

@@ -984,9 +984,15 @@ impl SourceJobs {
         let config_path = config_path.to_path_buf();
         tokio::spawn(async move {
             let mut exit = None;
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
             while let Some(event) = events.recv().await {
                 match event {
-                    CliEvent::Stdout(bytes) | CliEvent::Stderr(bytes) => state.log(&id, &bytes),
+                    CliEvent::Stdout(bytes) => {
+                        state.log(&id, &whole_characters(&mut stdout, bytes))
+                    }
+                    CliEvent::Stderr(bytes) => {
+                        state.log(&id, &whole_characters(&mut stderr, bytes))
+                    }
                     CliEvent::Error(error) => {
                         state.log(&id, error.as_bytes());
                         break;
@@ -1486,9 +1492,33 @@ fn validate_job_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Append one raw output chunk to the job log, keeping the most recent
+/// The bytes of one stream that end on a whole UTF-8 character: what an
+/// earlier read left in `pending`, then `bytes`. A character cut off by the end
+/// of this read stays in `pending` for the next one.
+fn whole_characters(pending: &mut Vec<u8>, bytes: Vec<u8>) -> Vec<u8> {
+    pending.extend(bytes);
+    let start = pending
+        .iter()
+        .rposition(|byte| byte & 0b1100_0000 != 0b1000_0000)
+        .unwrap_or(0);
+    let expected = match pending.get(start) {
+        Some(0xC2..=0xDF) => 2,
+        Some(0xE0..=0xEF) => 3,
+        Some(0xF0..=0xF4) => 4,
+        _ => 1,
+    };
+    let end = if pending.len() - start < expected {
+        start
+    } else {
+        pending.len()
+    };
+    let rest = pending.split_off(end);
+    std::mem::replace(pending, rest)
+}
+
+/// Append one output chunk to the job log, keeping the most recent
 /// [`MAX_LOG_BYTES`]: the end of a failing run is what explains it. Chunks are
-/// pipe reads that can split a line anywhere, so they are joined as-is, with
+/// pipe reads that can split a line at any character, so they are joined as-is, with
 /// control characters other than newline and tab removed.
 fn append_bounded_log(log: &mut String, bytes: &[u8]) {
     log.extend(String::from_utf8_lossy(bytes).chars().filter(|character| {
@@ -1687,6 +1717,46 @@ mod tests {
             "the newest output is kept"
         );
         assert!(!log.contains("progress"), "the oldest output is dropped");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn job_logs_keep_characters_split_between_reads() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let config = temp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[[sources]]\nname = \"notes\"\nkind = \"filesystem\"\nroot = \"/tmp/notes\"\n",
+        )
+        .expect("config");
+        let script = temp.path().join("cortana");
+        // The pause splits the two bytes of \u{e9} across two pipe reads.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'read r\\303'\nsleep 0.3\nprintf '\\251sum\\303\\251.md\\n'\n",
+        )
+        .expect("script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+        let jobs = SourceJobs::default();
+        let started = jobs
+            .start_validation(&CortanaCli::new(&script), &config, "notes", None)
+            .expect("start");
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = jobs.status(&started.id).expect("snapshot");
+                if snapshot.status != "running" {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("job finished");
+        assert_eq!(finished.log, "read r\u{e9}sum\u{e9}.md\n");
     }
 
     #[test]

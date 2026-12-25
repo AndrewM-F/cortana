@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import datetime as dt
 import email.utils
 import hashlib
@@ -16,7 +17,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import IO, Any, SupportsIndex
 from urllib.parse import quote
@@ -87,6 +88,7 @@ MAX_DRIVE_PDF_BYTES = 64 * 1024 * 1024
 MAX_DRIVE_FULL_PDF_PAGES = 32
 MAX_DRIVE_SAMPLE_PAGES = 32
 UNKNOWN_CONTENT_CHARS = -1
+DRIVE_CACHE_VERSION = 1
 PDF_SAMPLE_MARKER = "\n\n[Cortana omitted middle PDF pages]\n\n"
 PDF_NO_TEXT_MARKER = (
     "[Cortana PDF contains no extractable text; open the original Drive item for visual content.]"
@@ -115,6 +117,13 @@ GOOGLE_MAX_RETRY_AFTER_SECONDS = 30.0
 # never starts with a token that lapses in flight.
 GOOGLE_TOKEN_REFRESH_MARGIN = dt.timedelta(seconds=60)
 GOOGLE_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+# Failures where the request may never have reached Google, or the reply was
+# lost. Configuration errors (bad URL, proxy) are not retried.
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 GOOGLE_OAUTH_ERROR_CODES = {
     "invalid_client",
     "invalid_grant",
@@ -126,6 +135,16 @@ GOOGLE_TRANSIENT_403_REASONS = {
     "rateLimitExceeded",
     "userRateLimitExceeded",
     "backendError",
+}
+# A file with one of these reasons cannot be downloaded however often it is
+# tried: its owner turned downloads off, or its export is over Google's limit.
+DRIVE_PERMANENT_403_REASONS = {
+    "cannotDownloadAbusiveFile",
+    "cannotDownloadFile",
+    "cannotExportFile",
+    "exportSizeLimitExceeded",
+    "fileNotDownloadable",
+    "fileNotExportable",
 }
 # messages.list omits these by default (includeSpamTrash=false), so the history
 # delta treats a message carrying either label as deleted.
@@ -159,7 +178,12 @@ _HTML_RAW_TEXT_CLOSE = {
 }
 _HTML_TAG = re.compile(r"<[^>]+>")
 _BLANK_LINE_RUN = re.compile(r"\n{3,}")
+_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
 _GMAIL_BASE64URL = re.compile(r"[A-Za-z0-9_-]*={0,2}")
+
+
+class _DriveContentUnreadable(RuntimeError):
+    """This version of a file can never be read, so trying again cannot help."""
 
 
 class _DrivePdfExtractionTimeout(RuntimeError):
@@ -287,25 +311,23 @@ def _google_403_should_retry(response: httpx.Response) -> bool:
     callers that fetch one record at a time must distinguish that from a
     message the token genuinely cannot read.
     """
+    return not GOOGLE_TRANSIENT_403_REASONS.isdisjoint(_google_error_reasons(response))
+
+
+def _google_error_reasons(response: httpx.Response) -> set[str]:
     try:
         error = response.json()
     except (json.JSONDecodeError, ValueError):
-        return False
-    if not isinstance(error, dict):
-        return False
-    error_payload = error.get("error")
-    if not isinstance(error_payload, dict):
-        return False
-    errors = error_payload.get("errors")
+        return set()
+    error_payload = error.get("error") if isinstance(error, dict) else None
+    errors = error_payload.get("errors") if isinstance(error_payload, dict) else None
     if not isinstance(errors, list):
-        return False
-    for entry in errors:
-        if not isinstance(entry, dict):
-            continue
-        reason = entry.get("reason")
-        if reason in GOOGLE_TRANSIENT_403_REASONS:
-            return True
-    return False
+        return set()
+    return {
+        entry["reason"]
+        for entry in errors
+        if isinstance(entry, dict) and isinstance(entry.get("reason"), str)
+    }
 
 
 class GoogleSession:
@@ -349,7 +371,7 @@ class GoogleSession:
         while True:
             try:
                 response = self.client.request(method, url, headers=headers, **kwargs)
-            except httpx.TimeoutException:
+            except _TRANSIENT_TRANSPORT_ERRORS:
                 if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
                     raise
                 time.sleep(_google_backoff_seconds(attempt))
@@ -374,8 +396,8 @@ class GoogleSession:
     def stream(self, method: str, url: str, **kwargs: Any) -> Iterator[httpx.Response]:
         """Open an authenticated streaming response.
 
-        Retries the same transient failures as ``request`` (timeouts while
-        opening, 408/429/5xx and rate-limit 403s) before any byte is handed to
+        Retries the same transient failures as ``request`` (timeouts and dropped
+        connections while opening, 408/429/5xx and rate-limit 403s) before any byte is handed to
         the caller, and refreshes the token once on 401. Without this a single
         throttled Drive download failed the whole strict snapshot.
         """
@@ -391,7 +413,7 @@ class GoogleSession:
                 response = opened.enter_context(
                     self.client.stream(method, url, headers=headers, **kwargs)
                 )
-            except httpx.TimeoutException:
+            except _TRANSIENT_TRANSPORT_ERRORS:
                 opened.close()
                 if not retryable or attempt >= GOOGLE_REQUEST_RETRIES:
                     raise
@@ -505,7 +527,7 @@ class GoogleSession:
         _cache_dir.write_private_text(self.token_path, body, prefix=f".{self.token_path.name}.")
 
     def _post_refresh(self, token_uri: str, data: dict[str, Any]) -> httpx.Response:
-        """POST the refresh grant, retrying timeouts and transient statuses.
+        """POST the refresh grant, retrying transport failures and transient statuses.
 
         Replaying a refresh-token grant is safe: Google does not rotate the
         refresh token, so a duplicate exchange only mints another access
@@ -517,7 +539,7 @@ class GoogleSession:
         while True:
             try:
                 response = self.client.post(token_uri, data=data)
-            except httpx.TimeoutException:
+            except _TRANSIENT_TRANSPORT_ERRORS:
                 if attempt >= GOOGLE_REQUEST_RETRIES:
                     raise
                 time.sleep(_google_backoff_seconds(attempt))
@@ -654,11 +676,14 @@ def fetch_drive(
                         binding is not None
                         or cache.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None
                     )
-                    # Keep the previous cache and cursor durable until the new
-                    # scope has produced a successful listing.
-                    cache.execute("SAVEPOINT drive_rebind")
-                    staged_rebind = True
-                    _drive_reset_cache(cache, drive_scope, commit=False)
+                    if preserve_previous_binding:
+                        # Keep the previous cache and cursor durable until the
+                        # new scope has produced a successful listing.
+                        cache.execute("SAVEPOINT drive_rebind")
+                        staged_rebind = True
+                    # A first sync has nothing to protect. Binding it now lets a
+                    # run that fails later keep the files it downloaded.
+                    _drive_reset_cache(cache, drive_scope, commit=not staged_rebind)
                 else:
                     cached_page_token = _drive_cached_page_token(cache, drive_scope)
             if drive_cursor_eligible:
@@ -850,6 +875,9 @@ def fetch_drive(
                         break
                 if max_documents is not None and emitted >= max_documents:
                     break
+                if cache is not None and pending_writes and not staged_rebind:
+                    cache.commit()
+                    pending_writes = 0
                 raw_next_page_token = payload.get("nextPageToken")
                 if raw_next_page_token is None:
                     break
@@ -950,6 +978,9 @@ def fetch_gmail(
             limit_reached = False
             history_ids: list[int] = []
             history_id_missing = False
+            listing_history_id: str | None = None
+            if strict and cache is not None and scope is not None and not query and not labels:
+                listing_history_id = _gmail_listing_history_id(session, cache, scope)
             while True:
                 params: dict[str, Any] = {
                     "maxResults": min(500, max_documents or 500),
@@ -1152,12 +1183,14 @@ def fetch_gmail(
                 # messages it never listed; only a complete run reconciles the
                 # persistent message cache.
                 cache.execute("DELETE FROM messages WHERE id NOT IN (SELECT id FROM seen)")
-                if not query and not labels and history_ids and not history_id_missing:
+                if listing_history_id is None and history_ids and not history_id_missing:
+                    listing_history_id = str(min(history_ids))
+                if not query and not labels and listing_history_id is not None:
                     assert scope is not None
                     cache.execute("DELETE FROM sync_state")
                     cache.execute(
                         "INSERT INTO sync_state(scope,history_id,unfiltered_snapshot) VALUES(?,?,1)",
-                        (scope, str(min(history_ids))),
+                        (scope, listing_history_id),
                     )
             cache.commit()
     finally:
@@ -1213,6 +1246,49 @@ def _gmail_cached_history_id(cache: sqlite3.Connection, scope: str) -> str | Non
         return None
     history_id = str(row[1]).strip()
     return history_id if row[2] == 1 and history_id.isdigit() and int(history_id) > 0 else None
+
+
+def _gmail_listing_history_id(
+    session: GoogleSession, cache: sqlite3.Connection, scope: str
+) -> str | None:
+    """The mailbox history id a full listing starts from, or ``None`` if unknown.
+
+    Every later change has a higher id, so this is the cursor the finished
+    listing continues from. The ids on the messages are not usable for that:
+    each names the last change to its own message, and Gmail keeps history for
+    about a week, so the oldest one in a real mailbox is already expired.
+
+    The id is stored with ``unfiltered_snapshot`` unset. A listing that is
+    interrupted and resumed reuses it, because the bodies cached by the first
+    attempt are only current as of that id. Without such an id, bodies cached
+    by a trial or filtered run may have changed since, so they are read again.
+    """
+    row = cache.execute(
+        "SELECT history_id FROM sync_state WHERE scope=? AND unfiltered_snapshot=0", (scope,)
+    ).fetchone()
+    pending = str(row[0]).strip() if row is not None else ""
+    if pending.isdigit() and int(pending) > 0:
+        return pending
+    try:
+        response = session.request("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile")
+    except httpx.HTTPStatusError as error:
+        print(
+            f"Gmail profile unavailable: status={error.response.status_code}; "
+            "using message history ids",
+            file=sys.stderr,
+        )
+        return None
+    profile = json_payload(response)
+    history_id = _gmail_message_history_id(profile) if isinstance(profile, dict) else None
+    if history_id is None:
+        return None
+    cache.execute("DELETE FROM messages")
+    cache.execute(
+        "UPDATE sync_state SET history_id=?, unfiltered_snapshot=0 WHERE scope=?",
+        (str(history_id), scope),
+    )
+    cache.commit()
+    return str(history_id)
 
 
 def _gmail_message_history_id(message: dict[str, Any]) -> int | None:
@@ -1836,6 +1912,18 @@ def _drive_cache(cache_dir: Path | None) -> sqlite3.Connection | None:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS sync_state(scope TEXT PRIMARY KEY,page_token TEXT NOT NULL)"
     )
+    if connection.execute("PRAGMA user_version").fetchone()[0] < DRIVE_CACHE_VERSION:
+        # Version 0 stored Word text with a space inside words. Forget which
+        # version of the file those bodies came from and list again, so only
+        # the Word documents are downloaded once more.
+        stale = connection.execute(
+            "UPDATE files SET modified_time='' WHERE instr(item,?)", (DOCX_MIME_TYPE,)
+        )
+        if stale.rowcount > 0:
+            connection.execute("UPDATE sync_state SET page_token=''")
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query,python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- PRAGMA takes no bound value; the version is an in-code integer
+        connection.execute(f"PRAGMA user_version={DRIVE_CACHE_VERSION}")
+        connection.commit()
     connection.execute("CREATE TEMP TABLE seen(id TEXT PRIMARY KEY)")
     return connection
 
@@ -2197,6 +2285,7 @@ def _fetch_drive_changes_delta(
             raise RuntimeError("Drive changes listing has invalid nextPageToken")
 
     updates: dict[str, tuple[dict[str, Any], str]] = {}
+    stale_items: dict[str, dict[str, Any]] = {}
     content_deferred = False
     if permission_acl:
         # A sharing change arrives as a change to the file, so the new
@@ -2229,6 +2318,7 @@ def _fetch_drive_changes_delta(
                             f"id={file_id} error={error_name} using_stale_cache=True",
                             file=sys.stderr,
                         )
+                        stale_items[file_id] = item
                         continue
                     raise RuntimeError(
                         f"Drive file content unavailable: id={file_id} "
@@ -2248,6 +2338,10 @@ def _fetch_drive_changes_delta(
                 "id,modified_time,body,original_chars,truncated,item) VALUES(?,?,?,?,?,?)",
                 _drive_cache_values(file_id, modified_time, body, item),
             )
+        if permission_acl:
+            # The old text stays, but not for people who lost access to it.
+            for file_id, item in stale_items.items():
+                _update_cached_drive_permissions(cache, file_id, item)
         assert new_start_page_token is not None
         if not content_deferred:
             cache.execute("DELETE FROM sync_state")
@@ -2264,6 +2358,18 @@ def _fetch_drive_changes_delta(
     except Exception:
         cache.rollback()
         raise
+
+
+def _update_cached_drive_permissions(
+    cache: sqlite3.Connection, file_id: str, item: dict[str, Any]
+) -> None:
+    """Give the cached file the sharing in ``item``; without any it is restricted."""
+    row = cache.execute("SELECT item FROM files WHERE id=?", (file_id,)).fetchone()
+    cached = json.loads(str(row[0]))
+    cached.pop("permissions", None)
+    if "permissions" in item:
+        cached["permissions"] = item["permissions"]
+    cache.execute("UPDATE files SET item=? WHERE id=?", (_drive_item_json(cached), file_id))
 
 
 def _private_cache(path: Path) -> sqlite3.Connection:
@@ -2618,7 +2724,7 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
         if declared_size is not None:
             try:
                 if int(declared_size) > MAX_DRIVE_PDF_BYTES:
-                    raise RuntimeError(
+                    raise _DriveContentUnreadable(
                         f"Drive PDF exceeds the {MAX_DRIVE_PDF_BYTES} byte safety limit"
                     )
             except (TypeError, ValueError) as error:
@@ -2637,7 +2743,7 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
                 for chunk in response.iter_bytes():
                     total_bytes += len(chunk)
                     if total_bytes > MAX_DRIVE_PDF_BYTES:
-                        raise RuntimeError(
+                        raise _DriveContentUnreadable(
                             f"Drive PDF exceeds the {MAX_DRIVE_PDF_BYTES} byte safety limit"
                         )
                     output.write(chunk)
@@ -2652,29 +2758,41 @@ def _drive_content(session: GoogleSession, item: dict[str, Any]) -> str:
                 # A timeout is transient, unlike a successfully extracted
                 # empty or unsupported document. Do not replace indexed text.
                 raise
+            except Exception as error:
+                # The download is complete, so the file itself is damaged or
+                # needs a password. pypdf reports damage with many types.
+                raise _DriveContentUnreadable(
+                    f"Drive PDF could not be parsed: id={file_id}"
+                ) from error
     if mime_type == DOCX_MIME_TYPE:
         import zipfile  # Word-only; see _extract_docx_text.
 
-        try:
-            with tempfile.NamedTemporaryFile(prefix="cortana-drive-", suffix=".docx") as output:
-                total_bytes = 0
-                with session.stream(
-                    "GET",
-                    f"https://www.googleapis.com/drive/v3/files/{file_id}",
-                    params={"alt": "media"},
-                ) as response:
-                    for chunk in response.iter_bytes():
-                        total_bytes += len(chunk)
-                        if total_bytes > MAX_DRIVE_PDF_BYTES:
-                            raise RuntimeError(
-                                f"Drive Word document exceeds {MAX_DRIVE_PDF_BYTES} bytes"
-                            )
-                        output.write(chunk)
-                output.flush()
-                output.seek(0)
+        with tempfile.NamedTemporaryFile(prefix="cortana-drive-", suffix=".docx") as output:
+            total_bytes = 0
+            with session.stream(
+                "GET",
+                f"https://www.googleapis.com/drive/v3/files/{file_id}",
+                params={"alt": "media"},
+            ) as response:
+                for chunk in response.iter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_DRIVE_PDF_BYTES:
+                        raise _DriveContentUnreadable(
+                            f"Drive Word document exceeds {MAX_DRIVE_PDF_BYTES} bytes"
+                        )
+                    output.write(chunk)
+            output.flush()
+            output.seek(0)
+            try:
                 return _extract_docx_text(output.file)
-        except zipfile.BadZipFile as error:
-            raise RuntimeError(f"Drive Word document is not a valid DOCX: id={file_id}") from error
+            except zipfile.BadZipFile as error:
+                raise _DriveContentUnreadable(
+                    f"Drive Word document is not a valid DOCX: id={file_id}"
+                ) from error
+            except Exception as error:
+                raise _DriveContentUnreadable(
+                    f"Drive Word document could not be parsed: id={file_id}"
+                ) from error
     return ""
 
 
@@ -2687,24 +2805,78 @@ def _stream_drive_text(
 ) -> _DriveContent:
     accumulator = _BoundedTextAccumulator(MAX_DRIVE_STREAM_CHARS)
     with session.stream("GET", url, params=params) as response:
-        for chunk in response.iter_text():
-            accumulator.append(chunk)
+        for text in _iter_drive_text(response):
+            accumulator.append(text)
     if mime_type is None:
         return accumulator.finish()
     cleaned = _plain_text(accumulator.text(), mime_type)
     return _DriveContent(cleaned, accumulator.total_chars, accumulator.truncated)
 
 
+def _iter_drive_text(response: httpx.Response) -> Iterator[str]:
+    """Decode a text download, letting a byte order mark choose the encoding.
+
+    Google starts exported text with one, and Windows programs save UTF-16.
+    Drive names no charset for either.
+    """
+    chunks = response.iter_bytes()
+    head = b""
+    for chunk in chunks:
+        head += chunk
+        if len(head) >= len(codecs.BOM_UTF8):
+            break
+    if head.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    elif head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        encoding = response.encoding or "utf-8"
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    yield decoder.decode(head)
+    for chunk in chunks:
+        yield decoder.decode(chunk)
+    yield decoder.decode(b"", final=True)
+
+
 def _safe_drive_content(session: GoogleSession, item: dict[str, Any]) -> tuple[str, str | None]:
+    """The file's text and, when it may be readable later, the error's name.
+
+    A file that can never be read gets the no-text marker, like an image, so
+    one such file does not keep the rest of the Drive from syncing.
+    """
     try:
-        return _drive_content(session, item), None
+        try:
+            return _drive_content(session, item), None
+        except _TRANSIENT_TRANSPORT_ERRORS:
+            # Opening a download is retried by the session; a connection lost
+            # while the body arrives needs the whole file again.
+            return _drive_content(session, item), None
+    except _DriveContentUnreadable as error:
+        reason = str(error)
+    except httpx.HTTPStatusError as error:
+        reasons = DRIVE_PERMANENT_403_REASONS & (
+            _google_error_reasons(error.response) if error.response.status_code == 403 else set()
+        )
+        if not reasons:
+            return "", type(error).__name__
+        reason = ", ".join(sorted(reasons))
     except Exception as error:
         return "", type(error).__name__
+    print(
+        f"drive file content unreadable: id={item.get('id')} reason={reason}",
+        file=sys.stderr,
+    )
+    return _DriveContent(DRIVE_NO_TEXT_MARKER, None, True), None
 
 
 def _check_pdf_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise _DrivePdfExtractionTimeout("Drive PDF text extraction exceeded its time budget")
+
+
+def _pdf_page_text(page: Any) -> str:
+    text = page.extract_text() or ""
+    return f"{text}\n\n" if text else ""
 
 
 def _extract_pdf_text(reader: Any, *, deadline: float | None = None) -> _DriveContent:
@@ -2750,7 +2922,7 @@ def _extract_pdf_text(reader: Any, *, deadline: float | None = None) -> _DriveCo
         _check_pdf_deadline(deadline)
         if head_chars >= head_limit:
             break
-        text = pages[index].extract_text() or ""
+        text = _pdf_page_text(pages[index])
         _check_pdf_deadline(deadline)
         remaining = head_limit - head_chars
         chunk = text[:remaining]
@@ -2764,7 +2936,7 @@ def _extract_pdf_text(reader: Any, *, deadline: float | None = None) -> _DriveCo
         _check_pdf_deadline(deadline)
         if tail_chars >= tail_limit:
             break
-        text = pages[index].extract_text() or ""
+        text = _pdf_page_text(pages[index])
         _check_pdf_deadline(deadline)
         remaining = tail_limit - tail_chars
         chunk = text[-remaining:]
@@ -2811,9 +2983,15 @@ def _extract_docx_text(source: str | Path | IO[bytes]) -> _DriveContent:
         accumulator = _BoundedTextAccumulator(MAX_DRIVE_STREAM_CHARS)
         with document:
             for _event, element in ET.iterparse(document, events=("end",)):
+                # A run often ends in the middle of a word, so run texts are
+                # joined as they are; Word stores the real spaces in them.
                 if element.tag.endswith("}t") and element.text:
-                    accumulator.append(" ".join(element.text.split()))
-                    accumulator.append(" ")
+                    accumulator.append(element.text)
+                elif element.tag.endswith("}tab") and not element.attrib:
+                    # With attributes this is a tab stop definition.
+                    accumulator.append("\t")
+                elif element.tag.endswith(("}br", "}cr")):
+                    accumulator.append("\n")
                 elif element.tag.endswith("}p"):
                     accumulator.append("\n\n")
                 element.clear()
@@ -2876,6 +3054,21 @@ def _gmail_document(message: dict[str, Any], project: str) -> Document:
     )
 
 
+def _decode_gmail_body(raw: bytes, payload: dict[str, Any]) -> str:
+    """Decode a body as UTF-8, or as the charset its part declares when it is not."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for header in payload.get("headers") or []:
+        if not isinstance(header, dict) or str(header.get("name")).lower() != "content-type":
+            continue
+        if (declared := _CHARSET.search(str(header.get("value")))) is not None:
+            with suppress(LookupError, ValueError):
+                return raw.decode(declared.group(1), errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
 def _gmail_sent_at(message: dict[str, Any], date_header: str | None) -> dt.datetime:
     """Prefer Gmail's internalDate; the sender-controlled Date header is a fallback.
 
@@ -2897,18 +3090,27 @@ def _gmail_sent_at(message: dict[str, Any], date_header: str | None) -> dt.datet
         return dt.datetime.now(dt.UTC)
 
 
+def _join_gmail_parts(parts: Iterable[dict[str, Any]]) -> str:
+    return "\n".join(filter(None, (_gmail_parts(part) for part in parts)))
+
+
 def _gmail_parts(payload: dict[str, Any]) -> str:
     parts = [part for part in payload.get("parts") or [] if isinstance(part, dict)]
     if parts:
-        preferred = [
-            _gmail_parts(part)
-            for part in parts
-            if part.get("mimeType") in {"text/plain", "multipart/alternative", "multipart/mixed"}
-        ]
-        body = "\n".join(part for part in preferred if part)
-        if body:
-            return body
-        return "\n".join(filter(None, (_gmail_parts(part) for part in parts)))
+        if payload.get("mimeType") == "multipart/alternative":
+            # The parts are versions of one text; the plain one needs no cleanup.
+            plain = _join_gmail_parts(
+                part for part in parts if part.get("mimeType") == "text/plain"
+            )
+            if plain:
+                return plain
+        # Every other container holds different content in each part, such as
+        # an HTML message followed by a mailing list's plain-text footer.
+        return _join_gmail_parts(
+            part for part in parts if not part.get("filename")
+        ) or _join_gmail_parts(parts)
+    if not str(payload.get("mimeType") or "text/plain").startswith("text/"):
+        return ""
     body_value = payload.get("body")
     encoded = body_value.get("data") if isinstance(body_value, dict) else None
     if encoded is None or encoded == "":
@@ -2921,7 +3123,7 @@ def _gmail_parts(payload: dict[str, Any]) -> str:
         )
     except (binascii.Error, ValueError) as error:
         raise ValueError("invalid Gmail body base64 payload") from error
-    text = decoded.decode("utf-8", errors="replace")
+    text = _decode_gmail_body(decoded, payload)
     return _plain_text(text, str(payload.get("mimeType") or "text/plain"))
 
 

@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
+import { desktopSettings } from '../../test/fixtures'
 import type { SourceSettings } from '../../types'
 import {
   failedReadinessCheckLabels,
   jobGlyphState,
+  keepDraftEdits,
   readinessCheckLabel,
   sourceSubtitle,
 } from './SettingsWorkflowUtils'
@@ -100,4 +102,46 @@ test('source subtitles describe what each connector points at', () => {
   )
   expect(sourceSubtitle(source({ kind: 'discord' }))).toBe('Discord account not connected')
   expect(sourceSubtitle(source({ kind: 'apple-notes' }))).toBe('All Apple Notes folders')
+})
+
+test('draft edits survive a save made elsewhere, field by field and source by source', () => {
+  const first = source({ name: 'first' })
+  const base = { ...desktopSettings, sources: [first] }
+  const added = source({ name: 'added-elsewhere' })
+  const next = {
+    ...base,
+    sources: [{ ...first, enabled: false }, added],
+    query: { ...base.query, model: 'saved-model' },
+  }
+  const mine = source({ name: 'added-here' })
+  const draft = {
+    ...base,
+    sources: [{ ...first, labels: ['mine'] }, mine],
+    query: { ...base.query, result_limit: 3 },
+  }
+  const { settings, edited } = keepDraftEdits(draft, base, next)
+  expect(edited).toBe(true)
+  expect(settings.sources).toEqual([{ ...first, enabled: false, labels: ['mine'] }, mine, added])
+  expect(settings.query).toEqual({ ...next.query, result_limit: 3 })
+})
+
+test('a removed source stays removed, whether the draft or the save removed it', () => {
+  const [first, other, added] = ['first', 'other', 'added'].map((name) => source({ name }))
+  const base = { ...desktopSettings, sources: [first, other] }
+  const draft = { ...base, sources: [{ ...other, enabled: false }] }
+  const next = { ...base, sources: [first, added] }
+  expect(keepDraftEdits(draft, base, next).settings.sources).toEqual([added])
+})
+
+test('a draft without edits becomes the saved settings', () => {
+  const draft = { ...desktopSettings, query: { ...desktopSettings.query } }
+  const next = { ...desktopSettings, query: { ...desktopSettings.query, model: 'saved-model' } }
+  expect(keepDraftEdits(draft, desktopSettings, next)).toEqual({ settings: next, edited: false })
+})
+
+test('a source changed from GitHub to another connector is not described by its old repositories', () => {
+  expect(
+    sourceSubtitle(source({ kind: 'slack', repositories: ['acme/app'], team_names: ['Acme'] }))
+  ).toBe('Acme')
+  expect(sourceSubtitle(source({ kind: 'gitlab', repositories: ['acme/app'] }))).toBe('acme/app')
 })

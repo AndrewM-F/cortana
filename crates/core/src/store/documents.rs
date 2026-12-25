@@ -411,8 +411,10 @@ impl Store {
         )
     }
 
+    /// Finish a sync of a document whose stored copy is current.
     pub fn refresh_timestamp(&self, document: &Document) -> Result<()> {
         let id = stable_id(&document.source, &document.source_id);
+        self.retry_timed_out_code_index(&id, document)?;
         let mut connection = self.writer();
         let transaction = connection.transaction()?;
         let updated_at = document.updated_at.to_rfc3339();
@@ -492,9 +494,9 @@ impl Store {
             "WITH page AS MATERIALIZED (
                SELECT d.id FROM documents d
                WHERE {}
-                 AND (?3 IS NULL OR instr(lower(title),lower(?3))>0
-                      OR instr(lower(source),lower(?3))>0
-                      OR instr(lower(source_id),lower(?3))>0)
+                 AND (?3 IS NULL OR instr(cortana_lower(title),cortana_lower(?3))>0
+                      OR instr(cortana_lower(source),cortana_lower(?3))>0
+                      OR instr(cortana_lower(source_id),cortana_lower(?3))>0)
                  AND (?4 IS NULL OR updated_at<?4 OR (updated_at=?4 AND id<?5))
                ORDER BY updated_at DESC,id DESC
                LIMIT ?6
@@ -1173,10 +1175,20 @@ impl Store {
         let mut changed = 0_usize;
         for (project, labels) in mappings {
             anyhow::ensure!(!labels.is_empty(), "ACL labels must not be empty");
-            changed = changed.saturating_add(transaction.execute(
-                "UPDATE documents SET acl_json=?2 WHERE project=?1 AND acl_json='[]'",
-                params![project, serde_json::to_string(labels)?],
-            )?);
+            let labelled = transaction
+                .prepare(
+                    "UPDATE documents SET acl_json=?2 WHERE project=?1 AND acl_json='[]'
+                     RETURNING id",
+                )?
+                .query_map(params![project, serde_json::to_string(labels)?], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // Paired devices must restrict their copies too.
+            for id in &labelled {
+                crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
+            }
+            changed = changed.saturating_add(labelled.len());
         }
         if changed > 0 {
             bump_corpus_revision(&transaction)?;
@@ -1618,6 +1630,39 @@ impl Store {
 }
 
 impl Store {
+    /// Whether the stored copy of this document still holds a secret, as one
+    /// indexed before the scan (or before it knew the pattern) does. A copy
+    /// stored after redaction does not.
+    pub fn stored_copy_holds_secret(&self, source: &str, source_id: &str) -> Result<bool> {
+        let stored: Option<(String, Option<String>, String, String)> = self
+            .reader()
+            .query_row(
+                "SELECT title,uri,content,metadata_json FROM documents
+                 WHERE source=?1 AND source_id=?2",
+                params![source, source_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((title, uri, content, metadata_json)) = stored else {
+            return Ok(false);
+        };
+        let Ok(metadata) = serde_json::from_str(&metadata_json) else {
+            return Ok(true);
+        };
+        let mut document = Document {
+            source: source.into(),
+            source_id: source_id.into(),
+            title,
+            content,
+            uri,
+            updated_at: Utc::now(),
+            project: String::new(),
+            acl: Vec::new(),
+            metadata,
+        };
+        Ok(crate::secret_scanning::redact_document(&mut document).findings > 0)
+    }
+
     /// Remove prior records excluded by a secret scan and flush derived
     /// caches that could retain the pre-scan text or its vectors.
     pub fn apply_secret_scan_cleanup(
@@ -1648,10 +1693,10 @@ impl Store {
                 transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
                 crate::sync_engine::journal_in_transaction(&transaction, "document", id)?;
             }
+            transaction.execute("DELETE FROM query_cache", [])?;
+            transaction.execute("DELETE FROM embedding_cache", [])?;
             bump_corpus_revision(&transaction)?;
         }
-        transaction.execute("DELETE FROM query_cache", [])?;
-        transaction.execute("DELETE FROM embedding_cache", [])?;
         transaction.commit()?;
         self.vector_cache.invalidate();
         Ok(ids.len())

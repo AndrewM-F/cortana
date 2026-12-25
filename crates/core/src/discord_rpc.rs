@@ -35,6 +35,12 @@ const OP_HANDSHAKE: u32 = 0;
 #[cfg(any(unix, windows))]
 const OP_FRAME: u32 = 1;
 #[cfg(any(unix, windows))]
+const OP_CLOSE: u32 = 2;
+#[cfg(any(unix, windows))]
+const OP_PING: u32 = 3;
+#[cfg(any(unix, windows))]
+const OP_PONG: u32 = 4;
+#[cfg(any(unix, windows))]
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_SNOWFLAKE_CHARS: usize = 20;
@@ -604,7 +610,7 @@ impl RpcClient {
                 let response = self.read_response().await?;
                 if response.nonce.as_deref() == Some(nonce.as_str()) {
                     if response.evt.as_deref() == Some("ERROR") {
-                        bail!("Discord RPC {cmd} failed");
+                        bail!("Discord RPC {cmd} failed{}", refusal_reason(&response.data));
                     }
                     return Ok(response);
                 }
@@ -621,32 +627,62 @@ impl RpcClient {
     }
 
     async fn send(&mut self, opcode: u32, payload: serde_json::Value) -> Result<()> {
-        let body = serde_json::to_vec(&payload)?;
+        self.send_body(opcode, &serde_json::to_vec(&payload)?).await
+    }
+
+    async fn send_body(&mut self, opcode: u32, body: &[u8]) -> Result<()> {
         anyhow::ensure!(
             body.len() <= MAX_FRAME_BYTES,
             "Discord RPC request exceeded safety limit"
         );
         self.stream.write_u32_le(opcode).await?;
         self.stream.write_u32_le(body.len() as u32).await?;
-        self.stream.write_all(&body).await?;
+        self.stream.write_all(body).await?;
         self.stream.flush().await?;
         Ok(())
     }
 
     async fn read_response(&mut self) -> Result<RpcResponse> {
-        let opcode = self.stream.read_u32_le().await?;
-        let length = self.stream.read_u32_le().await? as usize;
-        anyhow::ensure!(
-            length <= MAX_FRAME_BYTES,
-            "Discord RPC response exceeded safety limit"
-        );
-        let mut body = vec![0; length];
-        self.stream.read_exact(&mut body).await?;
-        anyhow::ensure!(
-            opcode == OP_FRAME,
-            "Discord RPC returned an unsupported opcode"
-        );
-        serde_json::from_slice(&body).context("Discord RPC returned invalid JSON")
+        loop {
+            let opcode = self.stream.read_u32_le().await?;
+            let length = self.stream.read_u32_le().await? as usize;
+            anyhow::ensure!(
+                length <= MAX_FRAME_BYTES,
+                "Discord RPC response exceeded safety limit"
+            );
+            let mut body = vec![0; length];
+            self.stream.read_exact(&mut body).await?;
+            match opcode {
+                OP_FRAME => {
+                    return serde_json::from_slice(&body)
+                        .context("Discord RPC returned invalid JSON");
+                }
+                OP_PING => self.send_body(OP_PONG, &body).await?,
+                OP_CLOSE => bail!(
+                    "Discord closed the RPC connection{}",
+                    refusal_reason(&serde_json::from_slice(&body).unwrap_or_default())
+                ),
+                _ => bail!("Discord RPC returned an unsupported opcode"),
+            }
+        }
+    }
+}
+
+/// `: <message>` from a Discord error or close payload, printable and bounded.
+#[cfg(any(unix, windows))]
+fn refusal_reason(data: &serde_json::Value) -> String {
+    let message = data
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(200)
+        .collect::<String>();
+    if message.trim().is_empty() {
+        String::new()
+    } else {
+        format!(": {}", message.trim())
     }
 }
 
@@ -871,5 +907,86 @@ mod tests {
             .await
             .expect_err("a non-reading Discord peer must time out during the write");
         assert!(error.to_string().contains("timed out"));
+    }
+
+    /// Read one client frame and return its opcode and body.
+    #[cfg(unix)]
+    async fn read_frame(stream: &mut tokio::net::UnixStream) -> (u32, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+        let opcode = stream.read_u32_le().await.expect("opcode");
+        let length = stream.read_u32_le().await.expect("length") as usize;
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.expect("body");
+        (opcode, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    #[cfg(unix)]
+    async fn write_frame(
+        stream: &mut tokio::net::UnixStream,
+        opcode: u32,
+        body: serde_json::Value,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let body = serde_json::to_vec(&body).expect("body");
+        stream.write_u32_le(opcode).await.expect("opcode");
+        stream
+            .write_u32_le(body.len() as u32)
+            .await
+            .expect("length");
+        stream.write_all(&body).await.expect("body");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_handshake_says_why_discord_refused() {
+        let (client, mut server) = tokio::net::UnixStream::pair().expect("Unix stream pair");
+        let peer = tokio::spawn(async move {
+            read_frame(&mut server).await;
+            write_frame(
+                &mut server,
+                2,
+                serde_json::json!({"code": 4000, "message": "Invalid Client ID"}),
+            )
+            .await;
+        });
+        let error =
+            super::RpcClient::handshake(Box::new(client), "client-id", Duration::from_secs(5))
+                .await
+                .err()
+                .expect("closed handshake");
+        assert!(error.to_string().contains("Invalid Client ID"), "{error}");
+        peer.await.expect("peer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_ping_while_consent_is_open_is_answered_and_a_denial_is_explained() {
+        let (client, mut server) = tokio::net::UnixStream::pair().expect("Unix stream pair");
+        let peer = tokio::spawn(async move {
+            let (_, request) = read_frame(&mut server).await;
+            write_frame(&mut server, 3, serde_json::json!({"beat": 1})).await;
+            let (opcode, body) = read_frame(&mut server).await;
+            assert_eq!((opcode, body["beat"].as_u64()), (4, Some(1)));
+            write_frame(
+                &mut server,
+                1,
+                serde_json::json!({
+                    "cmd": "AUTHORIZE",
+                    "evt": "ERROR",
+                    "nonce": request["nonce"],
+                    "data": {"code": 5000, "message": "OAuth2 Error: access_denied"},
+                }),
+            )
+            .await;
+        });
+        let mut rpc = super::RpcClient {
+            stream: Box::new(client),
+        };
+        let error = rpc
+            .command("AUTHORIZE", serde_json::json!({}))
+            .await
+            .expect_err("denied consent");
+        assert!(error.to_string().contains("access_denied"), "{error}");
+        peer.await.expect("peer");
     }
 }

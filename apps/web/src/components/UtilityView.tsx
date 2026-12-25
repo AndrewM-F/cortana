@@ -419,8 +419,13 @@ function IndexView(props: {
         { project, source, enabled: true },
       ])
     )
-    for (const { project, name, enabled } of status.ingestion.configured_sources) {
-      sources.set(sourceKey(project, name), { project, source: name, enabled })
+    // Documents and runs are stored under a connector's `source`, which may differ
+    // from its `name`. Several connectors may share one; any enabled one counts.
+    const enabledSources = new Set<string>()
+    for (const { project, source, enabled } of status.ingestion.configured_sources) {
+      const id = sourceKey(project, source)
+      if (enabled) enabledSources.add(id)
+      sources.set(id, { project, source, enabled: enabledSources.has(id) })
     }
     return Array.from(sources, ([id, { project, source, enabled }]) => ({
       project,

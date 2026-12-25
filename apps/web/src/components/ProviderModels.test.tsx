@@ -111,6 +111,20 @@ async function openEmbeddingCatalog() {
     })
   )
 }
+test('an activated local model is shown by its name', async () => {
+  const model = `cortana-managed/${'a'.repeat(64)}`
+  state.settings = {
+    ...desktopSettings,
+    managed_embedding_model: 'example/embed-small',
+    embedding: { ...desktopSettings.embedding, model },
+  }
+  await renderEmbeddingSettings()
+  const select = screen.getByLabelText<HTMLSelectElement>('Model catalog')
+  expect(select.value).toBe(model)
+  expect(select.selectedOptions[0].textContent).toBe('example/embed-small')
+  expect(screen.queryByText(new RegExp('cortana-managed'))).toBeNull()
+})
+
 test('refresh exposes provider-advertised models without stale cloud presets', async () => {
   // The current model is one the provider advertises, so the select stays.
   state.settings.embedding.model = 'text-embedding-3-small'
@@ -286,4 +300,11 @@ test('query section refreshes the query provider separately', async () => {
   ).toBeTruthy()
   expect(state.refreshCalls).toEqual(['query'])
   expect(screen.getByText(/first 512 shown/)).toBeTruthy()
+})
+test('refreshing models for an unsaved provider says to save first', async () => {
+  // The desktop lists the models of the saved provider, not of the draft.
+  state.refreshResult = { ...advertised, provider: 'https://saved.example.test/v1' }
+  await renderEmbeddingSettings()
+  fireEvent.click(screen.getByRole('button', { name: /Refresh Embedding model models/ }))
+  expect(await screen.findByText('Save changes first, then refresh again.')).toBeTruthy()
 })

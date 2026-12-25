@@ -1574,3 +1574,225 @@ test('returning to Knowledge keeps every loaded page and revalidates each one', 
   expect(screen.getByText('3 loaded')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Load next page' })).toBeNull()
 })
+
+const contextBundle = (query: string, included: number): ContextBundle => ({
+  query,
+  context: `context for ${query}`,
+  evidence: [],
+  metrics: { retrieved: included, included, omitted: 0, estimated_tokens: 1, max_tokens: 8000 },
+})
+const reflectionResult = (objective: string): ReflectResponse => ({
+  contract_version: 'memory-reflection.v1',
+  request_digest: 'digest',
+  status: 'completed',
+  objective,
+  project: 'work',
+  memory_revision: 1,
+  privacy_scope_digest: 'privacy',
+  provider: { policy: 'deterministic-only', selected: 'deterministic', status: 'succeeded' },
+  claims: [],
+  patterns: [],
+  tensions: [],
+  recommendations: [],
+  chronology: [],
+  proposed_candidates: [],
+  derived_representations: [],
+  memory_relations: [],
+  evidence_ids: [],
+  metrics: {
+    memories_considered: 0,
+    memories_included: 0,
+    evidence_considered: 0,
+    evidence_included: 0,
+    estimated_tokens: 0,
+    canonical_memory_mutated: false,
+  },
+})
+const contextPanel = () => within(document.querySelector<HTMLElement>('[data-m7-context-panel]')!)
+async function reflectOn(objective: string) {
+  fireEvent.input(searchField(), { target: { value: objective } })
+  const reflect = screen.getByRole('button', { name: 'Reflect on this objective' })
+  await waitFor(() => expect(isActionDisabled(reflect)).toBe(false))
+  fireEvent.click(reflect)
+}
+
+test('agent context still loading for the last question is dropped once a new one is answered', async () => {
+  window.innerWidth = 1440
+  const pending = deferred<ContextBundle>()
+  state.getContext = () => pending.promise
+  state.answer = () => Promise.resolve(answerResponse)
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  submitSearch('first question')
+  await screen.findByRole('heading', { name: 'first question', level: 1 })
+  fireEvent.click(contextPanel().getByRole('button', { name: /MCP-equivalent context$/ }))
+  submitSearch('second question')
+  await screen.findByRole('heading', { name: 'second question', level: 1 })
+  await act(async () => {
+    pending.resolve(contextBundle('first question', 4321))
+    await pending.promise
+  })
+  expect(contextPanel().queryByText('4321')).toBeNull()
+  expect(contextPanel().getByRole('button', { name: 'Copy agent context' }).textContent).toContain(
+    'Copy preview context'
+  )
+})
+
+test('a reflection drops the agent context built for the previous question', async () => {
+  window.innerWidth = 1440
+  state.getContext = (query) => Promise.resolve(contextBundle(query, 4321))
+  state.answer = () => Promise.resolve(answerResponse)
+  state.reflection = (objective) => Promise.resolve(reflectionResult(objective))
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  submitSearch('first question')
+  await screen.findByRole('heading', { name: 'first question', level: 1 })
+  fireEvent.click(contextPanel().getByRole('button', { name: /MCP-equivalent context$/ }))
+  await waitFor(() => expect(contextPanel().getByText('4321')).toBeTruthy())
+  await reflectOn('Review launch risk')
+  await screen.findByRole('heading', { name: 'Review launch risk', level: 1 })
+  expect(contextPanel().queryByText('4321')).toBeNull()
+})
+
+test('reflecting from another view shows the reflection', async () => {
+  state.reflection = (objective) => Promise.resolve(reflectionResult(objective))
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  fireEvent.click(screen.getByRole('button', { name: 'Conversations' }))
+  await screen.findByRole('heading', { name: 'Conversations', level: 1 })
+  await reflectOn('Review launch risk')
+  await screen.findByRole('heading', { name: 'Review launch risk', level: 1 })
+  expect(screen.getByRole('button', { name: 'Knowledge' }).getAttribute('aria-current')).toBe(
+    'page'
+  )
+})
+
+const stepFromConversations = async (control: string, question: string) => {
+  fireEvent.click(screen.getByRole('button', { name: 'Conversations' }))
+  await screen.findByRole('heading', { name: 'Conversations', level: 1 })
+  fireEvent.click(screen.getByRole('button', { name: control }))
+  await screen.findByRole('heading', { name: question, level: 1 })
+  expect(screen.getByRole('button', { name: 'Knowledge' }).getAttribute('aria-current')).toBe(
+    'page'
+  )
+}
+test('stepping through search history from another view shows the answer', async () => {
+  state.answer = () => Promise.resolve(answerResponse)
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  submitSearch('first question')
+  await screen.findByRole('heading', { name: 'first question', level: 1 })
+  submitSearch('second question')
+  await screen.findByRole('heading', { name: 'second question', level: 1 })
+  await stepFromConversations('Previous search query', 'first question')
+  await stepFromConversations('Next search query', 'second question')
+})
+
+async function chooseAction(name: string) {
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Actions' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name }))
+}
+
+const sidebarHandle = () => screen.queryByRole('separator', { name: 'Resize sources panel' })
+test('the source and filter actions bring back a collapsed Sources sidebar', async () => {
+  const stored = window.localStorage.getItem('cortana.sidebar')
+  window.localStorage.setItem('cortana.sidebar', 'closed')
+  window.innerWidth = 1440
+  try {
+    const first = render(() => <App />)
+    await screen.findByText('Choose a document')
+    expect(sidebarHandle()).toBeNull()
+    await chooseAction('Filter documents')
+    await waitFor(() => expect(sidebarHandle()).not.toBeNull())
+    first.unmount()
+    window.localStorage.setItem('cortana.sidebar', 'closed')
+    render(() => <App />)
+    await screen.findByText('Choose a document')
+    expect(sidebarHandle()).toBeNull()
+    await chooseAction('Open sources')
+    await waitFor(() => expect(sidebarHandle()).not.toBeNull())
+  } finally {
+    if (stored === null) window.localStorage.removeItem('cortana.sidebar')
+    else window.localStorage.setItem('cortana.sidebar', stored)
+  }
+})
+
+test('the document filter shortcut returns to Knowledge from another view', async () => {
+  window.innerWidth = 1440
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  fireEvent.click(screen.getByRole('button', { name: 'Conversations' }))
+  await screen.findByRole('heading', { name: 'Conversations', level: 1 })
+  fireEvent.keyDown(document.body, { key: 'F', ctrlKey: true, shiftKey: true })
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Knowledge' }).getAttribute('aria-current')).toBe(
+      'page'
+    )
+  )
+  await waitFor(() =>
+    expect(document.activeElement === document.getElementById('document-filter')).toBe(true)
+  )
+})
+
+test('a document opened from the sources drawer over another view is shown', async () => {
+  window.innerWidth = 390
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  await chooseAction('Open conversations')
+  await screen.findByRole('heading', { name: 'Conversations', level: 1 })
+  await chooseAction('Open sources')
+  const drawer = await screen.findByRole('dialog', { name: 'Sources and documents' })
+  fireEvent.click(await within(drawer).findByRole('option', { name: /Deployment playbook/ }))
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Sources and documents' })).toBeNull()
+  )
+  expect(screen.queryByRole('heading', { name: 'Conversations', level: 1 })).toBeNull()
+  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+})
+
+test('a cited document that cannot be read says so where it was opened, and can be retried', async () => {
+  window.innerWidth = 390
+  const documentId = 'a'.repeat(64)
+  state.answer = () =>
+    Promise.resolve({
+      ...answerResponse,
+      evidence: [{ ...demoEvidence[0], chunk_id: `${documentId}:0` }],
+    })
+  state.getDocument = () => Promise.reject(new Error('Document read failed (502)'))
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  submitSearch('release cadence')
+  await screen.findByRole('heading', { name: 'release cadence', level: 1 })
+  fireEvent.click(screen.getByRole('tab', { name: /^Evidence/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Open indexed document' }))
+  const workspace = within(screen.getByRole('region', { name: 'Knowledge workspace' }))
+  await workspace.findByText(/Document read failed \(502\)/)
+  state.getDocument = (id) => Promise.resolve({ ...canonicalDocument, id })
+  fireEvent.click(workspace.getByRole('button', { name: 'Try again' }))
+  await workspace.findByRole('heading', { name: 'Deployment playbook', level: 1 })
+  expect(workspace.queryByText(/Document read failed/)).toBeNull()
+})
+
+test('one unreadable document leaves the document list in place', async () => {
+  state.getDocument = () => Promise.reject(new Error('Document read failed (502)'))
+  render(() => <App />)
+  fireEvent.click(await screen.findByRole('option', { name: /Deployment playbook/ }))
+  await screen.findByText(/Document read failed \(502\)/)
+  expect(screen.getByRole('option', { name: /Deployment playbook/ })).toBeTruthy()
+})
+
+test('inspecting evidence from the agent context panel opens that passage', async () => {
+  window.innerWidth = 1440
+  state.answer = () => Promise.resolve(answerResponse)
+  render(() => <App />)
+  await screen.findByText('Choose a document')
+  submitSearch('release cadence')
+  await screen.findByRole('heading', { name: 'release cadence', level: 1 })
+  fireEvent.click(contextPanel().getByRole('button', { name: /Deployment playbook/ }))
+  await waitFor(() =>
+    expect(screen.getByRole('tab', { name: /^Evidence/ }).getAttribute('aria-selected')).toBe(
+      'true'
+    )
+  )
+  expect(screen.getByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeTruthy()
+})

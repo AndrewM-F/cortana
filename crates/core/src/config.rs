@@ -1538,6 +1538,30 @@ fn valid_github_repository(value: &str) -> bool {
         })
 }
 
+// `host_str` brackets IPv6 literals (`[::1]`), so compare the parsed address
+// instead of the raw string.
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+/// An HTTP client builder for a provider at `base_url`. A server on this
+/// computer is contacted directly: a proxy cannot reach its loopback address.
+/// Other providers keep the configured proxy.
+pub fn provider_client_builder(base_url: &str) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    if reqwest::Url::parse(base_url).is_ok_and(|url| is_loopback_host(&url)) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
 /// Validate a provider base URL before a client can send credentials or
 /// document-derived content. Local HTTP is limited to loopback; remote
 /// providers must use HTTPS and may not hide credentials in URL components.
@@ -1555,16 +1579,7 @@ pub fn validate_provider_base_url(name: &str, value: &str) -> Result<()> {
             && url.fragment().is_none(),
         "{name} provider URL must not include credentials, query parameters, or a fragment"
     );
-    // `host_str` brackets IPv6 literals (`[::1]`), so compare the parsed
-    // address instead of the raw string.
-    let loopback = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
-    });
+    let loopback = is_loopback_host(&url);
     anyhow::ensure!(
         url.scheme() != "http" || loopback,
         "{name} remote provider URL must use HTTPS"
@@ -1621,17 +1636,22 @@ fn open_secret_file(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// The XDG specification treats an empty value as unset and tells programs to
+/// ignore a relative one. Honouring either would put the configuration and the
+/// index in whatever directory the command was started from.
+fn xdg_directory(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 pub fn default_config_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+    xdg_directory(std::env::var_os("XDG_CONFIG_HOME"))
         .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"))
         .join("cortana/config.toml")
 }
 
 fn default_data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
+    xdg_directory(std::env::var_os("XDG_DATA_HOME"))
         .or_else(|| dirs::home_dir().map(|home| home.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from(".local/share"))
         .join("cortana")
@@ -1877,6 +1897,18 @@ fn default_project() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_or_relative_xdg_directories_are_ignored() {
+        assert_eq!(xdg_directory(None), None);
+        assert_eq!(xdg_directory(Some("".into())), None);
+        assert_eq!(xdg_directory(Some("relative/config".into())), None);
+        let absolute = std::env::temp_dir();
+        assert_eq!(
+            xdg_directory(Some(absolute.clone().into_os_string())),
+            Some(absolute)
+        );
+    }
 
     #[test]
     fn default_source_matches_a_source_with_only_required_keys() {
@@ -2435,6 +2467,61 @@ mod tests {
         assert_eq!(unquote_environment_value("abc'"), "abc'");
         assert_eq!(unquote_environment_value("\""), "\"");
         assert_eq!(unquote_environment_value("''"), "");
+    }
+
+    #[tokio::test]
+    async fn only_remote_providers_are_contacted_through_the_configured_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn answering(body: &'static str) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let _ = stream.read(&mut [0_u8; 1024]).await.unwrap();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            address
+        }
+
+        if std::env::var_os("CORTANA_TEST_PROVIDER_PROXY").is_none() {
+            // The proxy variables are process-wide: check them in a child.
+            let proxy = format!("http://{}", answering("proxy").await);
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::only_remote_providers_are_contacted_through_the_configured_proxy",
+                ])
+                .env("CORTANA_TEST_PROVIDER_PROXY", "1")
+                .env("HTTP_PROXY", &proxy)
+                .env("http_proxy", &proxy)
+                .env("NO_PROXY", "")
+                .env("no_proxy", "")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let local = format!("http://{}/v1", answering("local").await);
+        for (url, expected) in [
+            (local.as_str(), "local"),
+            ("http://provider.example.test/v1", "proxy"),
+        ] {
+            let client = provider_client_builder(url).build().unwrap();
+            let response = client.get(url).send().await.unwrap();
+            assert_eq!(response.text().await.unwrap(), expected, "{url}");
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ import {
 import { themeBootSource } from './src/themeBoot.ts'
 import { lucideIconData } from './tooling/lucide-icon-data.ts'
 import { poolStaticStrings } from './tooling/pool-static-strings.ts'
+import { themeCatalogueData } from './tooling/theme-catalogue-data.ts'
 
 // The shared library owns font choices. Bun resolves its assets outside the
 // checkout, so development serves only those dependency directories.
@@ -237,6 +238,7 @@ export function createCortanaViteConfig(options: CortanaViteConfigOptions = {}) 
           : {}),
       }),
       lucideIconData(lucideSolidModule),
+      themeCatalogueData(),
       solid(),
       tailwindcss(),
       compressWebChunks(),

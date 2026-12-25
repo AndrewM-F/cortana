@@ -28,6 +28,9 @@ const CORE_TARGET: &str = "core services";
 const SYNC_TARGET: &str = "recurring sync";
 
 static ACTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The config whose action holds [`ACTION_LOCK`]. A recorded activity that
+/// says `running` while its config is not here was interrupted.
+static ACTION_CONFIG: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceReport {
@@ -158,7 +161,7 @@ pub async fn install(
             "service installation requires explicit approval".into()
         });
     }
-    let _guard = lock()?;
+    let _guard = lock(config_path)?;
     let target = if recurring_sync {
         SYNC_TARGET
     } else {
@@ -196,7 +199,7 @@ pub async fn action(
     if !ACTIONS.contains(&action) {
         return Err("unsupported Cortana service action".into());
     }
-    let _guard = lock()?;
+    let _guard = lock(config_path)?;
     let activity = Activity::begin(config_path, service, action);
     let stdout = run(cli, &["service", action, service])
         .await
@@ -220,7 +223,7 @@ pub async fn action_all(
     if !ACTIONS.contains(&action) {
         return Err("unsupported whole-app service action".into());
     }
-    let _guard = lock()?;
+    let _guard = lock(config_path)?;
     let activity = Activity::begin(config_path, CORE_TARGET, action);
     // A cloud embedding provider deliberately omits the local embedding
     // service. Do not send a whole-app action to that absent task: doing so
@@ -244,10 +247,29 @@ pub async fn action_all(
     Ok(with_latest_activity(report, config_path))
 }
 
-fn lock() -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
-    ACTION_LOCK
+fn action_config() -> std::sync::MutexGuard<'static, Option<std::path::PathBuf>> {
+    ACTION_CONFIG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Held while an action runs, including when its caller gives up on it.
+struct ActionGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for ActionGuard {
+    fn drop(&mut self) {
+        *action_config() = None;
+    }
+}
+
+fn lock(config_path: &Path) -> Result<ActionGuard, String> {
+    let lock = ACTION_LOCK
         .try_lock()
-        .map_err(|_| "a Cortana service action is already running; wait for it to finish".into())
+        .map_err(|_| "a Cortana service action is already running; wait for it to finish")?;
+    *action_config() = Some(config_path.to_path_buf());
+    Ok(ActionGuard { _lock: lock })
 }
 
 fn core_service_names(use_local_embedding: bool) -> Vec<&'static str> {
@@ -549,9 +571,21 @@ fn audit_install(
 }
 
 fn with_latest_activity(mut report: ServiceReport, config_path: &Path) -> ServiceReport {
+    let running = || action_config().as_deref() == Some(config_path);
+    // Checked on both sides of the read, so an action that starts or ends
+    // meanwhile is not taken for an interrupted one.
+    let running_before = running();
     report.activity = settings::desktop_audit_events_at(config_path, 100)
         .ok()
         .and_then(|events| events.iter().find_map(parse_activity));
+    if let Some(activity) = report.activity.as_mut()
+        && activity.status == "running"
+        && !running_before
+        && !running()
+    {
+        activity.status = "failed".into();
+        activity.detail = Some("The action was interrupted before it finished.".into());
+    }
     report
 }
 
@@ -725,6 +759,27 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn an_action_the_app_died_in_is_reported_as_interrupted() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("config.toml");
+        // The app quit (or gave up on the call) before the action ended, so
+        // no end was recorded.
+        let _ = Activity::begin(&config, "server", "restart");
+        let report = with_latest_activity(
+            ServiceReport {
+                platform: "test".into(),
+                supported: true,
+                services: Vec::new(),
+                activity: None,
+            },
+            &config,
+        );
+        let latest = report.activity.expect("latest activity");
+        assert_eq!(latest.status, "failed");
+        assert!(latest.detail.unwrap_or_default().contains("interrupted"));
     }
 
     #[tokio::test]

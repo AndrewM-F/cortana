@@ -412,11 +412,13 @@ impl ProposalLedger {
             ProposalState::Expired => return Err(ProposalError::Expired),
             // A repeated identical decision is idempotent.
             state
-                if state.approval()
-                    == Some((
-                        approval.approver_ref.as_str(),
-                        approval.approval_ref.as_str(),
-                    )) =>
+                if matches!(state, ProposalState::Rejected { .. })
+                    == (approval.decision == ApprovalDecision::Rejected)
+                    && state.approval()
+                        == Some((
+                            approval.approver_ref.as_str(),
+                            approval.approval_ref.as_str(),
+                        )) =>
             {
                 return Ok(record.clone());
             }
@@ -699,6 +701,12 @@ fn validate_input(
             .acl
             .iter()
             .any(|label| label.trim().is_empty() || label == "*" || label.len() > 128)
+    {
+        return Err(ProposalError::Invalid);
+    }
+    // The store applies the same rule after approval, when it is too late.
+    if crate::memory::validate_text("title", &input.title, usize::MAX).is_err()
+        || crate::memory::validate_multiline_text("content", &input.content, usize::MAX).is_err()
     {
         return Err(ProposalError::Invalid);
     }
@@ -1115,5 +1123,46 @@ mod tests {
         let wrapped_io = anyhow::Error::from(std::io::Error::other("disk"))
             .context("failed to apply memory write");
         assert!(!is_validation_refusal(&wrapped_io));
+    }
+
+    #[test]
+    fn a_changed_decision_is_not_a_repeat_of_the_first_one() {
+        let (mapping, agent, approver) = fixture();
+        let mut ledger = ProposalLedger::new();
+        let record = ledger
+            .submit(input(&mapping), &mapping, &agent, at())
+            .unwrap();
+        let first = approve(&mut ledger, &record, &approver);
+        assert_eq!(approve(&mut ledger, &record, &approver), first);
+        let reversal = ProposalApproval {
+            proposal_id: record.proposal.proposal_id.clone(),
+            proposal_digest: record.proposal.proposal_digest.clone(),
+            decision: ApprovalDecision::Rejected,
+            approver_ref: approver.principal_id.clone(),
+            approval_ref: "approval-1".into(),
+        };
+        assert_eq!(
+            ledger.decide(&reversal, &approver, at()),
+            Err(ProposalError::NotPending)
+        );
+    }
+
+    #[test]
+    fn text_the_store_refuses_is_refused_before_the_owner_is_asked() {
+        let (mapping, agent, _) = fixture();
+        let mut ledger = ProposalLedger::new();
+        let mut title = input(&mapping);
+        title.title = "Deploy\ntarget".into();
+        let mut content = input(&mapping);
+        content.content = "ran \u{1b}[31mdeploy\u{1b}[0m".into();
+        for refused in [title, content] {
+            assert_eq!(
+                ledger.submit(refused, &mapping, &agent, at()),
+                Err(ProposalError::Invalid)
+            );
+        }
+        let mut lines = input(&mapping);
+        lines.content = "first line\n\tsecond line".into();
+        assert!(ledger.submit(lines, &mapping, &agent, at()).is_ok());
     }
 }

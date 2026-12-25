@@ -23,6 +23,8 @@ const API_ENDPOINT: &str = "https://api.github.com";
 const DEVICE_FLOW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+/// One page holds up to 100 repositories of 5 to 10 KB each.
+const MAX_REPOSITORY_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPOSITORIES: usize = 1_000;
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = MAX_REPOSITORIES / PAGE_SIZE;
@@ -132,7 +134,7 @@ pub async fn authorize(config: &Config, selected: &str) -> Result<AuthorizationO
         println!("GitHub authorization opened in the system browser");
     }
 
-    let token = poll_device_token(&client, &client_id, &device).await?;
+    let token = poll_device_token(&client, ACCESS_TOKEN_ENDPOINT, &client_id, &device).await?;
     let access_token = token
         .access_token
         .context("GitHub OAuth response did not contain an access token")?;
@@ -229,6 +231,7 @@ async fn request_device_code(client: &Client, client_id: &str) -> Result<DeviceC
 
 async fn poll_device_token(
     client: &Client,
+    endpoint: &str,
     client_id: &str,
     device: &DeviceCodeResponse,
 ) -> Result<AccessTokenResponse> {
@@ -240,7 +243,7 @@ async fn poll_device_token(
         }
         tokio::time::sleep(interval).await;
         let response = client
-            .post(ACCESS_TOKEN_ENDPOINT)
+            .post(endpoint)
             .header("Accept", "application/json")
             .form(&[
                 ("client_id", client_id),
@@ -248,9 +251,13 @@ async fn poll_device_token(
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ])
             .send()
-            .await
-            .context("poll GitHub device authorization")?;
+            .await;
+        // A lost connection or a gateway error says nothing about the code.
+        let Ok(response) = response else { continue };
         let status = response.status();
+        if status.is_server_error() {
+            continue;
+        }
         let token: AccessTokenResponse =
             crate::oauth_common::bounded_json(response, MAX_RESPONSE_BYTES, "GitHub").await?;
         anyhow::ensure!(
@@ -283,7 +290,7 @@ async fn get_json<T: DeserializeOwned>(client: &Client, url: &str, token: &str) 
         response.status().is_success(),
         "GitHub repository request failed"
     );
-    crate::oauth_common::bounded_json(response, MAX_RESPONSE_BYTES, "GitHub").await
+    crate::oauth_common::bounded_json(response, MAX_REPOSITORY_PAGE_BYTES, "GitHub").await
 }
 
 fn github_client() -> Result<Client> {
@@ -469,5 +476,157 @@ mod tests {
             ..SourceConfig::default()
         };
         assert!(required_token_destination(&source).is_err());
+    }
+
+    /// A repository the way `GET /user/repos` returns it: every resource link
+    /// repeats the full name, so one entry is about 6 KB.
+    fn listed_repository(index: usize) -> serde_json::Value {
+        let owner = "https://api.github.com/users/synthetic-organization";
+        let full_name = format!("synthetic-organization/customer-platform-service-{index:03}");
+        let api = format!("https://api.github.com/repos/{full_name}");
+        let mut repository = serde_json::json!({
+            "id": index,
+            "full_name": full_name,
+            "private": true,
+            "default_branch": "main",
+            "html_url": format!("https://github.com/{full_name}"),
+            "description": "A synthetic repository with a one line description.",
+        });
+        for link in [
+            "archive_url",
+            "assignees_url",
+            "blobs_url",
+            "branches_url",
+            "collaborators_url",
+            "comments_url",
+            "commits_url",
+            "compare_url",
+            "contents_url",
+            "contributors_url",
+            "deployments_url",
+            "downloads_url",
+            "events_url",
+            "forks_url",
+            "git_commits_url",
+            "git_refs_url",
+            "git_tags_url",
+            "git_url",
+            "hooks_url",
+            "issue_comment_url",
+            "issue_events_url",
+            "issues_url",
+            "keys_url",
+            "labels_url",
+            "languages_url",
+            "merges_url",
+            "milestones_url",
+            "mirror_url",
+            "notifications_url",
+            "pulls_url",
+            "releases_url",
+            "ssh_url",
+            "stargazers_url",
+            "statuses_url",
+            "subscribers_url",
+            "subscription_url",
+            "svn_url",
+            "tags_url",
+            "teams_url",
+            "trees_url",
+            "url",
+        ] {
+            repository[link] = format!("{api}/{link}{{/reference}}").into();
+        }
+        for link in [
+            "avatar_url",
+            "events_url",
+            "followers_url",
+            "following_url",
+            "gists_url",
+            "html_url",
+            "organizations_url",
+            "received_events_url",
+            "repos_url",
+            "starred_url",
+            "subscriptions_url",
+            "url",
+        ] {
+            repository["owner"][link] = format!("{owner}/{link}{{/reference}}").into();
+        }
+        repository
+    }
+
+    #[tokio::test]
+    async fn a_full_page_of_repositories_fits_the_response_bound() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let page = (0..PAGE_SIZE).map(listed_repository).collect::<Vec<_>>();
+        let body = serde_json::to_string(&page).expect("page JSON");
+        assert!((500_000..700_000).contains(&body.len()), "{}", body.len());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}/user/repos", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await.expect("request");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.expect("head");
+            let _ = stream.write_all(body.as_bytes()).await;
+        });
+        let repositories: Vec<GithubRepository> = get_json(&Client::new(), &url, "synthetic-token")
+            .await
+            .expect("a full page");
+        assert_eq!(repositories.len(), PAGE_SIZE);
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn device_polling_survives_a_dropped_connection_and_a_gateway_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.expect("dropped connection"));
+            for (status, body) in [
+                ("502 Bad Gateway", "<html>bad gateway</html>"),
+                (
+                    "200 OK",
+                    r#"{"access_token":"gho_test","token_type":"bearer"}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await.expect("request");
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response");
+            }
+        });
+        let device = DeviceCodeResponse {
+            device_code: "device".into(),
+            user_code: "user".into(),
+            verification_uri: "https://github.com/login/device".into(),
+            verification_uri_complete: None,
+            expires_in: 60,
+            interval: Some(1),
+        };
+        let token = poll_device_token(&Client::new(), &endpoint, "client", &device)
+            .await
+            .expect("authorized");
+        assert_eq!(token.access_token.as_deref(), Some("gho_test"));
+        server.await.expect("server");
     }
 }

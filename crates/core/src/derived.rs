@@ -338,7 +338,7 @@ fn derive_relations(
             let tokens = words.iter().cloned().collect::<BTreeSet<_>>();
             let negated = words
                 .iter()
-                .any(|word| matches!(word.as_str(), "no" | "not" | "never" | "cannot" | "dont"));
+                .any(|word| crate::classification::is_negation(word));
             let causal = words.iter().any(|word| word == "because");
             (memory.id.as_str(), (words, tokens, negated, causal))
         })
@@ -517,15 +517,12 @@ fn is_active(memory: &MemoryRecord, now: DateTime<Utc>) -> bool {
     if memory.status != "active" {
         return false;
     }
-    let valid_from = DateTime::parse_from_rfc3339(&memory.valid_from)
-        .map(|value| value.with_timezone(&Utc))
-        .ok();
     let valid_until = memory
         .valid_until
         .as_deref()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|value| value.with_timezone(&Utc));
-    valid_from.is_some_and(|value| value <= now) && valid_until.is_none_or(|value| value > now)
+    crate::memory::has_started(memory, now) && valid_until.is_none_or(|value| value > now)
 }
 
 fn acl_intersection(memories: &[&MemoryRecord]) -> Option<Vec<String>> {
@@ -630,7 +627,7 @@ fn token_similarity(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f32 {
 fn has_negation(value: &str) -> bool {
     normalized_words(value)
         .iter()
-        .any(|word| matches!(word.as_str(), "no" | "not" | "never" | "cannot" | "dont"))
+        .any(|word| crate::classification::is_negation(word))
 }
 
 #[cfg(test)]
@@ -827,5 +824,33 @@ mod tests {
                 .iter()
                 .all(|item| item.memory_revision == 8)
         );
+    }
+
+    #[test]
+    fn contracted_negation_is_a_contradiction_not_a_reinforcement() {
+        for negated in [
+            "don't deploy on fridays",
+            "don\u{2019}t deploy on fridays",
+            "Can't deploy on fridays",
+        ] {
+            let memories = vec![
+                memory("yes", "deploy on fridays", "semantic", &["work"]),
+                memory("no", negated, "semantic", &["work"]),
+            ];
+            let response = derive_memory(&memories, 1, 100).expect("derive");
+            let kinds = response
+                .relations
+                .iter()
+                .map(|relation| relation.kind.clone())
+                .collect::<Vec<_>>();
+            assert!(
+                kinds.contains(&RelationKind::Contradiction),
+                "{negated}: {kinds:?}"
+            );
+            assert!(
+                !kinds.contains(&RelationKind::Reinforcement),
+                "{negated}: {kinds:?}"
+            );
+        }
     }
 }

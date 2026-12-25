@@ -21,6 +21,11 @@ from cortana.connectors.website import (
 SITE = "https://docs.example.test"
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(website.time, "sleep", lambda _seconds: None)
+
+
 def sitemap(*paths: str, lastmod: str | None = None) -> str:
     entries = "".join(
         f"<url><loc>{SITE}{path}</loc>{f'<lastmod>{lastmod}</lastmod>' if lastmod else ''}</url>"
@@ -264,3 +269,171 @@ def test_page_urls_can_be_crawled_without_a_sitemap(monkeypatch: pytest.MonkeyPa
     assert captured["allowed"] == [".example.test"]
     assert captured["max_pages"] == 7
     assert captured["max_documents"] is None
+
+
+def test_adjacent_cells_and_blocks_do_not_run_together() -> None:
+    markdown = html_sections(
+        "<h1>Release<br>notes</h1>"
+        "<table><tr><th>Name</th><th>Price</th></tr><tr><td>Pro</td><td>$5</td></tr></table>"
+        "<details><summary>Refunds?</summary>Within 30 days.</details>"
+        "<figure><figcaption>Figure 1</figcaption></figure>After"
+        "Some   text\n   before<pre>x\n  y</pre>"
+    ).markdown
+    assert markdown.split("\n\n") == [
+        "# Release notes",
+        "Name | Price",
+        "Pro | $5",
+        "Refunds?",
+        "Within 30 days.",
+        "Figure 1",
+        "AfterSome text before",
+        "x\n  y",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content_type", "head", "encoding"),
+    [
+        ('text/html; charset="iso-8859-1"', "", "cp1252"),
+        ("text/html", '<meta charset="windows-1252">', "cp1252"),
+        (
+            "text/html",
+            '<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">',
+            "shift_jis",
+        ),
+        ("text/html", "", "utf-8-sig"),
+        ("text/html", "", "utf-16"),
+        ("text/html; charset=utf-8", '<meta charset="shift_jis">', "utf-8"),
+        ("text/html; charset=no-such-charset", "", "utf-8"),
+    ],
+)
+def test_pages_are_read_in_the_charset_they_declare(
+    content_type: str, head: str, encoding: str
+) -> None:
+    text = "日本語" if encoding == "shift_jis" else "Größe"
+    body = f"<html><head>{head}<title>{text}</title></head><body><p>{text}</p></body></html>"
+    routes = {
+        f"{SITE}/sitemap.xml": sitemap("/a"),
+        f"{SITE}/a": httpx.Response(
+            200, content=body.encode(encoding), headers={"content-type": content_type}
+        ),
+    }
+    (document,) = crawl(routes)
+    assert (document.title, document.content) == (text, text)
+
+
+def test_robots_rules_apply_after_a_byte_order_mark() -> None:
+    routes = {
+        f"{SITE}/robots.txt": httpx.Response(
+            200, content="User-agent: *\nDisallow: /internal\n".encode("utf-8-sig")
+        ),
+        f"{SITE}/sitemap.xml": sitemap("/internal/a", "/b"),
+        f"{SITE}/internal/a": page("Internal"),
+        f"{SITE}/b": page("B"),
+    }
+    assert [document.title for document in crawl(routes)] == ["B"]
+
+
+def test_unreachable_robots_of_a_page_host_refuses_a_partial_snapshot() -> None:
+    blog = "https://blog.example.test"
+    routes: dict[str, Any] = {
+        f"{SITE}/sitemap.xml": sitemap("/a").replace(
+            "</urlset>", f"<url><loc>{blog}/post</loc></url></urlset>"
+        ),
+        f"{SITE}/a": page("A"),
+        f"{blog}/post": page("Post"),
+    }
+    allowed = [".example.test"]
+    assert [document.title for document in crawl(routes, allowed_domains=allowed)] == ["A", "Post"]
+    # Leaving the page out would look like a deletion to the host.
+    routes[f"{blog}/robots.txt"] = httpx.Response(500)
+    with pytest.raises(CrawlIncomplete, match=r"robots\.txt is unavailable"):
+        crawl(routes, allowed_domains=allowed)
+
+
+def test_redirect_into_a_disallowed_path_is_not_indexed() -> None:
+    requests: list[str] = []
+    routes = {
+        f"{SITE}/robots.txt": "User-agent: *\nDisallow: /login\n",
+        f"{SITE}/sitemap.xml": sitemap("/members", "/b"),
+        f"{SITE}/members": httpx.Response(302, headers={"location": "/login?next=/members"}),
+        f"{SITE}/login?next=/members": page("Sign in"),
+        f"{SITE}/b": page("B"),
+    }
+    with httpx.Client(transport=httpx.MockTransport(site(routes, requests))) as client:
+        documents = list(fetch_website([f"{SITE}/sitemap.xml"], "docs", client=client))
+    assert [document.title for document in documents] == ["B"]
+    assert not any("/login" in url for url in requests)
+
+
+def test_a_sitemap_url_without_an_xml_suffix_is_read_as_a_sitemap() -> None:
+    def xml(body: str) -> httpx.Response:
+        return httpx.Response(200, text=body, headers={"content-type": "application/xml"})
+
+    index = (
+        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"<sitemap><loc>{SITE}/?sitemap=pages</loc></sitemap></sitemapindex>"
+    )
+    routes = {
+        f"{SITE}/sitemap": xml(index),
+        f"{SITE}/?sitemap=pages": xml(sitemap("/a", "/b", "/only")),
+        f"{SITE}/a": page("A"),
+        f"{SITE}/b": page("B"),
+        f"{SITE}/only": page("Only"),
+    }
+    with httpx.Client(transport=httpx.MockTransport(site(routes))) as client:
+        seeds = [f"{SITE}/sitemap", f"{SITE}/only"]
+        documents = list(fetch_website(seeds, "docs", client=client))
+        assert sorted(document.title for document in documents) == ["A", "B", "Only"]
+        with pytest.raises(CrawlIncomplete, match="over the budget"):
+            list(fetch_website(seeds, "docs", client=client, max_pages=2))
+        with pytest.raises(CrawlIncomplete, match="exceeds 50 bytes"):
+            list(fetch_website([f"{SITE}/only"], "docs", client=client, max_page_bytes=50))
+
+
+def test_one_malformed_sitemap_entry_does_not_stop_the_crawl() -> None:
+    # 0001-01-01 is the empty date of .NET; with an offset it has no UTC time.
+    entries = (
+        f"<url><loc>{SITE}/a</loc><lastmod>0001-01-01T00:00:00+02:00</lastmod></url>"
+        "<url><loc>https://docs.example.test:port/b</loc></url>"
+        "<url><loc>https://[docs.example.test/c</loc></url></urlset>"
+    )
+    routes = {
+        f"{SITE}/sitemap.xml": sitemap().replace("</urlset>", entries),
+        f"{SITE}/a": page("A"),
+    }
+    assert [document.title for document in crawl(routes)] == ["A"]
+    assert canonical_url("http://[::1]:8080/x") == "http://[::1]:8080/x"
+
+
+def test_a_truncated_compressed_sitemap_is_reported() -> None:
+    packed = gzip.compress(sitemap("/a").encode())
+    for body in (packed[:-12], packed[:20] + b"\x00" * 20):
+        with pytest.raises(CrawlIncomplete, match="invalid sitemap"):
+            crawl({f"{SITE}/sitemap.xml": httpx.Response(200, content=body)})
+
+
+def test_a_throttled_or_dropped_request_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(website.time, "sleep", waits.append)
+    attempts: dict[str, int] = {}
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        attempts[path] = attempts.get(path, 0) + 1
+        if attempts[path] == 1:
+            if path == "/b":
+                raise httpx.ReadError("connection reset", request=request)
+            return httpx.Response(429, headers={"retry-after": "7"}, request=request)
+        return httpx.Response(200, text=page(path), headers={"content-type": "text/html"})
+
+    routes = {f"{SITE}/sitemap.xml": sitemap("/a", "/b"), f"{SITE}/a": flaky, f"{SITE}/b": flaky}
+    assert [document.title for document in crawl(routes)] == ["/a", "/b"]
+    assert waits[0] == 7.0 and len(waits) == 2
+
+    # A wait beyond the budget is not slept through.
+    waits.clear()
+    slow = httpx.Response(429, headers={"retry-after": "3600"})
+    with pytest.raises(CrawlIncomplete, match="HTTP 429"):
+        crawl({**routes, f"{SITE}/a": slow})
+    assert waits == []

@@ -84,6 +84,7 @@ MAX_RETRY_WAIT_SECONDS = 30.0
 _TRANSIENT_STATUSES = {500, 502, 503, 504}
 _BLOB_CACHE_NAME = "github-blobs.sqlite3"
 _BLOB_CACHE_COMMIT_EVERY = 256
+_SYMLINK_MODE = "120000"
 _BLOB_SHA = re.compile(r"[0-9a-f]{40}")
 # Failures where the request may never have reached GitHub, or the reply was
 # lost; a GET is safe to repeat. Configuration errors (bad URL, proxy) are not.
@@ -92,6 +93,10 @@ _TRANSIENT_TRANSPORT_ERRORS = (
     httpx.NetworkError,
     httpx.RemoteProtocolError,
 )
+
+
+class _EmptyRepository(RuntimeError):
+    """GitHub reports a default branch before the first push creates it."""
 
 
 def fetch(
@@ -147,11 +152,15 @@ def fetch(
             if not branch or not _safe_ref(branch):
                 raise RuntimeError(f"GitHub repository has no safe default branch: {repository}")
             updated_at = _parse_timestamp(metadata.get("pushed_at") or metadata.get("updated_at"))
-            tree = _get_json(
-                session,
-                f"/repos/{repository}/git/trees/{quote(branch, safe='')}?recursive=1",
-                token,
-            )
+            try:
+                tree = _get_json(
+                    session,
+                    f"/repos/{repository}/git/trees/{quote(branch, safe='')}?recursive=1",
+                    token,
+                )
+            except _EmptyRepository:
+                # Nothing has been pushed yet, so there is nothing to index.
+                continue
             if not isinstance(tree, dict):
                 raise RuntimeError(f"GitHub repository tree is invalid: {repository}")
             entries = tree.get("tree")
@@ -184,6 +193,9 @@ def fetch(
                     raise RuntimeError(f"GitHub repository tree has a duplicate path: {repository}")
                 seen_paths.add(path)
                 if entry["type"] != "blob" or not _is_indexable_path(path):
+                    continue
+                if entry.get("mode") == _SYMLINK_MODE:
+                    # Its content is the path of the target, not a document.
                     continue
                 blob_sha = entry.get("sha")
                 size = _positive_int(entry.get("size"))
@@ -374,6 +386,8 @@ def _get_json(client: httpx.Client, path: str, token: str) -> Any:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as error:
+            if response.status_code == 409 and b"Git Repository is empty" in response.content:
+                raise _EmptyRepository("GitHub repository is empty") from error
             raise RuntimeError(f"GitHub API request failed ({response.status_code})") from error
         return json_payload(response)
     raise RuntimeError("GitHub API request retry budget exhausted")  # pragma: no cover

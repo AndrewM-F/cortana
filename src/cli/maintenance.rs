@@ -347,32 +347,28 @@ pub(crate) fn init(
     Ok(())
 }
 
+/// Time for one health check: a cold local model may need several seconds, a
+/// provider that is not running must not hold the command for minutes.
+const DOCTOR_EMBEDDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) async fn doctor(store: &Store, embedder: &dyn Embedder) -> Result<()> {
-    let vectors = embedder.embed(&["health check".to_string()]).await?;
-    let vector = vectors
-        .first()
-        .context("embedding provider returned no vector")?;
-    anyhow::ensure!(
-        !vector.is_empty(),
-        "embedding provider returned an empty vector"
-    );
+    // `probe` goes to the provider; `embed` would answer from the cache.
+    tokio::time::timeout(DOCTOR_EMBEDDING_TIMEOUT, embedder.probe())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "no usable answer within {} seconds",
+                DOCTOR_EMBEDDING_TIMEOUT.as_secs()
+            )
+        })
+        .and_then(|probe| probe)
+        .context("embedding provider is not healthy")?;
     let expected_dimension = embedder.expected_dimension();
-    if let Some(expected) = expected_dimension {
-        anyhow::ensure!(
-            vector.len() == expected,
-            "embedding provider returned dimension {}, expected {expected}",
-            vector.len()
-        );
-    }
-    anyhow::ensure!(
-        vector.iter().all(|value| value.is_finite()),
-        "embedding provider returned a non-finite vector"
-    );
     let sampled_chunks = store.doctor_check(expected_dimension)?;
     println!(
         "cortana: healthy (embedding={}, dimension={}, sampled_chunks={})",
         embedder.fingerprint(),
-        vector.len(),
+        expected_dimension.map_or_else(|| "unknown".to_owned(), |dimension| dimension.to_string()),
         sampled_chunks
     );
     Ok(())

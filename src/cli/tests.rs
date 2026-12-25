@@ -12,7 +12,7 @@ use super::{
     MemoryAction, ServiceAction, SourceControl, SourceLimits, SyncBundleAction, SyncLock,
     SyncOverrides, SyncProgress, SyncRunStatus, cleanup_connector_spools,
     command_requires_sync_lock, configured_connector_command, context_bundle,
-    ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings,
+    ensure_recurring_sync_validated, failure_status, flush_ingest_batch, import_embeddings, ingest,
     ingest_documents, ingest_documents_controlled, is_budget_exceeded, manage_memory,
     normalize_documents, require_sync_validation, sync_source_documents,
     validate_configured_source, validate_connector_spool, validation_overrides,
@@ -1940,6 +1940,47 @@ async fn redacted_ingestion_drops_legacy_secret_before_embedding_can_fail() {
 }
 
 #[tokio::test]
+async fn an_unchanged_redacted_document_stays_indexed_while_the_provider_is_down() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let document = Document {
+        source: "repo".into(),
+        source_id: "notes/setup.md".into(),
+        title: "Setup".into(),
+        content: format!("The build token is ghp_{}", "U".repeat(36)),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({}),
+    };
+    ingest_documents(
+        &store,
+        &BatchRecordingEmbedder {
+            maximum: AtomicUsize::new(0),
+        },
+        vec![document.clone()],
+    )
+    .await
+    .expect("first sync");
+    store
+        .cache_embedding("recording:1", "an unrelated passage", &[1.0])
+        .expect("cache an unrelated vector");
+    let before = store.stats().expect("stats");
+
+    ingest_documents(&store, &FailingEmbedder, vec![document])
+        .await
+        .expect("nothing changed, so nothing needs embedding");
+
+    let after = store.stats().expect("stats");
+    assert_eq!(after.documents, 1);
+    assert_eq!(
+        after.embedding_cache_entries,
+        before.embedding_cache_entries
+    );
+}
+
+#[tokio::test]
 async fn skip_policy_removes_legacy_secret_identity_and_records_safe_counts() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
@@ -2523,6 +2564,80 @@ async fn context_bundle_output_is_stable_cited_json() {
 }
 
 #[test]
+fn piped_logs_have_no_colour_codes() {
+    if std::env::var_os("CORTANA_TEST_PIPED_LOG").is_some() {
+        crate::init_tracing();
+        tracing::warn!("a plain line");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "cli::tests::piped_logs_have_no_colour_codes"])
+        .env("CORTANA_TEST_PIPED_LOG", "1")
+        .env("RUST_LOG", "warn")
+        .env_remove("NO_COLOR")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("a plain line"), "{log}");
+    assert!(!log.contains('\u{1b}'), "{log:?}");
+}
+
+#[test]
+fn candidate_commands_return_the_newest_rows_up_to_the_requested_limit() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        data_dir: directory.path().to_path_buf(),
+        ..Config::default()
+    };
+    let store = Store::open(&config.database_path()).expect("store");
+    let run = |arguments: &[&str]| {
+        let cli = Cli::try_parse_from(
+            ["cortana", "memory", "candidate"]
+                .iter()
+                .chain(arguments)
+                .copied(),
+        )
+        .expect("arguments");
+        let Some(Command::Memory { action }) = cli.command else {
+            panic!("memory command");
+        };
+        manage_memory(&config, &store, &action)
+    };
+    let expires = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    for index in ["1", "2", "3"] {
+        run(&[
+            "propose",
+            "--observation-kind=evidence-backed",
+            "--content-type=semantic",
+            "--retention-tier=working",
+            "--scope=workspace",
+            "--project=work",
+            "--title=Candidate",
+            "--content=Review this candidate",
+            "--source=test",
+            "--source-id",
+            index,
+            "--confidence=0.8",
+            "--importance=0.5",
+            "--provenance={}",
+            "--expires-at",
+            &expires,
+        ])
+        .expect("propose");
+    }
+    for (arguments, rows) in [
+        (vec!["list", "--limit=2"], 2),
+        (vec!["export", "--limit=2"], 2),
+        (vec!["list"], 3),
+        (vec!["export"], 3),
+    ] {
+        run(&arguments).expect("candidates");
+        let audit = store.audit_events(1).expect("audit");
+        assert_eq!(audit[0].result_count, Some(rows), "{arguments:?}");
+    }
+}
+
+#[test]
 fn local_memory_commands_record_metadata_only_audit_events() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let mut config = Config {
@@ -2625,6 +2740,77 @@ async fn doctor_probes_the_store_without_loading_the_corpus() {
     let store = Store::open(&directory.path().join("cortana.sqlite3")).expect("store");
     let embedder = DeterministicEmbedder::new(16);
     super::doctor(&store, &embedder).await.expect("healthy");
+}
+
+/// Answers until it is switched off, like a provider that is stopped later.
+struct StoppableEmbedder(AtomicBool);
+
+#[async_trait]
+impl Embedder for StoppableEmbedder {
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(!self.0.load(Ordering::SeqCst), "connection refused");
+        DeterministicEmbedder::new(16).embed(input).await
+    }
+
+    fn fingerprint(&self) -> String {
+        "stoppable".into()
+    }
+}
+
+#[tokio::test]
+async fn doctor_asks_the_provider_instead_of_the_embedding_cache() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("cortana.sqlite3")).expect("store");
+    let provider = Arc::new(StoppableEmbedder(AtomicBool::new(false)));
+    let embedder = cortana::embed::CachedEmbedder::new(store.clone(), provider.clone());
+    super::doctor(&store, &embedder).await.expect("healthy");
+
+    provider.0.store(true, Ordering::SeqCst);
+    let error = super::doctor(&store, &embedder)
+        .await
+        .expect_err("a stopped provider is not healthy");
+    assert!(
+        format!("{error:#}").contains("connection refused"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_config_named_without_a_directory_keeps_its_place() {
+    let cli = Cli::try_parse_from(["cortana", "--config", "config.toml", "doctor"]).expect("cli");
+    assert_eq!(
+        cli.config,
+        Some(
+            std::env::current_dir()
+                .expect("working directory")
+                .join("config.toml")
+        )
+    );
+}
+
+#[tokio::test]
+async fn ingested_documents_without_a_project_go_to_the_default_one() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let input = directory.path().join("documents.jsonl");
+    std::fs::write(
+        &input,
+        r#"{"source":"loose","source_id":"1","title":"Loose","content":"A loose note."}"#,
+    )
+    .expect("documents");
+    ingest(
+        &store,
+        &DeterministicEmbedder::new(8),
+        input.to_str().expect("path"),
+    )
+    .await
+    .expect("ingest");
+    assert_eq!(
+        store
+            .source_evidence_counts("loose", "default")
+            .expect("counts"),
+        (1, 1)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2836,4 +3022,107 @@ fn cached_model_catalog_requires_a_digest_and_its_store_directory() {
             "unexpected accepted arguments: {args:?}"
         );
     }
+}
+
+#[test]
+fn a_page_over_the_relay_limit_is_sent_in_smaller_pages() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let identity = cortana::device_identity::initialize(&store, "laptop", 1_000).expect("identity");
+    let recovery = identity.recovery_key.expose();
+    let mut registry = identity.registry;
+    let peer = cortana::device_identity::enroll(&store, &mut registry, recovery, "desktop", 1_000)
+        .expect("enroll");
+    for index in 0..8 {
+        store
+            .upsert(
+                &Document {
+                    source: "test".into(),
+                    source_id: format!("doc-{index}"),
+                    title: "note".into(),
+                    content: "x".repeat(10_000),
+                    uri: None,
+                    updated_at: Utc::now(),
+                    project: "demo".into(),
+                    acl: Vec::new(),
+                    metadata: serde_json::json!({}),
+                },
+                &[],
+            )
+            .expect("document");
+    }
+    let page = |byte_limit| {
+        super::seal_page_within(
+            &store,
+            &registry,
+            recovery,
+            &peer.device_id,
+            500,
+            byte_limit,
+        )
+        .expect("page")
+    };
+
+    let (export, bundle) = page(50_000);
+    assert!(bundle.len() <= 50_000, "{}", bundle.len());
+    assert_eq!(export.entries.len(), 2);
+    assert_eq!(
+        export.up_to, export.entries[1].journal_id,
+        "the receiver acknowledges only what this page carries"
+    );
+    assert_eq!(page(usize::MAX).0.entries.len(), 8);
+    assert_eq!(page(1).0.entries.len(), 1, "a single entry is not split");
+}
+
+#[tokio::test]
+async fn an_unchanged_redacted_document_keeps_the_caches_of_everything_else() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("store");
+    let token = format!("ghp_{}", "R".repeat(36));
+    let mut document = Document {
+        source: "notes".into(),
+        source_id: "with-token.md".into(),
+        title: "Setup".into(),
+        content: format!("Use {token} to sign in."),
+        uri: None,
+        updated_at: Utc::now(),
+        project: "work".into(),
+        acl: Vec::new(),
+        metadata: serde_json::json!({"api_token": token, "note": format!("password={token}")}),
+    };
+    let embedder = BatchRecordingEmbedder {
+        maximum: AtomicUsize::new(0),
+    };
+    let caches = || {
+        let stats = store.stats().expect("stats");
+        (stats.embedding_cache_entries, stats.query_cache_entries)
+    };
+    ingest_documents(&store, &embedder, vec![document.clone()])
+        .await
+        .expect("first sync");
+    store
+        .cache_embedding("recording:1", "unrelated text", &[1.0])
+        .expect("cache vector");
+    store
+        .cache_query("unrelated", "answer", 10)
+        .expect("cache answer");
+    let revision = store.corpus_revision().expect("revision");
+    embedder.maximum.store(0, Ordering::SeqCst);
+
+    ingest_documents(&store, &embedder, vec![document.clone()])
+        .await
+        .expect("second sync");
+    assert_eq!(caches(), (1, 1));
+    assert_eq!(store.corpus_revision().expect("revision"), revision);
+    assert_eq!(embedder.maximum.load(Ordering::SeqCst), 0, "embedded again");
+
+    // An edit replaces the redacted copy, which held no secret either.
+    document.content.push_str(" Then open the page.");
+    ingest_documents(&store, &embedder, vec![document])
+        .await
+        .expect("third sync");
+    assert_eq!(caches(), (1, 1));
+    let chunks = store.all_chunks(None, None).expect("chunks");
+    assert!(chunks[0].content.contains("open the page"));
+    assert!(!chunks[0].content.contains(&token));
 }

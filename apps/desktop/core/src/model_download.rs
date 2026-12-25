@@ -105,6 +105,11 @@ fn failure(stderr: &[u8]) -> String {
         .any(|line| line.trim() == "Error: model_download_store_busy")
     {
         "A model operation is already running. Try again when it finishes.".into()
+    } else if lines
+        .lines()
+        .any(|line| line.trim() == "Error: model_download_store_in_use")
+    {
+        "Stop the local model runtime before downloading a model or accepting its licence.".into()
     } else {
         UNAVAILABLE.into()
     }
@@ -214,6 +219,10 @@ mod tests {
         ] {
             assert!(!failure(stderr).contains("private synthetic diagnostic"));
         }
+        assert_eq!(
+            failure(b"Error: model_download_store_in_use\n"),
+            "Stop the local model runtime before downloading a model or accepting its licence."
+        );
         assert_eq!(
             failure(b"Error: model_download_license_not_accepted"),
             "Review and accept the model licence before downloading."

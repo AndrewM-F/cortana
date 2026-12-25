@@ -289,17 +289,33 @@ pub(super) fn fallback_workspaces(
         // workspace (and its source assignment) from the operator UI.
         return configured.to_vec();
     }
+    // The id is sent back as the project filter, which is exact, so it keeps
+    // the spelling the documents are stored under.
     let mut project_ids: BTreeSet<String> = source_projects
         .into_iter()
-        .map(|project| project.to_ascii_lowercase())
+        .filter(|project| !project.is_empty())
         .collect();
+    let spellings = project_ids.clone();
+    // "notes" is shown as "Notes", unless that is another project.
+    let name = |project: &str| {
+        let name = title_case(project);
+        if spellings.contains(&name) {
+            project.to_string()
+        } else {
+            name
+        }
+    };
     let mut workspaces = Vec::new();
 
-    for project in ["work", "personal", "special"] {
-        if project_ids.remove(project) {
+    for core in ["work", "personal", "special"] {
+        let (matching, other): (BTreeSet<_>, _) = project_ids
+            .into_iter()
+            .partition(|project| project.eq_ignore_ascii_case(core));
+        project_ids = other;
+        for project in matching {
             workspaces.push(WorkspaceConfig {
-                id: project.to_string(),
-                name: title_case(project),
+                name: name(&project),
+                id: project,
                 account_label: None,
                 color: None,
             });
@@ -311,7 +327,7 @@ pub(super) fn fallback_workspaces(
         }
         workspaces.push(WorkspaceConfig {
             id: project.clone(),
-            name: title_case(&project),
+            name: name(&project),
             account_label: None,
             color: None,
         });

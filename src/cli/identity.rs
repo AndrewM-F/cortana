@@ -22,10 +22,21 @@ pub(crate) fn manage_identity(
                 outcome.recovery_key.expose()
             );
         }
-        IdentityAction::Export { device_id } => {
+        IdentityAction::Export {
+            device_id,
+            recovery_key_env,
+        } => {
             let registry = device_identity::load(store)?
                 .ok_or_else(|| anyhow::anyhow!("device identity is not initialized"))?;
-            let exported = device_identity::export_device(&registry, device_id)?;
+            let mut exported = device_identity::export_device(&registry, device_id)?;
+            if let Ok(recovery) = recovery_key_from_env(recovery_key_env) {
+                device_identity::prove_export(&mut exported, &recovery)?;
+            } else {
+                eprintln!(
+                    "{recovery_key_env} is not set: a new device can adopt this export, but a \
+                     device that is already paired will refuse it"
+                );
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&exported)

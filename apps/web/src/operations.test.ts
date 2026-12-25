@@ -359,6 +359,12 @@ describe('embedding status labels', () => {
       'Qwen/Qwen3-Embedding-0.6B · 1024d'
     )
   })
+  test('does not show the alias of an activated local model', () => {
+    const model = `cortana-managed/${'a'.repeat(64)}`
+    expect(embeddingLabel(`openai:http://127.0.0.1:6999/v1:${model}:384`)).toBe(
+      'Local model · 384d'
+    )
+  })
   test('does not invent a model label for short or malformed fingerprints', () => {
     expect(embeddingLabel('deterministic:16')).toBe('deterministic:16')
     expect(embeddingLabel('openai:missing-dimension')).toBe('openai:missing-dimension')

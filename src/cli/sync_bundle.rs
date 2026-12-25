@@ -108,16 +108,15 @@ pub(crate) async fn manage_sync(
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
-            let export = store.sync_export_bundle(device_id, *limit)?;
-            let (entries, up_to) = (&export.entries, export.up_to);
-            let payload = export.payload(None);
-            let bundle = cortana::device_identity::seal_sync_bundle(
+            let (export, bundle) = seal_page_within(
                 store,
                 &registry,
                 &recovery,
                 device_id,
-                payload.to_string().as_bytes(),
+                *limit,
+                cortana::relay::BUNDLE_BYTE_LIMIT,
             )?;
+            let (entries, up_to) = (&export.entries, export.up_to);
             let id = cortana::relay::push_bundle(relay_url, device_id, token.as_deref(), &bundle)
                 .await?;
             println!(
@@ -184,6 +183,35 @@ pub(crate) async fn manage_sync(
         }
     }
     Ok(())
+}
+
+/// Seals the next page for a device, sending fewer entries when the page would
+/// exceed `byte_limit`: a relay refuses it whole, and the same page would be
+/// refused again on every retry. A single entry over the limit is returned as
+/// it is for the caller to report.
+pub(crate) fn seal_page_within(
+    store: &Store,
+    registry: &cortana::device_identity::Registry,
+    recovery: &str,
+    device_id: &str,
+    limit: usize,
+    byte_limit: usize,
+) -> Result<(cortana::sync_engine::SyncExport, Vec<u8>)> {
+    let mut limit = limit;
+    loop {
+        let export = store.sync_export_bundle(device_id, limit)?;
+        let bundle = cortana::device_identity::seal_sync_bundle(
+            store,
+            registry,
+            recovery,
+            device_id,
+            export.payload(None).to_string().as_bytes(),
+        )?;
+        if bundle.len() <= byte_limit || export.entries.len() <= 1 {
+            return Ok((export, bundle));
+        }
+        limit = export.entries.len() / 2;
+    }
 }
 
 /// Opens a sealed bundle and applies it, returning the sending device and what

@@ -27,6 +27,9 @@ from urllib.parse import urlsplit
 
 ENVIRONMENT_LAYOUT = "cortana.python-environment.v2"
 ROOT_LOCK = ".cortana-python-runtime.lock"
+# A server that stops sending ends a download much sooner than these limits.
+ARCHIVE_DOWNLOAD_SECONDS = 30 * 60
+WHEEL_DOWNLOAD_SECONDS = 6 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -303,7 +306,12 @@ class _HttpsRedirect(urllib.request.HTTPRedirectHandler):
 def _open_archive(url: str, *, timeout: int) -> Any:
     if urlsplit(url).scheme != "https":
         raise ValueError("Runtime archive download must use HTTPS")
-    return urllib.request.build_opener(_HttpsRedirect()).open(url, timeout=timeout)
+    proxies = urllib.request.getproxies()
+    # urllib ignores the proxy meant for every scheme; uv uses it.
+    if "https" not in proxies and proxies.get("all", "").startswith(("http://", "https://")):
+        proxies["https"] = proxies["all"]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _HttpsRedirect())
+    return opener.open(url, timeout=timeout)
 
 
 def _download(
@@ -320,11 +328,17 @@ def _download(
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     destination = cache / f"{pin.sha256}-{pin.name}"
     if destination.exists() or destination.is_symlink():
-        payload = _read_file(destination, pin.size_bytes)
-        if len(payload) != pin.size_bytes or hashlib.sha256(payload).hexdigest() != pin.sha256:
-            raise ValueError("Cached runtime archive verification failed")
-        _check_cancelled(cancelled)
-        return destination
+        metadata = destination.lstat()
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("Cached runtime archive must be a regular file")
+        if (
+            metadata.st_size == pin.size_bytes
+            and hashlib.sha256(_read_file(destination, pin.size_bytes)).hexdigest() == pin.sha256
+        ):
+            _check_cancelled(cancelled)
+            return destination
+        # Damaged after it was stored. Keeping it would fail every later install.
+        destination.unlink()
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -333,7 +347,7 @@ def _download(
             temporary = Path(stream.name)
             size = 0
             digest = hashlib.sha256()
-            deadline = time.monotonic() + 180
+            deadline = time.monotonic() + ARCHIVE_DOWNLOAD_SECONDS
             with fetch(pin.url, timeout=30) as response:
                 while chunk := response.read(65_536):
                     _check_cancelled(cancelled)
@@ -342,6 +356,8 @@ def _download(
                         raise ValueError("Runtime archive download exceeded its limit")
                     digest.update(chunk)
                     stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
             if size != pin.size_bytes or digest.hexdigest() != pin.sha256:
                 raise ValueError("Runtime archive download verification failed")
         _check_cancelled(cancelled)
@@ -557,6 +573,7 @@ def _install_locked(
     if any(root.glob(".runtime-removal-*.json")):
         raise RuntimeError("Finish the pending runtime removal before installing environments")
     destination = root / plan.approval_digest
+    _remove_abandoned_installs(root, keep=destination)
     pending = {
         "contract_version": "cortana.python-runtime-pending.v1",
         "plan_digest": plan.approval_digest,
@@ -634,6 +651,8 @@ def _install_locked(
                 "TMPDIR",
                 "LANG",
                 "LC_ALL",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
             }
         }
         venv = destination / "environment"
@@ -644,6 +663,7 @@ def _install_locked(
             UV_EXCLUDE_NEWER="7 days",
             UV_PYTHON_DOWNLOADS="never",
             UV_LINK_MODE="copy",
+            UV_SYSTEM_CERTS="1",
             UV_CACHE_DIR=str(wheel_cache),
             UV_PROJECT_ENVIRONMENT=str(venv),
             UV_HTTP_TIMEOUT="30",
@@ -659,9 +679,16 @@ def _install_locked(
             XDG_CACHE_HOME=str(destination / "cache/xdg"),
         )
 
-        def run(*arguments: Any, timeout: int = 600) -> str:
+        # Only the step that downloads gets these: they can hold a password.
+        proxies = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() in {"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"}
+        }
+
+        def run(*arguments: Any, timeout: int = 600, env: dict[str, str] = environment) -> str:
             _check_cancelled(cancelled)
-            result = str(execute(list(arguments), cwd=profile, env=environment, timeout=timeout))
+            result = str(execute(list(arguments), cwd=profile, env=env, timeout=timeout))
             _check_cancelled(cancelled)
             return result
 
@@ -699,6 +726,8 @@ def _install_locked(
             str(python),
             "--project",
             str(profile),
+            timeout=WHEEL_DOWNLOAD_SECONDS,
+            env=environment | proxies,
         )
         installed_python = venv / ("Scripts/python.exe" if windows else "bin/python")
         adapter = destination / "adapter.pyz"
@@ -744,6 +773,31 @@ def _install_locked(
     except BaseException:
         shutil.rmtree(destination)
         raise
+
+
+def _remove_abandoned_installs(root: Path, *, keep: Path) -> None:
+    """Delete what a killed install left. The caller holds the installation lock."""
+    for entry in list(root.iterdir()):
+        if entry == keep or entry.is_symlink() or not entry.is_dir():
+            continue
+        if re.fullmatch(r"\.runtime-pending-(?:[0-9a-f]{32}-)?[a-z0-9_]{8}", entry.name) is None:
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", entry.name) is None
+                or (entry / ".cortana-runtime.json").exists()
+            ):
+                continue
+            try:
+                pending = json.loads(_read_file(entry / ".install-pending.json", 1024))
+            except (OSError, ValueError):
+                continue
+            if (
+                not isinstance(pending, dict)
+                or pending.get("contract_version") != "cortana.python-runtime-pending.v1"
+                or pending.get("plan_digest") != entry.name
+            ):
+                continue
+        # A leftover that cannot be deleted must not stop the new install.
+        shutil.rmtree(entry, ignore_errors=True)
 
 
 def _create_pending_directory(root: Path, destination: Path, pending: dict[str, str]) -> None:

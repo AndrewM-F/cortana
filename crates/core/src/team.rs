@@ -366,6 +366,18 @@ impl TeamControlPlane {
             if active_member(workspace, invitee).is_some() {
                 bail!("member {invitee} is already active");
             }
+            // Nobody answers an ignored invitation, so its expiry is recorded
+            // here; otherwise it would block this invitee as "pending" forever.
+            for existing in &mut state.invitations {
+                if existing.workspace_id == workspace_id
+                    && existing.invitee == invitee
+                    && existing.state == "pending"
+                    && chrono::DateTime::parse_from_rfc3339(&existing.expires_at)
+                        .is_ok_and(|expires_at| now >= expires_at)
+                {
+                    existing.state = "expired".into();
+                }
+            }
             if state.invitations.iter().any(|existing| {
                 existing.workspace_id == workspace_id
                     && existing.invitee == invitee
@@ -1143,5 +1155,43 @@ mod tests {
         let serialized = status.to_string();
         assert!(!serialized.contains("store_path"));
         assert!(!serialized.contains("account-"));
+    }
+
+    #[test]
+    fn an_unanswered_expired_invitation_does_not_block_a_new_one() {
+        let fixture = control_plane();
+        let workspace_id = &fixture.workspace.workspace_id;
+        let invite = || {
+            fixture.control.invite(
+                workspace_id,
+                &fixture.owner,
+                &fixture.member_b,
+                MemberRole::Reader,
+                3600,
+            )
+        };
+        let first = invite().expect("invite");
+        assert!(invite().is_err(), "a live invitation still blocks");
+        fixture
+            .control
+            .mutate(|state| {
+                state.invitations[0].expires_at =
+                    (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+                Ok(())
+            })
+            .expect("let it expire");
+
+        let second = invite().expect("the first invitation is no longer pending");
+
+        assert!(
+            fixture
+                .control
+                .accept_invitation(&first.invitation_id, &fixture.member_b)
+                .is_err()
+        );
+        fixture
+            .control
+            .accept_invitation(&second.invitation_id, &fixture.member_b)
+            .expect("accept the new invitation");
     }
 }

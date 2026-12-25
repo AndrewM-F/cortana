@@ -17,6 +17,8 @@
     "tooling/lucide-icon-data.test.ts",
     "tooling/pool-static-strings.ts",
     "tooling/pool-static-strings.test.ts",
+    "tooling/theme-catalogue-data.ts",
+    "tooling/theme-catalogue-data.test.ts",
     "tooling/ui-tailwind-sources.test.ts",
     "../../tools/host/vite-build.ts",
     "../../tools/host/operation-effect.ts"
