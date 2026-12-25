@@ -160,6 +160,7 @@ pub enum ProposalState {
 }
 
 impl ProposalState {
+    #[cfg(test)]
     fn label(&self) -> &'static str {
         match self {
             Self::PendingApproval => "pending_approval",
@@ -558,12 +559,6 @@ impl ProposalLedger {
                 .unwrap_or_default(),
             provenance_digest: stable_json_digest(&record.proposal.provenance),
         })
-    }
-
-    pub fn state_label(&self, proposal_id: &str) -> Option<&'static str> {
-        self.records
-            .get(proposal_id)
-            .map(|record| record.state.label())
     }
 
     fn expire(&mut self, at: DateTime<Utc>) {

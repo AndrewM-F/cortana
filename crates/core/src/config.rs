@@ -614,6 +614,47 @@ pub struct SourceConfig {
     pub acl: Vec<String>,
 }
 
+impl Default for SourceConfig {
+    /// The values an omitted key takes in the TOML file, with an empty name and
+    /// kind for the caller to fill in.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: String::new(),
+            enabled: default_enabled(),
+            project: default_project(),
+            root: None,
+            source: None,
+            channels: Vec::new(),
+            folders: Vec::new(),
+            exclude_folders: Vec::new(),
+            servers: Vec::new(),
+            teams: Vec::new(),
+            team_names: Vec::new(),
+            communities: Vec::new(),
+            community_names: Vec::new(),
+            repositories: Vec::new(),
+            token_env: None,
+            token: None,
+            oauth_client: None,
+            query: None,
+            labels: Vec::new(),
+            max_content_chars: None,
+            permission_acl: false,
+            urls: Vec::new(),
+            allowed_domains: Vec::new(),
+            max_documents: None,
+            max_bytes: None,
+            max_duration_seconds: None,
+            exclude: Vec::new(),
+            exclude_sensitive_files: default_sensitive_file_exclusion(),
+            secret_policy: SecretPolicy::default(),
+            command: Vec::new(),
+            acl: Vec::new(),
+        }
+    }
+}
+
 impl SourceConfig {
     /// Return the ACL that should be applied to records emitted by this
     /// source. An omitted ACL is intentionally workspace-private rather than
@@ -1837,6 +1878,16 @@ fn default_project() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn default_source_matches_a_source_with_only_required_keys() {
+        let parsed: SourceConfig =
+            serde_json::from_value(serde_json::json!({ "name": "", "kind": "" })).unwrap();
+        assert_eq!(
+            serde_json::to_value(SourceConfig::default()).unwrap(),
+            serde_json::to_value(parsed).unwrap()
+        );
+    }
+
     fn reranker_config(endpoint: &str, managed: bool) -> String {
         let mut value = serde_json::to_value(Config::default()).unwrap();
         value["query"]["local_reranker"] = serde_json::json!({"endpoint":endpoint,"model":"cortana-managed/synthetic","revision":"r1","api_key_env":"CORTANA_MANAGED_RERANKER_TOKEN"});
@@ -2184,36 +2235,10 @@ mod tests {
         config.sources.push(SourceConfig {
             name: "github-code".into(),
             kind: "github".into(),
-            enabled: true,
             project: "work".into(),
-            root: None,
-            source: None,
-            channels: Vec::new(),
-            folders: Vec::new(),
-            exclude_folders: Vec::new(),
-            servers: Vec::new(),
-            teams: Vec::new(),
-            team_names: Vec::new(),
-            communities: Vec::new(),
-            community_names: Vec::new(),
             repositories: vec!["acme/project".into()],
             token_env: Some("GITHUB_TOKEN".into()),
-            token: None,
-            oauth_client: None,
-            query: None,
-            labels: Vec::new(),
-            max_content_chars: None,
-            permission_acl: false,
-            urls: Vec::new(),
-            allowed_domains: Vec::new(),
-            max_documents: None,
-            max_bytes: None,
-            max_duration_seconds: None,
-            exclude: Vec::new(),
-            exclude_sensitive_files: true,
-            secret_policy: SecretPolicy::Redact,
-            command: Vec::new(),
-            acl: Vec::new(),
+            ..SourceConfig::default()
         });
         validate_source_definitions(&config).expect("valid GitHub source");
 
@@ -2235,19 +2260,8 @@ mod tests {
         config.sources.push(SourceConfig {
             name: "community".into(),
             kind: "discord".into(),
-            enabled: true,
             project: "community".into(),
-            root: None,
-            source: None,
             channels: vec!["123456789".into()],
-            folders: Vec::new(),
-            exclude_folders: Vec::new(),
-            servers: Vec::new(),
-            teams: Vec::new(),
-            team_names: Vec::new(),
-            communities: Vec::new(),
-            community_names: Vec::new(),
-            repositories: Vec::new(),
             token_env: Some("DISCORD_TOKEN_ENV_SHOULD_FAIL".into()),
             token: Some(PathBuf::from(
                 "/Users/example/.config/cortana/discord-token.json",
@@ -2255,20 +2269,7 @@ mod tests {
             oauth_client: Some(PathBuf::from(
                 "/Users/example/.config/cortana/discord-client.json",
             )),
-            query: None,
-            labels: Vec::new(),
-            max_content_chars: None,
-            permission_acl: false,
-            urls: Vec::new(),
-            allowed_domains: Vec::new(),
-            max_documents: None,
-            max_bytes: None,
-            max_duration_seconds: None,
-            exclude: Vec::new(),
-            exclude_sensitive_files: true,
-            secret_policy: SecretPolicy::Redact,
-            command: Vec::new(),
-            acl: Vec::new(),
+            ..SourceConfig::default()
         });
         assert!(
             validate_source_definitions(&config)
@@ -2490,38 +2491,13 @@ mod tests {
         config.sources.push(SourceConfig {
             name: "agent-buzz".into(),
             kind: "buzz".into(),
-            enabled: true,
             project: "agents".into(),
             root: Some(PathBuf::from(
                 "/Users/example/Library/Application Support/xyz.block.buzz.app",
             )),
-            source: None,
-            channels: Vec::new(),
-            folders: Vec::new(),
-            exclude_folders: Vec::new(),
-            servers: Vec::new(),
-            teams: Vec::new(),
-            team_names: Vec::new(),
             communities: vec!["builtin-team:welcome".into(), "team:research".into()],
             community_names: vec!["Welcome Team".into(), "Research".into()],
-            repositories: Vec::new(),
-            token_env: None,
-            token: None,
-            oauth_client: None,
-            query: None,
-            labels: Vec::new(),
-            max_content_chars: None,
-            permission_acl: false,
-            urls: Vec::new(),
-            allowed_domains: Vec::new(),
-            max_documents: None,
-            max_bytes: None,
-            max_duration_seconds: None,
-            exclude: Vec::new(),
-            exclude_sensitive_files: true,
-            secret_policy: SecretPolicy::Redact,
-            command: Vec::new(),
-            acl: Vec::new(),
+            ..SourceConfig::default()
         });
         validate_source_definitions(&config).expect("aligned Buzz assignment is valid");
 
@@ -2564,36 +2540,8 @@ mod tests {
         let mut source = SourceConfig {
             name: "notes".into(),
             kind: "apple-notes".into(),
-            enabled: true,
             project: "personal".into(),
-            root: None,
-            source: None,
-            channels: Vec::new(),
-            folders: Vec::new(),
-            exclude_folders: Vec::new(),
-            servers: Vec::new(),
-            teams: Vec::new(),
-            team_names: Vec::new(),
-            communities: Vec::new(),
-            community_names: Vec::new(),
-            repositories: Vec::new(),
-            token_env: None,
-            token: None,
-            oauth_client: None,
-            query: None,
-            labels: Vec::new(),
-            max_content_chars: None,
-            permission_acl: false,
-            urls: Vec::new(),
-            allowed_domains: Vec::new(),
-            max_documents: None,
-            max_bytes: None,
-            max_duration_seconds: None,
-            exclude: Vec::new(),
-            exclude_sensitive_files: true,
-            secret_policy: SecretPolicy::Redact,
-            command: Vec::new(),
-            acl: Vec::new(),
+            ..SourceConfig::default()
         };
         assert_eq!(source.effective_acl(), vec!["personal"]);
 
@@ -2607,36 +2555,10 @@ mod tests {
         let mut source = SourceConfig {
             name: "personal-notes".into(),
             kind: "apple-notes".into(),
-            enabled: true,
             project: "personal".into(),
-            root: None,
-            source: None,
-            channels: Vec::new(),
             folders: vec!["Nifty League".into()],
             exclude_folders: vec!["The Pink Binder".into()],
-            servers: Vec::new(),
-            teams: Vec::new(),
-            team_names: Vec::new(),
-            communities: Vec::new(),
-            community_names: Vec::new(),
-            repositories: Vec::new(),
-            token_env: None,
-            token: None,
-            oauth_client: None,
-            query: None,
-            labels: Vec::new(),
-            max_content_chars: None,
-            permission_acl: false,
-            urls: Vec::new(),
-            allowed_domains: Vec::new(),
-            max_documents: None,
-            max_bytes: None,
-            max_duration_seconds: None,
-            exclude: Vec::new(),
-            exclude_sensitive_files: true,
-            secret_policy: SecretPolicy::Redact,
-            command: Vec::new(),
-            acl: Vec::new(),
+            ..SourceConfig::default()
         };
         config.sources.push(source.clone());
         validate_source_definitions(&config).expect("Apple Notes folder filters are valid");

@@ -405,13 +405,13 @@ pub(crate) fn normalize_acl(project: &str, acl: &[String]) -> Result<Vec<String>
 }
 
 /// Single-line fields (titles, ids, labels) reject every control character.
-fn validate_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
+pub(crate) fn validate_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
     validate_text_allowing(name, value, max_bytes, &[])
 }
 
 /// Free-form content keeps line breaks and tabs but no other control
 /// characters.
-fn validate_multiline_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
+pub(crate) fn validate_multiline_text(name: &str, value: &str, max_bytes: usize) -> Result<()> {
     validate_text_allowing(name, value, max_bytes, &['\n', '\r', '\t'])
 }
 

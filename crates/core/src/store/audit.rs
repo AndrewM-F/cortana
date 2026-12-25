@@ -113,6 +113,10 @@ impl Store {
     }
 
     pub fn audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
+        self.newest_audit_events(limit.min(500))
+    }
+
+    fn newest_audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
         self.flush_audit()?;
         let connection = self.reader();
         let mut statement = connection.prepare(
@@ -120,7 +124,7 @@ impl Store {
              FROM audit_events ORDER BY id DESC LIMIT ?1",
         )?;
         statement
-            .query_map([i64::try_from(limit.min(500)).unwrap_or(500)], |row| {
+            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
                 Ok(AuditEvent {
                     timestamp: row.get(0)?,
                     principal: row.get(1)?,
@@ -143,27 +147,7 @@ impl Store {
     /// need to preserve the configured retention window instead, so the CLI
     /// applies its own explicit upper bound before calling this method.
     pub fn audit_events_for_export(&self, limit: usize) -> Result<Vec<AuditEvent>> {
-        self.flush_audit()?;
-        let connection = self.reader();
-        let mut statement = connection.prepare(
-            "SELECT timestamp,principal,action,project,source,outcome,result_count,latency_ms,user
-             FROM audit_events ORDER BY id DESC LIMIT ?1",
-        )?;
-        let mut events = statement
-            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-                Ok(AuditEvent {
-                    timestamp: row.get(0)?,
-                    principal: row.get(1)?,
-                    action: row.get(2)?,
-                    project: row.get(3)?,
-                    source: row.get(4)?,
-                    outcome: row.get(5)?,
-                    result_count: row.get(6)?,
-                    latency_ms: row.get(7)?,
-                    user: row.get(8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut events = self.newest_audit_events(limit)?;
         // Select the newest retained events like the interactive endpoint,
         // then emit them oldest-first so exports replay chronologically.
         events.reverse();
