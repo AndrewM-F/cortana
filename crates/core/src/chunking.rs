@@ -8,7 +8,6 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::model::Document;
 
@@ -445,13 +444,7 @@ fn next_char_boundary(value: &str, offset: usize) -> usize {
 }
 
 fn stable_hash(value: &str) -> String {
-    let mut digest = Sha256::new();
-    digest.update(value.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::util::sha256_hex(value)
 }
 
 fn is_markdown_heading(line: &str) -> bool {
@@ -561,6 +554,19 @@ mod tests {
         let chunks = chunk_document(&document);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].content, chunks[1].content);
+        // Existing indexes refer to these v2 keys, including the offset-qualified repeat.
+        assert_eq!(
+            chunks[0].key,
+            "5e742e6f17efde0b0fb79c78265217c500f2be253a69054f1cadb9e1727a83ff"
+        );
+        assert_eq!(
+            chunks[1].key,
+            "5b1d0ee51936f002656903292917a0ad7c67969473c1ca95a1c4c768835df93c"
+        );
+        assert_eq!(
+            chunks[1].parent_key,
+            "650bd28cf09f78f0d4985110a03408b2b3693c69503e4f2c5cfea2522371c8b5"
+        );
         assert_ne!(chunks[0].key, chunks[1].key);
         assert_eq!(chunks[0].next_key.as_deref(), Some(chunks[1].key.as_str()));
         assert_eq!(
