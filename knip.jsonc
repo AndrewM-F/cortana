@@ -10,7 +10,9 @@
       // scripts/tooling/run-lint.ts (`bun run lint`) runs the oxlint binary. The
       // Solid compiler is loaded by the @adea-ai/ui/testing/solid-transform
       // test preload (bunfig.toml).
-      "ignoreDependencies": ["@solidjs/compiler"],
+      // The Framework updater resolves its pinned release tools from the root
+      // at runtime. The desktop workspace uses the adea-release binary directly.
+      "ignoreDependencies": ["@adea-ai/app-framework-release-tools", "@solidjs/compiler"],
     },
     "apps/web": {
       "entry": ["tooling/**/*.ts"],
@@ -26,9 +28,6 @@
     "apps/desktop-electrobun": {
       "entry": ["src/bun/index.ts", "electrobun.config.ts", "scripts/*.ts", "tests/**/*.ts"],
       "project": ["src/**/*.ts", "scripts/*.ts"],
-      // The release tools are never imported by name: app-framework's release
-      // subpaths and release-*-cli bins load them from the app's node_modules.
-      "ignoreDependencies": ["@adea-ai/app-framework-release-tools"],
     },
   },
   "ignoreIssues": {
