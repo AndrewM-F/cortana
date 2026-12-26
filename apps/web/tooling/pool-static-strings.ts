@@ -39,7 +39,16 @@ function poolableValue(node: Ast, parent: Ast, field: string, raw: string) {
   )
 }
 
-export function poolChunkStrings(code: string, fileName: string) {
+type ChunkImports = { imports: string[] }
+
+export function poolChunkStrings(
+  code: string,
+  fileName: string,
+  entry?: { imports: string[]; chunks: Record<string, ChunkImports | undefined> }
+) {
+  // An entry importing only leaf chunks cannot be called through a static
+  // cycle before its constants initialize. Keep hoisted accessors elsewhere.
+  const useConstants = entry?.imports.every((id) => entry.chunks[id]?.imports.length === 0)
   const tree = parseAst(code)
   const candidates = new Map<string, Ast[]>()
   const identifiers = new Set<string>()
@@ -70,28 +79,35 @@ export function poolChunkStrings(code: string, fileName: string) {
   let declarations = ''
   let index = 0
   for (const [raw, nodes] of sorted) {
-    if (nodes.length < 2) continue
+    // Pooling pairs as constants saves raw bytes but grows the compressed entry.
+    if (nodes.length < (useConstants ? 3 : 2)) continue
     const name = available[index]
     if (!name) break
-    // A hoisted function also works for an export called before evaluation in a module cycle.
-    const declaration = `function ${name}(){return ${raw}}`
-    const call = `${name}()`
+    const declaration = useConstants
+      ? `${index ? ',' : 'const '}${name}=${raw}`
+      : `function ${name}(){return ${raw}}`
+    const reference = useConstants ? name : `${name}()`
     const changes = nodes.map(({ start, end }) => ({
       start,
       end,
-      // The original quote separated keywords such as return and typeof from the value.
-      value: /[\p{ID_Continue}$]/u.test(code[start - 1] ?? '') ? ` ${call}` : call,
+      // Quotes separate tokens on either side, e.g. return"x" and "x"in obj.
+      value:
+        (/[\p{ID_Continue}$]/u.test(code[start - 1] ?? '') ? ' ' : '') +
+        reference +
+        (useConstants && /[\p{ID_Continue}$]/u.test(code[end] ?? '') ? ' ' : ''),
     }))
     const savings =
       nodes.length * Buffer.byteLength(raw) -
       changes.reduce((bytes, { value }) => bytes + value.length, 0)
-    if (savings <= Buffer.byteLength(declaration)) continue
+    const terminator = useConstants && !index ? 1 : 0
+    if (savings <= Buffer.byteLength(declaration) + terminator) continue
 
     index++
     declarations += declaration
     for (const { start, end, value } of changes) output.overwrite(start, end, value)
   }
   if (!declarations) return null
+  if (useConstants) declarations += ';'
   const firstStatement = tree.body.find((node) => !('directive' in node && node.directive))
   output.appendLeft(firstStatement?.start ?? code.length, `\n${declarations}`)
   return {
@@ -108,8 +124,12 @@ export function poolStaticStrings(): Plugin {
     enforce: 'post',
     renderChunk: {
       order: 'post',
-      handler(code, chunk) {
-        return poolChunkStrings(code, chunk.fileName)
+      handler(code, chunk, _options, meta) {
+        return poolChunkStrings(
+          code,
+          chunk.fileName,
+          chunk.isEntry ? { imports: chunk.imports, chunks: meta.chunks } : undefined
+        )
       },
     },
   }
