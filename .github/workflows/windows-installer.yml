@@ -1,0 +1,70 @@
+name: Cortana Windows installer acceptance
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  direct:
+    if: github.repository == 'AndrewM-F/cortana' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [exe, zip]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify both public installers and exercise the installed desktop
+        shell: pwsh
+        env:
+          INSTALLER_FORMAT: ${{ matrix.format }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Requires native Windows x64' }
+          $digests = @{
+            exe = @('581f270e26b015c0cffbf07f626d88ffea02770bd091d0765dfc9c211307f263', 'dbe1dc654dacdc3a03fd97250a457115078b9d8228cae4eb0a794fd2ab6e4d83')
+            zip = @('eb3e462502c06dff61dad16729c7c25d6e37be0a5b3f7553c252c9b33e9b7d5b', '932725093c0f09caebd538afc3ef941a3d3fe7dcce0a82cd4fc5442afcec9e76')
+          }
+          $versions = @('0.96.4', '0.96.5')
+          $paths = @()
+          foreach ($version in $versions) {
+            $name = "Cortana-v$version-windows-x64-Setup.$env:INSTALLER_FORMAT"
+            $file = Join-Path $env:RUNNER_TEMP $name
+            curl.exe -fsSL --retry 3 --output $file "https://github.com/AndrewM-F/cortana/releases/download/v$version/$name"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $file -Algorithm SHA256).Hash -ne $digests[$env:INSTALLER_FORMAT][$paths.Count]) {
+              throw "Download or digest failed for $name"
+            }
+            $paths += $file
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'windows-install-check.jsonl'
+          pwsh -NoProfile -NonInteractive -File scripts/desktop/windows-install-check.ps1 -Step all -HostedNativePreview `
+            -Installer $paths[0] -ExpectVersion $versions[0] -UpgradeInstaller $paths[1] -UpgradeVersion $versions[1] -Evidence $log
+          if ($LASTEXITCODE -ne 0) { throw 'Windows installer checks failed' }
+          $rows = @(Get-Content $log | ConvertFrom-Json)
+          if (($rows.step -join ',') -cne 'install,launch,upgrade,launch,verify-data,uninstall' -or
+              $rows.pass -contains $false -or $rows[2].detail.fromVersion -cne $versions[0] -or
+              $rows[0].detail.version -cne $versions[0] -or $rows[2].detail.version -cne $versions[1]) {
+            throw 'Incomplete Windows upgrade evidence'
+          }
+
+  winget:
+    if: github.repository == 'AndrewM-F/cortana' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Check local WinGet manifests and update ownership without publishing
+        working-directory: apps/desktop-electrobun
+        shell: pwsh
+        run: |
+          bun run adea-release windows-channels release-policy/channel-rollout.json run v0.96.5 "$env:RUNNER_TEMP/qualification" --previous v0.96.4
