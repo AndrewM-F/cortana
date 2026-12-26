@@ -43,6 +43,7 @@ impl ChunkStrategy {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChunkingPolicy {
+    /// A single UTF-8 character wider than the target stays whole.
     pub target_bytes: usize,
     pub overlap_bytes: usize,
 }
@@ -372,8 +373,10 @@ fn bounded_ranges(
     let mut output = Vec::new();
     let mut start = 0;
     while start < content.len() {
-        let hard_end = char_boundary_at_or_before(content, start.saturating_add(target));
-        let mut end = hard_end.max(next_char_boundary(content, start));
+        let mut end = char_boundary_at_or_before(content, start.saturating_add(target));
+        if end == start {
+            end = next_char_boundary(content, start + 1);
+        }
         if end < content.len() {
             let window = &content[start..end];
             let floor = window.len() / 2;
@@ -489,6 +492,27 @@ mod tests {
         );
         assert_eq!(chunks, chunk_document(&value));
         assert!(chunks.iter().any(|chunk| chunk.content.contains('🧠')));
+    }
+
+    #[test]
+    fn small_chunk_targets_keep_whole_characters_and_advance_with_overlap() {
+        let text = "a🧠界é";
+        let value = document("files", text, json!({}));
+        for target_bytes in 0..=3 {
+            let chunks = chunk_document_with_policy(
+                &value,
+                ChunkingPolicy {
+                    target_bytes,
+                    overlap_bytes: DEFAULT_OVERLAP_BYTES,
+                },
+            );
+            let expected = [("a", 0, 1), ("🧠", 1, 5), ("界", 5, 8), ("é", 8, 10)];
+            assert_eq!(chunks.len(), expected.len());
+            for (chunk, (part, start, end)) in chunks.iter().zip(expected) {
+                assert_eq!(chunk.content, part);
+                assert_eq!((chunk.start_byte, chunk.end_byte), (start, end));
+            }
+        }
     }
 
     #[test]
