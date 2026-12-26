@@ -688,3 +688,98 @@ fn store_and_retrieval_benchmark() {
         store.upsert(&document, &chunks).expect("upsert")
     });
 }
+
+/// Exercise the structured write and refresh paths used by CLI ingestion.
+/// Run each size in a separate process so Linux VmHWM covers just one corpus.
+#[test]
+#[ignore = "benchmark; run explicitly in release mode"]
+fn structured_document_benchmark() {
+    use cortana_retrieval::chunking::chunk_document;
+
+    let documents = std::env::var("CORTANA_BENCH_DOCS").map_or(1000, |value| {
+        value.parse::<usize>().expect("document count")
+    });
+    assert!(documents > 0);
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("structured.sqlite3")).expect("store");
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let write = |document: &Document, rng: &mut Rng| {
+        assert!(store.needs_structured_update(document).expect("stale"));
+        let chunks = chunk_document(document)
+            .into_iter()
+            .map(|spec| (spec, embedding(rng)))
+            .collect::<Vec<_>>();
+        assert!(store.upsert_structured(document, &chunks).expect("write"));
+    };
+    let mut replay = Vec::new();
+    let started = Instant::now();
+    for index in 0..documents {
+        let (document, _) = prose_document(index, &mut rng);
+        write(&document, &mut rng);
+        if index < 64 {
+            replay.push(document);
+        }
+    }
+    println!(
+        "BENCH {documents} structured docs {:.1} docs/s",
+        documents as f64 / started.elapsed().as_secs_f64()
+    );
+    measure("unchanged sync", 256, |i| {
+        let document = &replay[i % replay.len()];
+        assert!(!store.needs_structured_update(document).expect("current"));
+        store.refresh_timestamp(document).expect("refresh");
+    });
+    measure("changed sync", 64, |i| {
+        let index = i % replay.len();
+        replay[index].content.push_str(" revised");
+        write(&replay[index], &mut rng);
+    });
+    let queries = (0..32)
+        .map(|_| (prose(&mut rng, 3), embedding(&mut rng)))
+        .collect::<Vec<_>>();
+    measure("structured hybrid", 32, |i| {
+        let (query, vector) = &queries[i];
+        retrieval::search(&store, query, vector, None, None, 10).expect("search")
+    });
+    let owner = vec!["*".to_string()];
+    let newest = store
+        .list_documents_scoped(None, None, None, None, 1, &owner)
+        .expect("page")
+        .documents
+        .remove(0);
+    measure("repeat detail with neighbors", 256, |_| {
+        store
+            .document_scoped(&newest.id, &owner, 64 * 1024)
+            .expect("detail")
+            .expect("visible")
+    });
+    let mut document = replay.remove(0);
+    document.project = "detail-bench".into();
+    write(&document, &mut rng);
+    let id = store
+        .list_documents_scoped(Some("detail-bench"), None, None, None, 1, &owner)
+        .expect("detail page")
+        .documents
+        .remove(0)
+        .id;
+    let body = document.content.clone();
+    for copies in [1, 32, 128] {
+        if copies > 1 {
+            document.content = body.repeat(copies);
+            write(&document, &mut rng);
+        }
+        let read = || {
+            store
+                .document_scoped(&id, &owner, 64 * 1024)
+                .expect("detail")
+                .expect("visible")
+        };
+        let count = read().summary.chunk_count;
+        measure(&format!("repeat detail ({count} chunks)"), 256, |_| read());
+    }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:"))
+    {
+        println!("BENCH {peak}");
+    }
+}
