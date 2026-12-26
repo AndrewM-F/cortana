@@ -569,6 +569,58 @@ mod tests {
     }
 
     #[test]
+    fn lexical_fallback_keeps_citations_and_reports_the_degradation_separately() {
+        let mut hit = evidence("Restart the worker.");
+        hit.uri = None;
+        hit.semantic_rank = None;
+        hit.lexical_rank = Some(1);
+        let warning = "Embedding unavailable";
+        let bundle = build_with_retrieval(
+            "worker",
+            std::slice::from_ref(&hit),
+            512,
+            "lexical-fallback",
+            Some(warning),
+        );
+        assert_eq!(bundle.retrieval_mode, "lexical-fallback");
+        assert_eq!(bundle.retrieval_warning.as_deref(), Some(warning));
+        let degradation = bundle.degradation.unwrap();
+        assert_eq!(degradation.code, "retrieval_degraded");
+        assert_eq!(degradation.detail.as_deref(), Some(warning));
+        assert_eq!(bundle.evidence, [hit]);
+        assert!(bundle.context.contains("### [1] Evidence"));
+        assert!(bundle.context.contains("URI: (none)"));
+        assert!(bundle.context.contains("Restart the worker."));
+        assert!(!bundle.context.contains(warning));
+    }
+
+    #[test]
+    fn score_filter_and_budget_omissions_do_not_leave_gaps_in_citations() {
+        let mut weak = evidence("weak result");
+        weak.score = 0.01;
+        let mut first = evidence("first source");
+        first.chunk_id = "first:0".into();
+        let mut second = evidence(&"second source ".repeat(200));
+        second.chunk_id = "second:0".into();
+        let rows = [first, weak, second, evidence("over budget")];
+        let bundle = build_with_score_floor("sources", &rows, &[], 256, "hybrid", None, Some(0.5));
+        assert_eq!(bundle.metrics.retrieved, 4);
+        assert_eq!(bundle.metrics.omitted, 2);
+        assert_eq!(bundle.metrics.score_floor_omitted, 1);
+        assert_eq!(bundle.evidence.len(), 2);
+        assert_eq!(bundle.evidence[0].chunk_id, "first:0");
+        assert_eq!(bundle.evidence[1].chunk_id, "second:0");
+        assert!(bundle.evidence[1].content.ends_with("[…truncated]"));
+        let (first, second) = bundle.context.split_once("### [2] Evidence").unwrap();
+        assert!(first.contains("### [1] Evidence"));
+        assert!(first.contains("first source"));
+        assert!(second.contains("second source"));
+        assert!(!bundle.context.contains("### [3] Evidence"));
+        assert!(!bundle.context.contains("weak result"));
+        assert!(!bundle.context.contains("over budget"));
+    }
+
+    #[test]
     fn respects_budget_without_splitting_unicode() {
         let rows = vec![evidence(&"🧠".repeat(4_000)), evidence("second")];
         let bundle = build("memory", &rows, 256);
