@@ -2696,13 +2696,23 @@ fn owner_global_memory_is_hidden_from_acl_matching_non_owners() {
 fn unchanged_documents_skip_work_and_reconciliation_deletes_stale_rows() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
-    let first = document("one", "first");
+    let mut first = document("one", "first");
+    first.metadata = serde_json::json!({
+        "root": "résumé\\draft\n\"",
+        "extraction": {"sections": [{"number": 1, "no_text": false}, null]},
+        "code": {"observed_at": "2026-01-02T00:00:00Z"},
+    });
     let second = document("two", "second");
     assert_eq!(store.corpus_revision().expect("initial revision"), 0);
     assert!(store.needs_update(&first).expect("check first"));
     store
         .upsert(&first, &[("first".into(), vec![1.0])])
         .expect("insert first");
+    let stored: String = store
+        .writer()
+        .query_row("SELECT metadata_json FROM documents", [], |row| row.get(0))
+        .expect("stored metadata");
+    assert_eq!(stored, first.metadata.to_string());
     assert_eq!(store.corpus_revision().expect("first revision"), 1);
     store
         .upsert(&second, &[("second".into(), vec![1.0])])
@@ -7830,6 +7840,18 @@ fn semantic_candidates_are_acl_scoped_ranked_and_bounded() {
             .expect("empty limit")
             .is_empty()
     );
+}
+
+#[test]
+fn metadata_references_match_ascii_case_and_preserve_sorted_distinct_targets() {
+    let metadata = serde_json::json!({
+        "extraction": [{"pArEnT_uRi": "z"}, {"rEfS": ["b", "a", "b"]}],
+        "UrL": {"nested": "A"},
+        "lİnk": "non-ASCII",
+        "url_suffix": "partial",
+        "related ": "trailing space",
+    });
+    assert_eq!(metadata_reference_strings(&metadata), ["A", "a", "b", "z"]);
 }
 
 #[test]

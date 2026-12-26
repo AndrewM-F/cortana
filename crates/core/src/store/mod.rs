@@ -1439,22 +1439,23 @@ fn collect_metadata_reference_strings(value: &Value, values: &mut HashSet<String
 }
 
 fn is_reference_metadata_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "uri"
-            | "url"
-            | "link"
-            | "links"
-            | "ref"
-            | "refs"
-            | "reference"
-            | "references"
-            | "related"
-            | "source_id"
-            | "document_id"
-            | "parent_uri"
-            | "parent_id"
-    )
+    [
+        "uri",
+        "url",
+        "link",
+        "links",
+        "ref",
+        "refs",
+        "reference",
+        "references",
+        "related",
+        "source_id",
+        "document_id",
+        "parent_uri",
+        "parent_id",
+    ]
+    .iter()
+    .any(|name| key.eq_ignore_ascii_case(name))
 }
 
 fn collect_reference_values(value: &Value, values: &mut HashSet<String>) {
@@ -1996,7 +1997,7 @@ fn write_document_and_links(
     )?
     .execute(params![id, document.source, document.source_id, document.title, document.uri, hash,
         document.updated_at.to_rfc3339(), document.project,
-        serde_json::to_string(&document.acl)?, document.metadata.to_string(),
+        serde_json::to_string(&document.acl)?, serde_json::to_string(&document.metadata)?,
         document.content])?;
     transaction
         .prepare_cached("DELETE FROM document_links WHERE document_id=?1")?

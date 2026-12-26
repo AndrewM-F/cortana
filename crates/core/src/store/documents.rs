@@ -334,7 +334,7 @@ impl Store {
                     document.updated_at.to_rfc3339(),
                     document.project,
                     serde_json::to_string(&document.acl)?,
-                    document.metadata.to_string(),
+                    serde_json::to_string(&document.metadata)?,
                     document.content,
                 ],
             )?;
