@@ -174,9 +174,10 @@ export function Workspace(props: {
   onGraphMinConfidenceChange?: (confidence: number | null) => void
   onRetry: () => void
 }) {
-  // Warm the result views as soon as a search starts, so the answer never waits on the chunk.
+  // Loading also covers the first status read on the document tab. Searches and
+  // reflections select the answer tab immediately, ahead of the idle preload.
   const resultsExpected = createMemo(() =>
-    Boolean(props.loading || props.answer || props.reflection)
+    Boolean((props.loading && props.tab === 'answer') || props.answer || props.reflection)
   )
   createEffect(resultsExpected, (expected) => {
     if (expected) void loadWorkspaceResults()

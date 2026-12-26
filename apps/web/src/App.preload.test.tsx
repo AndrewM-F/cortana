@@ -11,6 +11,7 @@ const recorded = (path: string, name: string) =>
     return { [name]: () => null, default: () => null }
   })
 recorded('./components/shell/ActivityInbox', 'ActivityInbox')
+recorded('./components/WorkspaceResults', 'AnswerView')
 recorded('./components/UtilityView', 'UtilityView')
 recorded('./components/KnowledgeGraphView', 'KnowledgeGraphView')
 recorded('./components/HelpCenterDialog', 'HelpCenterDialog')
@@ -22,9 +23,9 @@ await mock.module('./api/api', () => ({
   getStatus: () => Promise.resolve(demoStatus),
   getDocuments: () => Promise.resolve({ documents: [], next_cursor: null, truncated: false }),
 }))
+const idle: IdleRequestCallback[] = []
 window.requestIdleCallback = (work) => {
-  work({ didTimeout: false, timeRemaining: () => 1 })
-  return 1
+  return idle.push(work)
 }
 const { App } = await import('./App')
 
@@ -32,9 +33,14 @@ afterEach(cleanup)
 
 test('every view is fetched ahead, so opening one while the runtime is stopped keeps the page', async () => {
   render(() => <App />)
+  await waitFor(() => expect(idle.length).toBeGreaterThan(0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(loaded).not.toContain('AnswerView')
+  for (const work of idle.splice(0)) work({ didTimeout: false, timeRemaining: () => 1 })
   await waitFor(() =>
     expect(loaded.toSorted()).toEqual([
       'ActivityInbox',
+      'AnswerView',
       'ApplicationAbout',
       'HelpCenterDialog',
       'KnowledgeGraphView',
