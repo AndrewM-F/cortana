@@ -171,6 +171,8 @@ test('the help dialog composes project links from the shared help page', () => {
     name: /GitLab project/,
   })
   expect(openProject.getAttribute('href')).toBe('https://gitlab.com/adea-ai/ade/cortana')
+  const notes = within(dialog).getByRole('link', { name: /Release notes/ })
+  expect(notes.getAttribute('href')).toBe('https://github.com/AndrewM-F/cortana/releases')
 })
 test('search history arrows navigate previous and next queries', async () => {
   state.answer = (query?: string) =>
