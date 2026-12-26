@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.97.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.0...v0.97.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **updates:** pin App Framework 0.84.22 for Intel Mac updates ([b87a4f0](https://gitlab.com/adea-ai/ade/cortana/commit/b87a4f07b4d9ac88acf8da061ddcb87622b36b33))
+
 ## [0.97.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.7...v0.97.0) (2026-12-26)
 
 
