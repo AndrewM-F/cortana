@@ -98,8 +98,10 @@ test('the staged download list and WinGet plan use the public installers', () =>
   const packages = releasePolicy('package-channels')
   const catalog = releasePolicy('stable-catalog')
   const rollout = releasePolicy('channel-rollout')
-  for (const { artifact } of packages.downloads)
-    assert.ok(releaseConfig.dailyRequiredDownloadAssets.includes(artifact), artifact)
+  assert.deepEqual(
+    packages.downloads.map(({ artifact }) => artifact).toSorted(),
+    releaseConfig.dailyRequiredDownloadAssets.toSorted()
+  )
   assert.equal(rollout.windowsQualification.mirror.toLowerCase(), 'andrewm-f/cortana')
   const installer = packages.downloads.find(({ platform }) => platform === 'windows-x64').artifact
   assert.match(installer, /-Setup\.exe$/)
