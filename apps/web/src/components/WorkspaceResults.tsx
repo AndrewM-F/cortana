@@ -129,6 +129,7 @@ export function AnswerView(props: {
   evidence: Evidence[]
   onSelect: (index: number) => void
 }) {
+  const answerText = createMemo(() => props.response?.answer)
   const retrievalStatus = createMemo(() => answerRetrievalStatus(props.response))
   return (
     <article class="answer-view">
@@ -156,16 +157,14 @@ export function AnswerView(props: {
           <CardContent>
             <div class="flex flex-col gap-3.75 whitespace-pre-wrap">
               <For
-                each={(props.response?.answer ?? 'Cortana found relevant evidence below.').split(
-                  /\n{2,}/
-                )}
+                each={(answerText() ?? 'Cortana found relevant evidence below.').split(/\n{2,}/)}
               >
                 {(paragraph) => <Text dir="auto">{paragraph}</Text>}
               </For>
             </div>
           </CardContent>
         </Card>
-        <Show when={props.response?.answer?.trim()}>
+        <Show when={answerText()?.trim()}>
           {(answer) => (
             <div class="flex justify-end">
               <ReadAloudButton client={voiceClient()} text={answer()} />
