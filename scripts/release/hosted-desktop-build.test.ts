@@ -50,7 +50,10 @@ test('build identity is bound to the expected source, native architecture and ex
 })
 
 test('an Actions-only checkout contains exactly five dispatch-only read-only producer lanes', () => {
-  assert.deepEqual(readdirSync(new URL('.github/workflows/', root)), ['desktop-release.yml'])
+  assert.deepEqual(readdirSync(new URL('.github/workflows/', root)).toSorted(), [
+    'desktop-release.yml',
+    'intel-updater.yml',
+  ])
   const workflow = Bun.YAML.parse(read('.github/workflows/desktop-release.yml'))
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch'])
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs).toSorted(), [
@@ -126,4 +129,18 @@ test('the unsigned handoff includes every installer format required by the downl
   const assets = new Set(Object.keys(platforms).flatMap((target) => assetNames(tag, target)))
   for (const expected of config.dailyRequiredDownloadAssets)
     assert.ok(assets.has(expected.replace('{tag}', tag)), expected)
+})
+
+test('Intel acceptance is manual, isolated from publishing and pinned to a framework commit', () => {
+  const text = read('.github/workflows/intel-updater.yml')
+  const workflow = Bun.YAML.parse(text)
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch'])
+  assert.deepEqual(workflow.permissions, { contents: 'read' })
+  assert.deepEqual(Object.keys(workflow.jobs), ['upgrade'])
+  const job = workflow.jobs.upgrade
+  assert.equal(job['runs-on'], 'macos-26-intel')
+  assert.equal(job.permissions, undefined)
+  assert.equal(job.environment, undefined)
+  assert.match(job.env.FRAMEWORK_REV, /^[a-f0-9]{40}$/)
+  assert.doesNotMatch(text, /secrets\.|id-token:|contents: write/)
 })
