@@ -13,9 +13,19 @@
       "artifact": "Cortana-{tag}-macos-arm64.dmg"
     },
     {
+      "platform": "macos-x64",
+      "label": "macOS (Intel)",
+      "artifact": "Cortana-{tag}-macos-x64.dmg"
+    },
+    {
       "platform": "windows-x64",
       "label": "Windows x64",
       "artifact": "Cortana-{tag}-windows-x64-Setup.exe"
+    },
+    {
+      "platform": "linux-x64",
+      "label": "Linux x64 (AppImage)",
+      "artifact": "Cortana-{tag}-linux-x64.AppImage"
     },
     {
       "platform": "linux-x64",
@@ -23,9 +33,14 @@
       "artifact": "Cortana-{tag}-linux-x64.deb"
     },
     {
-      "platform": "linux-x64",
-      "label": "Linux x64 (AppImage)",
-      "artifact": "Cortana-{tag}-linux-x64.AppImage"
+      "platform": "linux-arm64",
+      "label": "Linux ARM64 (AppImage)",
+      "artifact": "Cortana-{tag}-linux-arm64.AppImage"
+    },
+    {
+      "platform": "linux-arm64",
+      "label": "Linux ARM64 (.deb)",
+      "artifact": "Cortana-{tag}-linux-arm64.deb"
     }
   ],
   "channels": {
