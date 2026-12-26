@@ -401,13 +401,29 @@ fn bounded_text(value: &str, max_bytes: usize) -> String {
 /// CJK and accented words survive normalization instead of collapsing to
 /// empty strings (which made unrelated memories look identical).
 fn normalized_text(title: &str, content: &str) -> String {
-    format!("{title} {content}")
-        .to_lowercase()
-        .split_whitespace()
-        .map(|word| word.trim_matches(|character: char| !character.is_alphanumeric()))
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    use std::borrow::Cow;
+
+    let mut normalized = String::with_capacity(title.len() + 1 + content.len());
+    for part in [title, content] {
+        // ASCII case does not affect the word boundaries. Unicode lowercasing
+        // can expand a character, so it still precedes punctuation trimming.
+        let text = if part.is_ascii() {
+            Cow::Borrowed(part)
+        } else {
+            Cow::Owned(part.to_lowercase())
+        };
+        for word in text.split_whitespace() {
+            let word = word.trim_matches(|character: char| !character.is_alphanumeric());
+            if !word.is_empty() {
+                if !normalized.is_empty() {
+                    normalized.push(' ');
+                }
+                normalized.push_str(word);
+            }
+        }
+    }
+    normalized.make_ascii_lowercase();
+    normalized
 }
 
 fn token_set(value: &str) -> std::collections::HashSet<&str> {
@@ -562,6 +578,19 @@ mod tests {
             "écrire ça va",
             "case folding and punctuation trimming are Unicode-aware"
         );
+    }
+
+    #[test]
+    fn duplicate_normalization_preserves_word_boundaries_and_unicode_case_context() {
+        assert_eq!(normalized_text(" !!! ", " ... "), "");
+        assert_eq!(
+            normalized_text("  (A-B)\t", "DON'T\u{2003}change...  42!"),
+            "a-b don't change 42"
+        );
+        // Lowercasing İ produces i followed by a combining dot. Only a
+        // trailing dot is trimmed, and the title ends before the next word.
+        assert_eq!(normalized_text("ΟΣ", "Α Ι İ İST"), "ος α ι i i\u{307}st");
+        assert_eq!(normalized_text("", "（東京）\nÉté"), "東京 été");
     }
 
     #[test]
