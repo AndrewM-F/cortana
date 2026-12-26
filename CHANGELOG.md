@@ -1,5 +1,112 @@
 # Changelog
 
+## [0.97.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.7...v0.97.0) (2026-12-26)
+
+
+### Features
+
+* **desktop:** refresh installed services after an update ([e656f14](https://gitlab.com/adea-ai/ade/cortana/commit/e656f1405bf61e74b0fe58f30fbf334e3a0451d5))
+* **desktop:** ship voice helpers 0.8.55 on macOS, Linux and Windows ([890058b](https://gitlab.com/adea-ai/ade/cortana/commit/890058bd7f9187b2cc4111c5daa811af7c17c5ed))
+* **sources:** keep the documents of a source that suddenly looks empty ([01f9cb0](https://gitlab.com/adea-ai/ade/cortana/commit/01f9cb055c899fc52db571ff97ed8a77e2b4d814))
+
+
+### Bug Fixes
+
+* apply the configured context budget and find the installed workspace build ([c66cc8e](https://gitlab.com/adea-ai/ade/cortana/commit/c66cc8eba83510af77e61b5fee0481c1a7d5bbb8))
+* **core:** advance past Unicode characters wider than the chunk target ([1635502](https://gitlab.com/adea-ai/ade/cortana/commit/163550255ffb14791cb9bc9f39566d775e273f5a))
+* **deps:** update adea-ai design system ([fe91772](https://gitlab.com/adea-ai/ade/cortana/commit/fe9177288cdeec69372c548a685dd5e459728796))
+* **deps:** update adea-ai design system ([866351c](https://gitlab.com/adea-ai/ade/cortana/commit/866351cb499a1b2371b729cde0a86c60b4246e6e))
+* **deps:** update adea-ai design system ([a6a586c](https://gitlab.com/adea-ai/ade/cortana/commit/a6a586c7995d38c2e2eeafa81900c36c9af46fc6))
+* **deps:** update adea-ai design system ([4efb15d](https://gitlab.com/adea-ai/ade/cortana/commit/4efb15de2c2448d09971514296e09cbbd22a4e41))
+* **deps:** update adea-ai design system ([55ee95b](https://gitlab.com/adea-ai/ade/cortana/commit/55ee95b06e63dd0f28bf76ae1a7e5ee370840f9d))
+* **deps:** update adea-ai design system ([9ef3b3f](https://gitlab.com/adea-ai/ade/cortana/commit/9ef3b3f50511f99a8b37567bd101162fb463c007))
+* **deps:** update adea-ai design system ([2dfd7f4](https://gitlab.com/adea-ai/ade/cortana/commit/2dfd7f484cc8188518f1b70f56202f2c5f8bf3fb))
+* **deps:** update adea-ai design system ([3e0e81e](https://gitlab.com/adea-ai/ade/cortana/commit/3e0e81e4ff370e7855ae32c04c7d5b70111cd839))
+* **deps:** update adea-ai design system ([a576191](https://gitlab.com/adea-ai/ade/cortana/commit/a57619101487450584992daddf32298bfdc16b3e))
+* **deps:** update adea-ai design system ([6d7ead5](https://gitlab.com/adea-ai/ade/cortana/commit/6d7ead5f2cfdd5c20f07bfeada2a323161a72fc1))
+* **deps:** update adea-ai design system ([8f4e263](https://gitlab.com/adea-ai/ade/cortana/commit/8f4e2632f25d148f075c3ac152b393353a2237fe))
+* **deps:** update adea-ai design system ([d1c1205](https://gitlab.com/adea-ai/ade/cortana/commit/d1c12055f2d44ea1ecf7c75624b6732ff43e721c))
+* **deps:** update app-framework to 0.83.3 so start at login works from an AppImage ([dba0e40](https://gitlab.com/adea-ai/ade/cortana/commit/dba0e40d2940778c2c5db70e0aa9af484985ba8f))
+* **deps:** update dependency @adea-ai/themes to v0.13.46 ([7f69ae3](https://gitlab.com/adea-ai/ade/cortana/commit/7f69ae34487679d314e3ca488da4dfa130cd590c))
+* **deps:** update dependency @adea-ai/ui to v0.182.2 ([6ad3577](https://gitlab.com/adea-ai/ade/cortana/commit/6ad357788889e5d1b6b3e2375f45ea20123ecd18))
+* **deps:** update dependency @adea-ai/ui to v0.183.0 ([34ccf74](https://gitlab.com/adea-ai/ade/cortana/commit/34ccf74563a507159e88b2a4fe4d292e8f702d16))
+* **deps:** update dependency @adea-ai/ui to v0.183.14 ([8eee137](https://gitlab.com/adea-ai/ade/cortana/commit/8eee13713f8a40a79c2ef7850cac13bd1ad2a7bc))
+* **deps:** update dependency @adea-ai/ui to v0.183.15 ([6012364](https://gitlab.com/adea-ai/ade/cortana/commit/6012364f4ab90ae9bee4578a7c29a1b2265d9b94))
+* **deps:** update dependency @adea-ai/ui to v0.183.18 ([40be33d](https://gitlab.com/adea-ai/ade/cortana/commit/40be33d468bb74c9dcf6791a7d79e86dbdca42f4))
+* **deps:** update dependency @adea-ai/ui to v0.183.2 ([9fca111](https://gitlab.com/adea-ai/ade/cortana/commit/9fca1116be09e328b5479e9b19bc78a27059d465))
+* **deps:** update dependency @adea-ai/ui to v0.183.22 ([babc264](https://gitlab.com/adea-ai/ade/cortana/commit/babc2646ee85e313934a2ca1e44567238101a92e))
+* **deps:** update dependency @adea-ai/ui to v0.183.8 ([7f93a7c](https://gitlab.com/adea-ai/ade/cortana/commit/7f93a7c1c1a0a7b27008ec1ffd1dde2cdd1aa1a5))
+* **deps:** update external non-major dependencies ([76f7536](https://gitlab.com/adea-ai/ade/cortana/commit/76f7536d9e4db258c341aa8e41f11aa2b8dd8fbb))
+* **deps:** update magic-string to v1 ([eeb3fd8](https://gitlab.com/adea-ai/ade/cortana/commit/eeb3fd85e7a302b4720c0cb72f4ffe77bbff4d4d))
+* **design:** capture the last boards and drop the pinned graph node ([af8fb7a](https://gitlab.com/adea-ai/ade/cortana/commit/af8fb7ab5b8e3b16df0755fe8e2ae3038bfd1b89))
+* **design:** repair the live capture fixtures ([d7ddacb](https://gitlab.com/adea-ai/ade/cortana/commit/d7ddacbb313cf778e0396e1f6e66eee6b86994b3))
+* **desktop:** open the public Cortana installer releases ([62f3e79](https://gitlab.com/adea-ai/ade/cortana/commit/62f3e792be5a707feebe89d6e5fcb0dd9384f5bf))
+* **desktop:** verify Windows installer versions and exercise public upgrades ([be7ff51](https://gitlab.com/adea-ai/ade/cortana/commit/be7ff510ec1d7181d4678ba8dd3729d160c1ad3e))
+* **help:** open release notes on the official GitHub mirror ([3f6f486](https://gitlab.com/adea-ai/ade/cortana/commit/3f6f486bf7501980baa536b0ca035d9cc8c2e75f))
+* keep identities, secrets and sync going through crashes and full disks ([acc115c](https://gitlab.com/adea-ai/ade/cortana/commit/acc115c43c2417c57d90b2c5b6cf7ae8824e3e61))
+* keep old exports whole and report the right status for syncs, settings and installs ([dd21dbb](https://gitlab.com/adea-ai/ade/cortana/commit/dd21dbb614520ee964643f16292c926b68c3b889))
+* **release:** accept one second hosted attempt after a lost runner ([ac9b841](https://gitlab.com/adea-ai/ade/cortana/commit/ac9b8417f33fb5dcdfd950359f8618b301891524))
+* **release:** plan all seven desktop installers with release tools 0.21.3 ([31a0abd](https://gitlab.com/adea-ai/ade/cortana/commit/31a0abd7f775367a20f6f0a1c505d8aa742f42f2))
+* **release:** stage the standalone Cortana installer for WinGet ([9459df8](https://gitlab.com/adea-ai/ade/cortana/commit/9459df851bb11cd61989d72e8ad8d64c6746017f))
+* repair bugs found across Cortana ([718794b](https://gitlab.com/adea-ai/ade/cortana/commit/718794b8972e9d8f378ddefedbf05a6110cb06da))
+* restore transformers 5.27.1 catalog pin and @lucide/solid 1.92 web bundle budget ([593b2a9](https://gitlab.com/adea-ai/ade/cortana/commit/593b2a9f734f5a5acbc4926e7d129e696aa7f36e))
+* **services:** keep services and start at login working after an AppImage quits ([de51a36](https://gitlab.com/adea-ai/ade/cortana/commit/de51a36bb2eeee85a9af774b3b473b25deae16aa))
+* **sync:** keep paired devices searchable after an update ([fd802fd](https://gitlab.com/adea-ai/ade/cortana/commit/fd802fd083225ed02677a65b728181d0e6a75b0e))
+* **updates:** let Windows installs update themselves and recover interrupted updates ([f0031fc](https://gitlab.com/adea-ai/ade/cortana/commit/f0031fc5df5f909459cacf18cf988bf94bf58c9d))
+* **web:** discard pending document opens when the filter changes ([19e062b](https://gitlab.com/adea-ai/ade/cortana/commit/19e062bbee73ffceffd90c910ea0393ed9b85702))
+* **web:** reset document scroll when the applied scope changes ([7e5a2fe](https://gitlab.com/adea-ai/ade/cortana/commit/7e5a2fefe066b08287d76ca5f5ddbb61d7d249ee))
+
+
+### Performance
+
+* **core:** avoid intermediate word lists in duplicate checks ([e8a1126](https://gitlab.com/adea-ai/ade/cortana/commit/e8a1126501b57c2473803010fa4c34c93bd949c7))
+* **core:** reuse the lowercase digest encoder for chunk keys ([cf2b5a4](https://gitlab.com/adea-ai/ade/cortana/commit/cf2b5a44c0d418878f522d0a9b82d4859a2183a1))
+* **core:** scan HTML heading prefixes without allocating per line ([f7bbc75](https://gitlab.com/adea-ai/ade/cortana/commit/f7bbc75b61133b5b77f942df4958184e867dd99f))
+* **retrieval:** normalize the local reranking query once per batch ([2e0ad50](https://gitlab.com/adea-ai/ade/cortana/commit/2e0ad50886dab4acd137d34b7b3c32fdb5bcca32))
+* **store:** avoid scanning chunk bodies on document reads ([cefa818](https://gitlab.com/adea-ai/ade/cortana/commit/cefa81801ed33dce42af6303f5d960180ab713f2))
+* **store:** borrow document fields when hashing incremental updates ([4b0cbc8](https://gitlab.com/adea-ai/ade/cortana/commit/4b0cbc875877cf336c6951babcf6228ab8953e02))
+* **store:** bound neighbor reconstruction before copying text ([507f87d](https://gitlab.com/adea-ai/ade/cortana/commit/507f87d6dfbc97278d21cc53210422bd16b08f70))
+* **store:** count indexed document text once per summary ([3ab1031](https://gitlab.com/adea-ai/ade/cortana/commit/3ab10317d4efe5e04a8583e904fb6055d4cb54c7))
+* **store:** reduce allocation and formatting work in metadata writes ([640809c](https://gitlab.com/adea-ai/ade/cortana/commit/640809c74363f0b157bcfee96c04e840814cce35))
+* **store:** reuse the document detail statement ([fd2d99d](https://gitlab.com/adea-ai/ade/cortana/commit/fd2d99dfe7ba5a09664a730929e012a0dd375da6))
+* **web:** defer result modules during the initial status read ([8e6b554](https://gitlab.com/adea-ai/ade/cortana/commit/8e6b55462c2798827a86cf287cb0695a972c779b))
+* **web:** pack exact theme palette values in the lazy catalogue ([ad7af26](https://gitlab.com/adea-ai/ade/cortana/commit/ad7af2650edcd6b1b372c090e3ff74036aa26e1c))
+* **web:** pool repeated entry strings as constants outside cycles ([7cd7422](https://gitlab.com/adea-ai/ade/cortana/commit/7cd742287e291c3639d5d63aca770bc10d7180da))
+* **web:** retain the document window between row boundaries ([4344a0c](https://gitlab.com/adea-ai/ade/cortana/commit/4344a0c7a532cd393947b503a36033015350537c))
+* **web:** reuse paragraph elements when switching evidence ([debbc1d](https://gitlab.com/adea-ai/ade/cortana/commit/debbc1d493d6a459ade20f99d044e7dce6146403))
+* **web:** skip splitting unchanged canonical document text ([ac7feae](https://gitlab.com/adea-ai/ade/cortana/commit/ac7feaeb92668f894e760e08324842e014f64c9a))
+
+
+### Documentation
+
+* **agents:** sync environment version control guidance ([0865c4b](https://gitlab.com/adea-ai/ade/cortana/commit/0865c4bc742968eb6deb954c95235497f3f7ff18))
+* bring the READMEs and agent guide up to date ([a1f2c5b](https://gitlab.com/adea-ai/ade/cortana/commit/a1f2c5b844d24db867cb3d23df6174f1fb4b51a7))
+* **readme:** link installers to the GitHub releases ([caa3ddd](https://gitlab.com/adea-ai/ade/cortana/commit/caa3ddd921e40971c368b60b434f9ef2c51a65e4))
+
+
+### Tests
+
+* **core:** cover local document extraction and search citations ([6c385f8](https://gitlab.com/adea-ai/ade/cortana/commit/6c385f8d871a3dd1d83716353ead657c3ad33bfe))
+* **desktop:** verify signed Cortana upgrades on hosted Intel macOS ([a08cd8f](https://gitlab.com/adea-ai/ade/cortana/commit/a08cd8f7acc6e959a14db1ce66162f814069363d))
+* **release:** check Cortana downloads against the shared desktop profile ([e4ec7f6](https://gitlab.com/adea-ai/ade/cortana/commit/e4ec7f6f7673552af8d2e5aa2b6681af139c8fc6))
+* **web:** cover keyboard document retries and hover cleanup ([243db60](https://gitlab.com/adea-ai/ade/cortana/commit/243db60c8d4128a6b7d498a9013334d0bb398a78))
+
+
+### CI
+
+* pin security.yml to the bun audit gate ([f31042d](https://gitlab.com/adea-ai/ade/cortana/commit/f31042d6ec79b9a8d65dcfd11a9639727a619fe9))
+* **release:** promote GitHub-hosted Dailies to Stable ([619981d](https://gitlab.com/adea-ai/ade/cortana/commit/619981db8c512f81e6a5fbae9ca20f931b721360))
+
+
+### Maintenance
+
+* **ci:** retire unused detached-child helper ([2952074](https://gitlab.com/adea-ai/ade/cortana/commit/2952074b5dfbfc851d9fa0e27b236f50240f306e))
+* **core:** share duplicated store, graph, sync and source-config code ([384bc52](https://gitlab.com/adea-ai/ade/cortana/commit/384bc5279d08bc62390caa9dd5ac8a3011e13044))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.18.1 ([377cdd3](https://gitlab.com/adea-ai/ade/cortana/commit/377cdd3e07c9a1a523b6c8aac0fa96e55a3b51e4))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.21.4 ([a1ea1c1](https://gitlab.com/adea-ai/ade/cortana/commit/a1ea1c113b4e39023127f28877a5a0eda57cf11f))
+* **release:** keep one signer for add-on manifests and model catalogs ([18778f5](https://gitlab.com/adea-ai/ade/cortana/commit/18778f5fa365668c9812923fc5a378baa4dcf667))
+* standardize on bun lint, bun fmt, and bun check ([626b369](https://gitlab.com/adea-ai/ade/cortana/commit/626b3697bcbeabb2ec8e05f07d619e1fc594a40d))
+
 ## [0.96.7](https://gitlab.com/adea-ai/ade/cortana/compare/v0.96.6...v0.96.7) (2026-12-22)
 
 
