@@ -972,6 +972,7 @@ fn rank_with_tuning(
     let idf_scores = idf_overlap(query, &chunks);
     let semantic_scores = semantic.into_iter().collect::<HashMap<_, _>>();
     let fused_candidate_count = scores.len();
+    let rerank = tuning.reranker_enabled.then(|| local_reranker(query));
     let mut ranked = scores
         .into_iter()
         .filter_map(|(id, score)| {
@@ -983,8 +984,8 @@ fn rank_with_tuning(
             let reranked = score + 0.01 * semantic.max(0.0) + tuning.idf_weight * idf;
             let recency_adjusted =
                 reranked * (1.0 - tuning.recency_weight + tuning.recency_weight * recency);
-            let score = if tuning.reranker_enabled {
-                apply_local_reranker(query, &chunk.title, &chunk.content, recency_adjusted)
+            let score = if let Some(rerank) = &rerank {
+                rerank(&chunk.title, &chunk.content, recency_adjusted)
             } else {
                 recency_adjusted
             };
@@ -1047,38 +1048,42 @@ fn rank_with_tuning(
 /// This deliberately uses only local title/content terms, so enabling it never
 /// introduces provider latency, secrets, or a new failure mode. The boost is
 /// capped and is included in the ranking version/cache key through tuning.
-fn apply_local_reranker(query: &str, title: &str, content: &str, score: f32) -> f32 {
+fn local_reranker(query: &str) -> impl Fn(&str, &str, f32) -> f32 {
     let normalized_query = query.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized_query.is_empty() {
-        return score;
-    }
-    let title = title.to_ascii_lowercase();
-    let content = content.to_ascii_lowercase();
+    let terms = tokenize(&normalized_query);
     let query_lower = normalized_query.to_ascii_lowercase();
-    let phrase_boost = if content.contains(&query_lower) {
-        0.08
-    } else {
-        0.0
-    };
-    let title_boost = if title.contains(&query_lower) {
-        0.06
-    } else {
-        0.0
-    };
-    let exact_term_count = tokenize(&normalized_query)
-        .into_iter()
-        .filter(|term| title.contains(term) || content.contains(term))
-        .count()
-        .min(16);
-    let coverage_boost = (exact_term_count as f32 * 0.01).min(0.16);
-    score + phrase_boost + title_boost + coverage_boost
+    move |title, content, score| {
+        if query_lower.is_empty() {
+            return score;
+        }
+        let title = title.to_ascii_lowercase();
+        let content = content.to_ascii_lowercase();
+        let phrase_boost = if content.contains(&query_lower) {
+            0.08
+        } else {
+            0.0
+        };
+        let title_boost = if title.contains(&query_lower) {
+            0.06
+        } else {
+            0.0
+        };
+        let exact_term_count = terms
+            .iter()
+            .filter(|term| title.contains(term.as_str()) || content.contains(term.as_str()))
+            .count()
+            .min(16);
+        let coverage_boost = (exact_term_count as f32 * 0.01).min(0.16);
+        score + phrase_boost + title_boost + coverage_boost
+    }
 }
 
 pub(crate) fn heuristic_rerank_evidence(query: &str, evidence: &mut Vec<Evidence>) {
+    let rerank = local_reranker(query);
     let mut ranked: Vec<_> = evidence
         .drain(..)
         .map(|item| {
-            let score = apply_local_reranker(query, &item.title, &item.content, item.score);
+            let score = rerank(&item.title, &item.content, item.score);
             (item, score)
         })
         .collect();
@@ -1989,6 +1994,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark; run explicitly in release mode"]
+    fn local_reranker_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let query = "  Project   launch\tplan for kernel latency and cache updates ";
+        let candidates = (0..128)
+            .map(|i| {
+                let title = format!("Project {i} launch");
+                let content = format!(
+                    "Kernel latency report {i}. {}",
+                    "A cache update for this project. ".repeat(16)
+                );
+                (title, content)
+            })
+            .collect::<Vec<_>>();
+        for count in [8, 32, 128] {
+            let mut times = Vec::new();
+            for _ in 0..101 {
+                let start = Instant::now();
+                for _ in 0..16 {
+                    let rerank = local_reranker(black_box(query));
+                    for (title, content) in &candidates[..count] {
+                        black_box(rerank(title, content, 0.1));
+                    }
+                }
+                times.push(start.elapsed() / 16);
+            }
+            times.sort();
+            println!("{count} candidates p50 {:?} p95 {:?}", times[50], times[95]);
+        }
+    }
+
+    #[test]
     fn local_reranker_is_bounded_and_prefers_exact_title_phrase() {
         let exact = chunk(
             "exact",
@@ -2001,19 +2040,45 @@ mod tests {
             "General provider guidance.",
         );
         let base = 0.1;
+        let rerank = local_reranker("Qwen embedding setup");
         assert!(
-            apply_local_reranker("Qwen embedding setup", &exact.title, &exact.content, base)
-                > apply_local_reranker(
-                    "Qwen embedding setup",
-                    &distractor.title,
-                    &distractor.content,
-                    base
-                )
+            rerank(&exact.title, &exact.content, base)
+                > rerank(&distractor.title, &distractor.content, base)
         );
-        assert!(
-            apply_local_reranker("Qwen embedding setup", &exact.title, &exact.content, base)
-                < base + 0.31
+        assert!(rerank(&exact.title, &exact.content, base) < base + 0.31);
+    }
+
+    #[test]
+    fn fallback_reranking_preserves_input_order_on_ties_and_original_scores() {
+        let ranks = HashMap::new();
+        let mut rows = [("z", "other"), ("a", "other"), ("hit", "launch")]
+            .map(|(id, title)| evidence(&chunk(id, title, ""), None, 0.25, &ranks, &ranks))
+            .to_vec();
+        heuristic_rerank_evidence("  LAUNCH ", &mut rows);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            ["hit", "z", "a"]
         );
+        assert!(rows.iter().all(|row| row.score == 0.25));
+    }
+
+    #[test]
+    fn local_reranker_reuses_only_query_terms_across_candidates() {
+        let rerank = local_reranker("  CACHE\tcache   and quickly  ");
+        let phrase = "cache CACHE and quickly";
+        let base = 0.125;
+        assert_eq!(rerank(phrase, phrase, base), base + 0.08 + 0.06 + 0.02);
+        assert_eq!(rerank("quick", "other", base), base + 0.01);
+        assert_eq!(rerank("other", "unrelated", base), base);
+        assert_eq!(rerank("", phrase, base), base + 0.08 + 0.02);
+        assert_eq!(local_reranker("  \n")("", "", base), base);
+        let many = (0..24)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(local_reranker(&many)("", &many, base), base + 0.08 + 0.16);
     }
 
     #[tokio::test]
