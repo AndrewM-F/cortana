@@ -241,6 +241,44 @@ fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+/// Measure the pre-chunking decision for unchanged documents. Fixture creation,
+/// chunking and synthetic vectors are outside the timed loop.
+#[test]
+#[ignore = "benchmark; run explicitly in release mode"]
+fn structured_update_check_benchmark() {
+    use cortana_retrieval::chunking::chunk_document;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("checks.sqlite3")).expect("store");
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for entities in [0, 16, 64] {
+        let mut documents = Vec::new();
+        for index in 0..128 {
+            let (mut document, _) = prose_document(index, &mut rng);
+            document.metadata["entities"] = serde_json::json!(
+                (0..entities)
+                    .map(|i| format!("entity-{i}"))
+                    .collect::<Vec<_>>()
+            );
+            let chunks = chunk_document(&document)
+                .into_iter()
+                .map(|spec| (spec, embedding(&mut rng)))
+                .collect::<Vec<_>>();
+            assert!(store.upsert_structured(&document, &chunks).expect("write"));
+            documents.push(document);
+        }
+        measure(
+            &format!("128 unchanged checks ({entities} entities)"),
+            101,
+            |_| {
+                for document in &documents {
+                    assert!(!store.needs_structured_update(document).expect("check"));
+                }
+            },
+        );
+    }
+}
+
 #[test]
 #[ignore = "benchmark; run explicitly in release mode"]
 fn store_and_retrieval_benchmark() {

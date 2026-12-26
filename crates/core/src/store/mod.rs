@@ -1914,21 +1914,37 @@ fn hex_digest(value: &[u8]) -> String {
 }
 
 fn document_hash(document: &Document) -> Result<String> {
-    let mut metadata = document.metadata.clone();
-    if let Some(code) = metadata.get_mut("code").and_then(Value::as_object_mut) {
-        // Observation time is useful provenance, but it is not part of the
-        // searchable payload or derived-index identity. Excluding it lets an
-        // unchanged repository scan reuse chunks, embeddings, and relations.
+    // Field order matches the sorted JSON object persisted by earlier versions.
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        acl: &'a [String],
+        content: &'a str,
+        metadata: &'a Value,
+        project: &'a str,
+        title: &'a str,
+        uri: Option<&'a str>,
+    }
+    let mut metadata = std::borrow::Cow::Borrowed(&document.metadata);
+    // A scan timestamp is provenance, not a change to the searchable payload.
+    if metadata
+        .get("code")
+        .and_then(|code| code.get("observed_at"))
+        .is_some()
+        && let Some(code) = metadata
+            .to_mut()
+            .get_mut("code")
+            .and_then(Value::as_object_mut)
+    {
         code.remove("observed_at");
     }
-    let value = serde_json::to_vec(&serde_json::json!({
-        "title": document.title,
-        "content": document.content,
-        "uri": document.uri,
-        "project": document.project,
-        "acl": document.acl,
-        "metadata": metadata,
-    }))?;
+    let value = serde_json::to_vec(&Payload {
+        acl: &document.acl,
+        content: &document.content,
+        metadata: &metadata,
+        project: &document.project,
+        title: &document.title,
+        uri: document.uri.as_deref(),
+    })?;
     Ok(hex_digest(&value))
 }
 
