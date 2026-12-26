@@ -973,11 +973,12 @@ impl Store {
                 "SELECT d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json,
                         d.metadata_json,
                         CAST(substr(CAST(d.content AS BLOB),1,?2) AS BLOB),
-                        length(CAST(d.content AS BLOB)),COUNT(c.id),
-                        CASE WHEN length(d.content)>0 THEN length(d.content)
-                             ELSE COALESCE(SUM(length(c.content)),0) END
-                 FROM documents d LEFT JOIN chunks c ON c.document_id=d.id
-                 WHERE d.id=?1 GROUP BY d.id",
+                        octet_length(d.content),
+                        (SELECT COUNT(c.id) FROM chunks c WHERE c.document_id=d.id),
+                        COALESCE(NULLIF(length(d.content),0),
+                                 (SELECT SUM(length(c.content)) FROM chunks c
+                                  WHERE c.document_id=d.id),0)
+                 FROM documents d WHERE d.id=?1",
                 params![
                     id,
                     i64::try_from(max_content_bytes.saturating_add(4)).unwrap_or(i64::MAX)

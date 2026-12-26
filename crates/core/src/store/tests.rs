@@ -1258,6 +1258,39 @@ fn document_browser_reads_while_writer_connection_is_busy() {
 }
 
 #[test]
+fn document_detail_counts_the_full_body_across_chunk_replacements() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut item = document("multibyte", "é🙂日");
+    let id = stable_id(&item.source, &item.source_id);
+    let read = || {
+        store
+            .document_scoped(&id, &["*".into()], 4)
+            .expect("detail")
+            .expect("document")
+    };
+    store
+        .upsert(
+            &item,
+            &[("é🙂".into(), vec![1.0]), ("🙂日".into(), vec![1.0])],
+        )
+        .expect("overlapping chunks");
+    let detail = read();
+    assert_eq!(detail.summary.chunk_count, 2);
+    assert_eq!(detail.summary.content_chars, 3);
+    assert_eq!(detail.content, "é");
+    assert!(detail.truncated);
+
+    item.content = "🙂".into();
+    store.upsert(&item, &[]).expect("replace without chunks");
+    let detail = read();
+    assert_eq!(detail.summary.chunk_count, 0);
+    assert_eq!(detail.summary.content_chars, 1);
+    assert_eq!(detail.content, "🙂");
+    assert!(!detail.truncated);
+}
+
+#[test]
 fn legacy_document_browser_reconstructs_overlapping_chunks() {
     let directory = tempdir().expect("temporary directory");
     let path = directory.path().join("store.sqlite3");
@@ -1291,6 +1324,11 @@ fn legacy_document_browser_reconstructs_overlapping_chunks() {
         .expect("detail")
         .expect("document");
     assert_eq!(detail.content, "alpha beta gamma");
+    assert_eq!(detail.summary.chunk_count, 2);
+    assert_eq!(
+        detail.summary.content_chars,
+        "alpha beta".len() + "beta gamma".len()
+    );
     assert!(!detail.truncated);
 }
 
