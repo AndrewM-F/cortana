@@ -1001,6 +1001,37 @@ test('initial status completion does not hide a search that started first', asyn
     state.answer = null
   }
 })
+for (const outcome of ['success', 'failure']) {
+  test(`filtering out a pending document discards its late ${outcome}`, async () => {
+    const pending = deferred<BrainDocument>()
+    state.getDocument = () => pending.promise
+    state.documents = (_project, _source, query) =>
+      Promise.resolve(
+        query
+          ? { documents: firstDocumentsPage.documents.slice(0, 1), next_cursor: null }
+          : firstDocumentsPage
+      )
+    render(() => <App />)
+    fireEvent.click(await screen.findByRole('option', { name: /Deployment playbook/ }))
+    await screen.findByText('Opening document')
+    fireEvent.input(screen.getByRole('textbox', { name: 'Filter documents' }), {
+      target: { value: 'releases' },
+    })
+    await screen.findByText('1 loaded')
+    expect(screen.queryByRole('option', { name: /Deployment playbook/ })).toBeNull()
+    expect(screen.queryByText('Opening document')).toBeNull()
+
+    await act(async () => {
+      if (outcome === 'success') pending.resolve(canonicalDocument)
+      else pending.reject(new Error('Document read failed (502)'))
+      await pending.promise.catch(() => {})
+    })
+    expect(screen.getByText('Choose a document')).toBeTruthy()
+    expect(screen.queryByText(/Document read failed/)).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Deployment playbook', level: 1 })).toBeNull()
+  })
+}
+
 test('stale document responses do not overwrite the currently selected document', async () => {
   const staleDocument = deferred<BrainDocument>()
   const freshDocument = deferred<BrainDocument>()

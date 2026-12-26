@@ -916,6 +916,10 @@ function CortanaApplication() {
       const cached = documentListCache.get(scope)
       setDocumentsError('')
       if (scopeChanged) {
+        // A debounced filter changes scope without going through clearScopedResults.
+        // Let the shared read finish, but it no longer owns the document pane.
+        documentSelectRequestId += 1
+        setDocumentLoading(false)
         setActiveDocument(null)
         setFailedDocument(null)
       }
