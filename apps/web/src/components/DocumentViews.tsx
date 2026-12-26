@@ -378,8 +378,8 @@ export function DocumentView(props: {
           </div>
           <Separator class="my-6" />
           <div id="passage" class="canonical-content">
-            <For each={props.active.content.split(/\n{2,}/)}>
-              {(paragraph) => <Text dir="auto">{paragraph}</Text>}
+            <For keyed={false} each={props.active.content.split(/\n{2,}/)}>
+              {(paragraph) => <Text dir="auto">{paragraph()}</Text>}
             </For>
           </div>
           <Show when={evidenceDocumentId(props.active)}>

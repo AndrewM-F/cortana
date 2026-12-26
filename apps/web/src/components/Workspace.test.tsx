@@ -318,6 +318,38 @@ test('shadcn workspace names revoked, loading, and malformed-content states with
   expect(await screen.findByText(malformed.content)).toBeTruthy()
   expect(document.querySelector('.canonical-content script')).toBeNull()
 })
+test('switching evidence reuses paragraph elements and updates repeated and shorter text', async () => {
+  const [selected, setSelected] = createSignal(0)
+  const evidence = [
+    {
+      ...answerResponse.evidence[0],
+      title: 'Passage 1',
+      content: 'First step\n\nNext step\n\nSummary',
+    },
+    { ...answerResponse.evidence[1], title: 'Passage 2', content: 'שלום\n\nשלום' },
+    { ...answerResponse.evidence[2], title: 'Passage 3', content: 'Done' },
+  ]
+  render(() => (
+    <Workspace
+      {...props}
+      tab="sources"
+      evidence={evidence}
+      selected={selected()}
+      onSelect={setSelected}
+    />
+  ))
+  const first = await screen.findByText('First step')
+  for (const index of [1, 2, 0]) {
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(evidence[index].title) }))
+    await screen.findByRole('heading', { name: evidence[index].title })
+    const paragraphs = document.querySelectorAll('#passage [dir="auto"]')
+    expect(Array.from(paragraphs, (node) => node.textContent)).toEqual(
+      evidence[index].content.split('\n\n')
+    )
+    expect(paragraphs[0] === first).toBe(true)
+  }
+})
+
 test('unsafe retrieved-evidence links are not rendered into the web shell', async () => {
   render(() => (
     <Workspace
