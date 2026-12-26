@@ -1397,6 +1397,38 @@ fn legacy_document_browser_reconstructs_overlapping_chunks() {
 }
 
 #[test]
+fn reconstruction_keeps_the_longest_overlap_and_exact_truncation_flag() {
+    let mut content = String::from("before 界a界");
+    let maximum = content.len() + "é".len();
+    assert!(!append_reconstructed_chunk(&mut content, "界a界é", maximum));
+    assert_eq!(content, "before 界a界é");
+    assert!(!append_reconstructed_chunk(&mut content, "界é", maximum));
+    assert!(append_reconstructed_chunk(&mut content, "界é!", maximum));
+    assert_eq!(content, "before 界a界é");
+
+    let mut repeated = "a".repeat(513);
+    assert!(!append_reconstructed_chunk(
+        &mut repeated,
+        &"a".repeat(513),
+        514
+    ));
+    assert_eq!(repeated.len(), 514);
+}
+
+#[test]
+fn reconstruction_limits_the_separator_and_does_not_retain_an_oversized_tail() {
+    let mut content = String::from("start");
+    assert!(append_reconstructed_chunk(&mut content, "next", 6));
+    assert_eq!(content, "start\n");
+
+    let mut preview = String::new();
+    let passage = format!("café🧠{}", "text ".repeat(1_000));
+    assert!(append_reconstructed_chunk(&mut preview, &passage, 8));
+    assert_eq!(preview, "café");
+    assert!(preview.capacity() < passage.len());
+}
+
+#[test]
 fn neighboring_content_is_acl_scoped_overlap_aware_and_bounded() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
