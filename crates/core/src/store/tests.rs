@@ -759,6 +759,42 @@ fn code_symbol_projection_is_revision_aware_ambiguous_and_acl_scoped() {
 }
 
 #[test]
+fn document_hash_matches_the_stored_json_contract() {
+    let mut item = document("hash", "é\n🙂\0\\\"");
+    for metadata in [
+        serde_json::Value::Null,
+        serde_json::json!({"entities": ["a", "b"], "weight": 0.5, "observed_at": "keep"}),
+        serde_json::json!({"code": "unstructured"}),
+        serde_json::json!({"code": {"revision": "v1", "observed_at": null, "path": "src"}}),
+        serde_json::json!({"code": {"observed_at": "omit", "nested": {"observed_at": "keep"}}}),
+    ] {
+        item.metadata = metadata.clone();
+        let mut canonical = metadata.clone();
+        if let Some(code) = canonical.get_mut("code").and_then(Value::as_object_mut) {
+            code.remove("observed_at");
+        }
+        for uri in [None, Some("https://example.invalid/é".into())] {
+            item.uri = uri;
+            item.acl = vec!["team-b".into(), "team-a".into()];
+            // Reproduce the representation used by existing databases.
+            let stored = serde_json::json!({
+                "title": item.title,
+                "content": item.content,
+                "uri": item.uri,
+                "project": item.project,
+                "acl": item.acl,
+                "metadata": canonical,
+            });
+            assert_eq!(
+                document_hash(&item).expect("hash"),
+                hex_digest(&serde_json::to_vec(&stored).expect("stored representation"))
+            );
+            assert_eq!(item.metadata, metadata);
+        }
+    }
+}
+
+#[test]
 fn code_observation_time_does_not_reindex_unchanged_searchable_payload() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
