@@ -969,7 +969,7 @@ impl Store {
         // The record, its backlinks and its neighbours come from one snapshot.
         let connection = reader.unchecked_transaction()?;
         let record = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json,
                         d.metadata_json,
                         CAST(substr(CAST(d.content AS BLOB),1,?2) AS BLOB),
@@ -979,6 +979,8 @@ impl Store {
                                  (SELECT SUM(length(c.content)) FROM chunks c
                                   WHERE c.document_id=d.id),0)
                  FROM documents d WHERE d.id=?1",
+            )?
+            .query_row(
                 params![
                     id,
                     i64::try_from(max_content_bytes.saturating_add(4)).unwrap_or(i64::MAX)

@@ -1118,6 +1118,34 @@ fn document_browser_is_acl_scoped_paginated_and_bounded() {
 }
 
 #[test]
+fn repeated_document_reads_rebind_identity_limit_and_visibility() {
+    let directory = tempdir().expect("temporary directory");
+    let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
+    let mut private = document("private", "private body");
+    private.acl = vec!["team".into()];
+    store.upsert(&private, &[]).expect("private document");
+    store
+        .upsert(&document("public", "public body"), &[])
+        .expect("public document");
+
+    // Exercise every pooled connection with each set of bindings.
+    for (key, principal, limit, expected) in [
+        ("private", "team", 7, Some("private")),
+        ("public", "guest", 32, Some("public body")),
+        ("private", "guest", 32, None),
+        ("missing", "team", 32, None),
+        ("private", "team", 2, Some("pr")),
+    ] {
+        for _ in 0..store.readers.len() {
+            let detail = store
+                .document_scoped(&stable_id("test", key), &[principal.into()], limit)
+                .expect("read");
+            assert_eq!(detail.as_ref().map(|row| row.content.as_str()), expected);
+        }
+    }
+}
+
+#[test]
 fn document_browser_continues_past_hidden_candidate_pages() {
     let directory = tempdir().expect("temporary directory");
     let store = Store::open(&directory.path().join("store.sqlite3")).expect("open store");
