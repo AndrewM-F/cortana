@@ -96,8 +96,17 @@ export function VirtualDocumentList(props: {
   // The highlighted option's index, mirrored from the listbox's `onHighlight`.
   const [activeIndex, setActiveIndex] = createSignal(0)
 
-  const range = createMemo(() =>
-    virtualRange(props.documents.length, scrollTop(), viewportHeight(), rowHeight())
+  // Pixel scrolling often leaves the same window in place. Keep the row
+  // pool and option indices untouched until the range or its geometry changes.
+  const range = createMemo(
+    () => virtualRange(props.documents.length, scrollTop(), viewportHeight(), rowHeight()),
+    {
+      equals: (previous, next) =>
+        previous.start === next.start &&
+        previous.end === next.end &&
+        previous.offsetTop === next.offsetTop &&
+        previous.totalHeight === next.totalHeight,
+    }
   )
 
   /** Moves the listbox highlight to a row, as code rather than a key. */

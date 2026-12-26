@@ -9,6 +9,7 @@ import { For, Show } from 'solid-js'
 import { createMediaQuery } from '@adea-ai/app-framework/app-utilities'
 
 import type { AnswerResponse, BrainStatus, ContextBundle, Evidence } from '../types'
+import { memoryDescription } from '../context'
 import { codeRevisionLabel } from '../codeEvidence'
 import { useClipboardCopy } from '../useClipboardCopy'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
@@ -147,11 +148,7 @@ export function ContextPanel(props: {
               </div>
               <For each={props.serverContext!.memories}>
                 {(memory) => (
-                  <ListRow
-                    description={`${memory.content_type ?? memory.kind} · ${memory.retention_tier ?? 'durable'} · ${memory.scope ?? 'workspace'} · ${memory.project} · confidence ${memory.confidence.toFixed(2)}${memory.valid_until ? ` · expires ${new Date(memory.valid_until).toLocaleDateString()}` : ''}`}
-                  >
-                    {memory.title}
-                  </ListRow>
+                  <ListRow description={memoryDescription(memory)}>{memory.title}</ListRow>
                 )}
               </For>
             </section>
