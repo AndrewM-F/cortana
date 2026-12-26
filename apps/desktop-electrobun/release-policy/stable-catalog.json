@@ -18,7 +18,7 @@
     ]
   },
   "winget": {
-    "artifact": "Cortana-{tag}-windows-x64-Setup.zip",
+    "artifact": "Cortana-{tag}-windows-x64-Setup.exe",
     "identifier": "Adea.Cortana",
     "publisher": "Adea",
     "license": "Apache-2.0"

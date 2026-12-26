@@ -15,7 +15,7 @@
     {
       "platform": "windows-x64",
       "label": "Windows x64",
-      "artifact": "Cortana-{tag}-windows-x64-Setup.zip"
+      "artifact": "Cortana-{tag}-windows-x64-Setup.exe"
     },
     {
       "platform": "linux-x64",
@@ -47,10 +47,7 @@
     "winget": {
       "identifier": "Adea.Cortana",
       "publisher": "Adea",
-      "artifact": "Cortana-{tag}-windows-x64-Setup.zip",
-      "nestedInstaller": "Cortana-Setup.exe",
-      "silent": "--silent",
-      "silentWithProgress": "--silent"
+      "artifact": "Cortana-{tag}-windows-x64-Setup.exe"
     },
     "apt": {
       "packageName": "cortana-desktop",

@@ -6,6 +6,7 @@
   "stableCatalog": "stable-catalog.json",
   "aptRepository": "apt-repository.json",
   "protectedTags": "https://gitlab.com/api/v4/projects/adea-ai%2Fade%2Fcortana/repository/tags/",
+  "windowsQualification": { "mirror": "AndrewM-F/cortana" },
   "environment": {
     "packagingKey": "CORTANA_PACKAGING_GPG_KEY_B64",
     "packagingFingerprint": "CORTANA_PACKAGING_KEY_FINGERPRINT",
@@ -44,7 +45,7 @@
       "platform": "windows-x64",
       "track": "stable",
       "state": "staged",
-      "asset": "Cortana-{tag}-windows-x64-Setup.zip",
+      "asset": "Cortana-{tag}-windows-x64-Setup.exe",
       "generator": "prepare-stable-catalog",
       "repository": "https://github.com/microsoft/winget-pkgs",
       "keyFingerprint": null,
@@ -147,11 +148,7 @@
       "upgrade": "sudo dnf upgrade cortana",
       "uninstall": "sudo dnf remove cortana",
       "updates": "manager",
-      "waitingOn": [
-        "confirm the Linux archive bundle root (Cortana) and launcher against a published Cortana tar.zst",
-        "RPM repository signing key",
-        "Fedora install, upgrade and removal receipt"
-      ]
+      "waitingOn": ["RPM repository signing key", "Fedora install, upgrade and removal receipt"]
     },
     {
       "id": "flatpak",
@@ -168,10 +165,7 @@
       "upgrade": "flatpak update ai.cortana.desktop.electrobun",
       "uninstall": "flatpak uninstall --delete-data ai.cortana.desktop.electrobun",
       "updates": "manager",
-      "waitingOn": [
-        "confirm the Linux archive bundle root (Cortana) and launcher against a published Cortana tar.zst",
-        "a Cortana Flatpak recipe (recipe.json) and Flathub app id"
-      ]
+      "waitingOn": ["a Cortana Flatpak recipe (recipe.json) and Flathub app id"]
     }
   ]
 }
