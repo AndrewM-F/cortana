@@ -1247,6 +1247,32 @@ test('document retry issues a fresh scoped request after a failure', async () =>
     ).toBeTruthy()
   )
 })
+test('switching between populated document filters starts each list at the top', async () => {
+  state.documents = (_project, _source, query) =>
+    Promise.resolve({
+      documents: Array.from({ length: 100 }, (_, index) => ({
+        ...firstDocumentsPage.documents[0],
+        id: `${query || 'all'}-${index}`,
+        title: `${query || 'all'} document ${index}`,
+      })),
+      next_cursor: null,
+    })
+  render(() => <App />)
+  await screen.findByRole('option', { name: /all document 0/ })
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  const filter = screen.getByRole('textbox', { name: 'Filter documents' })
+  for (const query of ['releases', '']) {
+    list.scrollTop = 1_400
+    fireEvent.scroll(list)
+    await screen.findByRole('option', { name: /document 50/ })
+    fireEvent.input(filter, { target: { value: query } })
+    await screen.findAllByRole('option', { name: query ? /releases document/ : /all document/ })
+    expect(list.scrollTop).toBe(0)
+    expect(screen.getByRole('option', { name: /document 0/ })).toBeTruthy()
+    expect(document.body.contains(list)).toBe(true)
+  }
+})
+
 test('returning to a document scope restores the cached page while revalidating', async () => {
   render(() => <App />)
   await waitFor(() =>

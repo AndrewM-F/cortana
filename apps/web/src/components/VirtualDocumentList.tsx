@@ -46,6 +46,7 @@ type PooledRow = {
 
 export function VirtualDocumentList(props: {
   documents: BrainDocumentSummary[]
+  scope?: string
   selectedDocument: string
   loading: boolean
   hasMore: boolean
@@ -64,11 +65,10 @@ export function VirtualDocumentList(props: {
   let prefetchTimer: number | null = null
   const [scrollTop, setScrollTop] = createSignal(0)
   const [viewportHeight, setViewportHeight] = createSignal(240)
-  // The panel keeps the list mounted while a scope has no rows; the next
-  // scope's rows start from the top, as a freshly mounted list did.
-  const empty = createMemo(() => props.documents.length === 0)
-  createEffect(empty, (isEmpty) => {
-    if (!isEmpty) return
+  // A filter can replace a populated list without an empty frame. Reset on
+  // the applied scope change, keeping the offset for appends and refreshes.
+  const populatedScope = createMemo(() => (props.documents.length ? props.scope : null))
+  createEffect(populatedScope, () => {
     pendingScrollTop = 0
     setScrollTop(0)
     if (viewportRef) viewportRef.scrollTop = 0

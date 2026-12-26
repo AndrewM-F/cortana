@@ -2737,6 +2737,7 @@ function CortanaApplication() {
                       workspace={effectiveWorkspace()}
                       workspaces={workspaces()}
                       documentQuery={documentQuery()}
+                      documentScope={documentScope()}
                       selected={source()}
                       documents={documents}
                       selectedDocument={activeDocument()?.id ?? ''}
