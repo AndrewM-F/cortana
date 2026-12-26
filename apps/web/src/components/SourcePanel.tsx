@@ -77,6 +77,7 @@ export function SourcePanel(props: {
   workspace: string
   workspaces: WorkspaceSettings[]
   documentQuery: string
+  documentScope?: string
   selected: string
   documents: BrainDocumentSummary[]
   selectedDocument: string
@@ -627,6 +628,7 @@ export function SourcePanel(props: {
               rebuilt the scroller and every pooled row. */}
           <div class="contents" hidden={!props.documents.length}>
             <VirtualDocumentList
+              scope={props.documentScope}
               documents={props.documents}
               selectedDocument={props.selectedDocument}
               loading={props.documentsLoading}
