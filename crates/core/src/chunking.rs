@@ -452,8 +452,10 @@ fn is_markdown_heading(line: &str) -> bool {
 }
 
 fn is_html_heading(line: &str) -> bool {
-    let lower = line.trim_start().to_ascii_lowercase();
-    (1..=6).any(|level| lower.starts_with(&format!("<h{level}")))
+    matches!(
+        line.trim_start().as_bytes(),
+        [b'<', b'h' | b'H', b'1'..=b'6', ..]
+    )
 }
 
 #[cfg(test)]
@@ -510,6 +512,29 @@ mod tests {
             assert_eq!(&text[chunk.start_byte..chunk.end_byte], section);
         }
         assert_ne!(chunks[1].parent_key, chunks[2].parent_key);
+    }
+
+    #[test]
+    fn html_sections_follow_existing_heading_prefixes_without_rewriting_text() {
+        let sections = [
+            "Intro\n<h>\n<h0>\n<h7>\n<hé>\n<",
+            "<H1>Résumé</H1>",
+            "<h2 id='two'>Two</h2>",
+            "<H3>Three</H3>",
+            "<h4>Four</h4>",
+            "<H5>Five</H5>",
+            "<h6>Six</h6>\n<p>inline <h1> stays here</p>",
+            // The v2 contract matches a prefix, even without a tag delimiter.
+            "<h10>Legacy prefix",
+        ];
+        let text = sections.join("\n\u{2003}");
+        let page = document("files", &text, json!({"format": "html"}));
+        let chunks = chunk_document(&page);
+        assert_eq!(chunks.len(), sections.len());
+        for (chunk, expected) in chunks.iter().zip(sections) {
+            assert_eq!(chunk.content, expected);
+            assert_eq!(&text[chunk.start_byte..chunk.end_byte], expected);
+        }
     }
 
     #[test]
