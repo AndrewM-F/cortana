@@ -497,6 +497,44 @@ mod tests {
     }
 
     #[test]
+    fn html_headings_keep_search_hits_aligned_with_the_original_bytes() {
+        let text = "Résumé 📚\n  <H2 id='setup'>Setup</H2>\n<p>First</p>\n<h6>Notes</h6>\n最後";
+        let page = document(
+            "files",
+            text,
+            json!({"content_type": "Text/HTML; charset=utf-8"}),
+        );
+        let chunks = chunk_document(&page);
+        let expected = [
+            "Résumé 📚",
+            "<H2 id='setup'>Setup</H2>\n<p>First</p>",
+            "<h6>Notes</h6>\n最後",
+        ];
+        assert_eq!(chunks.len(), expected.len());
+        for (chunk, section) in chunks.iter().zip(expected) {
+            assert_eq!(chunk.strategy, ChunkStrategy::HtmlSection);
+            assert_eq!(chunk.content, section);
+            assert_eq!(&text[chunk.start_byte..chunk.end_byte], section);
+        }
+        assert_ne!(chunks[1].parent_key, chunks[2].parent_key);
+    }
+
+    #[test]
+    fn record_fields_keep_indented_continuations_with_their_label() {
+        let record = document(
+            "files",
+            "Name: Zoë\n  note: follow up\nStatus: ready",
+            json!({"record_type":"contact"}),
+        );
+        let chunks = chunk_document(&record);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].content, "Name: Zoë\n  note: follow up");
+        assert_eq!(chunks[1].content, "Status: ready");
+        assert_eq!(chunks[1].start_byte, "Name: Zoë\n  note: follow up\n".len());
+        assert_eq!(stats(&record).strategy, "structured_record");
+    }
+
+    #[test]
     fn markdown_sections_keep_parent_and_neighbors_stable() {
         let value = document(
             "drive",

@@ -271,15 +271,19 @@ mod tests {
         assert!(Format::Pdf.extract(&bytes).is_err());
     }
 
-    #[test]
-    fn reads_docx_sections_and_decodes_xml_text() {
+    fn docx(xml: &[u8]) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer
             .start_file("word/document.xml", SimpleFileOptions::default())
             .unwrap();
-        writer
-            .write_all(
-                br#"
+        writer.write_all(xml).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn reads_docx_sections_and_decodes_xml_text() {
+        let bytes = docx(
+            br#"
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     <w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>Workers &amp; queues</w:t></w:r></w:p>
@@ -287,11 +291,106 @@ mod tests {
     <w:sectPr/>
   </w:body>
 </w:document>"#,
-            )
-            .unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
+        );
         let result = Format::Docx.extract(&bytes).unwrap();
         assert_eq!(result.content, "Workers & queues\n\nReadiness");
         assert_eq!(result.metadata["sections"][1]["start_byte"], 18);
+    }
+
+    #[test]
+    fn utf16_docx_preserves_searchable_text_and_utf8_section_offsets() {
+        let xml = r#"<d:document xmlns:d="http://purl.oclc.org/ooxml/wordprocessingml/main">
+            <d:body>
+                <d:p><d:pPr><d:sectPr/></d:pPr>
+                    <d:r><d:t>Caf</d:t></d:r><d:r><d:t>é</d:t><d:tab/><d:t>📚</d:t></d:r>
+                </d:p>
+                <d:p><d:r><d:t>Next</d:t><d:br/><d:t>line</d:t></d:r></d:p>
+            </d:body>
+        </d:document>"#;
+        for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+            let bytes = std::iter::once(0xfeff)
+                .chain(xml.encode_utf16())
+                .flat_map(encode)
+                .collect::<Vec<_>>();
+            let format = Format::for_path(std::path::Path::new("plan.DoCx")).unwrap();
+            let result = format.extract(&docx(&bytes)).unwrap();
+            let first = "Café\t📚";
+            assert_eq!(result.content, format!("{first}\n\nNext\nline"));
+            let sections = &result.metadata["sections"];
+            assert_eq!(sections[0]["end_byte"], first.len());
+            assert_eq!(sections[1]["start_byte"], first.len() + 2);
+            assert_eq!(sections[1]["end_byte"], result.content.len());
+            assert_eq!(result.metadata["truncated"], false);
+        }
+    }
+
+    #[test]
+    fn malformed_docx_is_not_mistaken_for_a_textless_document() {
+        let empty = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+        let result = Format::Docx.extract(&docx(empty)).unwrap();
+        assert!(result.content.is_empty());
+        assert_eq!(result.metadata["no_text"], true);
+
+        for invalid in ["<document>", "<document><body/></document>"] {
+            assert!(Format::Docx.extract(&docx(invalid.as_bytes())).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_utf16_is_rejected_even_when_the_remaining_xml_is_valid() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>📚</w:t></w:r></w:p></w:body></w:document>"#;
+        let mut bytes = std::iter::once(0xfeff)
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        bytes.push(0x20);
+        assert!(Format::Docx.extract(&docx(&bytes)).is_err());
+
+        let unpaired = xml
+            .encode_utf16()
+            .filter(|unit| !(0xdc00..=0xdfff).contains(unit));
+        let bytes = std::iter::once(0xfeff)
+            .chain(unpaired)
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        assert!(Format::Docx.extract(&docx(&bytes)).is_err());
+    }
+
+    #[test]
+    fn docx_truncation_keeps_complete_characters_and_omits_later_sections() {
+        let prefix = "a".repeat(super::MAX_TEXT_BYTES - 1);
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>{prefix}📚</w:t></w:r></w:p>
+                <w:p><w:r><w:t>later</w:t></w:r></w:p>
+            </w:body>
+        </w:document>"#
+        );
+        let result = Format::Docx.extract(&docx(xml.as_bytes())).unwrap();
+        assert_eq!(result.metadata["truncated"], true);
+        assert_eq!(result.content.len(), prefix.len());
+        assert_eq!(result.content, prefix);
+        let sections = result.metadata["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["end_byte"], result.content.len());
+    }
+
+    #[test]
+    fn docx_at_the_section_limit_is_read_but_an_extra_section_is_rejected() {
+        let extract = |count| {
+            let paragraphs =
+                "<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>section</w:t></w:r></w:p>".repeat(count);
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{paragraphs}</w:body></w:document>"#
+            );
+            Format::Docx.extract(&docx(xml.as_bytes()))
+        };
+        let full = extract(super::MAX_SECTIONS).unwrap();
+        assert_eq!(
+            full.content,
+            vec!["section"; super::MAX_SECTIONS].join("\n\n")
+        );
+        assert!(extract(super::MAX_SECTIONS + 1).is_err());
     }
 }
