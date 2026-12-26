@@ -43,6 +43,37 @@ test('preserves directives, expression values, keys, templates and literal asset
   expect(module.actual).toEqual([repeated, repeated, { [repeated]: repeated }, repeated, 'string'])
 })
 
+test('an entry with only leaf imports uses constants without joining adjacent tokens', async () => {
+  const raw = JSON.stringify(repeated)
+  const code = [
+    '"use client";',
+    `function read(a){return${raw}in a}`,
+    `export const values=[read({[${raw}]:true}),typeof${raw},${raw}];`,
+  ].join('')
+  const result = poolChunkStrings(code, 'entry.mjs', {
+    imports: ['runtime'],
+    chunks: { runtime: { imports: [] } },
+  })
+  if (!result) throw new Error('expected pooled strings')
+  expect(result.code).toStartWith('"use client";\nconst ')
+  expect(result.map.sources).toEqual(['entry.mjs'])
+  const module = await import(
+    `data:text/javascript;base64,${Buffer.from(result.code).toString('base64')}`
+  )
+  expect(module.values).toEqual([true, 'string', repeated])
+})
+
+test('missing or non-leaf entry dependencies keep hoisted accessors', () => {
+  const raw = JSON.stringify(repeated)
+  const code = `export function get(){return[${raw},${raw},${raw}]}`
+  const fallback = poolChunkStrings(code, 'entry.mjs')
+  expect(fallback?.code).toContain('(){return ')
+  for (const chunks of [{}, { consumer: { imports: ['entry.mjs'] } }]) {
+    const result = poolChunkStrings(code, 'entry.mjs', { imports: ['consumer'], chunks })
+    expect(result?.code).toBe(fallback?.code)
+  }
+})
+
 test('uses hoisted accessors when an export is called before its module evaluates', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cortana-bundle-cycle-'))
   const raw = JSON.stringify(repeated)
