@@ -1,5 +1,5 @@
 import { isActionDisabled } from '../test/actionState'
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { createSignal, flush } from 'solid-js'
 import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import { act } from '../test/act'
@@ -318,6 +318,32 @@ test('shadcn workspace names revoked, loading, and malformed-content states with
   expect(await screen.findByText(malformed.content)).toBeTruthy()
   expect(document.querySelector('.canonical-content script')).toBeNull()
 })
+test('refreshing document metadata leaves unchanged text intact until the content changes', async () => {
+  const content = 'Opening paragraph\n\nClosing paragraph'
+  const [current, setCurrent] = createSignal({ ...canonicalDocument, content })
+  render(() => <Workspace {...props} document={current()} />)
+  await screen.findByText('Opening paragraph')
+  let splits = 0
+  const original = String.prototype.split
+  const spy = spyOn(String.prototype, 'split').mockImplementation(function (this: string, ...args) {
+    if (String(this) === content) splits++
+    return Reflect.apply(original, this, args)
+  })
+  try {
+    setCurrent({ ...current(), title: 'Edited title' })
+    flush()
+  } finally {
+    spy.mockRestore()
+  }
+  expect(screen.getByRole('heading', { name: 'Edited title' })).toBeTruthy()
+  expect(screen.getByText('Closing paragraph')).toBeTruthy()
+  expect(splits).toBe(0)
+  setCurrent({ ...current(), content: 'Revised paragraph' })
+  flush()
+  expect(screen.getByText('Revised paragraph')).toBeTruthy()
+  expect(screen.queryByText('Closing paragraph')).toBeNull()
+})
+
 test('switching evidence reuses paragraph elements and updates repeated and shorter text', async () => {
   const [selected, setSelected] = createSignal(0)
   const evidence = [
