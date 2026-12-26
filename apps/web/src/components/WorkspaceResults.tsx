@@ -10,6 +10,7 @@ import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { Heading, Text } from '@adea-ai/ui/components/ui/typography'
 import { createMemo, For, Show } from 'solid-js'
 import { answerRetrievalStatus } from '../answerRetrievalStatus'
+import { memoryDescription } from '../context'
 import { codeRevisionLabel } from '../codeEvidence'
 import type { AnswerResponse, Evidence, ReflectResponse } from '../types'
 import { AppIcon } from './AppIcon'
@@ -229,12 +230,7 @@ export function AnswerView(props: {
                   </Heading>
                   <Text>{memory.content}</Text>
                   <Text variant="caption" tone="muted">
-                    {memory.content_type ?? memory.kind} · {memory.retention_tier ?? 'durable'} ·{' '}
-                    {memory.scope ?? 'workspace'} · {memory.project} · confidence{' '}
-                    {memory.confidence.toFixed(2)}
-                    {memory.valid_until
-                      ? ` · expires ${new Date(memory.valid_until).toLocaleDateString()}`
-                      : ''}
+                    {memoryDescription(memory)}
                   </Text>
                 </article>
               )}

@@ -1,4 +1,4 @@
-import type { Evidence } from './types'
+import type { AgentMemory, Evidence } from './types'
 
 export function estimateTokens(value: string): number {
   return Math.max(1, Math.ceil(value.length / 4))
@@ -20,4 +20,8 @@ export function buildAgentContext(query: string, evidence: Evidence[]): string {
     '',
     ...sources,
   ].join('\n\n')
+}
+
+export function memoryDescription(memory: AgentMemory) {
+  return `${memory.content_type ?? memory.kind} · ${memory.retention_tier ?? 'durable'} · ${memory.scope ?? 'workspace'} · ${memory.project} · confidence ${memory.confidence.toFixed(2)}${memory.valid_until ? ` · expires ${new Date(memory.valid_until).toLocaleDateString()}` : ''}`
 }

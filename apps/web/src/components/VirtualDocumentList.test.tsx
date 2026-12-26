@@ -550,3 +550,42 @@ test('pressing the open document again reopens it, and only it is current', () =
   fireEvent.keyDown(list, { key: 'ArrowDown' })
   expect(other.hasAttribute('aria-current')).toBe(false)
 })
+
+test('pixel scrolling only reslices the documents when the virtual window moves', async () => {
+  let slices = 0
+  const all = Array.from({ length: 100 }, (_, index) => ({
+    ...firstDocumentsPage.documents[0],
+    id: `pixel-${index}`,
+  }))
+  const documents = new Proxy(all, {
+    get(target, key, receiver) {
+      if (key === 'slice') slices++
+      return Reflect.get(target, key, receiver)
+    },
+  })
+  render(() => (
+    <VirtualDocumentList
+      documents={documents}
+      selectedDocument=""
+      loading={false}
+      hasMore={false}
+      onSelect={() => {}}
+      onLoadMore={() => {}}
+    />
+  ))
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  const scroll = async (top: number) => {
+    list.scrollTop = top
+    fireEvent.scroll(list)
+    await new Promise((resolve) => window.requestAnimationFrame(resolve))
+    flush()
+  }
+  await scroll(1)
+  const initial = slices
+  await scroll(2)
+  expect(slices).toBe(initial)
+  await scroll(700)
+  expect(slices).toBeGreaterThan(initial)
+  expect(optionFor('pixel-25')).toBeTruthy()
+  expect(optionFor('pixel-0')).toBeNull()
+})

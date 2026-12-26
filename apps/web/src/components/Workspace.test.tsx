@@ -1059,6 +1059,7 @@ test('answer notes use a shared Card summary and keep the memory block a labelle
             project: 'work',
             title: 'Rollback owner',
             content: 'Sam owns rollback.',
+            valid_until: '2026-09-01T00:00:00Z',
             confidence: 1,
             importance: 1,
             updated_at: '2026-07-01T00:00:00Z',
@@ -1083,7 +1084,12 @@ test('answer notes use a shared Card summary and keep the memory block a labelle
   expect(summary?.querySelectorAll('p').length).toBe(2)
   const memory = screen.getByRole('region', { name: 'Native agent memory' })
   expect(memory.getAttribute('data-slot')).toBe('card')
-  expect(memory.querySelectorAll('article').length).toBe(2)
+  const entries = memory.querySelectorAll('article')
+  expect(entries).toHaveLength(2)
+  expect(entries[0].textContent).toContain(
+    `fact · durable · workspace · work · confidence 1.00 · expires ${new Date('2026-09-01T00:00:00Z').toLocaleDateString()}`
+  )
+  expect(entries[1].textContent).toEndWith('fact · durable · workspace · work · confidence 1.00')
   // A configured model can fall back to extractive answers, so the note must not
   // imply that the model is unconfigured.
   expect(screen.getByText('Extracted from the cited passages.').textContent).not.toContain(
