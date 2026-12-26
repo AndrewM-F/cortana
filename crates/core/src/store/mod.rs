@@ -1692,33 +1692,41 @@ fn reconstruct_chunk_rows(rows: &mut rusqlite::Rows<'_>, maximum: usize) -> Resu
         let chunk_bytes = row.get::<_, Vec<u8>>(0)?;
         let original_bytes = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
         let chunk = bounded_utf8_bytes(chunk_bytes, maximum.saturating_add(512));
-        append_reconstructed_chunk(&mut content, &chunk);
-        if content.len() > maximum || original_bytes > maximum.saturating_add(512) {
-            content.truncate(previous_char_boundary(&content, maximum));
+        if append_reconstructed_chunk(&mut content, &chunk, maximum)
+            || original_bytes > maximum.saturating_add(512)
+        {
             return Ok((content, true));
         }
     }
     Ok((content, false))
 }
 
-fn append_reconstructed_chunk(content: &mut String, chunk: &str) {
-    if content.is_empty() {
-        content.push_str(chunk);
-        return;
-    }
-    let maximum = content.len().min(chunk.len()).min(512);
-    let overlap = (1..=maximum)
-        .rev()
-        .find(|size| {
-            content.is_char_boundary(content.len() - size)
-                && chunk.is_char_boundary(*size)
-                && content[content.len() - size..] == chunk[..*size]
-        })
+// Return whether any bytes were omitted, including part of a separator.
+fn append_reconstructed_chunk(content: &mut String, chunk: &str, maximum: usize) -> bool {
+    let Some(last) = content.chars().next_back() else {
+        return append_bounded(content, chunk, maximum);
+    };
+    // A matching prefix must end with the final character of the previous chunk.
+    let window = previous_char_boundary(chunk, content.len().min(512));
+    let overlap = chunk[..window]
+        .rmatch_indices(last)
+        .map(|(start, matched)| start + matched.len())
+        .find(|&end| content.ends_with(&chunk[..end]))
         .unwrap_or_default();
-    if overlap == 0 {
-        content.push_str("\n\n");
+    if overlap == 0 && append_bounded(content, "\n\n", maximum) {
+        return true;
     }
-    content.push_str(&chunk[overlap..]);
+    append_bounded(content, &chunk[overlap..], maximum)
+}
+
+fn append_bounded(content: &mut String, suffix: &str, maximum: usize) -> bool {
+    let remaining = maximum.saturating_sub(content.len());
+    let end = previous_char_boundary(suffix, remaining);
+    if end < suffix.len() {
+        content.reserve_exact(end);
+    }
+    content.push_str(&suffix[..end]);
+    end < suffix.len()
 }
 
 fn bounded_utf8_bytes(mut content: Vec<u8>, maximum: usize) -> String {

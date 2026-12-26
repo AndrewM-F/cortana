@@ -357,17 +357,18 @@ impl Store {
             .iter()
             .map(|id| Some(id.as_str()))
             .chain([CodeBranch::name(branch)]);
-        let rows = statement.query_map(params_from_iter(arguments), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
+        let mut rows = statement.query(params_from_iter(arguments))?;
         let mut expanded = HashMap::<String, String>::new();
         let mut complete = HashSet::<String>::new();
-        for row in rows {
-            let (seed_id, content, acl_json) = row?;
+        while let Some(row) = rows.next()? {
+            let seed_id = row.get::<_, String>(0)?;
+            // Borrow even large passages. Let get report the original column-specific
+            // error for malformed text, including rows past the display budget.
+            let content = match row.get_ref(1)?.as_str() {
+                Ok(text) => text,
+                Err(_) => &row.get::<_, String>(1)?,
+            };
+            let acl_json = row.get::<_, String>(2)?;
             if complete.contains(&seed_id) {
                 continue;
             }
@@ -377,9 +378,7 @@ impl Store {
                 continue;
             }
             let value = expanded.entry(seed_id.clone()).or_default();
-            append_reconstructed_chunk(value, &content);
-            if value.len() > maximum {
-                value.truncate(previous_char_boundary(value, maximum));
+            if append_reconstructed_chunk(value, content, maximum) {
                 complete.insert(seed_id);
             }
         }
