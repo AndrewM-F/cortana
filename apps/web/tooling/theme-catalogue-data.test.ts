@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { transformThemeModule, unpackSyntax } from './theme-catalogue-data'
+import { expandPalette, transformThemeModule, unpackSyntax } from './theme-catalogue-data'
 
 const uiPackage = fileURLToPath(import.meta.resolve('@adea-ai/ui/package.json'))
 const themesDir = join(
@@ -16,10 +16,11 @@ const palette = (packed: string) => packed
 
 function evaluate(code: string): Theme {
   const body = code.replace(/^import .*$/gm, '').replace('export default', 'return')
-  return new Function('unpackThemeColors', 'unpackAnsi', 'unpackSyntax', body)(
+  return new Function('unpackThemeColors', 'unpackAnsi', 'unpackSyntax', 'expandPalette', body)(
     palette,
     palette,
-    unpackSyntax
+    unpackSyntax,
+    expandPalette
   ) as Theme
 }
 
@@ -36,6 +37,21 @@ test('every generated theme keeps its colours, names and credit', async () => {
     const compact = evaluate(transformed)
     expect(compact).toEqual({ ...data, provenance: { project, url, license } })
     expect(Object.keys(compact['syntax'] ?? {})).toEqual(Object.keys(data['syntax'] ?? {}))
+  }
+})
+
+test('packs only palettes that round-trip with identical decimal text', async () => {
+  const source = await readFile(join(themesDir, 'nord.js'), 'utf8')
+  expect(transformThemeModule(source)).toContain('colors: unpackThemeColors(expandPalette(')
+  for (const replacement of ['0.32441', '0.32440']) {
+    const changed = source.replace(
+      /unpackThemeColors\("[\d.]+ /,
+      `unpackThemeColors("${replacement} `
+    )
+    const transformed = transformThemeModule(changed)
+    if (!transformed) throw new Error('expected Nord to transform')
+    expect(transformed).toContain(`colors: unpackThemeColors("${replacement} `)
+    expect(evaluate(transformed)['colors']).toBe(evaluate(changed)['colors'])
   }
 })
 

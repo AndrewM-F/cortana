@@ -65,6 +65,42 @@ function packSyntax(syntax: Record<string, string>): string | null {
   return colours.map((colour) => colour.slice(1)).join('')
 }
 
+// Generated OKLCH roles repeat the decimal points, leading zeroes and separators.
+// Pack lightness, chroma and hue in 5, 4 and 5 digits respectively. Only emit
+// this form when decoding restores every character of the original palette.
+function paletteSource(value: string) {
+  const roles = value.split('|')
+  const packed = roles
+    .map((role) => {
+      const [lightness, chroma, hue] = role.split(' ').map(Number)
+      return [
+        String(Math.round(lightness * 10000)).padStart(5, '0'),
+        String(Math.round(chroma * 10000)).padStart(4, '0'),
+        String(Math.round(hue * 100)).padStart(5, '0'),
+      ].join('')
+    })
+    .join('')
+  if (
+    !/^\d+$/.test(packed) ||
+    packed.length !== roles.length * 14 ||
+    expandPalette(packed) !== value
+  ) {
+    return JSON.stringify(value)
+  }
+  return `expandPalette('${packed}')`
+}
+
+export function expandPalette(packed: string) {
+  const roles: string[] = []
+  for (let i = 0; i < packed.length; i += 14) {
+    const lightness = Number(packed.slice(i, i + 5)) / 10000
+    const chroma = Number(packed.slice(i + 5, i + 9)) / 10000
+    const hue = Number(packed.slice(i + 9, i + 14)) / 100
+    roles.push(`${lightness} ${chroma} ${hue}`)
+  }
+  return roles.join('|')
+}
+
 export function transformThemeModule(code: string): string | null {
   const paletteImport = PALETTE_IMPORT.exec(code)?.[0]
   const literal = THEME_LITERAL.exec(code)?.[1]
@@ -78,14 +114,14 @@ export function transformThemeModule(code: string): string | null {
 
   const fields = Object.entries({ ...data, provenance: credit }).map(([key, value]) => {
     const source = JSON.stringify(value)
-    if (key === 'colors') return `colors: unpackThemeColors(${source})`
-    if (key === 'ansi') return `ansi: unpackAnsi(${source})`
+    if (key === 'colors') return `colors: unpackThemeColors(${paletteSource(theme.colors)})`
+    if (key === 'ansi') return `ansi: unpackAnsi(${paletteSource(theme.ansi)})`
     const syntax = key === 'syntax' && theme.syntax ? packSyntax(theme.syntax) : null
     return syntax ? `syntax: unpackSyntax('${syntax}')` : `${JSON.stringify(key)}: ${source}`
   })
   return [
     paletteImport,
-    `import { unpackSyntax } from '${THEME_SYNTAX_UNPACKER}';`,
+    `import { expandPalette, unpackSyntax } from '${THEME_SYNTAX_UNPACKER}';`,
     `export default { ${fields.join(', ')} };`,
     '',
   ].join('\n')
@@ -114,6 +150,7 @@ export function themeCatalogueData(): Plugin {
       if (id !== '\0' + THEME_SYNTAX_UNPACKER) return
       return `
         const SYNTAX_KEYS = ${JSON.stringify(SYNTAX_KEYS.join())}.split(',');
+        export ${expandPalette.toString()}
         export ${unpackSyntax.toString()}
       `
     },
