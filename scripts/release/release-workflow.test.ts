@@ -8,6 +8,8 @@ const versionGuardWorkflow = read(
   'tests/fixtures/retired-github-workflows/release-version-guard.yml'
 )
 const releaseConfig = JSON.parse(read('apps/desktop-electrobun/release-config.json'))
+const releasePolicy = (name) =>
+  JSON.parse(read(`apps/desktop-electrobun/release-policy/${name}.json`))
 function job(source, id) {
   const start = source.indexOf(`\n  ${id}:`)
   assert.notEqual(start, -1, `missing job ${id}`)
@@ -90,6 +92,22 @@ test('the Windows daily publishes the standalone Setup EXE beside the Setup ZIP,
     assert.deepEqual(releaseConfig.descriptors[name].allowedPayloads, [archive])
   for (const descriptor of Object.values(releaseConfig.descriptors))
     assert.ok(!descriptor.allowedPayloads.some((name) => name.endsWith('-Setup.exe')))
+})
+
+test('the staged download list and WinGet plan use the public installers', () => {
+  const packages = releasePolicy('package-channels')
+  const catalog = releasePolicy('stable-catalog')
+  const rollout = releasePolicy('channel-rollout')
+  for (const { artifact } of packages.downloads)
+    assert.ok(releaseConfig.dailyRequiredDownloadAssets.includes(artifact), artifact)
+  assert.equal(rollout.windowsQualification.mirror.toLowerCase(), 'andrewm-f/cortana')
+  const installer = packages.downloads.find(({ platform }) => platform === 'windows-x64').artifact
+  assert.match(installer, /-Setup\.exe$/)
+  assert.equal(packages.channels.winget.artifact, installer)
+  assert.equal(catalog.winget.artifact, installer)
+  assert.equal(rollout.channels.find(({ id }) => id === 'winget').asset, installer)
+  for (const option of ['nestedInstaller', 'silent', 'silentWithProgress'])
+    assert.ok(!(option in packages.channels.winget))
 })
 
 test('the generic release updater can advance both Bun workspace versions', () => {
