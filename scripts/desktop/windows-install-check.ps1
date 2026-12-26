@@ -176,18 +176,18 @@ function Test-Tree([string]$Version) {
   $found = @{}
   $required = if ($HostedNativePreview) { $sidecars } else { $sidecars + $cefFiles }
   foreach ($name in $required) { $found[$name] = [bool](Find-One $installRoot $name) }
-  $version = Get-InstalledVersion
+  $installedVersion = Get-InstalledVersion
   $shortcuts = @(
     (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$AppName.lnk"),
     (Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk")
   ) | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { $_.Replace($env:APPDATA, '%APPDATA%').Replace($env:USERPROFILE, '%USERPROFILE%') }
   $missing = @($found.Keys | Where-Object { -not $found[$_] })
   $ok = (Test-Path -LiteralPath $installRoot) -and $launcher -and $missing.Count -eq 0 -and
-    ((-not $Version) -or $version -ceq $Version)
+    ((-not $Version) -or $installedVersion -ceq $Version)
   $launcherPath = $null
   if ($launcher) { $launcherPath = $launcher.FullName.Replace($env:LOCALAPPDATA, '%LOCALAPPDATA%') }
   return @{ ok = [bool]$ok; installRoot = "%LOCALAPPDATA%\$Identifier"; launcher = $launcherPath
-    version = $version; expectVersion = $Version; missing = $missing; files = $found; shortcuts = @($shortcuts) }
+    version = $installedVersion; expectVersion = $Version; missing = $missing; files = $found; shortcuts = @($shortcuts) }
 }
 
 function Invoke-Launch([string]$Version) {

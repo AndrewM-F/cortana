@@ -53,6 +53,7 @@ test('an Actions-only checkout contains exactly five dispatch-only read-only pro
   assert.deepEqual(readdirSync(new URL('.github/workflows/', root)).toSorted(), [
     'desktop-release.yml',
     'intel-updater.yml',
+    'windows-installer.yml',
   ])
   const workflow = Bun.YAML.parse(read('.github/workflows/desktop-release.yml'))
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch'])
@@ -143,4 +144,30 @@ test('Intel acceptance is manual, isolated from publishing and pinned to a frame
   assert.equal(job.environment, undefined)
   assert.match(job.env.FRAMEWORK_REV, /^[a-f0-9]{40}$/)
   assert.doesNotMatch(text, /secrets\.|id-token:|contents: write/)
+})
+
+test('the Windows upgrade check only exercises pinned public installers on disposable runners', () => {
+  const text = read('.github/workflows/windows-installer.yml')
+  const workflow = Bun.YAML.parse(text)
+  assert.deepEqual(workflow.on, { workflow_dispatch: null })
+  assert.deepEqual(workflow.permissions, { contents: 'read' })
+  assert.deepEqual(Object.keys(workflow.jobs), ['direct', 'winget'])
+  for (const job of Object.values(workflow.jobs)) {
+    assert.equal(job['runs-on'], 'windows-2025')
+    assert.equal(
+      job.if,
+      "github.repository == 'AndrewM-F/cortana' && github.ref == 'refs/heads/main'"
+    )
+    assert.equal(job.permissions, undefined)
+    assert.equal(job.environment, undefined)
+  }
+  assert.deepEqual(workflow.jobs.direct.strategy.matrix.format, ['exe', 'zip'])
+  assert.equal(text.match(/[a-f0-9]{64}/g)?.length, 4)
+  assert.match(
+    text,
+    /Get-FileHash .*SHA256[\s\S]*windows-install-check\.ps1 -Step all -HostedNativePreview/
+  )
+  assert.match(text, /install,launch,upgrade,launch,verify-data,uninstall/)
+  assert.match(text, /windows-channels .* run v0\.96\.5 .* --previous v0\.96\.4/)
+  assert.doesNotMatch(text, /secrets\.|id-token:|contents: write|upload-artifact|--execute/)
 })
