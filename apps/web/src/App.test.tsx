@@ -1773,6 +1773,57 @@ test('a cited document that cannot be read says so where it was opened, and can 
   expect(workspace.queryByText(/Document read failed/)).toBeNull()
 })
 
+async function highlightPlaybook() {
+  const pending = deferred<BrainDocument>()
+  const reads: string[] = []
+  state.getDocument = (id) => {
+    reads.push(id)
+    return reads.length === 1 ? pending.promise : Promise.resolve(canonicalDocument)
+  }
+  render(() => <App />)
+  const row = await screen.findByRole('option', { name: /Deployment playbook/ })
+  const list = screen.getByRole('listbox', { name: 'Documents' })
+  await act(() => list.focus())
+  fireEvent.keyDown(list, { key: 'ArrowDown' })
+  expect(list.getAttribute('aria-activedescendant')).toBe(row.id)
+  expect(reads).toEqual([canonicalDocument.id])
+  expect(screen.getByText('Choose a document')).toBeTruthy()
+  return { list, pending, reads }
+}
+
+test('a failed keyboard prefetch stays silent and Enter starts a fresh document read', async () => {
+  const { list, pending, reads } = await highlightPlaybook()
+  await act(async () => {
+    pending.reject(new Error('Document read failed (502)'))
+    await pending.promise.catch(() => {})
+  })
+  expect(screen.queryByText(/Document read failed/)).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
+  expect(document.activeElement === list).toBe(true)
+
+  fireEvent.keyDown(list, { key: 'Enter' })
+  expect(reads).toEqual([canonicalDocument.id, canonicalDocument.id])
+  await screen.findByRole('heading', { name: 'Deployment playbook', level: 1 })
+})
+
+test('Enter joins a pending keyboard prefetch and exposes a retry if it fails', async () => {
+  const { list, pending, reads } = await highlightPlaybook()
+  fireEvent.keyDown(list, { key: 'Enter' })
+  await screen.findByText('Opening document')
+  expect(reads).toEqual([canonicalDocument.id])
+
+  await act(async () => {
+    pending.reject(new Error('Document read failed (502)'))
+    await pending.promise.catch(() => {})
+  })
+  const workspace = within(screen.getByRole('region', { name: 'Knowledge workspace' }))
+  await workspace.findByText(/Document read failed \(502\)/)
+  fireEvent.click(workspace.getByRole('button', { name: 'Try again' }))
+  await workspace.findByRole('heading', { name: 'Deployment playbook', level: 1 })
+  expect(workspace.queryByText(/Document read failed/)).toBeNull()
+  expect(reads).toEqual([canonicalDocument.id, canonicalDocument.id])
+})
+
 test('one unreadable document leaves the document list in place', async () => {
   state.getDocument = () => Promise.reject(new Error('Document read failed (502)'))
   render(() => <App />)
