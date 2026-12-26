@@ -1,7 +1,7 @@
 import { ApplicationHelp, type HelpLink, type HelpShortcut } from '@adea-ai/app-framework/app-help'
 import { createMemo } from 'solid-js'
 
-import { PROJECT_URL } from '../lib/project'
+import { PROJECT_URL, PUBLIC_RELEASES_URL } from '../lib/project'
 import { shortcutLabel } from '../shortcuts'
 
 export type HelpCenterDialogProps = {
@@ -38,7 +38,7 @@ const PROJECT_LINKS: readonly HelpLink[] = [
   {
     label: 'Release notes',
     description: 'What changed in every shipped version.',
-    url: 'https://gitlab.com/adea-ai/ade/cortana/-/releases',
+    url: PUBLIC_RELEASES_URL,
   },
 ]
 
