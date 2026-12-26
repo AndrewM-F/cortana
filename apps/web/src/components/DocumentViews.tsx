@@ -1,7 +1,7 @@
 import { ListRow } from '@adea-ai/ui/components/composites/list-row'
 import { createToastNotice } from '@adea-ai/ui/lib/toast-notice'
 import { BookOpen, FileText, Link2, Network, Star } from '@lucide/solid'
-import { createEffect, createSignal, For, Loading, Show, lazy } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, Loading, Show, lazy } from 'solid-js'
 import type { JSX } from '@solidjs/web'
 import {
   Accordion,
@@ -127,6 +127,8 @@ export function BrainDocumentView(props: {
     { defer: true }
   )
 
+  // Revalidation can replace the document object without changing its text.
+  const content = createMemo(() => props.document.content)
   const metadata = () => Object.entries(props.document.metadata).slice(0, 24)
   const copyDocumentValue = async (value: string, success: string) => {
     setCopyStatus('')
@@ -199,7 +201,7 @@ export function BrainDocumentView(props: {
           </div>
           <Separator class="my-6" />
           <div class="canonical-content">
-            <For each={props.document.content.split(/\n{2,}/)}>
+            <For each={content().split(/\n{2,}/)}>
               {(paragraph) => <Text dir="auto">{paragraph}</Text>}
             </For>
           </div>
