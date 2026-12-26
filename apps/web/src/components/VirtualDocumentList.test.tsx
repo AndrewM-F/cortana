@@ -1,5 +1,5 @@
 import { createSignal, flush } from 'solid-js'
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, jest, test } from 'bun:test'
 import { cleanup, fireEvent, render, screen, waitFor } from '../test/render'
 import { VirtualDocumentList } from './VirtualDocumentList'
 import { firstDocumentsPage } from '../test/fixtures'
@@ -47,6 +47,38 @@ test('keyboard navigation visibly follows the active option without committing s
   expect(opened).toBe('')
   fireEvent.keyDown(list, { key: 'Enter' })
   expect(opened).toBe(documents[1].id)
+})
+
+test('a pointer sweep warms only the last row and unmount cancels a pending read', () => {
+  jest.useFakeTimers()
+  try {
+    const documents = firstDocumentsPage.documents
+    const warmed: string[] = []
+    const view = render(() => (
+      <VirtualDocumentList
+        documents={documents}
+        selectedDocument=""
+        loading={false}
+        hasMore={false}
+        onSelect={() => {}}
+        onPrefetch={(id) => warmed.push(id)}
+        onLoadMore={() => {}}
+      />
+    ))
+    const [first, second] = screen.getAllByRole('option')
+    fireEvent.mouseEnter(first)
+    fireEvent.mouseEnter(second)
+    expect(warmed).toEqual([])
+    jest.advanceTimersByTime(200)
+    expect(warmed).toEqual([documents[1].id])
+
+    fireEvent.mouseEnter(first)
+    view.unmount()
+    jest.advanceTimersByTime(200)
+    expect(warmed).toEqual([documents[1].id])
+  } finally {
+    jest.useRealTimers()
+  }
 })
 
 test('rows loaded after mount are measured and observed before virtualizing their height', async () => {
