@@ -223,6 +223,7 @@ try {
     const updater = await createDesktopUpdater({
       release: preparedUpdateStartup.release,
       repository: preparedUpdateStartup.release.repository,
+      releasesUrl: 'https://github.com/AndrewM-F/cortana/releases',
       renderer: appRenderer(),
       entryDirectory: import.meta.dir,
       dataDirectory,
