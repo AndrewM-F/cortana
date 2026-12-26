@@ -204,29 +204,14 @@ rules, so a paid plan is not required:
 - **Files:** `file-policy` rejects tracked files over 5 MB and secret-looking names. Add `files` to
   `ADEA_REPO_SHAPE_SKIP` only for a repository whose large files are the product.
 
-Run `scripts/preflight` before `but push` to catch these locally. `scripts/doctor` checks the
-local Git, GitButler and glab setup; `scripts/sync-repos` pulls clean checkouts and repairs broken
-GitButler workspaces without touching dirty or unpushed work. `scripts/install-hooks` installs the
+Run `scripts/preflight` before pushing to catch these locally. `scripts/doctor` checks the
+local development setup; `scripts/sync-repos` helps maintain local checkouts without touching
+dirty or unpushed work. `scripts/install-hooks` installs the
 same commit-msg and pre-push checks in the global hooks directory (it backs up existing hooks).
 The template repository's new-project script creates a project from the template and prints its
 settings-registry entry.
 
 <!-- adea-agent-config:policy:end -->
-
-## Version control
-
-- Use GitButler (`but`) for every version-control write: branching, committing,
-  pushing, pulling and merge requests. Don't run `git checkout`, `git switch`,
-  `git stash`, `git commit`, `git push`, `git pull` or `git rebase`.
-- Work in the repository's main checkout. Run parallel work as separate
-  GitButler branches and dependent work as stacked branches. Don't create git
-  worktrees unless the maintainer asks for one.
-- Before the first `but push` or `but pr new` on a branch, check its upstream
-  with `git rev-parse --abbrev-ref <branch>@{upstream}`. If it names the default
-  branch (for example `origin/main`), run `git branch --unset-upstream <branch>`
-  first so the push creates `origin/<branch>`.
-- Leave uncommitted changes you didn't make alone, and don't edit the same
-  files until you know whose they are.
 
 <!-- adea-agent-config:shared:start -->
 
@@ -243,18 +228,25 @@ When you work in an adea-ai repository:
 
 - Use the repository's GitLab pipelines and the shared GitLab templates as the source of truth
   for CI and release automation. Do not use old provider configs or docs from repository history.
-- Use `but` for every version-control write. Never run `git commit`, `git push`, `git checkout`,
-  `git stash` or `git rebase`, and never create a worktree without the maintainer's approval.
-- Treat another agent's uncommitted files and applied branches as theirs. Do not stash, restore,
-  unapply, reset or force-push them. If a commit is blocked by their conflict, stop and report the
-  branch name and SHA instead of resolving it for them.
-- Commit only the files you changed, by explicit file ID from `but diff`. Keep small chores on the
-  draft `chore/batch` MR rather than opening one MR per fix.
-- Run `mise run preflight` before pushing. A GitButler workspace commit is synthetic and is ignored
-  by the identity check; pass `--head <branch>` when you need to check a specific stack.
+- Use the version-control workflow appropriate to your development environment. In an existing
+  configured GitButler workspace, use GitButler and follow host-specific instructions. In an
+  isolated cloud or ordinary Git checkout, standard Git, glab, or authorized GitLab interfaces are
+  valid; do not install GitButler solely to make repository changes. Preserve other people's
+  changes and branches, commit only intended work, verify the target before pushing, and do not
+  push directly to the default branch. Keep all normal preflight, review, CI and approval checks.
+  Keep small chores on the draft `chore/batch` MR rather than opening one MR per fix.
+- Run `mise run preflight` before pushing; pass `--head <branch>` when checking a specific branch.
 - Never delete or rewrite documentation in a code repository while its destination in
   `adea-ai/misc/docs` is still an unmerged MR. Create the docs pages, pass `bun run lint` and
   `bun run build`, then open the source-repo cleanup separately.
+- Shared contracts: when you change a domain term, type or rule, carry it through persistence,
+  backend, contracts, APIs, SDKs, clients, tests and docs in the same batch. Leave no permanent
+  alias or second copy of a feature. An adapter kept for stored data or released clients names its
+  owner and what must be true to remove it.
+- Reused code: before copying or adapting code from another project, follow
+  <https://adea.dev/docs/handbook/reusing-code/>. Pin the commit and path, check the license of each
+  file, and record it in `NOTICE`. Do not copy AGPL, GPL or source-available code without the
+  maintainer's written approval. Upstream names stay in adapters and notices.
 - Backend code (Effect): before adding a contract, service or helper, search for the canonical one
   and reuse its owner module. Declare dependencies and expected failures, follow the lifecycle
   patterns in <https://adea.dev/docs/handbook/backend-checks/>, and run `mise run backend-check`
