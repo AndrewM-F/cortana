@@ -1232,9 +1232,31 @@ fn document_browser_summarizes_only_visible_page_rows() {
                 .all(|value| !value.starts_with("hidden-body-"))
         );
         assert!(!values.iter().any(|value| value == "lookahead-body"));
-        assert!(values.iter().any(|value| value == "Å🙂\0after"));
+        assert_eq!(
+            values
+                .iter()
+                .filter(|value| *value == &direct.content)
+                .count(),
+            1
+        );
         assert!(values.iter().any(|value| value == "naïve\0tail"));
         assert!(values.iter().any(|value| value == "🌟β"));
+    }
+
+    for expected in &first.documents {
+        observed.lock().expect("length observations").clear();
+        let summary = store
+            .document_summary_scoped(&expected.id, &["work".into()])
+            .expect("read indexed summary")
+            .expect("visible summary");
+        assert_eq!(summary.content_chars, expected.content_chars);
+        assert_eq!(summary.chunk_count, expected.chunk_count);
+        let values = observed.lock().expect("length observations");
+        if expected.source_id == direct.source_id {
+            assert_eq!(values.as_slice(), std::slice::from_ref(&direct.content));
+        } else {
+            assert_eq!(values.len(), 3);
+        }
     }
 
     observed.lock().expect("length observations").clear();

@@ -644,9 +644,9 @@ impl Store {
             "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,d.acl_json,
                     d.content_hash,
                     (SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id),
-                    CASE WHEN length(d.content)>0 THEN length(d.content)
-                         ELSE COALESCE((SELECT SUM(length(c.content)) FROM chunks c
-                                        WHERE c.document_id=d.id),0) END
+                    COALESCE(NULLIF(length(d.content),0),
+                             (SELECT SUM(length(c.content)) FROM chunks c
+                              WHERE c.document_id=d.id),0)
              FROM documents d
              WHERE d.id IN ({placeholders})
              ORDER BY d.updated_at DESC,d.id DESC"
@@ -704,35 +704,33 @@ impl Store {
     ) -> Result<Option<DocumentSummary>> {
         let connection = self.reader();
         let record = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT d.id,d.source,d.source_id,d.title,d.uri,d.updated_at,d.project,
                         d.acl_json,d.content_hash,
                         (SELECT COUNT(*) FROM chunks c WHERE c.document_id=d.id),
-                        CASE WHEN length(d.content)>0 THEN length(d.content)
-                             ELSE COALESCE((SELECT SUM(length(c.content))
-                                            FROM chunks c WHERE c.document_id=d.id),0) END
+                        COALESCE(NULLIF(length(d.content),0),
+                                 (SELECT SUM(length(c.content)) FROM chunks c
+                                  WHERE c.document_id=d.id),0)
                  FROM documents d WHERE d.id=?1",
-                [id],
-                |row| {
-                    let Some(acl) = readable_acl(row.get_ref(7)?.as_str()?, id) else {
-                        return Ok(None);
-                    };
-                    Ok(Some(DocumentSummary {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        source_id: row.get(2)?,
-                        title: row.get(3)?,
-                        uri: row.get(4)?,
-                        updated_at: row.get(5)?,
-                        project: row.get(6)?,
-                        chunk_count: usize::try_from(row.get::<_, i64>(9)?).unwrap_or(usize::MAX),
-                        content_chars: usize::try_from(row.get::<_, i64>(10)?)
-                            .unwrap_or(usize::MAX),
-                        acl,
-                        content_revision: row.get(8)?,
-                    }))
-                },
-            )
+            )?
+            .query_row([id], |row| {
+                let Some(acl) = readable_acl(row.get_ref(7)?.as_str()?, id) else {
+                    return Ok(None);
+                };
+                Ok(Some(DocumentSummary {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    source_id: row.get(2)?,
+                    title: row.get(3)?,
+                    uri: row.get(4)?,
+                    updated_at: row.get(5)?,
+                    project: row.get(6)?,
+                    chunk_count: usize::try_from(row.get::<_, i64>(9)?).unwrap_or(usize::MAX),
+                    content_chars: usize::try_from(row.get::<_, i64>(10)?).unwrap_or(usize::MAX),
+                    acl,
+                    content_revision: row.get(8)?,
+                }))
+            })
             .optional()?
             .flatten();
         Ok(record.filter(|document| acl_allows(&document.acl, principal_acl)))
