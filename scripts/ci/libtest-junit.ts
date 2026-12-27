@@ -72,7 +72,14 @@ export function parseLibtest(text, metadata, root = metadata.workspace_root) {
   const index = targetIndex(metadata, root)
   const suites = []
   let current = null
+  // Only interleaved binaries need an index. A parent result supersedes any
+  // earlier child result of the same name, at the parent's position in the log.
+  let nestedByName = null
   const close = (line) => {
+    if (nestedByName) {
+      current.cases = current.cases.filter((item) => !item.nested || nestedByName.get(item.name))
+      nestedByName = null
+    }
     const [, , passed, failed, ignored] = RESULT.exec(line).map((value, at) =>
       at > 1 ? Number(value) : value
     )
@@ -128,7 +135,13 @@ export function parseLibtest(text, metadata, root = metadata.workspace_root) {
       // a separate process). The child prints a whole run of its own into the same output, between
       // the parent's lines: `running 1 test`, the helper's line, and a `test result:` line.
       if (current.declared === null) current.declared = Number(count[1])
-      else current.nested += 1
+      else {
+        if (!nestedByName) {
+          nestedByName = new Map()
+          for (const item of current.cases) nestedByName.set(item.name, false)
+        }
+        current.nested += 1
+      }
       continue
     }
     if (current.declared === null) continue
@@ -143,10 +156,9 @@ export function parseLibtest(text, metadata, root = metadata.workspace_root) {
       // this same binary, which the parent reports too, so such a line is kept once per test name
       // and the parent's own line wins.
       const cleanName = name.replace(SHOULD_PANIC, '')
-      const seen = current.cases.findIndex((entry) => entry.name === cleanName)
-      if (seen !== -1 && (current.nested > 0 || current.cases[seen].nested)) {
-        if (current.nested === 0) current.cases.splice(seen, 1)
-        else continue
+      if (nestedByName) {
+        if (current.nested > 0 && nestedByName.has(cleanName)) continue
+        nestedByName.set(cleanName, current.nested > 0)
       }
       const status = outcome === 'ok' ? 'passed' : outcome === 'FAILED' ? 'failed' : 'skipped'
       let file = current.file
