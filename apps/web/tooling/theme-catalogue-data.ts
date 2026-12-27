@@ -50,7 +50,9 @@ function parseTheme(literal: string): ThemeData | null {
     const complete =
       typeof theme.colors === 'string' &&
       typeof theme.ansi === 'string' &&
-      typeof theme.provenance === 'object'
+      typeof theme.provenance === 'object' &&
+      theme.provenance !== null &&
+      !Array.isArray(theme.provenance)
     return complete ? theme : null
   } catch {
     return null
@@ -59,9 +61,11 @@ function parseTheme(literal: string): ThemeData | null {
 
 /** `#81a1c1,#81a1c1,…` as one run of digits, or null when a theme does not fit that shape. */
 function packSyntax(syntax: Record<string, string>): string | null {
-  if (Object.keys(syntax).join() !== SYNTAX_KEYS.join()) return null
+  const keys = Object.keys(syntax)
+  if (keys.length !== SYNTAX_KEYS.length || keys.some((key, i) => key !== SYNTAX_KEYS[i]))
+    return null
   const colours = Object.values(syntax)
-  if (!colours.every((colour) => HEX_COLOUR.test(colour))) return null
+  if (!colours.every((colour) => typeof colour === 'string' && HEX_COLOUR.test(colour))) return null
   return colours.map((colour) => colour.slice(1)).join('')
 }
 

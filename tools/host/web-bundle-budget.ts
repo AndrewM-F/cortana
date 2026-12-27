@@ -5,7 +5,13 @@ import { resolve } from 'node:path'
 import { Effect } from 'effect'
 import { hostNative, hostSync, runHostOperation } from './operation-effect.ts'
 
-type ManifestEntry = { file?: string; css?: string[]; imports?: string[]; isEntry?: boolean }
+type ManifestEntry = {
+  file: string
+  dynamicImports?: string[]
+  css?: string[]
+  imports?: string[]
+  isEntry?: boolean
+}
 type Manifest = Record<string, ManifestEntry>
 type AssetManifest = { assets: { path: string; sha256: string }[] }
 type BudgetOptions = {
@@ -29,7 +35,7 @@ export function runWebBundleBudget(options: BudgetOptions) {
   const program = Effect.gen(function* () {
     const manifestText = yield* readText('.vite/manifest.json')
     const manifest = (yield* hostSync(() => JSON.parse(manifestText))) as Manifest
-    const entryKey = Object.entries(manifest).find(([, entry]) => entry.isEntry)?.[0]
+    const entryKey = Object.entries(manifest).find(([, entry]) => entry?.isEntry)?.[0]
     const appKey = Object.keys(manifest).find(
       (key) => key.startsWith('_App-') || key.endsWith('/App.tsx') || key === 'src/App.tsx'
     )
@@ -37,12 +43,26 @@ export function runWebBundleBudget(options: BudgetOptions) {
       return yield* hostSync(() => {
         throw new Error('Vite manifest is missing the application entry')
       })
+    // Vite import lists contain manifest keys. A missing row would silently
+    // remove its bytes from the traversal and could hide a budget overrun.
+    const productionKeys = yield* hostSync(() => {
+      const keys = new Set<string>()
+      for (const [key, entry] of Object.entries(manifest)) {
+        if (typeof entry?.file !== 'string' || !entry.file)
+          throw new Error(`Missing Vite output file for ${key}`)
+        if (key !== 'src/demo/demoDesktop.ts' && entry.file.endsWith('.js')) keys.add(key)
+        for (const imports of [entry.imports, entry.dynamicImports]) {
+          if (imports === undefined) continue
+          if (!Array.isArray(imports)) throw new Error(`Invalid Vite imports for ${key}`)
+          for (const target of imports) {
+            if (typeof target !== 'string' || !Object.hasOwn(manifest, target))
+              throw new Error(`Missing Vite import ${target} from ${key}`)
+          }
+        }
+      }
+      return keys
+    })
     const initialKeys = options.staticImportKeys(manifest, appKey ? [entryKey, appKey] : [entryKey])
-    const productionKeys = new Set(
-      Object.keys(manifest).filter(
-        (key) => key !== 'src/demo/demoDesktop.ts' && manifest[key]?.file?.endsWith('.js')
-      )
-    )
     const filesFor = (keys: Set<string>) =>
       new Set(
         [...keys].map((key) => manifest[key]?.file).filter((file) => typeof file === 'string')
@@ -77,7 +97,7 @@ export function runWebBundleBudget(options: BudgetOptions) {
       })
     )
     yield* hostSync(() =>
-      options.check(initialBytes, productionBytes, cssBytes + Math.max(...themeSizes))
+      options.check(initialBytes, productionBytes, cssBytes + Math.max(0, ...themeSizes))
     )
   })
   return runHostOperation(program, { signal: options.signal })
