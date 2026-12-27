@@ -58,10 +58,14 @@ function mergedPageIndex(page: BrainGraphPage): GraphPageIndex {
  * merged page's index; appending to the same merged page again rebuilds it.
  */
 export function appendGraphPage(merged: BrainGraphPage, page: BrainGraphPage): BrainGraphPage {
+  return mergePage(merged, page, true)
+}
+
+function mergePage(merged: BrainGraphPage, page: BrainGraphPage, copy: boolean): BrainGraphPage {
   const index = mergedPageIndex(merged)
   pageIndexes.delete(merged)
-  const nodes = merged.nodes.slice()
-  const edges = merged.edges.slice()
+  const nodes = copy ? merged.nodes.slice() : merged.nodes
+  const edges = copy ? merged.edges.slice() : merged.edges
   for (const node of page.nodes) {
     if (!index.nodeIds.has(node.id)) {
       index.nodeIds.add(node.id)
@@ -87,5 +91,10 @@ export function mergeGraphPages(pages: readonly BrainGraphPage[]): BrainGraphPag
   const first = pages[0]
   if (!first) return { nodes: [], edges: [], next_cursor: null }
   // Start from an empty page so duplicates inside the first page merge too.
-  return pages.reduce(appendGraphPage, { ...first, nodes: [], edges: [] })
+  // Intermediate snapshots never escape a refresh, so they can share their arrays.
+  return pages.reduce<BrainGraphPage>((merged, page) => mergePage(merged, page, false), {
+    ...first,
+    nodes: [],
+    edges: [],
+  })
 }
