@@ -828,6 +828,108 @@ mod tests {
         (address, state.calls, handle)
     }
 
+    fn built_in_fixture() -> EvaluationFixture {
+        serde_json::from_str(include_str!("../../../eval/fixtures.json")).unwrap()
+    }
+
+    #[test]
+    fn fixture_limits_accept_full_batches_and_reject_one_extra_record() {
+        let mut fixture = built_in_fixture();
+        let document = fixture.documents[0].clone();
+        while fixture.documents.len() < 2_000 {
+            let mut next = document.clone();
+            next.source_id = format!("extra-{}", fixture.documents.len());
+            fixture.documents.push(next);
+        }
+        fixture
+            .retrieval_cases
+            .resize(500, fixture.retrieval_cases[0].clone());
+        fixture.documents.reverse();
+        validate_fixture(&fixture).unwrap();
+
+        fixture.documents.push(document);
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "fixture exceeds the 2000 document safety limit"
+        );
+        fixture.documents.pop();
+        fixture
+            .retrieval_cases
+            .push(fixture.retrieval_cases[0].clone());
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "fixture exceeds the 500 retrieval-case safety limit"
+        );
+    }
+
+    #[test]
+    fn fixture_limits_count_utf8_bytes_in_each_text_field() {
+        let mut fixture = built_in_fixture();
+        fixture.documents.last_mut().unwrap().content = "é".repeat(1024 * 1024);
+        fixture.retrieval_cases.last_mut().unwrap().query = "🦀".repeat(4096);
+        fixture.answer_case.query = "é".repeat(8192);
+        validate_fixture(&fixture).unwrap();
+
+        fixture.documents.last_mut().unwrap().content.push('x');
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "fixture document content exceeds the 2097152 byte safety limit"
+        );
+        fixture.documents.last_mut().unwrap().content.pop();
+        fixture.retrieval_cases.last_mut().unwrap().query.push('x');
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "retrieval cases require names, queries, and top_k between 1 and 50"
+        );
+        fixture.retrieval_cases.last_mut().unwrap().query.pop();
+        fixture.answer_case.query.push('x');
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "answer case query exceeds the 16384 byte safety limit"
+        );
+    }
+
+    #[test]
+    fn fixture_limits_check_every_case_including_whitespace_and_top_k_endpoints() {
+        let mut fixture = built_in_fixture();
+        for (name, query, top_k, valid) in [
+            ("case", "query", 1, true),
+            ("case", "query", 50, true),
+            ("case", "query", 0, false),
+            ("case", "query", 51, false),
+            ("\u{2003}", "query", 1, false),
+            ("case", " \t\n", 1, false),
+        ] {
+            let case = fixture.retrieval_cases.last_mut().unwrap();
+            case.name = name.into();
+            case.query = query.into();
+            case.top_k = top_k;
+            assert_eq!(
+                validate_fixture(&fixture).is_ok(),
+                valid,
+                "{name:?} {query:?} {top_k}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_limits_report_duplicate_sources_before_missing_answer_source() {
+        let mut fixture = built_in_fixture();
+        fixture.answer_case.expected_source_id = "absent".into();
+        let mut duplicate = fixture.documents[0].clone();
+        duplicate.title = "Different title".into();
+        fixture.documents.push(duplicate);
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "fixture document source_id values must be unique"
+        );
+        fixture.documents.pop();
+        assert_eq!(
+            validate_fixture(&fixture).unwrap_err().to_string(),
+            "answer case expected_source_id is absent from documents"
+        );
+    }
+
     fn fixture_path() -> (tempfile::TempDir, std::path::PathBuf) {
         let directory = tempdir().expect("fixture temp dir");
         let path = directory.path().join("fixtures.json");
