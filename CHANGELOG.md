@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.97.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.1...v0.97.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([05b98bb](https://gitlab.com/adea-ai/ade/cortana/commit/05b98bb657fba9441ec3428fd24f624edeba5fdc))
+* **deps:** update adea-ai design system ([519079d](https://gitlab.com/adea-ai/ade/cortana/commit/519079d56dea7b2c474ad8ff8c0c2f1e1c0f260f))
+* **deps:** update dependency @adea-ai/ui to v0.183.41 ([2c39abb](https://gitlab.com/adea-ai/ade/cortana/commit/2c39abbdf0682597f06ca4a5bb81b205b029f728))
+* **deps:** update dependency @adea-ai/ui to v0.183.45 ([586fe2f](https://gitlab.com/adea-ai/ade/cortana/commit/586fe2fe9078887073e7072c9c06f5826e138897))
+
+
+### Performance
+
+* **ci:** index nested libtest cases without scanning each result ([2bfd25f](https://gitlab.com/adea-ai/ade/cortana/commit/2bfd25f194fe937bde74d520154d2c777baa4e0e))
+* **core:** borrow parser declarations and avoid repeated bracket scans ([bdaec64](https://gitlab.com/adea-ai/ade/cortana/commit/bdaec6459c9a74e7ec3b3c21cdcb9f042be6f3aa))
+* **core:** reuse chunk parents and derive trimmed byte offsets directly ([fd3122c](https://gitlab.com/adea-ai/ade/cortana/commit/fd3122c63142b30b76309cc1f0c0f0c9b6c7439c))
+* **core:** stream vault metadata and bound attachment selection ([143c7e6](https://gitlab.com/adea-ai/ade/cortana/commit/143c7e676b45bc5ddc2947c526d9117a041c15a0))
+* **web:** avoid intermediate graph-page copies on refresh ([ada6898](https://gitlab.com/adea-ai/ade/cortana/commit/ada6898781d287cf8c2e599cac1c119e582f4f2b))
+* **web:** avoid repeated metadata and paragraph work on refresh ([f47bb16](https://gitlab.com/adea-ai/ade/cortana/commit/f47bb16459fc062b176ab4ad6b84fd60d4d1b990))
+* **web:** keep document summaries plain and key visible rows by id ([d78e6b0](https://gitlab.com/adea-ai/ade/cortana/commit/d78e6b020aa4055e704b2b75b66f88241b35fc10))
+
+
+### Tests
+
+* **retrieval:** cover evaluation fixture limits and error precedence ([86a22ec](https://gitlab.com/adea-ai/ade/cortana/commit/86a22ec0044792a2b8f9f43cb909e8a1f7d6e272))
+
+
+### Maintenance
+
+* sync canonical Cortana preflight cohort ([67ff685](https://gitlab.com/adea-ai/ade/cortana/commit/67ff685cd5d9a623110692b0c8fc1509e22e1e2f))
+
 ## [0.97.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.0...v0.97.1) (2026-12-26)
 
 
