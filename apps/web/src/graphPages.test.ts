@@ -171,3 +171,31 @@ test('appending pages one at a time matches merging every page at once', () => {
   expect(firstMerge.nodes.map((item) => item.id)).toEqual(['a', 'b'])
   expect(appendGraphPage(firstMerge, pages[2]!)).toEqual(mergeGraphPages([pages[0]!, pages[2]!]))
 })
+
+test('refresh preserves first occurrences and supports independent appends without mutating inputs', () => {
+  const first = {
+    ...page([containsEdge('a', 'r1'), containsEdge('a', 'r2')], 'p2'),
+    nodes: [documentNode('a'), { ...documentNode('a'), label: 'duplicate' }],
+    corpus_revision: 7,
+  }
+  const second = { ...page([containsEdge('b', 'r3')], 'p3'), nodes: [documentNode('b')] }
+  const pages = [first, second]
+  const original = structuredClone(pages)
+  const refreshed = mergeGraphPages(pages)
+  expect(refreshed).toEqual({
+    ...first,
+    nodes: [documentNode('a'), documentNode('b')],
+    edges: [
+      { ...containsEdge('a', 'r1'), support: { record_ids: ['r1', 'r2'], invalidation_keys: [] } },
+      containsEdge('b', 'r3'),
+    ],
+    next_cursor: 'p3',
+  })
+  const before = structuredClone(refreshed)
+  for (const target of ['a', 'b']) {
+    const next = page([containsEdge(target, 'r4')])
+    expect(appendGraphPage(refreshed, next)).toEqual(mergeGraphPages([...pages, next]))
+  }
+  expect(refreshed).toEqual(before)
+  expect(pages).toEqual(original)
+})
