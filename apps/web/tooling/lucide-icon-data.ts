@@ -14,12 +14,15 @@ function selfCloseSvgElement(element: string): string {
   return /["'\s]>$/.test(element) ? element.replace(/>$/, '/>') : element.replace(/>$/, ' />')
 }
 
-function compactIconData(objectLiteral: string): string {
-  const withoutDefaultSize = objectLiteral
-    .replace(/,\s*size:\s*24\b/, '')
-    .replace(/\{\s*size:\s*24\s*,/, '{')
-  const nameOnly = /^\{\s*name:\s*('[^'\\]+'|"[^"\\]+")\s*\}$/.exec(withoutDefaultSize)
-  return nameOnly ? nameOnly[1] : withoutDefaultSize
+// Only the generated name, size and optional aliases form can safely omit size.
+// Other dimensions can override the default, and "size: 24" may be part of a string.
+const DEFAULT_ICON_DATA =
+  /^\{\s*name:\s*('[a-z0-9-]+'),\s*size:\s*24(,\s*aliases:\s*\['[a-z0-9-]+'(?:,\s*'[a-z0-9-]+')*\])?\s*\}$/
+
+function compactIconData(objectLiteral: string): string | null {
+  const match = DEFAULT_ICON_DATA.exec(objectLiteral)
+  if (!match) return null
+  return match[2] ? objectLiteral.replace(/,\s*size:\s*24/, '') : match[1]
 }
 
 export function transformLucideIconModule(code: string): string | null {
@@ -35,11 +38,12 @@ export function transformLucideIconModule(code: string): string | null {
 
   const templates = [...code.matchAll(ELEMENT_TEMPLATE)].map((match) => match[1])
   const vectorEffectCount = [...code.matchAll(VECTOR_EFFECT_SET)].length
-  if (templates.length !== vectorEffectCount) return null
+  if (!templates.length || templates.length !== vectorEffectCount) return null
   if (templates.some((element) => !FLAT_SVG_ELEMENT.test(element))) return null
 
   const markup = templates.map(selfCloseSvgElement).join('')
   const iconArg = compactIconData(iconDataMatch[1])
+  if (!iconArg) return null
   const componentName = exportMatch[1]
 
   return [
