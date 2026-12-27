@@ -390,48 +390,47 @@ fn render_document(detail: &DocumentDetail) -> RenderedDocument {
         relative_path = relative_path.join(folder);
     }
     let relative_path = relative_path.join(format!("{}.md", path_component(&summary.source_id)));
-    let mut markdown = String::from("---\n");
-    markdown.push_str(&format!(
-        "cortana_document_id: {}\n",
-        yaml_string(&summary.id)
-    ));
-    markdown.push_str("cortana_derived_read_only: true\n");
-    markdown.push_str(&format!("title: {}\n", yaml_string(&summary.title)));
-    markdown.push_str(&format!("workspace: {}\n", yaml_string(&summary.project)));
-    markdown.push_str(&format!("source: {}\n", yaml_string(&summary.source)));
-    markdown.push_str(&format!("source_id: {}\n", yaml_string(&summary.source_id)));
-    markdown.push_str(&format!(
-        "updated_at: {}\n",
-        yaml_string(&summary.updated_at)
-    ));
-    markdown.push_str(&format!(
-        "canonical_revision: {}\n",
-        yaml_string(&summary.content_revision)
-    ));
+    let mut markdown = Vec::with_capacity(256);
+    markdown.extend_from_slice(b"---\n");
+    push_yaml_line(&mut markdown, "cortana_document_id: ", &summary.id);
+    markdown.extend_from_slice(b"cortana_derived_read_only: true\n");
+    push_yaml_line(&mut markdown, "title: ", &summary.title);
+    push_yaml_line(&mut markdown, "workspace: ", &summary.project);
+    push_yaml_line(&mut markdown, "source: ", &summary.source);
+    push_yaml_line(&mut markdown, "source_id: ", &summary.source_id);
+    push_yaml_line(&mut markdown, "updated_at: ", &summary.updated_at);
+    push_yaml_line(
+        &mut markdown,
+        "canonical_revision: ",
+        &summary.content_revision,
+    );
     if let Some(uri) = &summary.uri {
-        markdown.push_str(&format!("source_uri: {}\n", yaml_string(uri)));
+        push_yaml_line(&mut markdown, "source_uri: ", uri);
     }
     let attachments = supported_attachment_uris(&detail.metadata);
     if !attachments.is_empty() {
-        markdown.push_str("attachments:\n");
+        markdown.extend_from_slice(b"attachments:\n");
         for uri in attachments {
-            markdown.push_str(&format!("  - {}\n", yaml_string(&uri)));
+            push_yaml_line(&mut markdown, "  - ", uri);
         }
     }
     if summary.acl.is_empty() {
-        markdown.push_str("acl: []\n");
+        markdown.extend_from_slice(b"acl: []\n");
     } else {
-        markdown.push_str("acl:\n");
+        markdown.extend_from_slice(b"acl:\n");
         for label in &summary.acl {
-            markdown.push_str(&format!("  - {}\n", yaml_string(label)));
+            push_yaml_line(&mut markdown, "  - ", label);
         }
     }
-    markdown.push_str("---\n\n");
-    markdown.push_str(content);
-    if !content.ends_with('\n') {
-        markdown.push('\n');
+    markdown.extend_from_slice(b"---\n\n");
+    let needs_newline = !content.ends_with('\n');
+    markdown.reserve_exact(content.len() + usize::from(needs_newline));
+    markdown.extend_from_slice(content.as_bytes());
+    if needs_newline {
+        markdown.push(b'\n');
     }
-    let markdown = markdown.into_bytes();
+    // The export keeps every rendered document until the full scan completes.
+    markdown.shrink_to_fit();
     let content_sha256 = sha256_hex(&markdown);
     RenderedDocument {
         id: summary.id.clone(),
@@ -442,8 +441,10 @@ fn render_document(detail: &DocumentDetail) -> RenderedDocument {
     }
 }
 
-fn supported_attachment_uris(metadata: &serde_json::Value) -> Vec<String> {
-    let mut uris = metadata
+fn supported_attachment_uris(metadata: &serde_json::Value) -> BTreeSet<&str> {
+    const LIMIT: usize = 64;
+    let mut uris = BTreeSet::new();
+    for uri in metadata
         .get("attachments")
         .and_then(serde_json::Value::as_array)
         .into_iter()
@@ -454,12 +455,16 @@ fn supported_attachment_uris(metadata: &serde_json::Value) -> Vec<String> {
                 && !uri.chars().any(char::is_control)
                 && matches!(uri.split_once(':'), Some(("https" | "http", _)))
         })
-        .map(str::to_string)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .take(64)
-        .collect::<Vec<_>>();
-    uris.sort();
+    {
+        // Keep the first 64 distinct URIs in lexical order, even for unsorted input.
+        if uris.len() == LIMIT && uris.last().is_some_and(|last| uri >= *last) {
+            continue;
+        }
+        uris.insert(uri);
+        if uris.len() > LIMIT {
+            uris.pop_last();
+        }
+    }
     uris
 }
 
@@ -845,8 +850,10 @@ fn path_component(value: &str) -> String {
     encoded
 }
 
-fn yaml_string(value: &str) -> String {
-    serde_json::to_string(value).expect("serializing a string cannot fail")
+fn push_yaml_line(markdown: &mut Vec<u8>, prefix: &str, value: &str) {
+    markdown.extend_from_slice(prefix.as_bytes());
+    serde_json::to_writer(&mut *markdown, value).expect("serializing a string cannot fail");
+    markdown.push(b'\n');
 }
 
 fn path_string(path: &Path) -> String {
@@ -887,6 +894,68 @@ fn emit_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_limit_keeps_the_lexical_prefix_after_filtering_and_deduplication() {
+        let mut attachments = (0..100)
+            .rev()
+            .map(|i| format!("https://example.test/{i:03}"))
+            .flat_map(|uri| [uri.clone(), uri])
+            .collect::<Vec<_>>();
+        let boundary = format!("http:{}", "a".repeat(4091));
+        attachments.extend([
+            "http:line\nbreak".into(),
+            "file:local".into(),
+            "HTTPS:uppercase".into(),
+            format!("http:{}", "a".repeat(4092)),
+            boundary.clone(),
+        ]);
+        let metadata = serde_json::json!({"attachments": attachments});
+        let uris = supported_attachment_uris(&metadata);
+        let expected = std::iter::once(boundary)
+            .chain((0..63).map(|i| format!("https://example.test/{i:03}")))
+            .collect::<Vec<_>>();
+        assert_eq!(uris.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn markdown_preserves_escaped_metadata_and_body_terminators() {
+        let mut detail = DocumentDetail {
+            summary: crate::store::DocumentSummary {
+                id: "id".into(),
+                source: "notes".into(),
+                source_id: "one".into(),
+                title: "Résumé \"one\"\n---\n\\path".into(),
+                uri: None,
+                updated_at: "time".into(),
+                project: "work".into(),
+                chunk_count: 0,
+                content_chars: 0,
+                acl: vec!["z".into(), "a\t界".into()],
+                content_revision: "rev".into(),
+            },
+            content: String::new(),
+            metadata: serde_json::json!({"attachments": [false, null, "http:bad\r"]}),
+            acl: Vec::new(),
+            backlinks: Vec::new(),
+            surrounding: Vec::new(),
+            truncated: false,
+        };
+        let header = concat!(
+            "---\ncortana_document_id: \"id\"\ncortana_derived_read_only: true\n",
+            "title: \"Résumé \\\"one\\\"\\n---\\n\\\\path\"\n",
+            "workspace: \"work\"\nsource: \"notes\"\nsource_id: \"one\"\n",
+            "updated_at: \"time\"\ncanonical_revision: \"rev\"\n",
+            "acl:\n  - \"z\"\n  - \"a\\t界\"\n---\n\n",
+        );
+        for (body, expected) in [("", "\n"), ("界", "界\n"), ("one\r\n\n", "one\r\n\n")] {
+            detail.content = body.into();
+            let rendered = render_document(&detail);
+            let bytes = format!("{header}{expected}").into_bytes();
+            assert_eq!(rendered.markdown, bytes);
+            assert_eq!(rendered.content_sha256, sha256_hex(&bytes));
+        }
+    }
 
     #[test]
     fn dot_components_cannot_escape_the_vault() {
