@@ -210,29 +210,20 @@ fn code_chunks(document: &Document, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
     if starts.first().copied().unwrap_or_default() > 0 {
         starts.insert(0, 0);
     }
-    starts
-        .iter()
-        .enumerate()
-        .flat_map(|(index, start)| {
-            let end = starts
-                .get(index + 1)
-                .copied()
-                .unwrap_or(document.content.len());
-            bounded_ranges(
-                &document.content[*start..end],
-                policy,
-                ChunkStrategy::CodeSymbol,
-            )
-            .into_iter()
-            .map(move |mut chunk| {
-                chunk.start_byte += *start;
-                chunk.end_byte += *start;
-                chunk.parent_key =
-                    stable_hash(&format!("code:{}:{start}:{end}", document.source_id));
-                chunk
-            })
-        })
-        .collect()
+    let ranges = starts.iter().enumerate().map(|(index, &start)| {
+        let end = starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(document.content.len());
+        (start, end)
+    });
+    partition_chunks(
+        &document.content,
+        policy,
+        ChunkStrategy::CodeSymbol,
+        ranges,
+        |start, end| stable_hash(&format!("code:{}:{start}:{end}", document.source_id)),
+    )
 }
 
 fn generic_chunks(content: &str, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
@@ -263,23 +254,12 @@ fn section_chunks(
     if sections.is_empty() {
         return bounded_ranges(content, policy, strategy);
     }
-    sections
-        .into_iter()
-        .flat_map(|(start, end)| {
-            let parent = stable_hash(&format!(
-                "{CHUNKING_CONTRACT_VERSION}:{}:{start}:{end}",
-                strategy.as_str()
-            ));
-            bounded_ranges(&content[start..end], policy, strategy)
-                .into_iter()
-                .map(move |mut chunk| {
-                    chunk.start_byte += start;
-                    chunk.end_byte += start;
-                    chunk.parent_key = parent.clone();
-                    chunk
-                })
-        })
-        .collect()
+    partition_chunks(content, policy, strategy, sections, |start, end| {
+        stable_hash(&format!(
+            "{CHUNKING_CONTRACT_VERSION}:{}:{start}:{end}",
+            strategy.as_str()
+        ))
+    })
 }
 
 fn message_chunks(content: &str, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
@@ -307,19 +287,13 @@ fn message_chunks(content: &str, policy: ChunkingPolicy) -> Vec<ChunkSpec> {
     if records.len() <= 1 {
         return bounded_ranges(content, policy, ChunkStrategy::MessageThread);
     }
-    records
-        .into_iter()
-        .flat_map(|(start, end)| {
-            bounded_ranges(&content[start..end], policy, ChunkStrategy::MessageThread)
-                .into_iter()
-                .map(move |mut chunk| {
-                    chunk.start_byte += start;
-                    chunk.end_byte += start;
-                    chunk.parent_key = stable_hash(&format!("message:{start}:{end}"));
-                    chunk
-                })
-        })
-        .collect()
+    partition_chunks(
+        content,
+        policy,
+        ChunkStrategy::MessageThread,
+        records,
+        |start, end| stable_hash(&format!("message:{start}:{end}")),
+    )
 }
 
 fn structured_chunks(
@@ -348,19 +322,33 @@ fn structured_chunks(
     if fields.len() <= 1 {
         return bounded_ranges(content, policy, strategy);
     }
-    fields
-        .into_iter()
-        .flat_map(|(start, end)| {
-            bounded_ranges(&content[start..end], policy, strategy)
-                .into_iter()
-                .map(move |mut chunk| {
-                    chunk.start_byte += start;
-                    chunk.end_byte += start;
-                    chunk.parent_key = stable_hash(&format!("record:{start}:{end}"));
-                    chunk
-                })
-        })
-        .collect()
+    partition_chunks(content, policy, strategy, fields, |start, end| {
+        stable_hash(&format!("record:{start}:{end}"))
+    })
+}
+
+// A partition shares one parent, but v2 chunk keys use offsets relative to it.
+// Apply the document offset only to the stored byte range.
+fn partition_chunks(
+    content: &str,
+    policy: ChunkingPolicy,
+    strategy: ChunkStrategy,
+    partitions: impl IntoIterator<Item = (usize, usize)>,
+    parent_key: impl Fn(usize, usize) -> String,
+) -> Vec<ChunkSpec> {
+    let mut output = Vec::new();
+    for (start, end) in partitions {
+        let parent = parent_key(start, end);
+        append_ranges(
+            &mut output,
+            &content[start..end],
+            policy,
+            strategy,
+            start,
+            Some(&parent),
+        );
+    }
+    output
 }
 
 fn bounded_ranges(
@@ -368,9 +356,21 @@ fn bounded_ranges(
     policy: ChunkingPolicy,
     strategy: ChunkStrategy,
 ) -> Vec<ChunkSpec> {
+    let mut output = Vec::new();
+    append_ranges(&mut output, content, policy, strategy, 0, None);
+    output
+}
+
+fn append_ranges(
+    output: &mut Vec<ChunkSpec>,
+    content: &str,
+    policy: ChunkingPolicy,
+    strategy: ChunkStrategy,
+    offset: usize,
+    parent: Option<&str>,
+) {
     let target = policy.target_bytes.max(1);
     let overlap = policy.overlap_bytes.min(target.saturating_sub(1));
-    let mut output = Vec::new();
     let mut start = 0;
     while start < content.len() {
         let mut end = char_boundary_at_or_before(content, start.saturating_add(target));
@@ -386,9 +386,10 @@ fn bounded_ranges(
                 .map_or(end, |position| start + position + 2);
             end = char_boundary_at_or_before(content, end);
         }
-        let text = content[start..end].trim();
+        let leading_trimmed = content[start..end].trim_start();
+        let text = leading_trimmed.trim_end();
         if !text.is_empty() {
-            let start_byte = start + content[start..end].find(text).unwrap_or(0);
+            let start_byte = end - leading_trimmed.len();
             let end_byte = start_byte + text.len();
             output.push(ChunkSpec {
                 key: stable_hash(&format!(
@@ -398,13 +399,14 @@ fn bounded_ranges(
                 content: text.to_string(),
                 ordinal: output.len(),
                 strategy,
-                parent_key: stable_hash(&format!(
-                    "{CHUNKING_CONTRACT_VERSION}:parent:{start}:{end}"
-                )),
+                parent_key: parent.map_or_else(
+                    || stable_hash(&format!("{CHUNKING_CONTRACT_VERSION}:parent:{start}:{end}")),
+                    str::to_owned,
+                ),
                 previous_key: None,
                 next_key: None,
-                start_byte,
-                end_byte,
+                start_byte: offset + start_byte,
+                end_byte: offset + end_byte,
                 policy_version: CHUNKING_CONTRACT_VERSION,
             });
         }
@@ -417,7 +419,6 @@ fn bounded_ranges(
         }
         start = next;
     }
-    output
 }
 
 fn link_chunks(chunks: &mut [ChunkSpec]) {
@@ -577,6 +578,64 @@ mod tests {
     }
 
     #[test]
+    fn repeated_fields_keep_local_keys_and_absolute_ranges_with_unicode_padding() {
+        let first = "A: é\n";
+        let field = "B:  \u{2003}界\u{3000} abcd\n";
+        let text = format!("{first}{field}{field}");
+        let value = document("files", &text, json!({"fields":[]}));
+        let chunks = chunk_document_with_policy(
+            &value,
+            ChunkingPolicy {
+                target_bytes: 7,
+                overlap_bytes: 0,
+            },
+        );
+        let mut parts = chunks.iter().filter(|chunk| chunk.content == "界");
+        let first_hit = parts.next().unwrap();
+        let second_hit = parts.next().unwrap();
+        assert!(parts.next().is_none());
+        let local = stable_hash("cortana.chunking.v2:structured_record:7:10:界");
+        assert_eq!(first_hit.key, local);
+        assert_eq!(
+            second_hit.key,
+            stable_hash(&format!("{local}:at:{}", first.len() + field.len() + 7))
+        );
+        for (index, hit) in [first_hit, second_hit].into_iter().enumerate() {
+            let start = first.len() + index * field.len();
+            let end = start + field.len();
+            assert_eq!((hit.start_byte, hit.end_byte), (start + 7, start + 10));
+            let parent = stable_hash(&format!("record:{start}:{end}"));
+            assert_eq!(hit.parent_key, parent);
+            assert_eq!(chunks[hit.ordinal - 1].parent_key, parent);
+            assert_eq!(chunks[hit.ordinal + 1].parent_key, parent);
+        }
+    }
+
+    #[test]
+    fn single_message_keeps_window_parents_and_skips_blank_ranges() {
+        let text = "    \u{2003}a界 ";
+        let value = document("local", text, json!({"thread_id":"example"}));
+        let chunks = chunk_document_with_policy(
+            &value,
+            ChunkingPolicy {
+                target_bytes: 4,
+                overlap_bytes: 0,
+            },
+        );
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[0].start_byte, chunks[0].end_byte), (7, 8));
+        assert_eq!((chunks[1].start_byte, chunks[1].end_byte), (8, 11));
+        assert_eq!(
+            chunks[0].parent_key,
+            stable_hash("cortana.chunking.v2:parent:4:8")
+        );
+        assert_eq!(
+            chunks[1].parent_key,
+            stable_hash("cortana.chunking.v2:parent:8:12")
+        );
+    }
+
+    #[test]
     fn markdown_sections_keep_parent_and_neighbors_stable() {
         let value = document(
             "drive",
@@ -590,7 +649,10 @@ mod tests {
             chunks[1].previous_key.as_deref(),
             Some(chunks[0].key.as_str())
         );
-        assert_eq!(chunks[0].parent_key, chunks[0].parent_key.clone());
+        assert_eq!(
+            chunks[0].parent_key,
+            stable_hash("cortana.chunking.v2:markdown_section:0:13")
+        );
     }
 
     #[test]
