@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.97.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.2...v0.97.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([4e494a5](https://gitlab.com/adea-ai/ade/cortana/commit/4e494a5f8e75c5ce7f54ece4d157325e1c3c97a9))
+* **web:** preserve generated asset contracts and reject incomplete graphs ([749c594](https://gitlab.com/adea-ai/ade/cortana/commit/749c594e26420a0142b9bc5fd3fcaa3edc75be49))
+
 ## [0.97.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.1...v0.97.2) (2026-12-27)
 
 
