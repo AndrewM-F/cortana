@@ -129,7 +129,12 @@ export function BrainDocumentView(props: {
 
   // Revalidation can replace the document object without changing its text.
   const content = createMemo(() => props.document.content)
-  const metadata = () => Object.entries(props.document.metadata).slice(0, 24)
+  const metadata = createMemo(() => {
+    const values = props.document.metadata
+    return Object.keys(values)
+      .slice(0, 24)
+      .map((key) => [key, values[key]] as const)
+  })
   const copyDocumentValue = async (value: string, success: string) => {
     setCopyStatus('')
     const outcome = await latestCopy.run(() => writeClipboardText(value))
@@ -355,6 +360,8 @@ export function DocumentView(props: {
 }) {
   const sourceOpener = createSourceLinkOpener()
 
+  const content = createMemo(() => props.active.content)
+
   // Another passage drops the previous one's open feedback.
   createEffect(
     () => props.active.chunk_id,
@@ -380,7 +387,7 @@ export function DocumentView(props: {
           </div>
           <Separator class="my-6" />
           <div id="passage" class="canonical-content">
-            <For keyed={false} each={props.active.content.split(/\n{2,}/)}>
+            <For keyed={false} each={content().split(/\n{2,}/)}>
               {(paragraph) => <Text dir="auto">{paragraph()}</Text>}
             </For>
           </div>

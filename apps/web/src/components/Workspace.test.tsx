@@ -318,11 +318,8 @@ test('shadcn workspace names revoked, loading, and malformed-content states with
   expect(await screen.findByText(malformed.content)).toBeTruthy()
   expect(document.querySelector('.canonical-content script')).toBeNull()
 })
-test('refreshing document metadata leaves unchanged text intact until the content changes', async () => {
-  const content = 'Opening paragraph\n\nClosing paragraph'
-  const [current, setCurrent] = createSignal({ ...canonicalDocument, content })
-  render(() => <Workspace {...props} document={current()} />)
-  await screen.findByText('Opening paragraph')
+
+function expectNoSplit(content: string, refresh: () => void) {
   let splits = 0
   const original = String.prototype.split
   const spy = spyOn(String.prototype, 'split').mockImplementation(function (this: string, ...args) {
@@ -330,14 +327,76 @@ test('refreshing document metadata leaves unchanged text intact until the conten
     return Reflect.apply(original, this, args)
   })
   try {
-    setCurrent({ ...current(), title: 'Edited title' })
+    refresh()
     flush()
   } finally {
     spy.mockRestore()
   }
+  expect(splits).toBe(0)
+}
+
+test('only the first 24 metadata fields are read, in display order, and refresh with the document', async () => {
+  const metadata = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`key-${i}`, i]))
+  let extraReads = 0
+  Object.defineProperty(metadata, 'extra', {
+    enumerable: true,
+    get() {
+      extraReads++
+      return 'outside the preview'
+    },
+  })
+  const [current, setCurrent] = createSignal<BrainDocument>({ ...canonicalDocument, metadata })
+  render(() => <Workspace {...props} document={current()} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Metadata (24)' }))
+  await screen.findByText('key-23')
+  expect(
+    Array.from(document.querySelectorAll('.document-metadata dt'), (node) => node.textContent)
+  ).toEqual(Object.keys(metadata).slice(0, 24))
+  expect(extraReads).toBe(0)
+  setCurrent({ ...canonicalDocument, metadata: { updated: ['new'] } })
+  flush()
+  expect(await screen.findByText('["new"]')).toBeTruthy()
+  expect(screen.queryByText('key-23')).toBeNull()
+})
+
+for (const tab of ['answer', 'sources'] as const) {
+  test(`${tab} keeps unchanged paragraphs across refreshes and renders revised text`, async () => {
+    const content = 'Opening line\n\n\nSecond line'
+    const [text, setText] = createSignal(content)
+    const [version, setVersion] = createSignal(1)
+    render(() => (
+      <Workspace
+        {...props}
+        tab={tab}
+        evidence={[
+          {
+            ...answerResponse.evidence[0],
+            title: `Version ${version()}`,
+            content: tab === 'sources' ? text() : 'Supporting excerpt',
+          },
+        ]}
+        answer={{ ...answerResponse, latency_ms: version(), cached: false, answer: text() }}
+      />
+    ))
+    await screen.findByText('Second line')
+    expectNoSplit(content, () => setVersion(2))
+    if (tab === 'answer') expect(screen.getByText('2 ms')).toBeTruthy()
+    else expect(screen.getByRole('heading', { name: 'Version 2' })).toBeTruthy()
+    setText('مرحبا')
+    flush()
+    expect(screen.getByText('مرحبا').getAttribute('dir')).toBe('auto')
+    expect(screen.queryByText('Second line')).toBeNull()
+  })
+}
+
+test('refreshing document metadata leaves unchanged text intact until the content changes', async () => {
+  const content = 'Opening paragraph\n\nClosing paragraph'
+  const [current, setCurrent] = createSignal({ ...canonicalDocument, content })
+  render(() => <Workspace {...props} document={current()} />)
+  await screen.findByText('Opening paragraph')
+  expectNoSplit(content, () => setCurrent({ ...current(), title: 'Edited title' }))
   expect(screen.getByRole('heading', { name: 'Edited title' })).toBeTruthy()
   expect(screen.getByText('Closing paragraph')).toBeTruthy()
-  expect(splits).toBe(0)
   setCurrent({ ...current(), content: 'Revised paragraph' })
   flush()
   expect(screen.getByText('Revised paragraph')).toBeTruthy()
