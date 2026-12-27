@@ -26,6 +26,10 @@ from pathlib import Path
 
 GROUP = "adea-ai"
 CI_TEMPLATES_PROJECT_ID = "88685039"
+CI_TEMPLATES_PROJECT_PATH = "adea-ai/factory/ci-templates"
+CI_TEMPLATES_PROJECT_KEY = "ADEA_FACTORY_CI_TEMPLATES_PROJECT"
+TEMPLATE_PROJECT_ID = 88735630
+TEMPLATE_PROJECT_PATHS = frozenset(("adea-ai/misc/template", "adea-ai/factory/template"))
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "adea"
 POLICY_PY = CACHE / "policy.py"
 POLICY_JSON = CACHE / "policy.json"
@@ -51,11 +55,48 @@ def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
 
-def glab_api(path: str) -> str:
-    proc = run(["glab", "api", path], check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
-    return proc.stdout
+class TransientPolicyRequest(RuntimeError):
+    """A known transient failure; only the previously validated cache may be used."""
+
+
+def glab_api(path: str, *, missing: str = "") -> str | None:
+    try:
+        proc = run(["glab", "api", "--hostname", "gitlab.com", "--include", path], check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        raise TransientPolicyRequest("preflight: policy request unavailable") from None
+    headers, separator, body = proc.stdout.partition("\n\n")
+    status = re.match(r"HTTP/[0-9.]+ (\d{3})\b", headers)
+    if not separator or not status:
+        if proc.returncode and re.search(
+            r"i/o timeout|TLS handshake timeout|no such host|connection refused|connection reset",
+            proc.stderr, re.I
+        ):
+            raise TransientPolicyRequest("preflight: policy transport unavailable")
+        raise SystemExit("preflight: missing HTTP status")
+    code = int(status[1])
+    if missing and proc.returncode and code == 404 and decode(body) == {"message": missing}:
+        return None
+    if code in (408, 429, 500, 502, 503, 504):
+        raise TransientPolicyRequest("preflight: policy request temporarily unavailable")
+    if code != 200 or proc.returncode:
+        raise SystemExit("preflight: policy request failed")
+    return body
+
+
+def decode(body: str) -> dict:
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    try:
+        data = json.loads(body, object_pairs_hook=unique_object)
+    except ValueError:
+        raise SystemExit("preflight: invalid policy JSON") from None
+    if not isinstance(data, dict):
+        raise SystemExit("preflight: expected a policy object")
+    return data
 
 
 def write_private(path: Path, text: str) -> None:
@@ -86,23 +127,46 @@ def protect_cache() -> None:
             pass
 
 
-def policy_values() -> dict[str, str]:
-    """Return the allowlisted policy values from the group variables, and nothing else."""
-    variables = json.loads(glab_api(f"groups/{GROUP}/variables?per_page=100") or "[]")
-    values: dict[str, str] = {}
-    ignored = 0
-    for variable in variables:
-        key = str(variable.get("key", ""))
-        if key in POLICY_KEYS:
-            values[key] = str(variable.get("value", ""))
-        elif key.startswith("ADEA_"):
-            ignored += 1
-    if ignored:
-        print(
-            f"policy: ignoring {ignored} ADEA_ group variable(s) outside the policy allowlist",
-            file=sys.stderr,
-        )
-    return values
+SHAPE_CHECKS = {"readme", "agents", "license", "renovate", "mise", "gitlab_templates",
+                "ci", "gitignore", "settings", "files"}
+
+
+def variable(key: str, project: str = "") -> str | None:
+    if project and key in PROJECT_POLICY_KEYS:
+        scope = "projects/" + urllib.parse.quote(project, safe="")
+        query = "?filter%5Benvironment_scope%5D=%2A"
+        missing = "404 Variable Not Found"
+    elif not project and key in POLICY_KEYS:
+        scope = f"groups/{GROUP}"
+        # The group environment-scope selector is not available on GitLab Free.
+        query = ""
+        missing = ""
+    else:
+        raise SystemExit("preflight: unknown policy variable")
+    body = glab_api(f"{scope}/variables/{key}{query}", missing=missing)
+    if body is None:
+        return None
+    item = decode(body)
+    value = item.get("value")
+    if (item.get("key") != key or item.get("variable_type") != "env_var"
+            or item.get("environment_scope") != "*" or item.get("masked") is not False
+            or not isinstance(item.get("protected"), bool) or item.get("hidden", False) is not False
+            or not isinstance(value, str) or not value.strip() or "\x00" in value):
+        raise SystemExit(f"preflight: invalid policy variable {key}")
+    return value
+
+
+def validate_policy(values: dict) -> None:
+    if not set(POLICY_KEYS) <= values.keys():
+        raise SystemExit("preflight: incomplete configured group policy")
+    for key, value in values.items():
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise SystemExit(f"preflight: invalid policy value {key}")
+        if key.endswith("_REGEX"):
+            try:
+                re.compile(value)
+            except (re.error, OverflowError, RecursionError):
+                raise SystemExit(f"preflight: invalid policy regex {key}") from None
 
 
 def refresh_cache() -> None:
@@ -111,43 +175,45 @@ def refresh_cache() -> None:
     os.chmod(CACHE, 0o700)
     file_path = urllib.parse.quote("scripts/policy.py", safe="")
     raw = glab_api(f"projects/{CI_TEMPLATES_PROJECT_ID}/repository/files/{file_path}/raw?ref=main")
+    values = {key: value for key in POLICY_KEYS if (value := variable(key)) is not None}
+    validate_policy(values)
     write_private(POLICY_PY, raw)
-    write_private(POLICY_JSON, json.dumps(policy_values(), indent=2, sort_keys=True) + "\n")
+    write_private(POLICY_JSON, json.dumps(values, indent=2, sort_keys=True) + "\n")
 
 
 def ensure_cache(refresh: bool) -> None:
-    fresh = POLICY_PY.is_file() and POLICY_JSON.is_file()
-    if fresh and not refresh:
+    if not refresh and POLICY_PY.is_file() and POLICY_JSON.is_file():
         age = time.time() - min(POLICY_PY.stat().st_mtime, POLICY_JSON.stat().st_mtime)
-        fresh = age < CACHE_TTL
-    if fresh:
-        protect_cache()
-        return
+        if age < CACHE_TTL:
+            protect_cache()
+            return
     try:
         refresh_cache()
         print(f"policy cache refreshed from CI Templates ({CI_TEMPLATES_PROJECT_ID})", file=sys.stderr)
-    except Exception as err:
+    except TransientPolicyRequest:
         if not (POLICY_PY.is_file() and POLICY_JSON.is_file()):
-            raise SystemExit(f"preflight: cannot fetch the policy and no cache exists: {err}")
-        print(f"preflight: using the cached policy ({err})", file=sys.stderr)
+            raise SystemExit("preflight: cannot fetch the policy and no cache exists")
+        print("preflight: using the cached policy", file=sys.stderr)
         protect_cache()
 
 
 def load_policy(refresh: bool):
+    for key in POLICY_KEYS + PROJECT_POLICY_KEYS:
+        os.environ.pop(key, None)
     ensure_cache(refresh)
-    spec = importlib.util.spec_from_file_location("adea_policy", POLICY_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    cached = json.loads(POLICY_JSON.read_text())
-    values = {key: str(cached[key]) for key in POLICY_KEYS if key in cached}
-    stale = sorted(set(cached) - set(POLICY_KEYS))
-    if stale:
+    cached = decode(POLICY_JSON.read_text())
+    values = {key: cached[key] for key in POLICY_KEYS if key in cached}
+    if set(cached) - set(POLICY_KEYS):
         # A cache written before the allowlist existed: drop the extra keys on disk too.
         write_private(POLICY_JSON, json.dumps(values, indent=2, sort_keys=True) + "\n")
         print(
-            f"policy: dropped cached key(s) outside the policy allowlist: {', '.join(stale)}",
+            "policy: dropped cached keys outside the policy allowlist",
             file=sys.stderr,
         )
+    validate_policy(values)
+    spec = importlib.util.spec_from_file_location("adea_policy", POLICY_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     os.environ.update(values)
     return module
 
@@ -161,24 +227,80 @@ def project_path() -> str:
         url = git("remote", "get-url", "origin")
     except Exception:
         return ""
-    match = re.search(r"gitlab\.com[:/]([^/]+(?:/[^/]+)+?)(?:\.git)?$", url)
+    match = re.fullmatch(
+        r"(?:https://gitlab\.com/|ssh://git@gitlab\.com/|git@gitlab\.com:)"
+        r"(adea-ai(?:/[A-Za-z0-9_.-]+)+)",
+        url,
+    )
     if not match:
         return ""
-    path = match.group(1)
-    return path[:-4] if path.endswith(".git") else path
+    path = match.group(1).removesuffix(".git")
+    return path if all(part not in ("", ".", "..") for part in path.split("/")) else ""
 
 
 def project_variables(project: str) -> None:
-    if not project:
+    for key in PROJECT_POLICY_KEYS:
+        os.environ.pop(key, None)
+        if project:
+            value = variable(key, project)
+            if value is not None:
+                if not set(value.split()) <= SHAPE_CHECKS:
+                    raise SystemExit("preflight: unknown repo-shape exception")
+                os.environ[key] = value
+
+
+def resolve_ci_templates_project(root: Path) -> None:
+    # GitLab supplies this non-secret group alias to CI. Ignore caller-supplied values and do
+    # not cache the alias: the same shape check must fail closed when it cannot be resolved.
+    os.environ.pop(CI_TEMPLATES_PROJECT_KEY, None)
+    ci_file = root / ".gitlab-ci.yml"
+    if not ci_file.is_file() or f"${CI_TEMPLATES_PROJECT_KEY}" not in ci_file.read_text():
         return
     try:
-        encoded = urllib.parse.quote(project, safe="")
-        variables = json.loads(glab_api(f"projects/{encoded}/variables?per_page=100") or "[]")
-    except Exception:
+        record = decode(glab_api(f"groups/{GROUP}/variables/{CI_TEMPLATES_PROJECT_KEY}"))
+    except (RuntimeError, SystemExit):
         return
-    for variable in variables:
-        if variable.get("key") in PROJECT_POLICY_KEYS:
-            os.environ[variable["key"]] = str(variable.get("value", ""))
+    if (
+        isinstance(record, dict)
+        and record.get("key") == CI_TEMPLATES_PROJECT_KEY
+        and record.get("environment_scope") == "*"
+        and record.get("variable_type") == "env_var"
+        and record.get("masked") is False
+        and record.get("hidden", False) is False
+        and record.get("value") == CI_TEMPLATES_PROJECT_PATH
+    ):
+        os.environ[CI_TEMPLATES_PROJECT_KEY] = CI_TEMPLATES_PROJECT_PATH
+
+
+def canonical_template_origin(url: str) -> str:
+    for path in TEMPLATE_PROJECT_PATHS:
+        if url in {
+            f"https://gitlab.com/{path}", f"https://gitlab.com/{path}.git",
+            f"ssh://git@gitlab.com/{path}", f"ssh://git@gitlab.com/{path}.git",
+            f"git@gitlab.com:{path}", f"git@gitlab.com:{path}.git",
+        }:
+            return path
+    return ""
+
+
+def resolve_template_project_identity(project: str, origin_url: str) -> None:
+    # The Template's shape exceptions require verified project identity, not only a path.
+    os.environ.pop("CI_PROJECT_ID", None)
+    origin_project = canonical_template_origin(origin_url)
+    if not origin_project or project != origin_project:
+        return
+    try:
+        encoded = urllib.parse.quote(origin_project, safe="")
+        record = decode(glab_api(f"projects/{encoded}"))
+    except (RuntimeError, SystemExit):
+        return
+    if (
+        isinstance(record, dict)
+        and type(record.get("id")) is int
+        and record["id"] == TEMPLATE_PROJECT_ID
+        and record.get("path_with_namespace") == origin_project
+    ):
+        os.environ["CI_PROJECT_ID"] = str(TEMPLATE_PROJECT_ID)
 
 
 def check_identity(base: str, head: str) -> int:
@@ -186,22 +308,31 @@ def check_identity(base: str, head: str) -> int:
     expected_name = os.environ.get("ADEA_COMMIT_NAME", "")
     problems = []
     if expected_email and git("config", "user.email") != expected_email:
-        problems.append(f"git user.email is {git('config', 'user.email')!r}, expected {expected_email!r}")
+        problems.append("git user.email differs from policy")
     if expected_name and git("config", "user.name") != expected_name:
-        problems.append(f"git user.name is {git('config', 'user.name')!r}, expected {expected_name!r}")
+        problems.append("git user.name differs from policy")
     shas = [s for s in git("rev-list", "--no-merges", f"{base}..{head}").splitlines() if s]
     for sha in shas:
-        subject = git("show", "-s", "--format=%s", sha)
+        # Read each commit once. Keep the separate reads if Git adds extra output
+        # (for example signature verification) outside the requested format.
+        record = git("show", "-s", "--format=%x00%s%x00%ae%n%ce%n%an%n%cn%x00", sha).split("\0")
+        if len(record) == 4 and not record[0] and not record[3]:
+            subject, identity = record[1].strip(), record[2].strip()
+        else:
+            subject = git("show", "-s", "--format=%s", sha)
+            identity = None
         if subject == "GitButler Workspace Commit":
             continue
-        fields = git("show", "-s", "--format=%ae%n%ce%n%an%n%cn", sha).splitlines()
+        if identity is None:
+            identity = git("show", "-s", "--format=%ae%n%ce%n%an%n%cn", sha)
+        fields = identity.splitlines()
         if len(fields) != 4:
             continue
         author_email, committer_email, author_name, committer_name = fields
         if expected_email and (author_email != expected_email or committer_email != expected_email):
-            problems.append(f"{sha[:8]}: author/committer email is not {expected_email}")
+            problems.append(f"{sha[:8]}: author/committer email differs from policy")
         if expected_name and (author_name != expected_name or committer_name != expected_name):
-            problems.append(f"{sha[:8]}: author/committer name is not {expected_name}")
+            problems.append(f"{sha[:8]}: author/committer name differs from policy")
     if problems:
         print("policy: commit identity problems:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
@@ -239,7 +370,10 @@ def main(argv: list[str] | None = None) -> int:
 
     policy = load_policy(args.refresh)
     root = Path(git("rev-parse", "--show-toplevel"))
-    project = args.project or project_path()
+    origin_project = project_path()
+    if args.project and args.project != origin_project:
+        raise SystemExit("preflight: --project does not match a trusted origin")
+    project = origin_project
     project_variables(project)
     branch = args.branch or git("branch", "--show-current")
     base = args.base
@@ -264,6 +398,9 @@ def main(argv: list[str] | None = None) -> int:
     failures += policy.check_commits(base, head)
     failures += check_identity(base, head)
     if not args.no_shape:
+        resolve_ci_templates_project(root)
+        origin_url = run(["git", "remote", "get-url", "origin"], check=False)
+        resolve_template_project_identity(project, origin_url.stdout.strip() if origin_url.returncode == 0 else "")
         failures += policy.check_shape(root, project)
     if not args.no_files:
         failures += policy.check_files(root)
