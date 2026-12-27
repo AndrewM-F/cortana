@@ -16,7 +16,7 @@ it, these four files differ from `shadow/hosted/`; the pins below are the local 
 - shadow/hosted_desktop_release.py: SHA-256 f24bc311641fa974a4cd00fcc19bcf1ee5c683732331b7a6c60da388868c8366
 - shadow/hosted_release_admission.py: SHA-256 e986e2a3f9302b52a6b4b208071e0ddb8ba627c150739dfbaab0b6aedc582000
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
-- shadow/hosted_release_intake.py: SHA-256 e7a2b370de628b337418b6e398044bd850e28f1e015d839f16aa668f94f80aa1
+- shadow/hosted_release_intake.py: SHA-256 8bb4bc7cda8beed79bc00f7bbe06513452422198909272bedff1fe383aab1fff
 - shadow/hosted_release_intake_cli.py: SHA-256 d6fd3c18bcb8ee2f3b235bc9874c23197283280ec9c5e0c02275aa847eaaeecc
 - shadow/hosted_release_wait_cli.py: SHA-256 2b7d23646d3dd7e918425f3696115540a7de8aa2ab3861dad2988188bcd43806
 - qualification/fleet/hosted-release-age.json: SHA-256 a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e
