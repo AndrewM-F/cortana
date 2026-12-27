@@ -34,7 +34,7 @@ function tooltipOpen(row: HTMLElement) {
   return ids.some((id) => id && document.getElementById(id)?.hasAttribute('data-open'))
 }
 
-type RowBinding = { document: BrainDocumentSummary; index: Accessor<number> }
+type RowBinding = { document: Accessor<BrainDocumentSummary>; index: Accessor<number> }
 type PooledRow = {
   /** The row's own wrapper: the option plus its on-demand tooltip parts. */
   holder: HTMLElement
@@ -256,7 +256,7 @@ export function VirtualDocumentList(props: {
           // list's own render: this signal is the pool's internal state,
           // written there on purpose.
           const [row, bind] = createSignal(binding, { ownedWrite: true })
-          const document = () => row().document
+          const document = () => row().document()
           const index = () => row().index()
           const id = () => document().id
           let node!: HTMLElement
@@ -313,21 +313,20 @@ export function VirtualDocumentList(props: {
       if (unmounted || tooltipOpen(row.node)) row.dispose()
       else idleRows.push(row)
     }
-    function acquireRow(document: BrainDocumentSummary, index: Accessor<number>) {
+    function acquireRow(document: Accessor<BrainDocumentSummary>, index: Accessor<number>) {
       const binding = { document, index }
-      // A new object for a document already shown replaces that document's row.
-      const previous = shownRows.get(document.id)
-      if (previous) releaseRow(document.id, previous)
+      // The For key is fixed for this slot, even if its summary is refreshed.
+      const id = untrack(document).id
       let row = idleRows.shift()
       if (row) row.bind(binding)
       else row = buildRow(binding)
       const pooled = row
-      shownRows.set(document.id, pooled)
+      shownRows.set(id, pooled)
       rows.register(pooled.node)
       // Usually released already by windowDocuments; this covers the list
       // itself going away.
       onCleanup(() => {
-        if (shownRows.get(document.id) === pooled) releaseRow(document.id, pooled)
+        if (shownRows.get(id) === pooled) releaseRow(id, pooled)
       })
       return pooled.holder
     }
@@ -345,7 +344,7 @@ export function VirtualDocumentList(props: {
 
     return (
       <VirtualWindow totalSize={range().totalHeight} offset={range().offsetTop}>
-        <For each={windowDocuments()}>
+        <For each={windowDocuments()} keyed={(document) => document.id}>
           {(document, offset) => (
             <div class="contents">{acquireRow(document, () => range().start + offset())}</div>
           )}

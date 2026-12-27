@@ -530,38 +530,23 @@ function CortanaApplication() {
   const [sourceToggleBusy, setSourceToggleBusy] = createSignal<string | null>(null)
   const [sourceToggleError, setSourceToggleError] = createSignal('')
   const [sourceToggleNotice, setSourceToggleNotice] = createSignal('')
-  // Documents are reconciled by id so unchanged rows keep their DOM nodes
-  // across refetches, and so scope caches can restore a snapshot without a
-  // list rebuild.
-  const [documents, setDocumentsStore] = createStore<BrainDocumentSummary[]>([])
-  // A list with the same ids in the same order (a restored snapshot, or a
-  // revalidation that found nothing new) only patches the summaries that
-  // changed; a different list is reconciled by id. Store reads lag writes
-  // until the next flush, so the last list written is kept in a plain mirror
-  // that a second write in the same tick compares against.
+  // Only the visible rows need keyed reconciliation. Keep the listbox data plain so
+  // paging does not subscribe to every loaded summary's id and title again.
+  const [documents, publishDocuments] = createSignal<BrainDocumentSummary[]>([])
+  // A second write in the same tick sees the last snapshot before signals flush.
   let currentDocuments: BrainDocumentSummary[] = []
   const setDocuments = (next: BrainDocumentSummary[]) => {
+    if (currentDocuments === next) return
     const previous = currentDocuments
-    const plain = next.map((item) => snapshot(item))
-    currentDocuments = plain
-    if (
-      previous.length !== plain.length ||
-      plain.some((item, index) => item.id !== previous[index].id)
-    ) {
-      setDocumentsStore((draft) => {
-        reconcile(plain, 'id')(draft)
-      })
-      return
-    }
-    const changed = plain.flatMap((item, index) =>
-      sameSummary(previous[index], item) ? [] : [index]
-    )
-    if (changed.length === 0) return
-    setDocumentsStore((draft) => {
-      for (const index of changed) reconcile(plain[index], 'id')(draft[index])
+    const plain = next.map((item, index) => {
+      const current = previous[index]
+      return current && sameSummary(current, item) ? current : snapshot(item)
     })
+    if (plain.length === previous.length && plain.every((item, index) => item === previous[index]))
+      return
+    currentDocuments = plain
+    publishDocuments(plain)
   }
-  const snapshotDocuments = () => currentDocuments.slice()
   const [documentCursor, setDocumentCursor] = createSignal<string | null>(null)
   // The app opens on the Knowledge view, which loads documents at once.
   const [documentsLoading, setDocumentsLoading] = createSignal(true)
@@ -972,7 +957,7 @@ function CortanaApplication() {
         setDocuments(refreshed)
         setDocumentCursor(cursor)
         // Restoring the snapshot later only patches the summaries that changed.
-        documentListCache.set(scope, { documents: snapshotDocuments(), cursor, pageCount })
+        documentListCache.set(scope, { documents: currentDocuments, cursor, pageCount })
         // The open document survives a revalidation; refresh it when the index
         // reports a newer revision than the one on screen.
         const open = activeDocument()
@@ -1971,18 +1956,16 @@ function CortanaApplication() {
       )
       if (documentListRequestId !== requestId) return
       if (documentScope() !== requestedScope) return
-      // Append the page in place. Reconciling the merged list walked and diffed
-      // every loaded row (and the duplicate check scanned them per new row), so
-      // each page cost more than the last.
+      // Publish a new list without mutating the remembered scope snapshot.
       const known = new Set(currentDocuments.map((item) => item.id))
       const added = page.documents.filter((item) => !known.has(item.id))
-      currentDocuments.push(...added)
-      setDocumentsStore((draft) => {
-        draft.push(...added)
-      })
+      if (added.length) {
+        currentDocuments = currentDocuments.concat(added)
+        publishDocuments(currentDocuments)
+      }
       setDocumentCursor(page.next_cursor)
       documentListCache.set(requestedScope, {
-        documents: snapshotDocuments(),
+        documents: currentDocuments,
         cursor: page.next_cursor,
         pageCount: (documentListCache.get(requestedScope)?.pageCount ?? 1) + 1,
       })
@@ -2739,7 +2722,7 @@ function CortanaApplication() {
                       documentQuery={documentQuery()}
                       documentScope={documentScope()}
                       selected={source()}
-                      documents={documents}
+                      documents={documents()}
                       selectedDocument={activeDocument()?.id ?? ''}
                       documentsLoading={documentsLoading()}
                       documentsError={documentsError()}
