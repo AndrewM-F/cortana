@@ -4,7 +4,7 @@
 //! relation, and chunk records are derived, versioned, rebuildable projections.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     io::Read,
     path::{Component, Path},
     process::{Command, Stdio},
@@ -882,7 +882,7 @@ fn parse_with(
     }
     output.symbols.push(CodeSymbol {
         id: module_id.clone(),
-        name: module_name.clone(),
+        name: module_name,
         qualified_name: document.source_id.clone(),
         kind: SymbolKind::Module,
         role: SymbolRole::Definition,
@@ -899,8 +899,6 @@ fn parse_with(
         generated,
     });
     let mut containers: Vec<(usize, String)> = Vec::new();
-    let mut declarations = BTreeMap::<String, Vec<String>>::new();
-    declarations.insert(module_name, vec![module_id.clone()]);
     let mut imports = Vec::<(String, SourceSpan)>::new();
     let mut exports = Vec::<(String, SourceSpan)>::new();
     let mut overrides = Vec::<(String, SourceSpan)>::new();
@@ -976,13 +974,9 @@ fn parse_with(
                 &kind,
                 &span,
             );
-            declarations
-                .entry(name.clone())
-                .or_default()
-                .push(id.clone());
             output.symbols.push(CodeSymbol {
-                id: id.clone(),
-                name: name.clone(),
+                id,
+                name,
                 qualified_name: qualified_name.clone(),
                 kind: kind.clone(),
                 role: if matches!(kind, SymbolKind::Interface | SymbolKind::Trait) {
@@ -1028,10 +1022,6 @@ fn parse_with(
                 &SymbolKind::Module,
                 &span,
             );
-            declarations
-                .entry(alias.clone())
-                .or_default()
-                .push(id.clone());
             output.symbols.push(CodeSymbol {
                 id,
                 name: alias.clone(),
@@ -1074,10 +1064,6 @@ fn parse_with(
                 &symbol.kind,
                 &symbol.span,
             );
-            declarations
-                .entry(symbol.name.clone())
-                .or_default()
-                .push(id.clone());
             output.symbols.push(CodeSymbol {
                 id,
                 role: if matches!(symbol.kind, SymbolKind::Interface | SymbolKind::Trait) {
@@ -1107,8 +1093,16 @@ fn parse_with(
     }
     // First symbol per qualified name, matching the previous linear `find`,
     // built once instead of scanning every symbol for every symbol.
-    let mut by_qualified_name = std::collections::HashMap::<&str, &str>::new();
+    let mut by_qualified_name = HashMap::<&str, &str>::new();
+    // Only unique names resolve. Keep a duplicate name as an explicit ambiguity
+    // and borrow the final symbols so implementation owners need no second scan.
+    let mut declarations =
+        HashMap::<&str, Option<&CodeSymbol>>::with_capacity(output.symbols.len());
     for symbol in &output.symbols {
+        declarations
+            .entry(&symbol.name)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(symbol));
         by_qualified_name
             .entry(symbol.qualified_name.as_str())
             .or_insert(symbol.id.as_str());
@@ -1138,6 +1132,11 @@ fn parse_with(
             false,
         ));
     }
+    let resolve = |name: &str| match declarations.get(name) {
+        Some(Some(symbol)) => (Some(symbol.id.clone()), false),
+        Some(None) => (None, true),
+        None => (None, false),
+    };
     for (kind, entries) in [
         (RelationKind::Export, exports),
         (RelationKind::Override, overrides),
@@ -1148,10 +1147,7 @@ fn parse_with(
                 output.diagnostics.push("relation budget exhausted".into());
                 break;
             }
-            let candidates = declarations.get(&name);
-            let target = candidates
-                .filter(|values| values.len() == 1)
-                .map(|values| values[0].clone());
+            let (target, _) = resolve(name.as_str());
             let destination = (kind != RelationKind::Override)
                 .then(|| target.clone())
                 .flatten();
@@ -1181,11 +1177,8 @@ fn parse_with(
             output.diagnostics.push("relation budget exhausted".into());
             break;
         }
-        let candidates = declarations.get(&target);
-        let resolved_target = candidates
-            .filter(|values| values.len() == 1)
-            .map(|values| values[0].clone());
-        let ambiguous = candidates.is_some_and(|values| values.len() > 1);
+        let (resolved_target, ambiguous) = resolve(target.as_str());
+        let resolved = resolved_target.is_some();
         output.relations.push(relation(
             document,
             repo.clone(),
@@ -1199,7 +1192,7 @@ fn parse_with(
             if ambiguous { 0.5 } else { 1.0 },
             if ambiguous {
                 RelationOrigin::Ambiguous
-            } else if candidates.is_some() {
+            } else if resolved {
                 RelationOrigin::Resolved
             } else {
                 RelationOrigin::DirectSyntax
@@ -1281,7 +1274,11 @@ fn parse_with(
         }
         let mut declared = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        for (name_offset, token) in call_sites(line, language) {
+        let calls = call_sites(line, language);
+        // Generated code can place thousands of calls on one line. Rule out
+        // bracket references once before formatting and searching for each name.
+        let has_brackets = !calls.is_empty() && line.contains('[');
+        for (name_offset, token) in calls {
             if output.relations.len() >= max_relations {
                 output.status = ParseStatus::Partial;
                 output.diagnostics.push("relation budget exhausted".into());
@@ -1300,18 +1297,14 @@ fn parse_with(
             if !seen.insert((owner_index, token)) {
                 continue;
             }
-            let candidates = declarations.get(token);
-            let target = candidates
-                .filter(|values| values.len() == 1)
-                .map(|values| values[0].clone());
-            let ambiguous = candidates.is_some_and(|values| values.len() > 1);
+            let (target, ambiguous) = resolve(token);
             let span = SourceSpan {
                 start_byte: line_offset,
                 end_byte: line_offset + line.trim_end_matches(['\r', '\n']).len(),
                 start_line: line_index + 1,
                 end_line: line_index + 1,
             };
-            let dynamic = is_dynamic_call(line, token);
+            let dynamic = is_dynamic_call(line, token, has_brackets);
             output.relations.push(relation(
                 document,
                 repo.clone(),
@@ -1347,15 +1340,12 @@ fn parse_with(
                 output.diagnostics.push("relation budget exhausted".into());
                 break 'relation_lines;
             }
-            let candidates = declarations.get(&target_name);
-            let target = candidates
-                .filter(|values| values.len() == 1)
-                .map(|values| values[0].clone());
+            let (target, _) = resolve(target_name.as_str());
             let resolved = target.is_some();
             let owner = subject
-                .and_then(|name| declarations.get(&name))
-                .filter(|values| values.len() == 1)
-                .and_then(|values| output.symbols.iter().find(|symbol| symbol.id == values[0]))
+                .and_then(|name| declarations.get(name.as_str()))
+                .copied()
+                .flatten()
                 .unwrap_or_else(|| &output.symbols[owner_at(line_offset + offset)]);
             let span = SourceSpan {
                 start_byte: line_offset,
@@ -1905,11 +1895,11 @@ fn call_sites(line: &str, language: Language) -> Vec<(usize, &str)> {
     calls
 }
 
-fn is_dynamic_call(line: &str, token: &str) -> bool {
+fn is_dynamic_call(line: &str, token: &str, has_brackets: bool) -> bool {
     matches!(
         token,
         "eval" | "exec" | "getattr" | "send" | "apply" | "invoke"
-    ) || line.contains(&format!("[{token}]"))
+    ) || (has_brackets && line.contains(&format!("[{token}]")))
 }
 
 struct InheritanceTarget {
@@ -2831,6 +2821,81 @@ mod tests {
             .find(|relation| relation.kind == RelationKind::Implementation)
             .expect("implementation");
         assert_eq!(relation.from_name, "Job");
+    }
+
+    #[test]
+    fn ambiguous_implementation_subjects_fall_back_to_the_enclosing_owner() {
+        let source =
+            "trait Runner {}\nstruct Job;\nstruct Job;\nstruct Job;\nimpl Runner for Job {}\n";
+        let output = tree("src/lib.rs", source);
+        let implementation = output
+            .relations
+            .iter()
+            .find(|relation| relation.kind == RelationKind::Implementation)
+            .expect("implementation");
+        assert_eq!(
+            implementation.from_symbol_id.as_ref(),
+            Some(&output.symbols[0].id)
+        );
+        assert_eq!(implementation.to_name, "Runner");
+        assert!(implementation.resolved);
+    }
+
+    #[test]
+    fn alias_collisions_stay_ambiguous_and_missing_calls_stay_unresolved() {
+        let source = "use crate::other as work;\nfn work() {}\nfn f() { work(); absent(); }\n";
+        for output in [
+            tree("src/lib.rs", source),
+            parse_document(
+                &document("src/lib.rs", source),
+                &ParseLimits::default(),
+                &AtomicBool::new(false),
+            ),
+        ] {
+            let calls = output
+                .relations
+                .iter()
+                .filter(|relation| relation.kind == RelationKind::Call)
+                .map(|relation| {
+                    (
+                        relation.to_name.as_str(),
+                        &relation.origin,
+                        relation.to_symbol_id.as_ref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                calls,
+                [
+                    ("work", &RelationOrigin::Ambiguous, None),
+                    ("absent", &RelationOrigin::Unresolved, None),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_calls_keep_whole_line_bracket_matches_and_builtin_names() {
+        let output = tree(
+            "src/run.js",
+            "a(); b(); c(); arr[b]; arr[ab];\ninvoke(); b();\n",
+        );
+        let calls = output
+            .relations
+            .iter()
+            .filter(|relation| relation.kind == RelationKind::Call)
+            .map(|relation| (relation.to_name.as_str(), relation.dynamic))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                ("a", false),
+                ("b", true),
+                ("c", false),
+                ("invoke", true),
+                ("b", false)
+            ]
+        );
     }
 
     #[test]
