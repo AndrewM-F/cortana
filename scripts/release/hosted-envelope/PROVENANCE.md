@@ -11,14 +11,15 @@ The only vendor adaptation is the local import namespace.
 
 The control, intake, intake CLI and wait modules also accept one second GitHub attempt after a
 lost hosted runner. This change started here and in Adea's vendored copy. Until Test Suite adopts
-it, these four files differ from `shadow/hosted/`; the pins below are the local bytes.
+it, these four files differ from `shadow/hosted/`; the pins below are the local bytes. Cortana #219 also retains the original dispatch
+receipt for read-only wait recovery and handles rate-limited GitHub reads.
 
-- shadow/hosted_desktop_release.py: SHA-256 f24bc311641fa974a4cd00fcc19bcf1ee5c683732331b7a6c60da388868c8366
+- shadow/hosted_desktop_release.py: SHA-256 2479b537552ac8f39967d7ca1300592842f3b37aeb4316c0f2fd0fe889f35bd3
 - shadow/hosted_release_admission.py: SHA-256 e986e2a3f9302b52a6b4b208071e0ddb8ba627c150739dfbaab0b6aedc582000
 - shadow/hosted_release_envelope.py: SHA-256 51c79a8a639c2c4bc0251e74bafcb2fdfb250c00a7c69dfeeffdd3bbb4d05fcd
 - shadow/hosted_release_intake.py: SHA-256 8bb4bc7cda8beed79bc00f7bbe06513452422198909272bedff1fe383aab1fff
 - shadow/hosted_release_intake_cli.py: SHA-256 d6fd3c18bcb8ee2f3b235bc9874c23197283280ec9c5e0c02275aa847eaaeecc
-- shadow/hosted_release_wait_cli.py: SHA-256 2b7d23646d3dd7e918425f3696115540a7de8aa2ab3861dad2988188bcd43806
+- shadow/hosted_release_wait_cli.py: SHA-256 5780dbdfb3eb918c43d9c01cdef724983a82ee72c98436ba1225c9f7b18b2921
 - qualification/fleet/hosted-release-age.json: SHA-256 a14354df43a877b160ddd759d9c8085ffc812d35abcbb4133475d8caab05343e
 
 The public runner reads the public recipient from exact GitLab job evidence. It

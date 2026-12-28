@@ -245,6 +245,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class RateLimited(Refused):
+    def __init__(self, retry_after):
+        super().__init__('release API read rate limited (429)')
+        self.retry_after = retry_after
+
+
 def api_client(origin, headers):
     opener = urllib.request.build_opener(NoRedirect())
 
@@ -265,6 +271,10 @@ def api_client(origin, headers):
                 body = response.read(1024 * 1024 + 1)
         except (urllib.error.URLError, TimeoutError) as error:
             status = getattr(error, 'code', None)
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            if method == 'GET' and status == 429:
+                raise RateLimited((error.headers or {}).get('Retry-After')) from None
             detail = f' ({status})' if isinstance(status, int) else ''
             raise Refused(f'release API request failed{detail}; check the exact run before retry') from None
         require(len(body) <= 1024 * 1024, 'release API response is larger than its bound')
@@ -294,6 +304,34 @@ def protected_candidate(environ):
                      env_number(environ, 'CI_PIPELINE_ID'))
 
 
+def prior_dispatch(candidate, current, admission_id, gitlab):
+    """Only the first protected job may POST. Retries must have its original receipt."""
+    root = f'/projects/{candidate.project}'
+    jobs = gitlab('GET', f'{root}/pipelines/{candidate.pipeline}/jobs?include_retried=true&per_page=100')
+    require(isinstance(jobs, list) and len(jobs) < 100
+            and all(isinstance(row, dict) and identifier(row.get('id'))
+                    and isinstance(row.get('name'), str) for row in jobs)
+            and len({row['id'] for row in jobs}) == len(jobs), 'incomplete dispatch history')
+    require([row['id'] for row in jobs if row['name'] == ADMISSION_JOB] == [admission_id],
+            'admission changed or is ambiguous')
+    attempts = [row for row in jobs if row['name'] == 'desktop-github-dispatch']
+    require(any(row['id'] == current for row in attempts), 'missing current dispatch')
+    for row in attempts:
+        require(row.get('ref') == candidate.tag and row.get('tag') is True
+                and row.get('allow_failure') is False and row['id'] <= current
+                and row.get('status') == ('running' if row['id'] == current else 'failed')
+                and isinstance(row.get('pipeline'), dict) and row['pipeline'].get('id') == candidate.pipeline
+                and isinstance(row.get('commit'), dict) and row['commit'].get('id') == candidate.source,
+                'dispatch history does not match this release')
+    original = min(row['id'] for row in attempts)
+    if original == current:
+        return None
+    receipt = gitlab('GET', f'{root}/jobs/{original}/artifacts/desktop-github-run.json')
+    require(isinstance(receipt, dict) and set(receipt) == {'githubRunId'}
+            and identifier(receipt['githubRunId']), 'missing original dispatch receipt')
+    return receipt['githubRunId']
+
+
 def dispatch_from_gitlab(environ, gitlab, github):
     candidate = protected_candidate(environ)
     job_id = env_number(environ, 'DESKTOP_GITHUB_ADMISSION_JOB_ID')
@@ -304,6 +342,14 @@ def dispatch_from_gitlab(environ, gitlab, github):
     require(isinstance(job, dict) and job.get('id') == job_id,
             'the fetched GitLab job does not match the configured admission job')
     proof = gitlab('GET', f'{root}/jobs/{job_id}/artifacts/desktop-release-admission.json')
+    if candidate.app == 'cortana':
+        admission(candidate, tag_info, pipeline, job, proof)
+        previous = prior_dispatch(candidate, env_number(environ, 'CI_JOB_ID'), job_id, gitlab)
+        if previous is not None:
+            require(environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1'
+                    and pipeline.get('source') == 'api', 'recovery requires protected preview admission')
+            require_preview_policy(proof)
+            return previous
     return dispatch(candidate, tag_info, pipeline, job, proof, github,
                     preview=environ.get('DESKTOP_GITHUB_UNSIGNED_PREVIEW') == '1')
 

@@ -224,6 +224,156 @@ class Hosted:
         return f"/repos/{self.candidate.repository}/actions/runs/{self.run_id}/rerun-failed-jobs"
 
 
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        h = self.h = Hosted(LOST)
+        h.second_attempt()
+        _, self.pipeline, job, _ = h.evidence()
+        self.pipeline["source"] = "api"
+        self.old = {**job, "id": 90, "name": "desktop-github-dispatch", "status": "failed"}
+        self.jobs = [job, self.old, {**self.old, "id": 91, "status": "running"}]
+        self.receipt = {"githubRunId": h.run_id}
+        self.listing = {"total_count": 1, "workflow_runs": [h.run]}
+        self.env = {
+            "GITLAB_CI": "true",
+            "CI_COMMIT_REF_PROTECTED": "true",
+            "DESKTOP_GITHUB_RELEASE_ENABLED": "1",
+            "DESKTOP_GITHUB_UNSIGNED_PREVIEW": "1",
+            "CI_JOB_NAME": "desktop-github-dispatch",
+            "CI_JOB_ID": "91",
+            "CI_PROJECT_ID": str(h.candidate.project),
+            "CI_COMMIT_TAG": h.candidate.tag,
+            "CI_COMMIT_SHA": h.candidate.source,
+            "CI_PIPELINE_ID": str(PIPELINE),
+            "DESKTOP_GITHUB_ADMISSION_JOB_ID": str(ADMISSION),
+        }
+
+    def gitlab(self, method, path):
+        self.assertEqual(method, "GET")
+        if path.endswith("/jobs?include_retried=true&per_page=100"):
+            return self.jobs
+        if path.endswith("/jobs/90/artifacts/desktop-github-run.json"):
+            return self.receipt
+        if path.endswith(f"/pipelines/{PIPELINE}"):
+            return self.pipeline
+        return self.h.gitlab(method, path)
+
+    def github(self, method, path, **kwargs):
+        self.assertEqual(method, "GET")
+        if "/runs?" in path:
+            return self.listing
+        return self.h.github(method, path, **kwargs)
+
+    def recover(self):
+        h = self.h
+        run = hosted_desktop_release.dispatch_from_gitlab(self.env, self.gitlab, self.github)
+        return wait_for_release_build(
+            h.candidate,
+            {"githubRunId": run},
+            h.proof,
+            self.gitlab,
+            self.github,
+            clock=lambda: h.elapsed,
+            pause=h.pause,
+            current_job=91,
+            now=h.now,
+        )
+
+    def test_recovery_reads_original_without_rerunning(self):
+        self.assertEqual(self.recover(), 2)
+        self.assertEqual(self.h.posts, [])
+
+    def test_completed_first_attempt_recovers_read_only(self):
+        h = self.h
+        h.lost.update(h.job(h.platform, h.second_jobs), run_attempt=1)
+        h.first.update({key: h.run[key] for key in ("status", "conclusion", "updated_at")})
+        h.run = deepcopy(h.first)
+        self.listing["workflow_runs"] = [h.run]
+        self.assertEqual(self.recover(), 1)
+        h.artifacts.pop()
+        with self.assertRaises(Refused):
+            self.recover()
+
+    def test_lost_dispatch_response_never_reposts(self):
+        calls = []
+
+        def lost(method, path, payload=None):
+            if method == "POST":
+                calls.append(payload)
+                raise Refused("response lost")
+            if "/runs?" in path:
+                return {"total_count": 0, "workflow_runs": []}
+            return self.h.read(path)
+
+        original = {**self.old, "status": "running"}
+        with (
+            patch.object(self, "jobs", [self.jobs[0], original]),
+            patch.dict(self.env, CI_JOB_ID="90"),
+            self.assertRaisesRegex(Refused, "response lost"),
+        ):
+            hosted_desktop_release.dispatch_from_gitlab(self.env, self.gitlab, lost)
+        self.receipt = {}
+        with self.assertRaises(Refused):
+            hosted_desktop_release.dispatch_from_gitlab(self.env, self.gitlab, lost)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["inputs"]["gitlab_pipeline_id"], str(PIPELINE))
+
+    def test_rate_limit_header_is_only_retryable_on_reads(self):
+        error = hosted_desktop_release.urllib.error.HTTPError(
+            "https://api.github.com", 429, "limited", {"Retry-After": "73"}, None
+        )
+        with patch.object(hosted_desktop_release.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            call = api_client("https://api.github.com", {})
+            with self.assertRaises(hosted_desktop_release.RateLimited) as result:
+                call("GET", "/x")
+            self.assertEqual(result.exception.retry_after, "73")
+            with self.assertRaises(Refused) as result:
+                call("POST", "/x")
+            self.assertNotIsInstance(result.exception, hosted_desktop_release.RateLimited)
+            self.assertEqual(opener.return_value.open.call_count, 2)
+
+    def test_recovery_rejects_changed_history_run_or_inventory(self):
+        for obj, key, value in [
+            (self.old, "ref", "other"),
+            (self.old, "pipeline", {"id": 999}),
+            (self.old, "commit", {"id": "a" * 40}),
+            (self.receipt, "githubRunId", 999),
+            (self.listing, "total_count", 2),
+            (self.listing, "workflow_runs", []),
+            (self.h.run, "event", "push"),
+            (self.h.run, "head_sha", "e" * 40),
+            (self.h.run, "head_branch", "other"),
+            (self.h.run, "workflow_id", 1),
+            (self.h.artifacts[0], "expired", True),
+        ]:
+            with self.subTest(key=key), patch.dict(obj, {key: value}), self.assertRaises(Refused):
+                self.recover()
+        self.jobs.append({**self.jobs[0], "id": 89})
+        with self.assertRaises(Refused):
+            self.recover()
+
+    def test_rate_limit_retries_reads_only_within_deadline(self):
+        get = self.github
+        for delay in ("73", str(WAIT_SECONDS)):
+            first = [True]
+
+            def throttled(method, path, first=first, delay=delay, **kwargs):
+                self.assertEqual(method, "GET")
+                if first:
+                    first.pop()
+                    raise hosted_desktop_release.RateLimited(delay)
+                return get(method, path, **kwargs)
+
+            self.github = throttled
+            if delay == "73":
+                self.assertEqual(self.recover(), 2)
+            else:
+                with self.assertRaises(Refused):
+                    self.recover()
+            self.assertEqual(self.h.elapsed, 73)
+
+
 def failed_step(h):
     h.lost["steps"] = [{"number": 1, "name": "x", "status": "completed", "conclusion": "failure"}]
 

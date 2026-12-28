@@ -6,22 +6,27 @@ Its only write starts the second attempt of that build after GitHub lost a hoste
 import argparse
 import os
 import sys
+from email.utils import parsedate_to_datetime
+from math import ceil
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 from hosted_desktop_release import (
     REPOSITORIES,
+    WORKFLOW,
     Candidate,
+    RateLimited,
     Refused,
     admission,
     api_client,
     env_number,
     github_action_credential,
     identifier,
+    prior_dispatch,
     require,
     require_preview_policy,
 )
-from hosted_release_intake import wait_for_initial_run
+from hosted_release_intake import verified_inventory, wait_for_initial_run
 from hosted_release_intake_cli import CHILD_ENV, read_record
 
 WAIT_JOB = "desktop-github-dispatch"
@@ -70,6 +75,8 @@ def wait_for_release_build(
     clock=monotonic,
     pause=sleep,
     heartbeat=None,
+    current_job=None,
+    now=None,
 ):
     require(
         set(dispatch) == {"githubRunId"} and identifier(dispatch["githubRunId"]),
@@ -97,24 +104,80 @@ def wait_for_release_build(
         admission(candidate, tag, pipeline, job, current)
         guard()
 
+    deadline = clock() + WAIT_SECONDS
+
+    def read(path):
+        for retry in range(5):
+            guard()
+            require(clock() < deadline, "hosted read deadline reached")
+            try:
+                return github("GET", path)
+            except RateLimited as error:
+                if retry == 4:
+                    raise
+                value = error.retry_after
+                delay = 60 * (2**retry)
+                if value is not None:
+                    if value.isascii() and value.isdecimal() and len(value) <= 9:
+                        delay = max(1, int(value))
+                    else:
+                        try:
+                            date = parsedate_to_datetime(value)
+                            require(date.tzinfo is not None, "invalid Retry-After")
+                            delay = max(1, ceil(date.timestamp() - time()))
+                        except (ValueError, TypeError, OverflowError):
+                            raise Refused("invalid Retry-After") from None
+                require(clock() + delay < deadline, "rate limit exceeds hosted deadline")
+                while delay:
+                    guard()
+                    if heartbeat:
+                        heartbeat()
+                    step = min(delay, 60)
+                    pause(step)
+                    delay -= step
+
+    verify_admission()
+    previous = (
+        prior_dispatch(candidate, current_job, job_id, gitlab) if current_job is not None else None
+    )
+    if previous is not None:
+        require(previous == dispatch["githubRunId"], "dispatch receipt changed")
+
     def rerun(path):
+        require(previous is None, "recovery is read-only")
         verify_admission()
         # A failed or lost response is never retried: the request may already have been accepted.
         github("POST", path, expected=201)
         print("GitHub lost a hosted runner. Started the only second attempt.", flush=True)
 
-    verify_admission()
     attempt = wait_for_initial_run(
         candidate,
         dispatch["githubRunId"],
-        lambda path: github("GET", path),
-        deadline=clock() + WAIT_SECONDS,
+        read,
+        deadline=deadline,
         guard=guard,
         clock=clock,
         pause=pause,
         heartbeat=heartbeat,
         rerun=rerun,
     )
+    if previous is not None:
+        root = f"/repos/{candidate.repository}/actions/workflows/{WORKFLOW}"
+        listing = read(
+            f"{root}/runs?event=workflow_dispatch&head_sha={candidate.source}&per_page=2"
+        )
+        rows = listing.get("workflow_runs") if isinstance(listing, dict) else None
+        require(
+            isinstance(rows, list)
+            and len(rows) == 1
+            and isinstance(rows[0], dict)
+            and type(listing.get("total_count")) is int
+            and listing["total_count"] == 1
+            and identifier(rows[0].get("id"))
+            and rows[0]["id"] == previous,
+            "original hosted run missing or ambiguous",
+        )
+        verified_inventory(candidate, previous, attempt, read, now=now)
     verify_admission()
     # An exit status is only a dependency gate. Intake independently re-verifies the candidate.
     return attempt
@@ -144,6 +207,7 @@ def main(argv=None):
         require(
             bool(gitlab_token) and bool(github_token), "missing scoped desktop wait credentials"
         )
+        current = env_number(os.environ, "CI_JOB_ID")
         os.environ.clear()
         os.environ.update(CHILD_ENV)
         dispatch = read_record(opts.dispatch, 4096)
@@ -158,7 +222,13 @@ def main(argv=None):
             },
         )
         attempt = wait_for_release_build(
-            candidate, dispatch, proof, gitlab, github, heartbeat=report_waiting
+            candidate,
+            dispatch,
+            proof,
+            gitlab,
+            github,
+            heartbeat=report_waiting,
+            current_job=current,
         )
     except Refused as error:
         print(f"Hosted desktop build wait refused: {error}", file=sys.stderr)
