@@ -28,6 +28,9 @@ desktop-github-release-admission:
     - !reference [.adea-qualification-guard, script]
 
 desktop-github-dispatch:
+  # Keep the dispatcher's run ID even if the subsequent read-only wait fails.
+  artifacts:
+    when: always
   environment:
     name: github-public-installers
     action: prepare
