@@ -13,17 +13,17 @@
     "@adea-ai/app-framework": "0.84.22",
     "@adea-ai/themes": "0.13.54",
     "@adea-ai/ui": "0.183.47",
-    "@lucide/solid": "1.92.0",
-    "@solidjs/web": "2.0.5",
+    "@lucide/solid": "1.94.0",
+    "@solidjs/web": "2.0.6",
     "@ui-sdk/core": "0.1.0-beta.25",
     "@ui-sdk/solid": "0.1.0-beta.25",
     "simple-icons": "^16.37.0",
-    "solid-js": "2.0.5"
+    "solid-js": "2.0.6"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/user-event": "^14.6.9",
-    "magic-string": "1.5.0",
+    "magic-string": "1.5.2",
     "tailwindcss": "^4.3.5",
     "terser": "5.51.4"
   }
