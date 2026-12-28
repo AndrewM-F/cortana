@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.97.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.3...v0.97.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **deps:** update external non-major dependencies ([15a4cfe](https://gitlab.com/adea-ai/ade/cortana/commit/15a4cfee954a66f2ea87ca91276cddb37c885b36))
+
+
+### CI
+
+* **release:** try a broken-off installer download up to five times ([f00ba36](https://gitlab.com/adea-ai/ade/cortana/commit/f00ba3688f0dfedc6ca765ed048735af0cdfe484))
+
 ## [0.97.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.2...v0.97.3) (2026-12-27)
 
 
