@@ -92,12 +92,12 @@
       "id": "pacman",
       "name": "Pacman",
       "platform": "linux-x64",
-      "track": "daily",
+      "track": "stable",
       "state": "staged",
       "asset": "Cortana-{tag}-linux-x64.tar.zst",
       "generator": "pacman-repo",
       "repository": "https://adea.dev/releases/arch/cortana/",
-      "keyFingerprint": null,
+      "keyFingerprint": "431084ABEA8904CC1C1D7DF7F9A273D84502D12D",
       "setup": [
         "curl -fsSL https://adea.dev/releases/arch/cortana/x86_64/adea.gpg -o /tmp/cortana.gpg",
         "gpg --show-keys --with-fingerprint --with-colons /tmp/cortana.gpg | grep -q '^fpr:::::::::{fingerprint}:'",
@@ -109,7 +109,7 @@
       "uninstall": "sudo pacman -R cortana-bin",
       "updates": "manager",
       "waitingOn": [
-        "packaging key fingerprint pinned as archPackage.repository.keyFingerprint in release-config.json",
+        "CORTANA_PACKAGING_GPG_KEY_B64 in the pacman-repository job",
         "Omarchy install and upgrade receipt from the signed repository"
       ]
     },
@@ -117,7 +117,7 @@
       "id": "aur",
       "name": "AUR",
       "platform": "linux-x64",
-      "track": "daily",
+      "track": "stable",
       "state": "staged",
       "asset": "Cortana-{tag}-linux-x64.tar.zst",
       "generator": "publish-arch",

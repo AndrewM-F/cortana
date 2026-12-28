@@ -2,8 +2,7 @@
 
 This is not product policy. The shared `@adea-ai/app-framework-release-tools` 0.10.0
 planner renders metadata locally from synthetic manifests. This fixture
-does not change Cortana's active Arch repository, first-activation
-policy, update feed, or any published configuration.
+does not change Cortana's active Arch repository, update feed, or any published configuration.
 
 Run with an already available, verified 0.10.0 CLI:
 
