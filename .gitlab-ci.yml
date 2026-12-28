@@ -81,6 +81,52 @@ desktop-github-stable:
       mise exec -- bunx --no-install --bun adea-release promote-hosted release-config.json \
         --bucket adea-releases --github AndrewM-F/cortana
 
+# Publishes the signed pacman repository for the release Stable now points at. It follows the promotion
+# above; any other main pipeline offers it as a manual retry. Without the packaging key it changes nothing.
+pacman-repository:
+  extends: .adea-linux
+  stage: static
+  interruptible: false
+  allow_failure: true
+  tags: [linux-x64, size-medium-plus]
+  timeout: 30m
+  # Shared with the promotion, so Stable cannot move during a publication.
+  resource_group: cortana-github-stable
+  environment:
+    name: github-public-installers
+    action: prepare
+  image:
+    # The build image the framework's ci/pacman-repo.sh pins.
+    name: archlinux:base-devel@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+    docker:
+      platform: $ADEA_RUNNER_PLATFORM
+  variables:
+    ADEA_RUNNER_SIZE: size-medium-plus
+    MISE_DISABLE_TOOLS: java
+    # This image runs as root, so it keeps out of the tool volume other jobs share.
+    BUN_INSTALL_CACHE_DIR: /root/.cache/bun
+  needs: []
+  rules:
+    - if: $SHADOW_EXPECTED_SHA || $ADEA_QUALIFICATION == "1" || $STABLE_PROMOTION_HELD == "true"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null && $CI_COMMIT_MESSAGE =~ /^Merge branch 'release-please--/
+      when: on_success
+      needs:
+        - job: desktop-github-stable
+          artifacts: false
+          optional: true
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null
+      when: manual
+    - when: never
+  before_script:
+    - !reference [.adea-linux-tmp, script]
+    - pacman -Syu --noconfirm --needed aws-cli-v2 git mise
+  script:
+    - !reference [.adea-qualification-guard, script]
+    - mise install --yes bun
+    - mise exec -- bun install --frozen-lockfile --ignore-scripts
+    - mise exec -- bash scripts/release/pacman-repository.sh
+
 # Draft pipelines must not retain a blocking manual job after the MR becomes ready.
 # Ready merge requests run verification without merge trains.
 draft-guard:

@@ -68,11 +68,12 @@
         "target": "Resources/app/sidecars/cortana"
       }
     ],
-    "channel": "daily",
+    "channel": "stable",
     "repository": {
       "name": "cortana",
       "base": "https://adea.dev/releases/arch/cortana/",
-      "publicKey": "https://adea.dev/releases/arch/cortana/x86_64/adea.gpg"
+      "publicKey": "https://adea.dev/releases/arch/cortana/x86_64/adea.gpg",
+      "keyFingerprint": "431084ABEA8904CC1C1D7DF7F9A273D84502D12D"
     }
   },
   "releaseAssets": [
