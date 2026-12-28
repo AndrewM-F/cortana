@@ -57,7 +57,7 @@
   },
   "overrides": {
     "happy-dom": "21.0.4",
-    "seroval": "1.9.4",
+    "seroval": "1.9.5",
     "seroval-plugins": "1.9.1"
   },
   "engines": {
