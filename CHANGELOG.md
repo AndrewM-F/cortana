@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.98.0](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.5...v0.98.0) (2026-12-28)
+
+
+### Features
+
+* **release:** publish the pacman repository from the current Stable ([1ef35a5](https://gitlab.com/adea-ai/ade/cortana/commit/1ef35a59dac68de6a66ea3b83476f51ab0d381a1))
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([0f01569](https://gitlab.com/adea-ai/ade/cortana/commit/0f0156989231e406dbd772c944151a58859f8689))
+* **deps:** update external non-major dependencies ([50215e7](https://gitlab.com/adea-ai/ade/cortana/commit/50215e76237ed1e8a6deefc77b1bbbff932b64e3))
+* **release:** resume Cortana hosted waits from the original dispatch receipt ([11bd422](https://gitlab.com/adea-ai/ade/cortana/commit/11bd422e3c8b4f29d5e70b9bb91b86045c0b92b4))
+
 ## [0.97.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.97.4...v0.97.5) (2026-12-28)
 
 
