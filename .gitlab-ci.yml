@@ -15,7 +15,7 @@ include:
     ref: 19c146aae7824b16e5cbf8c41b7f1d118c8c3463
     file: templates/release.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
-    ref: bc03c161241909ef1af794821063a711f2a6a6eb
+    ref: fcaa48465833785bed08aa03541a72d416d4533e
     file: templates/desktop-github-preview.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     ref: ef5cc9fb432a9df1bd1682b886f26ff8474364a1
@@ -40,18 +40,8 @@ desktop-github-publish:
   environment:
     name: github-public-installers
     action: prepare
-  # Keep the reviewed publisher pin. Only its explicit install writes shared runtime links.
-  before_script:
-    - !reference [.adea-qualification-guard, script]
-    - |
-      mise() {
-        if [ "${1:-}" = install ]; then
-          mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1
-          flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise "$@"
-        else
-          command mise "$@"
-        fi
-      }
+  # The pinned publisher now handles shared runtime setup itself.
+  before_script: *desktop-qualification-guard
 
 # Moves Stable to the newest GitHub-hosted Daily that has soaked 96 h and passes every check, or finishes
 # an interrupted promotion. It runs by itself on every release merge; any other main pipeline offers it as a
@@ -82,7 +72,9 @@ desktop-github-stable:
     - when: never
   script:
     - !reference [.adea-qualification-guard, script]
-    - mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1; flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise install --yes bun
+    - mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1; flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise install --yes
+    - export MISE_AUTO_INSTALL=false
+    - for tool in node bun bunx aws rustc cargo uv; do mise which "$tool" >/dev/null || exit $?; done
     - mise exec -- bun install --frozen-lockfile --ignore-scripts
     - |
       set -euo pipefail
