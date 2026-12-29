@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.98.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.1...v0.98.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** adopt hosted release toolchain lock ([d08cc50](https://gitlab.com/adea-ai/ade/cortana/commit/d08cc50087e39268d8cf292a97e72a0f386cccd3))
+* **ci:** coordinate shared Linux mise installs ([fd39f8c](https://gitlab.com/adea-ai/ade/cortana/commit/fd39f8c59b791d8e95fa27aaa454c49b8da18670))
+* **ci:** pin guarded Linux security scan bootstrap ([94c2940](https://gitlab.com/adea-ai/ade/cortana/commit/94c2940453a48f3126d66c07de01c05cf54d0cf6))
+* **deps:** update dependency @adea-ai/ui to v0.185.1 ([2c0b5ff](https://gitlab.com/adea-ai/ade/cortana/commit/2c0b5ff32f580085a4a6d33ab877400bde9b319e))
+
+
+### Tests
+
+* **release:** follow the reviewed hosted publisher template ([0202cb4](https://gitlab.com/adea-ai/ade/cortana/commit/0202cb457565caba2f2f9482a70cade722137c18))
+
 ## [0.98.1](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.0...v0.98.1) (2026-12-29)
 
 
