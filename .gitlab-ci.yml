@@ -1,14 +1,14 @@
 include:
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Pinned by commit: test-suite's qualification verifier rejects a mutable include ref.
-    ref: d1300d07bd2bdf339b3987e1e8692688acfc7b42
+    ref: 7942d5e5819adb0ba6d1dfc446d55850332dea1c
     file:
       - templates/base.yml
       - templates/bun.yml
       - templates/rust.yml
       - templates/python.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
-    ref: ea78fa5652e104097035fc6a34b86e2e8791faa8
+    ref: 7942d5e5819adb0ba6d1dfc446d55850332dea1c
     file: templates/security.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
@@ -40,7 +40,18 @@ desktop-github-publish:
   environment:
     name: github-public-installers
     action: prepare
-  before_script: *desktop-qualification-guard
+  # Keep the reviewed publisher pin. Only its explicit install writes shared runtime links.
+  before_script:
+    - !reference [.adea-qualification-guard, script]
+    - |
+      mise() {
+        if [ "${1:-}" = install ]; then
+          mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1
+          flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise "$@"
+        else
+          command mise "$@"
+        fi
+      }
 
 # Moves Stable to the newest GitHub-hosted Daily that has soaked 96 h and passes every check, or finishes
 # an interrupted promotion. It runs by itself on every release merge; any other main pipeline offers it as a
@@ -71,7 +82,7 @@ desktop-github-stable:
     - when: never
   script:
     - !reference [.adea-qualification-guard, script]
-    - mise install --yes bun
+    - mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1; flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise install --yes bun
     - mise exec -- bun install --frozen-lockfile --ignore-scripts
     - |
       set -euo pipefail
@@ -373,7 +384,7 @@ desktop-core-static:
     # This job sets its own before_script, so it carries the qualification guard itself.
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
-    - mise install --yes rust
+    - mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1; flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise install --yes rust
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
   script:
@@ -408,7 +419,7 @@ desktop-core-test:
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
     # node runs the JUnit converter (scripts/ci/libtest-junit.ts); bun runs the desktop bridge suite.
-    - mise install --yes rust node bun
+    - mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1; flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise install --yes rust node bun
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
     - bun install --frozen-lockfile
@@ -476,7 +487,7 @@ hardware-linux-x64:
     - !reference [.adea-qualification-guard, script]
     - !reference [.adea-linux-tmp, script]
     # The Node JUnit converter uses the private Effect host workspace.
-    - mise install --yes rust node bun
+    - mkdir -p -- "${MISE_DATA_DIR:?}" || exit 1; flock -x -w 300 -o "$MISE_DATA_DIR/.adea-mise-install.lock" mise install --yes rust node bun
     - eval "$(mise env -s bash)"
     - !reference [.adea-cargo-cache, script]
     - bun install --frozen-lockfile
