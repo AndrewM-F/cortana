@@ -8,7 +8,7 @@ include:
       - templates/rust.yml
       - templates/python.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
-    ref: 7942d5e5819adb0ba6d1dfc446d55850332dea1c
+    ref: e5a5e5e52ca82f42a0f9d8396a7b8d616ea41b2a
     file: templates/security.yml
   - project: '$ADEA_FACTORY_CI_TEMPLATES_PROJECT'
     # Protected preview tag routing, while nonrelease template pins stay unchanged.
