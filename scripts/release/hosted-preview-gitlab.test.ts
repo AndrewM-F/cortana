@@ -37,7 +37,7 @@ test('release routing is pinned without setting any project arming flags in sour
   assert.equal(route.project, release.project)
   assert.equal(route.ref, 'ef5cc9fb432a9df1bd1682b886f26ff8474364a1')
   const reviewedReleaseTemplate = '19c146aae7824b16e5cbf8c41b7f1d118c8c3463'
-  const reviewedPublishTemplate = 'bc03c161241909ef1af794821063a711f2a6a6eb'
+  const reviewedPublishTemplate = 'fcaa48465833785bed08aa03541a72d416d4533e'
   const reviewedRuntimeHelper = '14d49bd42360a8630b8cc176d5c5ffed89364deb'
   assert.equal(release.ref, reviewedReleaseTemplate)
   assert.equal(preview.ref, reviewedPublishTemplate)
