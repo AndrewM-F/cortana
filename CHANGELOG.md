@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.98.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.3...v0.98.4) (2026-12-30)
+
+
+### Tests
+
+* **ci:** record native desktop execution context ([087e662](https://gitlab.com/adea-ai/ade/cortana/commit/087e6629c4f9a59aeff9d25f92949057c8fcaec5))
+
+
+### Maintenance
+
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.22.2 ([d009423](https://gitlab.com/adea-ai/ade/cortana/commit/d009423b40841a0ea24efbf7a17d2bdc586ac949))
+
 ## [0.98.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.2...v0.98.3) (2026-12-30)
 
 
