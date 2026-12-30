@@ -639,8 +639,11 @@ function CortanaApplication() {
   const sourceJobsError = () => sourceJobError() || sourceJobs.error()
   const sourceJobsRetry = () =>
     sourceJobError() ? undefined : sourceJobs.error() ? sourceJobs.retry : undefined
-  const workspaces = createMemo(() =>
-    desktopSettings()?.workspaces.length
+  const workspaces = createMemo(() => {
+    // Desktop and demo modes own the workspace inventory; status can answer
+    // first with a different order, so do not expose it while settings load.
+    if ((isDesktopApp || isDemoMode) && desktopSettings() === null) return []
+    return desktopSettings()?.workspaces.length
       ? desktopSettings()!.workspaces
       : status()?.workspaces.length
         ? status()!.workspaces
@@ -650,7 +653,7 @@ function CortanaApplication() {
             account_label: null,
             color: null,
           }))
-  )
+  })
   const effectiveWorkspace = createMemo(() => workspace() || workspaces()[0]?.id || '')
   let previousInstallerStatus: DesktopInstallJob['status'] | null = null
   const installerJobId = () => installerJob()?.id ?? null
