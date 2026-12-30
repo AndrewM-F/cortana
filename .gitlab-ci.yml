@@ -404,6 +404,10 @@ desktop-core-test:
   artifacts:
     when: always
     expire_in: 7 days
+    paths:
+      - junit-reports/desktop-core-test.xml
+      - junit-reports/desktop-services.xml
+      - qualification/native-desktop-core-execution.json
     reports:
       junit: junit-reports/*.xml
   before_script:
@@ -442,6 +446,8 @@ desktop-core-test:
         failed="$failed desktop-bridge-build"
       fi
       if [ -n "$failed" ]; then echo "Failed suites:$failed"; exit 1; fi
+      # A diagnostic only: never change native job success or selection eligibility.
+      bun scripts/ci/native-desktop-context.ts || echo "native context capture failed (report-only)"
 
 # This runner executes amd64 containers through Rosetta; native-host acceptance is separate.
 hardware-linux-x64:
