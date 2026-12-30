@@ -4,7 +4,7 @@
     "integrity": "sha512-olEHf0dKlvjhQ0ZMuX2tlpzuCePPQTxF6OhlthUNjm+RY392USdkMO3RoqCEQG6/VPoWdiQLahvmNLLrIgrVUw=="
   },
   "@adea-ai/app-framework-release-tools": {
-    "version": "0.22.0",
-    "integrity": "sha512-JDhNSgWdTSxXtxK6K98O4XRyNen//6Rmpkg15WxwoT7LXK55ReBdfDjqcvKMa7XaMPqb+2+iCkjv9oXxo2szYw=="
+    "version": "0.22.1",
+    "integrity": "sha512-NvDOYMApcLTLqLldBCquy8uCMRn0LPU+h0K8Xc+3+CZILDPq44BXpNiLnYb0CkWV2G26CFc5BO1g5suCwNhN2Q=="
   }
 }
