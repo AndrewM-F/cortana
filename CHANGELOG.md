@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.98.3](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.2...v0.98.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **deps:** update vite-plus to 1.12.0 and tar to 8.2.3 for security advisories ([48970b7](https://gitlab.com/adea-ai/ade/cortana/commit/48970b7777b025410bc68a60daafd50ff0b13866))
+* nightly repair of unit ([a1c5b48](https://gitlab.com/adea-ai/ade/cortana/commit/a1c5b488c71a82558867aa327de09fd526eb9311))
+
+
+### Maintenance
+
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.22.1 ([1c6114a](https://gitlab.com/adea-ai/ade/cortana/commit/1c6114af716955492774c767b994ba42d8383a5d))
+
 ## [0.98.2](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.1...v0.98.2) (2026-12-29)
 
 
