@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.98.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.4...v0.98.5) (2026-12-31)
+
+
+### Bug Fixes
+
+* **deps:** resolve ws security advisories ([e7c044d](https://gitlab.com/adea-ai/ade/cortana/commit/e7c044d38880268a89b4881569f0a0740b3485cc))
+* **deps:** separate ordinary cadence from manual resolution ([4142be1](https://gitlab.com/adea-ai/ade/cortana/commit/4142be1f9307fd725b7c00078ebeb68006f9e5fe))
+* **deps:** update dependency @adea-ai/ui to v0.185.2 ([80ae693](https://gitlab.com/adea-ai/ade/cortana/commit/80ae6938ddbad2f1cf875e7247a7ab35a1913c7a))
+
 ## [0.98.4](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.3...v0.98.4) (2026-12-30)
 
 
