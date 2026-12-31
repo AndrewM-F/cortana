@@ -1,7 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["local>88688115"],
-  "minimumReleaseAge": "7 days",
   "postUpgradeTasks": {
     "commands": ["node scripts/release/sync-dependency-evidence.ts"],
     "fileFilters": ["bun.lock", "NOTICE", "scripts/release/release-package-pins.json"],
@@ -44,23 +43,30 @@
       "labels": ["dependencies", "design-system"],
       "matchPackageNames": ["/^@adea-ai//", "!@adea-ai/app-framework"],
       "rangeStrategy": "bump",
-      "minimumReleaseAge": null
+      "minimumReleaseAge": null,
+      "matchJsonata": [
+        "$not(isVulnerabilityAlert = true or isLockFileMaintenance = true or updateType = 'lockFileMaintenance')"
+      ]
     },
     {
-      "minimumReleaseAge": "7 days",
       "description": "Non-major external dependency updates ride one grouped draft branch per cycle. No auto-merge: a human marks each batch ready and merges it once the gates pass.",
       "matchUpdateTypes": ["patch", "minor", "pin", "digest"],
       "groupName": "external non-major dependencies",
       "schedule": ["before 10am on monday"],
-      "matchPackageNames": ["!/^@adea-ai//"]
+      "matchPackageNames": ["!@adea-ai/**", "!adea-ai/**"],
+      "matchJsonata": [
+        "$not(isVulnerabilityAlert = true or isLockFileMaintenance = true or updateType = 'lockFileMaintenance')"
+      ]
     },
     {
-      "minimumReleaseAge": "7 days",
       "description": "Major external bumps share one draft PR per cycle instead of one per package — a grouped major PR reads as one upgrade decision.",
       "matchUpdateTypes": ["major"],
       "groupName": "external major dependencies",
       "labels": ["dependencies", "major"],
-      "matchPackageNames": ["!/^@adea-ai//"]
+      "matchPackageNames": ["!@adea-ai/**", "!adea-ai/**"],
+      "matchJsonata": [
+        "$not(isVulnerabilityAlert = true or isLockFileMaintenance = true or updateType = 'lockFileMaintenance')"
+      ]
     },
     {
       "minimumReleaseAge": null,
