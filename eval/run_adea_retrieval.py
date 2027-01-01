@@ -10,13 +10,13 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
-from urllib.request import urlopen
 
 MANIFEST = Path(__file__).with_name("adea-retrieval-v1.json")
 MAX_BLOB_BYTES = 256 * 1024
+FETCH_WAITS = (5, 15, 45)
 REPOSITORIES = {
     "adea-ai/ade/adea": 88672280,
     "adea-ai/ade/control-plane": 88668305,
@@ -24,29 +24,60 @@ REPOSITORIES = {
 }
 
 
-def read_blob(
-    repository: str, project_id: int, revision: str, path: str, workspace: Path | None
-) -> dict[str, Any]:
+def fetch_blobs(repository: str, revision: str, paths: set[str], workspace: Path) -> None:
+    """Fetch the pinned files of one public project in two requests.
+
+    GitLab limits anonymous requests per address, so one request per file made the gate fail at random.
+    """
+    checkout = workspace / repository.removeprefix("adea-ai/")
+    git = ["git", "-C", str(checkout)]
+    fetch = [*git, "fetch", "--quiet", "--depth=1"]
+    url = f"https://gitlab.com/{repository}.git"
+
+    def download(*arguments: str) -> None:
+        for wait in (*FETCH_WAITS, None):
+            result = subprocess.run(
+                [*fetch, *arguments],
+                capture_output=True,
+                encoding="utf-8",
+                check=False,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            if result.returncode == 0:
+                return
+            if wait is not None:
+                time.sleep(wait)
+        raise ValueError(f"cannot fetch {repository} at {revision}: {result.stderr.strip()}")
+
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+    download("--filter=blob:none", url, revision)
+    names = subprocess.run(
+        [*git, "rev-parse", *(f"{revision}:{path}" for path in sorted(paths))],
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if names.returncode != 0:
+        raise ValueError(f"a pinned file of {repository} is missing at {revision}")
+    download(url, *sorted(set(names.stdout.split())))
+
+
+def read_blob(repository: str, revision: str, path: str, workspace: Path | None) -> dict[str, Any]:
     if workspace is None:
-        ref = urlencode({"ref": revision})
-        url = (
-            f"https://gitlab.com/api/v4/projects/{project_id}/repository/files/"
-            f"{quote(path, safe='')}/raw?{ref}"
-        )
-        with urlopen(url, timeout=20) as stream:
-            data = stream.read(MAX_BLOB_BYTES + 1)
-    else:
-        checkout = workspace / repository.removeprefix("adea-ai/")
-        with subprocess.Popen(
-            ["git", "-C", checkout, "show", f"{revision}:{path}"],
-            stdout=subprocess.PIPE,
-        ) as process:
-            assert process.stdout is not None
-            data = process.stdout.read(MAX_BLOB_BYTES + 1)
-            if len(data) > MAX_BLOB_BYTES:
-                process.terminate()
-            elif process.wait() != 0:
-                raise ValueError(f"cannot read {repository}:{path} at {revision}")
+        with tempfile.TemporaryDirectory(prefix="cortana-adea-blob-") as directory:
+            fetch_blobs(repository, revision, {path}, Path(directory))
+            return read_blob(repository, revision, path, Path(directory))
+    checkout = workspace / repository.removeprefix("adea-ai/")
+    with subprocess.Popen(
+        ["git", "-C", checkout, "show", f"{revision}:{path}"],
+        stdout=subprocess.PIPE,
+    ) as process:
+        assert process.stdout is not None
+        data = process.stdout.read(MAX_BLOB_BYTES + 1)
+        if len(data) > MAX_BLOB_BYTES:
+            process.terminate()
+        elif process.wait() != 0:
+            raise ValueError(f"cannot read {repository}:{path} at {revision}")
     if not 0 < len(data) <= MAX_BLOB_BYTES:
         raise ValueError(f"{repository}:{path} is empty or exceeds {MAX_BLOB_BYTES} bytes")
     is_documentation = path.endswith((".md", ".mdx"))
@@ -85,7 +116,7 @@ def materialize(manifest: dict[str, Any], workspace: Path | None) -> dict[str, A
         targets.add(repository)
         for case in corpus["cases"]:
             path = case["expected_path"]
-            blobs.add((repository, project_id, revision, path))
+            blobs.add((repository, revision, path))
             cases.append(
                 {
                     "name": case["name"],
@@ -94,17 +125,21 @@ def materialize(manifest: dict[str, Any], workspace: Path | None) -> dict[str, A
                     "expected_source_ids": [f"{repository}:{path}"],
                 }
             )
-        blobs.update(
-            (repository, project_id, revision, path) for path in corpus["distractor_paths"]
-        )
+        blobs.update((repository, revision, path) for path in corpus["distractor_paths"])
     if len(cases) < 50 or len({case["name"] for case in cases}) != len(cases):
         raise ValueError("evaluation requires at least 50 uniquely named cases")
     if len(blobs) > 80:
         raise ValueError("evaluation corpus exceeds 80 public blobs")
     answer = next(case for case in cases if case["name"] == manifest["answer_case"])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(read_blob, *blob, workspace) for blob in sorted(blobs)]
-        documents = [future.result() for future in futures]
+    with tempfile.TemporaryDirectory(prefix="cortana-adea-corpus-") as directory:
+        if workspace is None:
+            workspace = Path(directory)
+            for repository, revision in sorted({blob[:2] for blob in blobs}):
+                paths = {path for name, _, path in blobs if name == repository}
+                fetch_blobs(repository, revision, paths, workspace)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(read_blob, *blob, workspace) for blob in sorted(blobs)]
+            documents = [future.result() for future in futures]
     return {
         "version": manifest["version"],
         "thresholds": manifest["thresholds"],
