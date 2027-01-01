@@ -68,9 +68,7 @@ def prepare(root: Path, workspace: Path | None, cortana: Path) -> tuple[Path, Pa
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     documents = materialize(manifest, workspace)["documents"]
     adea = next(corpus for corpus in manifest["corpora"] if corpus["repository"].endswith("/adea"))
-    script = read_blob(
-        adea["repository"], adea["project_id"], adea["revision"], CI_SCRIPT, workspace
-    )
+    script = read_blob(adea["repository"], adea["revision"], CI_SCRIPT, workspace)
     # The benchmark's change-history file contains only public commit metadata.
     history = {
         **script,
