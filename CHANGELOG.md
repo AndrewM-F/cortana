@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.98.6](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.5...v0.98.6) (2027-01-01)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @adea-ai/themes to v0.13.57 ([bd6b98a](https://gitlab.com/adea-ai/ade/cortana/commit/bd6b98ae7c766d38f5f6ac5bcf1569d1e43ce7f5))
+* **deps:** update dependency @adea-ai/ui to v0.185.3 ([a7d6349](https://gitlab.com/adea-ai/ade/cortana/commit/a7d6349c805a8fc067a5dadf07803aa4b1250958))
+* **sync:** name the validate-source limits a refused sync needs ([6757635](https://gitlab.com/adea-ai/ade/cortana/commit/67576353962796b91f53f742fd4dbf09dc8d1306))
+
+
+### Tests
+
+* **eval:** read the public retrieval corpus in two requests per project ([3128f69](https://gitlab.com/adea-ai/ade/cortana/commit/3128f69ee6381bb7d17b15742841ec2b6b2df00b))
+
+
+### Maintenance
+
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.22.3 ([dd635bf](https://gitlab.com/adea-ai/ade/cortana/commit/dd635bf90ac21c078e1f3ce85612bb368d1b23d6))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.22.4 ([c597f52](https://gitlab.com/adea-ai/ade/cortana/commit/c597f524b962669d218747fa047e5e81cf4c5992))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.22.5 ([18d51ad](https://gitlab.com/adea-ai/ade/cortana/commit/18d51ada40789a9998cb1c23f310e63d664d5f7f))
+
 ## [0.98.5](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.4...v0.98.5) (2026-12-31)
 
 
