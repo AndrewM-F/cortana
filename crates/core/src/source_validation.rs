@@ -151,9 +151,14 @@ pub fn require_success(
         "source {} configuration changed since validation",
         source.name
     );
+    // A validation that is too small is usually one run with validate-source's own small defaults.
+    let rerun = format!(
+        "re-run validate-source {} --max-documents {max_documents} --max-bytes {max_bytes} --max-seconds {max_seconds}",
+        source.name
+    );
     if validation.max_documents < max_documents || validation.max_bytes < max_bytes {
         anyhow::bail!(
-            "source {} validation limits were smaller than this sync (validated max_documents={}, max_bytes={}; required max_documents={}, max_bytes={})",
+            "source {} validation limits were smaller than this sync (validated max_documents={}, max_bytes={}; required max_documents={}, max_bytes={}); {rerun}",
             source.name,
             validation.max_documents,
             validation.max_bytes,
@@ -163,7 +168,7 @@ pub fn require_success(
     }
     if validation.max_seconds < max_seconds {
         anyhow::bail!(
-            "source {} validation duration limit was smaller than this sync (validated max_seconds={}; required max_seconds={})",
+            "source {} validation duration limit was smaller than this sync (validated max_seconds={}; required max_seconds={}); {rerun}",
             source.name,
             validation.max_seconds,
             max_seconds,
@@ -588,30 +593,26 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(
-            require_success(
+        for (max_documents, max_seconds) in [(26, 60), (25, 61)] {
+            let refused = require_success(
                 directory.path(),
                 &source,
-                26,
+                max_documents,
                 1024,
-                60,
+                max_seconds,
                 chrono::Duration::hours(168),
-                false
+                false,
             )
-            .is_err()
-        );
-        assert!(
-            require_success(
-                directory.path(),
-                &source,
-                25,
-                1024,
-                61,
-                chrono::Duration::hours(168),
-                false
-            )
-            .is_err()
-        );
+            .expect_err("limits smaller than the sync must be refused")
+            .to_string();
+            assert!(
+                refused.ends_with(&format!(
+                    "re-run validate-source {} --max-documents {max_documents} --max-bytes 1024 --max-seconds {max_seconds}",
+                    source.name
+                )),
+                "unexpected refusal: {refused}"
+            );
+        }
         let mut changed = source;
         changed.query = Some("from:someone@example.com".into());
         assert!(
