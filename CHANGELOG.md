@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.98.8](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.7...v0.98.8) (2027-01-02)
+
+
+### Bug Fixes
+
+* **release:** detach a busy Mac disk image by force after its checks ([9067675](https://gitlab.com/adea-ai/ade/cortana/commit/9067675df2fc3a82a4d1109679dec23552182710))
+
 ## [0.98.7](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.6...v0.98.7) (2027-01-02)
 
 
