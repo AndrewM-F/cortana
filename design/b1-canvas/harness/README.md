@@ -4,9 +4,11 @@ The harness renders the declared B1 board set to PNG and compares two runs. It i
 did not fully succeed leaves no manifest, and a comparison refuses anything it cannot verify. It measures
 raw pixel differences only. It does not establish visual acceptance.
 
-## Commands
+## Live-app reference captures
 
-### Fresh live-app Graph references (work in progress)
+These captures are incomplete. They cover the views named below and not the other board categories.
+
+### Graph
 
 Build the app in a clean checkout and serve its production build separately. To
 capture the supported synthetic demo Graph states into a new directory:
@@ -16,10 +18,9 @@ capture the supported synthetic demo Graph states into a new directory:
 The helper checks that the served HTML matches the checkout's built index,
 records the app HEAD, framework dependency, browser, viewport and image hashes,
 and requires the expected state selectors with no page errors. Its seven captures
-are candidate live references, not canvas renders or visual acceptance. The
-capture set is incomplete: transient states use the separate fixture below,
-and the other board categories are not covered.
-It does not navigate to canvas boards; render them with `render_run.py`.
+are candidate live references, not canvas renders or visual acceptance. Transient
+states use the separate fixture below. The helper does not open canvas boards;
+render those with `render_run.py`.
 
 For the two transient Graph states, create an opt-in Vite config in the app
 checkout, start its development server with that config, then capture:
@@ -35,6 +36,8 @@ not modify product source or a production build. Its manifest records the app
 commit, API and fixture hashes, browser, viewport and screenshot hashes. These
 development-server images are candidate references, not visual acceptance.
 
+### Knowledge
+
 Knowledge references use the same arguments as `graph.ts`:
 
     node design/b1-canvas/harness/live-reference/knowledge.ts <app-checkout> <demo-base-url> <new-output-dir> <chromium>
@@ -49,7 +52,9 @@ desktop bridge. Reflection uses a synthetic intercepted response. Each
 capture checks state-specific selectors and records failures rather than
 claiming coverage. Other states still need appropriate fixtures and review.
 
-Agent Tools and Conversations candidates use the same fixture development server:
+### Agent Tools and Conversations
+
+These candidates use the same fixture development server:
 
     node design/b1-canvas/harness/live-reference/utility.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
 
@@ -59,7 +64,9 @@ clipboard stub; no system clipboard is read or written. The output manifest
 records app and fixture identities, state, viewport, screenshot digest and page
 errors. These captures do not qualify production native behavior or canvas visuals.
 
-Settings Sources, Workspaces, Access, Ingestion, Embedding and Query candidates use:
+### Settings
+
+Sources, Workspaces, Access, Ingestion, Embedding and Query candidates use:
 
     node design/b1-canvas/harness/live-reference/settings.ts <app-checkout> http://127.0.0.1:4175 <new-output-dir> <chromium>
 
@@ -84,7 +91,9 @@ The fixture supplies synthetic installer and activation results. It makes no nat
 The working copy images and their manifest are under `project/guided-embedding/`. Remove
 `.b1-guided.config.ts` after stopping the server.
 
-Render one run (a new output directory per run):
+## Render one run
+
+Use a new output directory for each run:
 
     python3 design/b1-canvas/harness/render_run.py \
       --project design/b1-canvas/project --out <fresh dir> --parts 4 \
@@ -98,13 +107,13 @@ Render one run (a new output directory per run):
 - The output directory must be new or empty. Earlier PNGs are never reused.
 - The project must be committed. A dirty project is refused unless `--allow-dirty` is given, and the manifest records that.
 
-Compare two runs:
+## Compare two runs
 
     python3 design/b1-canvas/harness/compare_renders.py <baseline run> <candidate run> [--allow-incomplete]
 
 The compare refuses (exit 2) when:
 
-- a run has no manifest (the only exception is `--legacy-baseline` for the unmanifested original e8f6 baseline);
+- a run has no manifest or an old one (the only exception is a baseline with `--legacy-baseline`);
 - any error report exists in either run (`_FAILED.json`, `_part-*.json` with errors, or a non-empty `_errors*` entry);
 - a board is incomplete in either run. With `--allow-incomplete` such a board is listed under INCOMPLETE and is not counted as changed or unchanged;
 - a declared board is missing on either side. The only exception is `--unverified-baseline A,B,C`, which names declared boards with no baseline render; each named board must really be missing, and undeclared names are refused;
@@ -113,7 +122,9 @@ The compare refuses (exit 2) when:
 - the runs differ in browser, playwright, font or settle inputs (unless `--allow-input-mismatch`);
 - both runs come from the same source tree, so the comparison would be empty.
 
-Tests (no browser needed for most; the browser tests are skipped when Chromium is absent):
+## Tests
+
+Most tests need no browser. The browser tests are skipped when Chromium is absent.
 
     uv run --no-project --with-requirements design/b1-canvas/harness/requirements.txt python -m unittest discover -s design/b1-canvas/harness/tests -v
 
@@ -155,19 +166,15 @@ Every input that changes the pixels is recorded in `manifest.json` and checked b
 
 Licence and provenance for the fonts are in `assets/google-fonts/README.md`. The licence of the fonts is separate from the repository licence.
 
-The public map holds no private asset. A board that needs a `/_blob` image therefore stays incomplete in a public checkout, and the harness reports it as such.
-
-The default paths are local to this environment. Pass the flags to run elsewhere. Changing any of them
+The default browser and Playwright paths belong to one machine. Pass the flags to run elsewhere. Changing any of them
 makes the compare refuse until `--allow-input-mismatch` is given.
 
-Manifests from before this repair (`tool: render_run/1`) use the older identity, which hashed only the `*.dc.html`, `support.js` and `canvas.json` files. They do not record incomplete boards and do not record a snapshot. Do not compare them against `render_run/3` manifests, the version the harness writes now.
+The harness writes `render_run/3` manifests. The compare refuses a manifest from an older version or with none. For a baseline only, `--legacy-baseline` accepts it and marks its completeness, digests and inputs as unverified.
 
 ## Legacy files (kept as evidence, do not use)
 
 - `legacy/render-all-02ad20d.mjs` and `legacy/compare-renders-02ad20d.py`: the unfenced renderer and compare. They exit 0 after page errors, leave earlier PNGs in place, and compare only the names both sides share.
 - `legacy/changed-set-post-header49-unfenced.txt`: the output of the unfenced compare for the post-Header49 sources.
-- The e8f6 baseline render (`composed/before` in the scratchpad, outside the repository) has no manifest. Its browser, font and settle inputs are not recorded, and its completeness is unknown, so any comparison against it uses `--legacy-baseline` and reports the inputs as unverified.
-- The `render_run/1` manifests and runs made before this repair stay on disk in the scratchpad `composed/runs/` directory. They are kept as evidence and are not used.
 
 ## Not covered
 

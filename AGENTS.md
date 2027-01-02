@@ -70,10 +70,9 @@ primitives come from ui-sdk (`@ui-sdk/solid` over `@ui-sdk/core`).
 
 ## Tools and commands
 
-Use committed `bun.lock`, `uv.lock` and Cargo lockfiles. `package.json` pins
-Node 26.15.0 and Bun 1.5.0; `.mise.toml` selects the same Bun and Rust
-1.100.1 with the same Node version. Report which pins you use when reproducing a
-check.
+Use committed `bun.lock`, `uv.lock` and Cargo lockfiles. `.mise.toml` pins Node, Bun, Rust and uv;
+`package.json` pins the same Node and Bun, and `rust-toolchain.toml` the same Rust. Report which
+pins you use when reproducing a check.
 
 From the repository root:
 
@@ -111,10 +110,10 @@ Themes owns palettes and provenance. Cortana owns domain behavior and app layout
 Follow the Shared web UI and theme section above.
 
 For visual or interaction changes, build and preview the production web app, then
-follow that document's `scripts/eval/capture-m7-visuals.ts` and
-`node scripts/eval/e2e-journeys.ts` instructions. Retain its dark-theme, breakpoint,
-keyboard, zoom, contrast and Axe coverage. The M7 visual workflow exercises Chromium
-and WebKit. Browser demo evidence does not establish packaged native acceptance.
+run `node scripts/eval/capture-m7-visuals.ts` and `node scripts/eval/e2e-journeys.ts`
+against it. Keep their dark-theme, breakpoint, keyboard, zoom, contrast and Axe
+coverage. The visual capture runs in Chromium or WebKit (`--browser`). Browser demo evidence does
+not establish packaged native acceptance.
 
 ## Design canvas sync
 
@@ -130,7 +129,7 @@ user-visible change" box instead.
 
 ## Tests
 
-Adea's tests live in [adea-ai/misc/test-suite](https://gitlab.com/adea-ai/misc/test-suite), and this
+Adea's tests live in [adea-ai/factory/test-suite](https://gitlab.com/adea-ai/factory/test-suite), and this
 repository's CI runs no tests: the nightly test-suite run does.
 
 - Before writing, moving or fixing a test, read test-suite's `AGENTS.md` and its `adea-testing`
