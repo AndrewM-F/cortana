@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.98.7](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.6...v0.98.7) (2027-01-02)
+
+
+### Bug Fixes
+
+* **deps:** update adea-ai design system ([d82e8ae](https://gitlab.com/adea-ai/ade/cortana/commit/d82e8aeda9ec4e06c27df861e13f233295bad846))
+* **deps:** update dependency @adea-ai/ui to v0.185.7 ([ba7ef33](https://gitlab.com/adea-ai/ade/cortana/commit/ba7ef332bf376ee6ad35e6ae8fcfcbae4b3cdc5b))
+
+
+### Documentation
+
+* correct the guides and remove old history ([87e1023](https://gitlab.com/adea-ai/ade/cortana/commit/87e10236bb19d900affdace3e5a51d1742722d79))
+
+
+### Maintenance
+
+* **deps:** lock file maintenance ([fe12975](https://gitlab.com/adea-ai/ade/cortana/commit/fe129754abb3d13646d18b705baa7e353e57c176))
+* **deps:** update dependency @adea-ai/app-framework-release-tools to v0.22.6 ([5873e1e](https://gitlab.com/adea-ai/ade/cortana/commit/5873e1e33ce8884f878b7e3db6c0c563bbfdc731))
+
 ## [0.98.6](https://gitlab.com/adea-ai/ade/cortana/compare/v0.98.5...v0.98.6) (2027-01-01)
 
 
