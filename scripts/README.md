@@ -45,5 +45,5 @@ repository-level lane.
 `sync-repos`, `mr`, `install-hooks`, `hooks/*` and `tests/test_shared_scripts.py`
 stay at the root of this directory, or under `hooks/` and `tests/`, because the
 template's `sync-agent-config` manages them by exact path and content hash
-(`SCRIPT_PATHS` in `adea-ai/misc/template`, `.adea/agent-config.json` here). Do
+(`SCRIPT_PATHS` in `adea-ai/factory/template`, `.adea/agent-config.json` here). Do
 not move or edit them; fix the template instead.

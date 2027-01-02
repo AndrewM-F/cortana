@@ -5,12 +5,11 @@ description: Retrieve durable personal, project, communication, calendar, email,
 
 # Cortana retrieval
 
-Use the configured Cortana MCP server first. If the client has no MCP integration, prefer the CLI
-fallback `cortana context "<concrete question>"`, optionally `--project`, `--source`, `--limit`
-(1–50), and `--max-tokens` (256–64,000, defaulting to the configured context budget), which
-returns the same citation-ready bundle as the MCP/HTTP endpoints without a running server. The
-local HTTP API at `http://127.0.0.1:7331/v1/context` is equivalent. Use `cortana search` only as a
-raw-evidence fallback.
+Use the configured Cortana MCP server first. Without MCP, run `cortana context "<concrete question>"`.
+It returns the same citation-ready bundle and needs no running server. Its options are `--project`,
+`--source`, `--limit` (1 to 50) and `--max-tokens` (256 to 64,000; the default is the configured
+context budget). `POST http://127.0.0.1:7331/v1/context` on the local HTTP API returns the same
+bundle with a bearer token. Use `cortana search` only when you need raw evidence.
 
 1. Start with `context` (MCP, CLI, or HTTP) using the user's concrete terms and the current project
    when known. Its token-bounded Markdown contains numbered source evidence plus a separate native
@@ -47,7 +46,7 @@ For an MCP client, configure:
 ```json
 {
   "command": "cortana",
-  "args": ["--config", "/absolute/path/to/cortana.toml", "mcp"]
+  "args": ["--config", "/absolute/path/to/config.toml", "mcp"]
 }
 ```
 
@@ -61,7 +60,7 @@ variable name:
   "command": "cortana",
   "args": [
     "--config",
-    "/absolute/path/to/cortana.toml",
+    "/absolute/path/to/config.toml",
     "mcp",
     "--token-env",
     "CORTANA_SHARED_AGENT_TOKEN"
@@ -70,9 +69,8 @@ variable name:
 ```
 
 The token value stays in the agent process environment/private Cortana env file. Cortana maps it
-to the configured principal, enforces query/status scopes and document/source ACL labels inside
-MCP, scopes status counters and source inventory, and records only metadata-only audit events under
-that principal name.
+to the configured principal and enforces its scopes and ACL labels inside MCP, including on status
+counters and the source inventory. Audit events carry the principal name and metadata only.
 
 The MCP server also exposes native `remember`, `recall`, `forget`, and `export_memory` tools. They
 use the same workspace ACLs and audit trail as document retrieval; `context` automatically includes
@@ -110,9 +108,9 @@ Use the `Authorization` header for a configured shared principal; do not send a 
 request body or URL. HTTP and MCP share the same retrieval limits: queries must be non-empty and
 at most 16 KiB, and each tool returns at most 50 evidence rows. HTTP search preserves its
 evidence-array response shape and exposes `x-cortana-retrieval-mode` and
-`x-cortana-retrieval-degraded` headers. A local owner-only HTTP server may
-omit the header when no `[[auth.tokens]]` are configured, but shared agents must use a scoped
-bearer principal so ACL labels and status/query permissions are enforced.
+`x-cortana-retrieval-degraded` headers. The API requires a bearer token on loopback too. Give a
+shared agent its own scoped principal, never the owner's token, so ACL labels and scopes are
+enforced.
 
 For a CLI-only client (no MCP integration and no server running), run:
 
@@ -127,7 +125,7 @@ and `retrieval_mode`). If the embedding provider is unavailable
 or exceeds the interactive budget, `retrieval_mode` is `lexical-fallback` and the bundle includes
 a non-secret `retrieval_warning`; disclose that degradation to the user instead of presenting it
 as semantic retrieval. Omit `--max-tokens` to use the configured `[query].context_tokens` budget.
-Use `--offline` for the deterministic embedding path.
+Never add `--offline` to a real query: it selects test embeddings.
 
 The CLI fallback is owner-local: it carries no bearer credentials, so it cannot enforce scoped
 `[[auth.tokens]]` principals or document ACL labels. Shared or narrowly scoped agents must use the
