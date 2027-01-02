@@ -40,7 +40,8 @@ function commandEffect(
   })
 }
 
-function previewEffect(options: PreviewOptions) {
+/** The installer checks of one hosted build, without the process exit of the command line. */
+export function previewEffect(options: PreviewOptions) {
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   const command = (tool: string, args: string[], cwd?: string) =>
@@ -102,7 +103,12 @@ function previewEffect(options: PreviewOptions) {
                 yield* command('/usr/bin/ditto', [join(mount, bundles[0].name), installed])
                 yield* hostNative((signal) => options.launchMac(installed, version, signal))
               }),
-            () => command('/usr/bin/hdiutil', ['detach', mount]).pipe(Effect.orDie)
+            // The checks are over by now. macOS can still hold the read-only image for a moment.
+            () =>
+              command('/usr/bin/hdiutil', ['detach', mount]).pipe(
+                Effect.catch(() => command('/usr/bin/hdiutil', ['detach', '-force', mount])),
+                Effect.orDie
+              )
           )
         } else if (platform === 'linux') {
           const launch = (file: string) =>
